@@ -1,0 +1,246 @@
+"""
+Wake word detector for Buddy.
+
+Strategy:
+  - For "hey_jarvis" (and other OpenWakeWord models): use neural ONNX inference
+    via the openwakeword library, streaming raw PCM audio from the microphone.
+  - For "buddy" / "hey buddy": no pre-trained OpenWakeWord model exists, so we
+    fall back to a quick SpeechRecognition + Whisper transcription check every
+    few seconds.  This is configurable via config/settings.json.
+"""
+
+import os
+import struct
+import time
+from datetime import datetime
+from typing import Optional
+
+import numpy as np
+import pyaudio
+import speech_recognition as sr
+from openwakeword.model import Model as OWWModel
+
+from config.settings import load_settings
+from logs.logger import logger
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+SAMPLE_RATE = 16_000          # Hz – required by OpenWakeWord
+CHANNELS = 1
+SAMPLE_WIDTH = 2              # 16-bit PCM
+CHUNK_MS = 80                 # milliseconds per audio frame fed to OWW
+CHUNK_SAMPLES = int(SAMPLE_RATE * CHUNK_MS / 1000)  # 1 280 samples per frame
+
+
+def _find_model_file(filename: str) -> Optional[str]:
+    """Resolve the absolute path to an OpenWakeWord ONNX model file."""
+    import openwakeword
+    model_dir = os.path.join(os.path.dirname(openwakeword.__file__), "resources", "models")
+    full_path = os.path.join(model_dir, filename)
+    if os.path.exists(full_path):
+        return full_path
+    logger.error(f"Wake word model file not found: {full_path}")
+    return None
+
+
+class WakeWordDetector:
+    """
+    Hybrid wake word detector.
+
+    1. Streams audio to OpenWakeWord for neural model-based detection
+       (e.g. 'hey_jarvis').
+    2. Optionally runs a periodic keyword check using SpeechRecognition +
+       Whisper for phrases that have no pre-trained ONNX model
+       (e.g. 'buddy', 'hey buddy').
+    """
+
+    def __init__(self):
+        settings = load_settings()
+        ww_cfg = settings["wake_words"]
+
+        self._response_phrase: str = ww_cfg.get("response_phrase", "Yes?")
+        self._listen_timeout: int = ww_cfg.get("listen_timeout_after_wake", 8)
+
+        # ---- Neural models (OpenWakeWord) ----------------------------------
+        self._oww_model: Optional[OWWModel] = None
+        self._oww_names: list[str] = []         # model keys used in predictions
+
+        enabled_models = {
+            name: cfg
+            for name, cfg in ww_cfg.get("models", {}).items()
+            if cfg.get("enabled", False)
+        }
+
+        if enabled_models:
+            model_paths: list[str] = []
+            for name, cfg in enabled_models.items():
+                path = _find_model_file(cfg["model_file"])
+                if path:
+                    model_paths.append(path)
+                    self._oww_names.append(name)
+
+            if model_paths:
+                try:
+                    self._oww_model = OWWModel(
+                        wakeword_models=model_paths,
+                        inference_framework="onnx",
+                    )
+                    logger.info(
+                        f"Loaded OpenWakeWord neural models: {self._oww_names}"
+                    )
+                except Exception as exc:
+                    logger.error(f"Failed to load OpenWakeWord model: {exc}")
+                    self._oww_model = None
+
+        # Store per-model thresholds
+        self._thresholds: dict[str, float] = {
+            name: cfg.get("threshold", 0.5)
+            for name, cfg in enabled_models.items()
+        }
+
+        # ---- Keyword fallback (SpeechRecognition) --------------------------
+        fb_cfg = ww_cfg.get("keyword_fallback", {})
+        self._fallback_enabled: bool = fb_cfg.get("enabled", True)
+        self._keywords: list[str] = [kw.lower() for kw in fb_cfg.get("keywords", [])]
+        self._sr_recognizer = sr.Recognizer()
+
+        if self._oww_model is None and not (self._fallback_enabled and self._keywords):
+            raise RuntimeError(
+                "No wake word strategy is configured. "
+                "Enable at least one model or enable keyword fallback."
+            )
+
+        logger.info(
+            f"WakeWordDetector ready | "
+            f"neural={'yes' if self._oww_model else 'no'} | "
+            f"keyword fallback={'yes, keywords=' + str(self._keywords) if self._fallback_enabled else 'no'}"
+        )
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def wait_for_wake_word(self) -> str:
+        """
+        Block until a wake word is detected.
+
+        Returns:
+            str: Name of the detected wake word (e.g. 'hey_jarvis' or 'buddy').
+        """
+        logger.info("Waiting for wake word...")
+
+        pa = pyaudio.PyAudio()
+        stream = pa.open(
+            rate=SAMPLE_RATE,
+            channels=CHANNELS,
+            format=pyaudio.paInt16,
+            input=True,
+            frames_per_buffer=CHUNK_SAMPLES,
+        )
+
+        # A small rolling audio buffer for the SR-based fallback
+        fallback_buffer: list[bytes] = []
+        # How many chunks to accumulate before running SR (~2 s)
+        fallback_chunks_needed = int(2_000 / CHUNK_MS)
+        fallback_counter = 0
+
+        try:
+            while True:
+                raw_chunk = stream.read(CHUNK_SAMPLES, exception_on_overflow=False)
+
+                # ---- Neural model check -----------------------------------
+                if self._oww_model is not None:
+                    audio_int16 = np.frombuffer(raw_chunk, dtype=np.int16)
+                    predictions = self._oww_model.predict(audio_int16)
+                    for model_name, score in predictions.items():
+                        # Map the model filename key to our config key
+                        cfg_key = self._resolve_config_key(model_name)
+                        threshold = self._thresholds.get(cfg_key, 0.5)
+                        if score >= threshold:
+                            detected_name = cfg_key or model_name
+                            self._on_detected(detected_name, score)
+                            return detected_name
+
+                # ---- Keyword fallback (run every ~2 s) --------------------
+                if self._fallback_enabled and self._keywords:
+                    fallback_buffer.append(raw_chunk)
+                    fallback_counter += 1
+                    if fallback_counter >= fallback_chunks_needed:
+                        detected = self._check_keyword_in_audio(fallback_buffer, pa)
+                        fallback_buffer.clear()
+                        fallback_counter = 0
+                        if detected:
+                            self._on_detected(detected, 1.0)
+                            return detected
+
+        except KeyboardInterrupt:
+            logger.info("Wake word listening interrupted.")
+            raise
+        except Exception as exc:
+            logger.error(f"Error in wake word detection loop: {exc}")
+            raise
+        finally:
+            stream.stop_stream()
+            stream.close()
+            pa.terminate()
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    def _resolve_config_key(self, oww_model_name: str) -> str:
+        """
+        OpenWakeWord returns keys like 'hey_jarvis_v0.1'; map to our
+        config key (e.g. 'hey_jarvis').
+        """
+        for cfg_name in self._oww_names:
+            if cfg_name in oww_model_name:
+                return cfg_name
+        return oww_model_name
+
+    def _check_keyword_in_audio(
+        self, chunks: list[bytes], pa: pyaudio.PyAudio
+    ) -> Optional[str]:
+        """
+        Transcribe the buffered chunks using SpeechRecognition and check for
+        keywords.
+        """
+        import io
+        import wave
+        from faster_whisper import WhisperModel
+
+        try:
+            # Build a WAV in-memory from raw PCM chunks
+            wav_buf = io.BytesIO()
+            with wave.open(wav_buf, "wb") as wf:
+                wf.setnchannels(CHANNELS)
+                wf.setsampwidth(SAMPLE_WIDTH)
+                wf.setframerate(SAMPLE_RATE)
+                wf.writeframes(b"".join(chunks))
+            wav_buf.seek(0)
+
+            audio_data = sr.AudioData(
+                wav_buf.read(), SAMPLE_RATE, SAMPLE_WIDTH
+            )
+
+            # Use the SR built-in backend for a very fast check first
+            try:
+                text = self._sr_recognizer.recognize_google(audio_data).lower()
+            except (sr.UnknownValueError, sr.RequestError):
+                return None
+
+            for kw in self._keywords:
+                if kw in text:
+                    return kw
+        except Exception as exc:
+            logger.debug(f"Keyword fallback error (non-fatal): {exc}")
+
+        return None
+
+    def _on_detected(self, name: str, score: float) -> None:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        logger.info(
+            f"[{ts}] Wake word detected: '{name}' (score={score:.3f})"
+        )

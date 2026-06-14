@@ -1,0 +1,20 @@
+{
+  "wake_words": {
+    "models": {
+      "hey_jarvis": {
+        "enabled": true,
+        "model_file": "hey_jarvis_v0.1.onnx",
+        "threshold": 0.5,
+        "description": "OpenWakeWord neural model for 'Hey Jarvis'"
+      }
+    },
+    "keyword_fallback": {
+      "enabled": true,
+      "keywords": ["buddy", "hey buddy"],
+      "description": "Lightweight text-based fallback for 'Buddy' / 'Hey Buddy' wake words"
+    },
+    "response_phrase": "Yes?",
+    "listen_timeout_after_wake": 8,
+    "chunk_duration_ms": 80
+  }
+}
