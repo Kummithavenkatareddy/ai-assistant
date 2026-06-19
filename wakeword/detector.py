@@ -16,7 +16,10 @@ from datetime import datetime
 from typing import Optional
 
 import numpy as np
-import pyaudio
+try:
+    import pyaudio
+except ImportError:
+    pyaudio = None
 import speech_recognition as sr
 from openwakeword.model import Model as OWWModel
 
@@ -129,7 +132,9 @@ class WakeWordDetector:
         Returns:
             str: Name of the detected wake word (e.g. 'hey_jarvis' or 'buddy').
         """
-        logger.info("Waiting for wake word...")
+        if pyaudio is None:
+            logger.error("PyAudio is not installed. Wake word detection is unavailable.")
+            raise RuntimeError("PyAudio is not installed. Wake word detection is unavailable.")
 
         pa = pyaudio.PyAudio()
         stream = pa.open(

@@ -1,6 +1,10 @@
 import speech_recognition as sr
 from faster_whisper import WhisperModel
 import io
+try:
+    import pyaudio
+except ImportError:
+    pyaudio = None
 from config.settings import WHISPER_MODEL_SIZE
 from logs.logger import logger
 
@@ -11,6 +15,9 @@ recognizer = sr.Recognizer()
 
 def listen() -> str:
     """Listens to the microphone and transcribes speech using faster-whisper."""
+    if pyaudio is None:
+        logger.error("PyAudio is not installed. Speech input is unavailable.")
+        return ""
     with sr.Microphone() as source:
         logger.info("Adjusting for ambient noise... Please wait.")
         recognizer.adjust_for_ambient_noise(source, duration=1)
@@ -52,6 +59,9 @@ def listen_quick(timeout: int = 4, phrase_time_limit: int = 4) -> str:
     Returns:
         Transcribed text, or '' on timeout/error.
     """
+    if pyaudio is None:
+        logger.error("PyAudio is not installed. Speech input is unavailable.")
+        return ""
     with sr.Microphone() as source:
         recognizer.adjust_for_ambient_noise(source, duration=0.3)
         logger.info("Listening for confirmation...")

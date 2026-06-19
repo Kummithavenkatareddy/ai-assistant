@@ -19,7 +19,8 @@ dist/
 htmlcov/
 
 # Logs
-logs/
+logs/*
+!logs/logger.py
 *.log
 
 # OS generated files

@@ -1,0 +1,35 @@
+import os
+import logging
+from logging.handlers import RotatingFileHandler
+
+# Define logs directory and file
+LOG_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE = os.path.join(LOG_DIR, "buddy.log")
+
+# Ensure the logs directory exists
+os.makedirs(LOG_DIR, exist_ok=True)
+
+# Create a logger
+logger = logging.getLogger("buddy")
+logger.setLevel(logging.DEBUG)  # Capture everything up to DEBUG
+
+# Formatter
+formatter = logging.Formatter(
+    "%(asctime)s [%(levelname)s] (%(filename)s:%(lineno)d): %(message)s"
+)
+
+# Stream Handler (Console) - Logs INFO and above
+console_handler = logging.StreamHandler()
+console_handler.setLevel(logging.INFO)
+console_handler.setFormatter(formatter)
+
+# Rotating File Handler - Logs DEBUG and above, rotating at 10MB
+file_handler = RotatingFileHandler(
+    LOG_FILE, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
+)
+file_handler.setLevel(logging.DEBUG)
+file_handler.setFormatter(formatter)
+
+# Add handlers to the logger
+logger.addHandler(console_handler)
+logger.addHandler(file_handler)
