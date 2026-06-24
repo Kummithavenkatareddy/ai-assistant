@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from logs.logger import logger
 from actions import terminal_actions
+from core.intent_result import IntentResult
 
 
 class RiskLevel(Enum):
@@ -36,13 +37,26 @@ class PermissionManager:
     def __init__(self) -> None:
         pass
 
-    def evaluate(self, action: str, params: dict) -> PermissionResult:
+    def evaluate(self, result: IntentResult) -> PermissionResult:
+        """
+        Evaluate an IntentResult, sets its risk_level, and return its PermissionResult.
+        """
+        perm_res = self._evaluate_risk(result.action, result.parameters)
+        result.risk_level = perm_res.risk.name
+        return perm_res
+
+    def _evaluate_risk(self, action: str, params: dict) -> PermissionResult:
         """
         Evaluate an intent and return its PermissionResult.
         """
         logger.debug(f"[Security] Evaluating permission for action: '{action}'")
 
-        if action in ("open_app", "close_app", "browser_open", "browser_search"):
+        # Map RuleEngine specific open_xxx actions to open_app
+        normalized_action = action
+        if action.startswith("open_") and action != "open_app":
+            normalized_action = "open_app"
+
+        if normalized_action in ("open_app", "close_app", "browser_open", "browser_search"):
             return PermissionResult(
                 is_allowed=True,
                 risk=RiskLevel.SAFE,
@@ -88,6 +102,13 @@ class PermissionManager:
             else:
                 # E.g. "git push"
                 return PermissionResult(True, RiskLevel.DANGEROUS, reason)
+
+        if action == "ai_unavailable":
+            return PermissionResult(
+                is_allowed=False,
+                risk=RiskLevel.SAFE,
+                reason="AI service is currently unavailable."
+            )
 
         if action == "unknown":
             return PermissionResult(

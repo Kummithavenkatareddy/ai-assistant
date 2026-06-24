@@ -40,6 +40,10 @@
     "powerpoint": {
       "display_name": "PowerPoint",
       "exe": "POWERPNT.EXE"
+    },
+    "whatsapp": {
+      "display_name": "WhatsApp",
+      "exe": "WhatsApp.exe"
     }
   }
 }

@@ -1,0 +1,100 @@
+import asyncio
+import time
+import threading
+from typing import Optional, Dict, Any
+from logs.logger import logger
+
+# Global asynchronous event queue for streaming state updates
+event_queue = asyncio.Queue()
+
+# Reference to the running asyncio loop of the FastAPI/Uvicorn server
+_running_loop: Optional[asyncio.AbstractEventLoop] = None
+_loop_lock = threading.Lock()
+
+# Thread lock to guarantee sequential event payload formatting and scheduling
+_event_emit_lock = threading.Lock()
+
+# Current global system state
+_current_system_state: str = "IDLE"
+
+# Dynamic metrics for health reporting
+audio_frames_received: int = 0
+_frames_lock = threading.Lock()
+vad_active: bool = False
+
+def get_system_state() -> str:
+    """Returns the current system state."""
+    global _current_system_state
+    return _current_system_state
+
+def increment_audio_frames() -> None:
+    """Increments the count of received audio frames in a thread-safe manner."""
+    global audio_frames_received
+    with _frames_lock:
+        audio_frames_received += 1
+
+def set_vad_active(active: bool) -> None:
+    """Sets whether the Voice Activity Detection pipeline is actively processing."""
+    global vad_active
+    vad_active = active
+
+def set_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Sets the active asyncio loop for cross-thread event dispatching."""
+    global _running_loop
+    with _loop_lock:
+        _running_loop = loop
+
+def _push_event(payload: Dict[str, Any]) -> None:
+    """Schedule the coroutine in the running FastAPI event loop thread-safely."""
+    global _running_loop
+    with _loop_lock:
+        loop = _running_loop
+        
+    if loop is not None:
+        try:
+            asyncio.run_coroutine_threadsafe(event_queue.put(payload), loop)
+        except Exception as e:
+            logger.error(f"[WS] Error scheduling event queue task: {e}")
+    else:
+        logger.debug(f"[WS] Event loop not active. Event discarded: {payload.get('event')}")
+
+def emit_event(state: str, data: Optional[Dict[str, Any]] = None) -> None:
+    """
+    Standardized State Event Emitter.
+    Emits state transitions to the frontend visualizer.
+    """
+    global _current_system_state
+    data = data or {}
+    
+    with _event_emit_lock:
+        _current_system_state = state
+        payload = {
+            "event": "STATE",  # Keep "STATE" for visualizer compatibility
+            "state": state,
+            "amplitude": data.get("amplitude", 0.0),
+            "action": data.get("action", ""),
+            "command": data.get("text") or data.get("command", ""),
+            "data": data,
+            "timestamp": int(time.time())
+        }
+        logger.info(f"[WS] STATE_CHANGE → {state} | data={data}")
+        logger.info("[WS] Event Emitted")
+        _push_event(payload)
+
+def emit_chain_event(event_type: str, data: Optional[Dict[str, Any]] = None) -> None:
+    """
+    Emits specific structured event schemas: WORKFLOW_STARTED, CHAIN_STEP, WORKFLOW_COMPLETE, ERROR, LOG.
+    """
+    data = data or {}
+    
+    with _event_emit_lock:
+        payload = {
+            "event": event_type,
+            "state": _current_system_state,
+            "data": data,
+            "timestamp": int(time.time())
+        }
+        logger.info(f"[WS] EVENT_EMIT → {event_type} | state={_current_system_state} | data={data}")
+        logger.info("[WS] Event Emitted")
+        _push_event(payload)
+

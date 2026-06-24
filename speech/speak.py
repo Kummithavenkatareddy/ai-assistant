@@ -1,14 +1,19 @@
-import pyttsx3
 from logs.logger import logger
+from speech.speech_worker import get_speech_worker
 
-def speak(text: str):
-    """Speaks the given text using pyttsx3."""
-    logger.info(f"Buddy says: '{text}'")
-    try:
-        engine = pyttsx3.init()
-        # Optional: customize voice rate and volume here
-        engine.setProperty('rate', 170)
-        engine.say(text)
-        engine.runAndWait()
-    except Exception as e:
-        logger.error(f"TTS failed: {e}")
+def speak(text: str) -> None:
+    """Speaks the given text asynchronously using the SpeechWorker thread."""
+    logger.info(f"Buddy says (enqueued): '{text}'")
+    get_speech_worker().speak(text)
+
+def interrupt_speech() -> None:
+    """Interrupt any active speech immediately and flush the queue."""
+    get_speech_worker().interrupt()
+
+def cancel_speech() -> None:
+    """Cancel any active speech and flush the queue."""
+    get_speech_worker().cancel()
+
+def replace_speech(text: str) -> None:
+    """Stop active speech, flush queue, and speak the new text immediately."""
+    get_speech_worker().replace(text)

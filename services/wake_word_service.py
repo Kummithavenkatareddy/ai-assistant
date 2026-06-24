@@ -16,7 +16,7 @@ class WakeWordService:
             self.detector = None
             return False
 
-    def wait_for_wake_word(self) -> Optional[str]:
+    def wait_for_wake_word(self, should_stop=None) -> Optional[str]:
         if self.detector is None:
             return None
-        return self.detector.wait_for_wake_word()
+        return self.detector.wait_for_wake_word(should_stop=should_stop)

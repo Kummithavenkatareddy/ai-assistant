@@ -80,6 +80,14 @@ class WakeWordDetector:
             model_paths: list[str] = []
             for name, cfg in enabled_models.items():
                 path = _find_model_file(cfg["model_file"])
+                if not path:
+                    logger.info(f"Model file '{cfg['model_file']}' not found. Attempting dynamic download...")
+                    try:
+                        import openwakeword.utils
+                        openwakeword.utils.download_models()
+                        path = _find_model_file(cfg["model_file"])
+                    except Exception as download_err:
+                        logger.error(f"Failed to dynamically download openwakeword models: {download_err}")
                 if path:
                     model_paths.append(path)
                     self._oww_names.append(name)
@@ -115,6 +123,10 @@ class WakeWordDetector:
                 "Enable at least one model or enable keyword fallback."
             )
 
+        # For asynchronous background keyword fallback checks
+        self._detected_keyword: Optional[str] = None
+        self._fallback_checking: bool = False
+
         logger.info(
             f"WakeWordDetector ready | "
             f"neural={'yes' if self._oww_model else 'no'} | "
@@ -125,18 +137,24 @@ class WakeWordDetector:
     # Public API
     # ------------------------------------------------------------------
 
-    def wait_for_wake_word(self) -> str:
+    def wait_for_wake_word(self, should_stop=None) -> Optional[str]:
         """
-        Block until a wake word is detected.
+        Block until a wake word is detected or the stop condition is met.
 
         Returns:
-            str: Name of the detected wake word (e.g. 'hey_jarvis' or 'buddy').
+            str: Name of the detected wake word (e.g. 'hey_jarvis' or 'buddy'), or None if stopped.
         """
         if pyaudio is None:
             logger.error("PyAudio is not installed. Wake word detection is unavailable.")
             raise RuntimeError("PyAudio is not installed. Wake word detection is unavailable.")
 
         pa = pyaudio.PyAudio()
+        try:
+            device_info = pa.get_default_input_device_info()
+            logger.info(f"[Audio] Selected input device: {device_info.get('name')} (Index: {device_info.get('index')})")
+        except Exception as e:
+            logger.warning(f"[Audio] Failed to get default input device info: {e}")
+
         stream = pa.open(
             rate=SAMPLE_RATE,
             channels=CHANNELS,
@@ -144,6 +162,7 @@ class WakeWordDetector:
             input=True,
             frames_per_buffer=CHUNK_SAMPLES,
         )
+        logger.info("[Audio] Device Opened")
 
         # A small rolling audio buffer for the SR-based fallback
         fallback_buffer: list[bytes] = []
@@ -153,19 +172,35 @@ class WakeWordDetector:
 
         try:
             while True:
+                if should_stop and should_stop():
+                    logger.info("[WakeWord] Stop condition met, exiting wait_for_wake_word loop.")
+                    return None
+
+                if self._detected_keyword:
+                    detected = self._detected_keyword
+                    self._detected_keyword = None
+                    self._on_detected(detected, 1.0)
+                    logger.info(f"[WakeWord] Wake event emitted: '{detected}'")
+                    return detected
+
                 raw_chunk = stream.read(CHUNK_SAMPLES, exception_on_overflow=False)
+                logger.info(f"[Audio] Samples Received: {len(raw_chunk)} bytes")
+                
+                from ws.events import increment_audio_frames
+                increment_audio_frames()
 
                 # ---- Neural model check -----------------------------------
                 if self._oww_model is not None:
                     audio_int16 = np.frombuffer(raw_chunk, dtype=np.int16)
                     predictions = self._oww_model.predict(audio_int16)
                     for model_name, score in predictions.items():
-                        # Map the model filename key to our config key
                         cfg_key = self._resolve_config_key(model_name)
                         threshold = self._thresholds.get(cfg_key, 0.5)
+                        logger.info(f"[WakeWord] Neural prediction score: {cfg_key or model_name} = {score:.4f} (threshold: {threshold})")
                         if score >= threshold:
                             detected_name = cfg_key or model_name
                             self._on_detected(detected_name, score)
+                            logger.info(f"[WakeWord] Wake event emitted: '{detected_name}'")
                             return detected_name
 
                 # ---- Keyword fallback (run every ~2 s) --------------------
@@ -173,12 +208,24 @@ class WakeWordDetector:
                     fallback_buffer.append(raw_chunk)
                     fallback_counter += 1
                     if fallback_counter >= fallback_chunks_needed:
-                        detected = self._check_keyword_in_audio(fallback_buffer, pa)
+                        if not self._fallback_checking:
+                            logger.info("[WakeWord] Keyword fallback running")
+                            self._fallback_checking = True
+                            chunks_copy = list(fallback_buffer)
+                            
+                            def run_check():
+                                try:
+                                    detected = self._check_keyword_in_audio(chunks_copy, pa)
+                                    if detected:
+                                        self._detected_keyword = detected
+                                finally:
+                                    self._fallback_checking = False
+                                    
+                            import threading
+                            threading.Thread(target=run_check, daemon=True).start()
+                            
                         fallback_buffer.clear()
                         fallback_counter = 0
-                        if detected:
-                            self._on_detected(detected, 1.0)
-                            return detected
 
         except KeyboardInterrupt:
             logger.info("Wake word listening interrupted.")
@@ -212,35 +259,29 @@ class WakeWordDetector:
         Transcribe the buffered chunks using SpeechRecognition and check for
         keywords.
         """
-        import io
-        import wave
-        from faster_whisper import WhisperModel
-
         try:
-            # Build a WAV in-memory from raw PCM chunks
-            wav_buf = io.BytesIO()
-            with wave.open(wav_buf, "wb") as wf:
-                wf.setnchannels(CHANNELS)
-                wf.setsampwidth(SAMPLE_WIDTH)
-                wf.setframerate(SAMPLE_RATE)
-                wf.writeframes(b"".join(chunks))
-            wav_buf.seek(0)
-
+            # Pass raw PCM frames directly to sr.AudioData (avoiding double WAV header wrap/corruption)
             audio_data = sr.AudioData(
-                wav_buf.read(), SAMPLE_RATE, SAMPLE_WIDTH
+                b"".join(chunks), SAMPLE_RATE, SAMPLE_WIDTH
             )
 
             # Use the SR built-in backend for a very fast check first
             try:
                 text = self._sr_recognizer.recognize_google(audio_data).lower()
-            except (sr.UnknownValueError, sr.RequestError):
+                logger.info(f"[WakeWord] Google transcript: '{text}'")
+            except sr.UnknownValueError:
+                logger.info("[WakeWord] Google transcript: (UnknownValueError - no speech detected)")
+                return None
+            except sr.RequestError as exc:
+                logger.error(f"[WakeWord] Google transcript: (RequestError: {exc})")
                 return None
 
             for kw in self._keywords:
                 if kw in text:
+                    logger.info(f"[WakeWord] Keyword matched: '{kw}'")
                     return kw
         except Exception as exc:
-            logger.debug(f"Keyword fallback error (non-fatal): {exc}")
+            logger.error(f"[WakeWord] Keyword fallback exception: {exc}", exc_info=True)
 
         return None
 

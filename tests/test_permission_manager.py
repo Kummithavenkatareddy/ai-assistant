@@ -1,5 +1,6 @@
 import pytest
 from security.permission_manager import PermissionManager, RiskLevel
+from core.intent_result import IntentResult
 
 @pytest.fixture
 def manager():
@@ -8,41 +9,46 @@ def manager():
 def test_safe_intents(manager):
     safe_actions = ["open_app", "close_app", "browser_open", "browser_search", "memory_store", "memory_recall", "memory_forget", "screen_analyze"]
     for action in safe_actions:
-        res = manager.evaluate(action, {})
+        res = manager.evaluate(IntentResult(action=action, parameters={}))
         assert res.is_allowed is True
         assert res.risk == RiskLevel.SAFE
 
 def test_confirmation_required_intents(manager):
-    res = manager.evaluate("whatsapp_send", {"contact": "Rahul", "message": "Hi"})
+    res = manager.evaluate(IntentResult(action="whatsapp_send", parameters={"contact": "Rahul", "message": "Hi"}))
     assert res.is_allowed is True
     assert res.risk == RiskLevel.CONFIRMATION_REQUIRED
 
 def test_unknown_intent(manager):
-    res = manager.evaluate("unknown", {})
+    res = manager.evaluate(IntentResult(action="unknown", parameters={}))
     assert res.is_allowed is False
     assert res.risk == RiskLevel.SAFE
 
 def test_unhandled_intent(manager):
-    res = manager.evaluate("some_completely_new_intent", {})
+    res = manager.evaluate(IntentResult(action="some_completely_new_intent", parameters={}))
     assert res.is_allowed is True
     assert res.risk == RiskLevel.DANGEROUS
 
 def test_terminal_safe(manager):
-    res = manager.evaluate("terminal_run", {"command": "git status"})
+    res = manager.evaluate(IntentResult(action="terminal_run", parameters={"command": "git status"}))
     assert res.is_allowed is True
     assert res.risk == RiskLevel.SAFE
 
 def test_terminal_moderate_becomes_confirmation_required(manager):
-    res = manager.evaluate("terminal_run", {"command": "git commit -m 'test'"})
+    res = manager.evaluate(IntentResult(action="terminal_run", parameters={"command": "git commit -m 'test'"}))
     assert res.is_allowed is True
     assert res.risk == RiskLevel.CONFIRMATION_REQUIRED
 
 def test_terminal_dangerous(manager):
-    res = manager.evaluate("terminal_run", {"command": "git push origin main"})
+    res = manager.evaluate(IntentResult(action="terminal_run", parameters={"command": "git push origin main"}))
     assert res.is_allowed is True
     assert res.risk == RiskLevel.DANGEROUS
 
 def test_terminal_denied(manager):
-    res = manager.evaluate("terminal_run", {"command": "rm -rf /"})
+    res = manager.evaluate(IntentResult(action="terminal_run", parameters={"command": "rm -rf /"}))
     assert res.is_allowed is False
     assert res.risk == RiskLevel.DANGEROUS
+
+def test_ai_unavailable_intent(manager):
+    res = manager.evaluate(IntentResult(action="ai_unavailable", parameters={}))
+    assert res.is_allowed is False
+    assert res.risk == RiskLevel.SAFE
