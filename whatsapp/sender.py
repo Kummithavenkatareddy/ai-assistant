@@ -23,23 +23,17 @@ from typing import Optional
 from logs.logger import logger
 from whatsapp.contacts import Contact, get_db
 
-# We reuse the shared Playwright browser managed by BrowserController
-from browser.browser_controller import BrowserController
-
-_WHATSAPP_WEB_BASE = "https://web.whatsapp.com"
-_SEND_DEEP_LINK    = "https://web.whatsapp.com/send?phone={phone}&text={text}"
-
-# Playwright selectors for WhatsApp Web (as of 2024/25)
-_COMPOSE_BOX_SELECTOR  = 'div[data-testid="conversation-compose-box-input"]'
-_SEND_BUTTON_SELECTOR  = 'button[data-testid="compose-btn-send"]'
-_QR_SELECTOR           = 'canvas[aria-label="Scan me!"]'     # shown when not logged in
+# We use native OS URI scheme and ctypes automation for WhatsApp Desktop
+import os
+import ctypes
+from ctypes import wintypes
 
 
 class WhatsAppSender:
-    """Sends WhatsApp messages through WhatsApp Web via Playwright."""
+    """Sends WhatsApp messages through the native WhatsApp Desktop App."""
 
     def __init__(self) -> None:
-        self._controller = BrowserController.get()
+        pass
 
     # ------------------------------------------------------------------
     # Public API
@@ -47,88 +41,61 @@ class WhatsAppSender:
 
     def send(self, contact: Contact, message: str) -> bool:
         """
-        Send a WhatsApp message to the given contact.
+        Send a WhatsApp message to the given contact via WhatsApp Desktop.
 
         Args:
             contact: The Contact to message.
             message: Plain-text message body.
 
         Returns:
-            True on successful send, False on any failure.
+            True on successful launch and key simulation, False on any failure.
         """
         logger.info(
-            f"[WhatsApp] Preparing to send to {contact.name} ({contact.phone})"
+            f"[WhatsApp] Preparing to send to {contact.name} ({contact.phone}) via Desktop App"
         )
 
-        if not self._controller._started:
-            if not self._controller.start():
-                logger.error("[WhatsApp] Browser could not start.")
-                return False
+        # 1. Format the deep link URI
+        # Note: phone number must be digits only (without leading +, brackets, dashes, etc.)
+        # E.164 usually has +, e.g., +919876543210. The Desktop App expects just digits: 919876543210.
+        clean_phone = "".join(filter(str.isdigit, contact.phone))
+        
+        encoded_message = urllib.parse.quote(message)
+        uri = f"whatsapp://send?phone={clean_phone}&text={encoded_message}"
 
-        page = self._controller._get_active_page()
-        if page is None:
-            logger.error("[WhatsApp] Could not obtain browser page.")
-            return False
-
-        url = _SEND_DEEP_LINK.format(
-            phone=urllib.parse.quote(contact.phone),
-            text=urllib.parse.quote(message),
-        )
-
-        logger.info(f"[WhatsApp] Navigating to: {url}")
-
+        # Check if WhatsApp process is running to determine wait time
+        is_running = False
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=20_000)
-        except Exception as exc:
-            logger.error(f"[WhatsApp] Failed to navigate to WhatsApp Web: {exc}")
-            return False
-
-        # Check if user needs to log in (QR code visible)
-        if self._is_qr_visible(page):
-            logger.warning(
-                "[WhatsApp] WhatsApp Web requires login. "
-                "Please scan the QR code in the browser window."
-            )
-            return False
-
-        # Wait for the compose box to appear (chat is open)
-        if not self._wait_for_compose(page):
-            logger.error(
-                "[WhatsApp] Compose box did not appear. "
-                "Contact may be invalid or WhatsApp Web timed out."
-            )
-            return False
-
-        # Click send button
-        return self._click_send(page, contact, message)
-
-    # ------------------------------------------------------------------
-    # Private helpers
-    # ------------------------------------------------------------------
-
-    def _is_qr_visible(self, page) -> bool:
-        """Return True if the WhatsApp Web QR login screen is showing."""
-        try:
-            page.wait_for_selector(_QR_SELECTOR, timeout=3_000)
-            return True
+            import subprocess
+            output = subprocess.check_output(
+                'tasklist /FI "IMAGENAME eq WhatsApp.Root.exe" /NH',
+                shell=True,
+                stderr=subprocess.DEVNULL
+            ).decode('utf-8', errors='ignore')
+            if "WhatsApp.Root" in output:
+                is_running = True
         except Exception:
-            return False
+            pass
 
-    def _wait_for_compose(self, page, timeout_ms: int = 25_000) -> bool:
-        """Wait for the message compose box to become visible."""
+        wait_time = 3.0 if is_running else 6.0
+        logger.info(f"[WhatsApp] Launching URI: {uri} (is_running={is_running}, wait_time={wait_time}s)")
+
         try:
-            page.wait_for_selector(_COMPOSE_BOX_SELECTOR, timeout=timeout_ms)
-            return True
+            os.startfile(uri)
         except Exception as exc:
-            logger.error(f"[WhatsApp] Compose box wait failed: {exc}")
+            logger.error(f"[WhatsApp] Failed to launch WhatsApp URI: {exc}")
             return False
 
-    def _click_send(self, page, contact: Contact, message: str) -> bool:
-        """Click the send button and confirm the message was dispatched."""
+        # 2. Wait a brief moment for WhatsApp to open and load the chat
+        logger.info(f"[WhatsApp] Waiting {wait_time} seconds for WhatsApp Desktop to load and focus...")
+        time.sleep(wait_time)
+
+        # 3. Bring WhatsApp window to foreground using Windows API
+        if not self._focus_whatsapp():
+            logger.warning("[WhatsApp] Could not find or focus WhatsApp window, proceeding anyway.")
+
+        # 4. Simulate pressing the 'Enter' key to send the pre-filled message
         try:
-            send_btn = page.wait_for_selector(_SEND_BUTTON_SELECTOR, timeout=10_000)
-            send_btn.click()
-            time.sleep(1)   # brief pause to let the send complete
+            self._press_enter()
             ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             logger.info(
                 f"[WhatsApp][{ts}] Message sent to {contact.name} ({contact.phone}): "
@@ -136,8 +103,61 @@ class WhatsAppSender:
             )
             return True
         except Exception as exc:
-            logger.error(f"[WhatsApp] Failed to click send button: {exc}")
+            logger.error(f"[WhatsApp] Failed to simulate Enter keystroke: {exc}")
             return False
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    def _focus_whatsapp(self) -> bool:
+        """Find the WhatsApp window and bring it to the foreground."""
+        try:
+            user32 = ctypes.windll.user32
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            
+            whatsapp_hwnd = [0]
+            
+            def enum_callback(hwnd, lparam):
+                if user32.IsWindowVisible(hwnd):
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if length > 0:
+                        buffer = ctypes.create_unicode_buffer(length + 1)
+                        user32.GetWindowTextW(hwnd, buffer, length + 1)
+                        title = buffer.value
+                        
+                        # Match window with title exactly "WhatsApp" or containing "whatsapp"
+                        if title == "WhatsApp" or "whatsapp" in title.lower():
+                            whatsapp_hwnd[0] = hwnd
+                            return False # Stop enumeration
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(enum_callback), 0)
+            hwnd = whatsapp_hwnd[0]
+            
+            if hwnd != 0:
+                # Restores and activates the window
+                # SW_RESTORE = 9
+                user32.ShowWindow(hwnd, 9)
+                user32.SetForegroundWindow(hwnd)
+                time.sleep(0.5) # let window draw
+                return True
+                
+            return False
+        except Exception as exc:
+            logger.error(f"[WhatsApp] Error focusing window: {exc}")
+            return False
+
+    def _press_enter(self) -> None:
+        """Simulate pressing the Enter key using standard Windows API."""
+        user32 = ctypes.windll.user32
+        
+        # Virtual Key for Enter is 0x0D (VK_RETURN)
+        # keybd_event(vk, scan, flags, extra_info)
+        # Flags: 0 for key down, 2 (KEYEVENTF_KEYUP) for key up
+        user32.keybd_event(0x0D, 0, 0, 0)
+        time.sleep(0.05)
+        user32.keybd_event(0x0D, 0, 2, 0)
 
 
 # ---------------------------------------------------------------------------

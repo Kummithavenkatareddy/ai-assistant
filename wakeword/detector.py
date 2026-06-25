@@ -190,11 +190,11 @@ class WakeWordDetector:
                             detected = self._detected_keyword
                             self._detected_keyword = None
                             self._on_detected(detected, 1.0)
-                            logger.info(f"[WakeWord] Wake event emitted: '{detected}'")
+                            # logger.info(f"[WakeWord] Wake event emitted: '{detected}'")
                             return detected
 
                     raw_chunk = stream.read(CHUNK_SAMPLES, exception_on_overflow=False)
-                    logger.debug(f"[Audio] Samples Received: {len(raw_chunk)} bytes")
+                    # logger.debug(f"[Audio] Samples Received: {len(raw_chunk)} bytes")
                     
                     from ws.events import increment_audio_frames
                     increment_audio_frames()
@@ -226,7 +226,7 @@ class WakeWordDetector:
                                 get_diagnostics().record_detection_latency(detection_latency)
                                 self._on_detected(detected_name, score)
                                 self.last_detection_time_ms = predict_dur_ms
-                                logger.info(f"[WakeWord] Wake event emitted: '{detected_name}' (latency={detection_latency:.1f}ms)")
+                                # logger.info(f"[WakeWord] Wake event emitted: '{detected_name}' (latency={detection_latency:.1f}ms)")
                                 return detected_name
 
                     # ---- Keyword fallback (run every ~2 s) --------------------

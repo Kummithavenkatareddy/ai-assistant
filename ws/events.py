@@ -68,6 +68,7 @@ def emit_event(state: str, data: Optional[Dict[str, Any]] = None) -> None:
     data = data or {}
     
     with _event_emit_lock:
+        is_state_transition = (_current_system_state != state)
         _current_system_state = state
         payload = {
             "event": "STATE",  # Keep "STATE" for visualizer compatibility
@@ -79,10 +80,14 @@ def emit_event(state: str, data: Optional[Dict[str, Any]] = None) -> None:
             "timestamp": int(time.time()),
             "request_id": get_request_id()
         }
-        logger.info(f"[WS] STATE_CHANGE → {state} | data={data}")
-        if state == "IDLE":
-            logger.info("[Timing] Returning to IDLE")
-        logger.info("[WS] Event Emitted")
+        if is_state_transition:
+            logger.info(f"[WS] STATE_CHANGE → {state} | data={data}")
+            if state == "IDLE":
+                logger.info("[Timing] Returning to IDLE")
+            logger.info("[WS] Event Emitted")
+        else:
+            logger.debug(f"[WS] STATE_CHANGE (update) → {state} | data={data}")
+            
         _push_event(payload)
 
 def emit_chain_event(event_type: str, data: Optional[Dict[str, Any]] = None) -> None:

@@ -102,7 +102,7 @@ def _record_and_transcribe(
                     current_time = time.time()
                     try:
                         data = stream.read(CHUNK_SIZE, exception_on_overflow=False)
-                        logger.info(f"[Audio] Samples Received: {len(data)} bytes")
+                        logger.debug(f"[Audio] Samples Received: {len(data)} bytes")
                         increment_audio_frames()
                     except Exception as e:
                         logger.warning(f"Audio read warning: {e}")

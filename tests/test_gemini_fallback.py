@@ -42,10 +42,10 @@ def test_gemini_fallback_on_quota_error():
         assert result == {"action": "open_app", "target": "chrome"}
         assert mock_client.models.generate_content.call_count == 2
         
-        # Verify it called gemini-2.0-flash-lite first, then gemini-2.0-flash
+        # Verify it called the first model in the list, then the second
         calls = mock_client.models.generate_content.call_args_list
-        assert calls[0][1]["model"] == "gemini-2.0-flash-lite"
-        assert calls[1][1]["model"] == "gemini-2.0-flash"
+        assert calls[0][1]["model"] == MODELS[0]
+        assert calls[1][1]["model"] == MODELS[1]
 
 def test_gemini_fallback_on_general_api_failure():
     """Verify that we fallback to the next model when any other API failure occurs."""
