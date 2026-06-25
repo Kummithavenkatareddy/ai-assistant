@@ -31,8 +31,8 @@ def test_intent_router_system_matching():
     res = route_intent("lock windows now")
     assert res == {"type": "SYSTEM_ACTION", "action": "lock_screen"}
 
-    res = route_intent("close app")
-    assert res == {"type": "SYSTEM_ACTION", "action": "close_app"}
+    res = route_intent("close window")
+    assert res == {"type": "SYSTEM_ACTION", "action": "close_window"}
 
 
 def test_intent_router_fallback():

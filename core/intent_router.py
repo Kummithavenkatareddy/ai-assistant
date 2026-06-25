@@ -17,7 +17,7 @@ SYSTEM_ACTIONS = {
     "volume_down": ["volume down", "decrease volume", "softer", "turn it down", "quieter"],
     "mute": ["mute", "silence", "turn off sound"],
     "unmute": ["unmute", "turn on sound"],
-    "close_app": ["close app", "quit app", "exit app", "close window"],
+    "close_window": ["close window", "close current window", "close this window", "close the window"],
     "lock_screen": ["lock screen", "lock computer", "lock pc", "lock windows"]
 }
 

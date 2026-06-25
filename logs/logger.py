@@ -13,9 +13,21 @@ os.makedirs(LOG_DIR, exist_ok=True)
 logger = logging.getLogger("buddy")
 logger.setLevel(logging.DEBUG)  # Capture everything up to DEBUG
 
+class RequestIdFilter(logging.Filter):
+    def filter(self, record):
+        try:
+            from core.request_context import get_request_id
+            rid = get_request_id()
+            record.request_id = rid if rid else "-"
+        except Exception:
+            record.request_id = "-"
+        return True
+
+logger.addFilter(RequestIdFilter())
+
 # Formatter
 formatter = logging.Formatter(
-    "%(asctime)s [%(levelname)s] (%(filename)s:%(lineno)d): %(message)s"
+    "%(asctime)s [%(levelname)s] [%(request_id)s] (%(filename)s:%(lineno)d): %(message)s"
 )
 
 # Stream Handler (Console) - Logs INFO and above

@@ -13,12 +13,18 @@ class SpeechWorker:
         self.queue = queue.Queue()
         self.interrupt_event = threading.Event()
         self.engine_lock = threading.Lock()
+        self.is_speaking = False
+        self.last_tts_duration_sec = 0.0
         self.worker_thread = threading.Thread(target=self._run, daemon=True, name="SpeechWorkerThread")
         self.worker_thread.start()
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, completed_event: Optional[threading.Event] = None) -> None:
         """Enqueue speech request."""
-        self.queue.put(text)
+        self.queue.put((text, completed_event))
+
+    def is_speaking_or_queued(self) -> bool:
+        """Checks if speech worker is active or has queued playbacks."""
+        return self.is_speaking or not self.queue.empty()
 
     def interrupt(self) -> None:
         """Interrupt current speech playback immediately and clear remaining queue."""
@@ -27,7 +33,9 @@ class SpeechWorker:
         # Drain the queue
         while not self.queue.empty():
             try:
-                self.queue.get_nowait()
+                item = self.queue.get_nowait()
+                if isinstance(item, tuple) and len(item) > 1 and item[1]:
+                    item[1].set()
                 self.queue.task_done()
             except (queue.Empty, ValueError):
                 break
@@ -47,12 +55,31 @@ class SpeechWorker:
         """Main worker loop."""
         logger.info("[SpeechWorker] Background thread started.")
         # Initialize pyttsx3 in this worker thread so it matches the calling thread context
+        engine = None
         try:
             engine = pyttsx3.init()
             engine.setProperty('rate', 170)
         except Exception as exc:
             logger.error(f"[SpeechWorker] Failed to initialize pyttsx3: {exc}")
-            return
+
+        if engine is None:
+            logger.warning("[SpeechWorker] TTS engine not initialized. Running in fallback mode.")
+            while True:
+                try:
+                    item = self.queue.get()
+                    if not item:
+                        self.queue.task_done()
+                        continue
+                    if isinstance(item, tuple):
+                        text, completed_event = item
+                    else:
+                        text, completed_event = item, None
+                    if completed_event:
+                        completed_event.set()
+                    self.queue.task_done()
+                except Exception as e:
+                    logger.error(f"[SpeechWorker] Error in fallback worker loop: {e}")
+                    time.sleep(0.5)
 
         def on_word(name, location, length):
             if self.interrupt_event.is_set():
@@ -67,22 +94,44 @@ class SpeechWorker:
         while True:
             try:
                 self.interrupt_event.clear()
-                text = self.queue.get()
-                if not text:
+                item = self.queue.get()
+                if not item:
                     self.queue.task_done()
                     continue
+                
+                if isinstance(item, tuple):
+                    text, completed_event = item
+                else:
+                    text, completed_event = item, None
                 
                 # Check if it was interrupted while waiting in the queue
                 if self.interrupt_event.is_set():
+                    if completed_event:
+                        completed_event.set()
                     self.queue.task_done()
                     continue
                 
-                emit_event("SPEAKING", {"text": text})
-                logger.info(f"[SpeechWorker] Speaking: '{text}'")
+                if text:
+                    emit_event("SPEAKING", {"text": text})
+                    logger.info(f"[SpeechWorker] Speaking: '{text}'")
+                    
+                    self.is_speaking = True
+                    try:
+                        logger.info("[Timing] TTS started")
+                        tts_start = time.time()
+                        with self.engine_lock:
+                            engine.say(text)
+                            engine.runAndWait()
+                        tts_dur = time.time() - tts_start
+                        self.last_tts_duration_sec = tts_dur
+                        logger.info(f"[Timing] TTS / Audio playback completed: {tts_dur:.2f} sec")
+                    except Exception as e:
+                        logger.exception("[TTS] Failed to generate/play speech")
+                    finally:
+                        self.is_speaking = False
                 
-                with self.engine_lock:
-                    engine.say(text)
-                    engine.runAndWait()
+                if completed_event:
+                    completed_event.set()
                     
                 self.queue.task_done()
                 

@@ -14,7 +14,6 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 # System prompt – instructs Gemini to return structured JSON only
 # ---------------------------------------------------------------------------
-
 SYSTEM_PROMPT = """
 You are an AI assistant that converts user voice commands into structured JSON actions.
 
@@ -64,15 +63,35 @@ Supported actions and their schemas:
      {"action": "terminal_run", "command": "dir"}
      {"action": "terminal_run", "command": "npm run build"}
 
-10. Analyze the screen:
+10. Analyze the screen (general structured analysis):
     {"action": "screen_analyze", "question": "<what the user wants to know>"}
     Examples:
       {"action": "screen_analyze", "question": "What is on my screen?"}
       {"action": "screen_analyze", "question": "Read the error message."}
-      {"action": "screen_analyze", "question": "Summarize this page."}
 
-11. Unknown / unsupported command:
-   {"action": "unknown", "reason": "<brief reason>"}
+11. Describe the screen (detailed description):
+    {"action": "describe_screen", "question": "<what to describe>"}
+    Use when the user asks to describe, see, or look at their screen.
+    Examples:
+      {"action": "describe_screen", "question": "Describe everything visible on my screen."}
+      {"action": "describe_screen", "question": "What am I looking at?"}
+
+12. Summarize the screen (concise summary):
+    {"action": "screen_summary", "question": "<what to summarize>"}
+    Use when the user asks for a summary or explanation of the current page/screen.
+    Examples:
+      {"action": "screen_summary", "question": "Summarize this page."}
+      {"action": "screen_summary", "question": "Explain what I'm viewing."}
+
+13. Screen error analysis (error-focused):
+    {"action": "screen_error_analysis", "question": "<what error to analyze>"}
+    Use when the user asks about errors, warnings, or what went wrong.
+    Examples:
+      {"action": "screen_error_analysis", "question": "What error is shown?"}
+      {"action": "screen_error_analysis", "question": "Explain this error."}
+
+14. Unknown / unsupported command:
+    {"action": "unknown", "reason": "<brief reason>"}
 
 Rules:
 - Use "browser_open" when the user says "open YouTube", "go to GitHub", or "open <website>".
@@ -80,6 +99,10 @@ Rules:
 - Use "open_app" only for desktop applications (not websites).
 - Normalize app names to lowercase (e.g. "Google Chrome" → "chrome", "Visual Studio Code" → "vscode").
 - Normalize site names to lowercase (e.g. "YouTube" → "youtube", "GitHub" → "github").
+- Use "describe_screen" for requests like "describe my screen", "what am I looking at", "what do you see".
+- Use "screen_summary" for requests like "summarize this page", "explain this screen".
+- Use "screen_error_analysis" for requests like "what error is this", "explain this error", "what went wrong".
+- Use "screen_analyze" for general screen analysis requests.
 - If the command is unclear, return the "unknown" action.
 - Never include any text outside the JSON object.
 """.strip()
@@ -124,13 +147,38 @@ def ask_gemini(user_text: str) -> Optional[dict]:
         logger.error("Gemini client not initialized. Cannot process command.")
         raise AIUnavailableException("Gemini client is not initialized.")
 
-    logger.info(f"[Gemini] Prompt: {user_text!r}")
+    context = ""
+    try:
+        from ws.server import assistant
+        if assistant and getattr(assistant, "conversation_mode", False):
+            from core.llm_router import _get_conversation_context, _get_working_memory_context
+            context = _get_working_memory_context(user_text) + _get_conversation_context()
+    except Exception as e:
+        logger.warning(f"Error checking assistant conversation mode for Gemini: {e}")
+
+    # Inject screen context if available
+    screen_context = ""
+    try:
+        from services.vision_manager import VisionManager
+        ctx = VisionManager.get_screen_context()
+        if ctx:
+            screen_context = (
+                f"Current Screen Context:\n"
+                f"Application: {ctx['application']}\n"
+                f"Summary: {ctx['summary']}\n"
+                f"Last Analyzed: {ctx['timestamp']}\n\n"
+            )
+    except Exception:
+        pass
+
+    full_prompt = f"{screen_context}{context}Convert the following user input: {user_text}" if (context or screen_context) else user_text
+    logger.info(f"[Gemini] Prompt: {full_prompt!r}")
 
     for i, model_name in enumerate(MODELS):
         try:
             response = _client.models.generate_content(
                 model=model_name,
-                contents=user_text,
+                contents=full_prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=SYSTEM_PROMPT,
                     temperature=0.1,   # low temperature for deterministic JSON output

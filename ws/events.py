@@ -3,6 +3,7 @@ import time
 import threading
 from typing import Optional, Dict, Any
 from logs.logger import logger
+from core.request_context import get_request_id
 
 # Global asynchronous event queue for streaming state updates
 event_queue = asyncio.Queue()
@@ -75,9 +76,12 @@ def emit_event(state: str, data: Optional[Dict[str, Any]] = None) -> None:
             "action": data.get("action", ""),
             "command": data.get("text") or data.get("command", ""),
             "data": data,
-            "timestamp": int(time.time())
+            "timestamp": int(time.time()),
+            "request_id": get_request_id()
         }
         logger.info(f"[WS] STATE_CHANGE → {state} | data={data}")
+        if state == "IDLE":
+            logger.info("[Timing] Returning to IDLE")
         logger.info("[WS] Event Emitted")
         _push_event(payload)
 
@@ -92,7 +96,8 @@ def emit_chain_event(event_type: str, data: Optional[Dict[str, Any]] = None) -> 
             "event": event_type,
             "state": _current_system_state,
             "data": data,
-            "timestamp": int(time.time())
+            "timestamp": int(time.time()),
+            "request_id": get_request_id()
         }
         logger.info(f"[WS] EVENT_EMIT → {event_type} | state={_current_system_state} | data={data}")
         logger.info("[WS] Event Emitted")

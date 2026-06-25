@@ -15,6 +15,7 @@ from core.workflow_context import (
     SKIPPED,
 )
 from ws.events import emit_event, emit_chain_event
+from core.request_context import get_request_id
 
 _APP_LAUNCH_DELAY_SEC = 2.0
 
@@ -191,6 +192,7 @@ def execute_workflow(
 
         new_entry = {
             "timestamp": time_module.strftime("%Y-%m-%d %H:%M:%S"),
+            "request_id": get_request_id(),
             "total_steps": total,
             "summary": summary,
             "steps": [

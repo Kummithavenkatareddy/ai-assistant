@@ -31,6 +31,9 @@ _ACTION_SCHEMAS: dict[str, set[str]] = {
     "memory_forget":  {"category", "key"},
     "terminal_run":   {"command"},
     "screen_analyze": {"question"},
+    "describe_screen":       {"question"},
+    "screen_summary":        {"question"},
+    "screen_error_analysis": {"question"},
     "unknown":        set(),
     "ai_unavailable": set(),
 }

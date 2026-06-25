@@ -100,8 +100,8 @@ class PermissionManager:
                 # E.g. "mkdir"
                 return PermissionResult(True, RiskLevel.CONFIRMATION_REQUIRED, reason)
             else:
-                # E.g. "git push"
-                return PermissionResult(True, RiskLevel.DANGEROUS, reason)
+                # E.g. "git push" — DANGEROUS commands require explicit confirmation
+                return PermissionResult(True, RiskLevel.CONFIRMATION_REQUIRED, reason)
 
         if action == "ai_unavailable":
             return PermissionResult(

@@ -61,13 +61,13 @@ class RuleEngine:
             if display_name and display_name.lower() == target_lower:
                 return key.lower()
                 
-        # 2. Check dynamic Start Menu shortcuts
+        # 2. Check dynamic Start Menu shortcuts via AppResolver
         try:
-            from actions.app_actions import _scan_start_menu_shortcuts, _find_start_menu_shortcut
-            shortcuts = _scan_start_menu_shortcuts()
-            matched_path = _find_start_menu_shortcut(target_lower, shortcuts)
-            if matched_path:
-                return target_lower
+            from core.app_resolver import get_app_resolver
+            resolver = get_app_resolver()
+            with resolver._cache_lock:
+                if target_lower in resolver.start_menu_cache:
+                    return target_lower
         except Exception:
             pass
 
@@ -399,14 +399,46 @@ class RuleEngine:
         if m:
             return IntentResult(action="terminal_run", parameters={"command": m.group(1).strip()}, source="rule_engine", confidence=1.0)
 
-        # 9. Screen Analyze
+        # 9a. Describe Screen
+        # Pattern: describe my screen / what am I looking at / what do you see
+        m = re.match(
+            r'^(?:describe\s+(?:my\s+)?screen|what\s+am\s+i\s+looking\s+at\??|'
+            r'what\s+do\s+you\s+see\??|what\s+can\s+you\s+see\??|'
+            r'what(?:\'s|\s+is)\s+on\s+(?:my\s+)?screen\??)$',
+            clean_text, re.IGNORECASE
+        )
+        if m:
+            return IntentResult(action="describe_screen", parameters={"question": "Describe everything visible on my screen."}, source="rule_engine", confidence=1.0)
+
+        # 9b. Screen Summary
+        # Pattern: summarize this page / summarize what I'm viewing / explain this screen
+        m = re.match(
+            r'^(?:summarize\s+(?:this\s+)?(?:page|screen)|summarize\s+what\s+i(?:\'m|\s+am)\s+(?:viewing|seeing|looking\s+at)|'
+            r'explain\s+(?:this\s+)?screen|give\s+me\s+a\s+summary\s+of\s+(?:this\s+)?(?:page|screen))$',
+            clean_text, re.IGNORECASE
+        )
+        if m:
+            return IntentResult(action="screen_summary", parameters={"question": "Summarize what is on my screen."}, source="rule_engine", confidence=1.0)
+
+        # 9c. Screen Error Analysis
+        # Pattern: what error is this / explain this error / analyze this error
+        m = re.match(
+            r'^(?:what\s+error\s+is\s+(?:this|that|shown)\??|explain\s+(?:this|that|the)\s+error|'
+            r'analyze\s+(?:this|that|the)\s+error|what(?:\'s|\s+is)\s+(?:the|this)\s+error\??|'
+            r'what\s+went\s+wrong\??)$',
+            clean_text, re.IGNORECASE
+        )
+        if m:
+            return IntentResult(action="screen_error_analysis", parameters={"question": "Identify and explain any errors visible on my screen."}, source="rule_engine", confidence=1.0)
+
+        # 9d. General Screen Analyze (catch-all)
         # Pattern: analyze screen to/for/and <question>
         m = re.match(r'^(?:analyze\s+screen\s+(?:to|for|and)\s+|analyze\s+screen\s*:\s*)(.+)$', clean_text, re.IGNORECASE)
         if m:
             return IntentResult(action="screen_analyze", parameters={"question": m.group(1).strip()}, source="rule_engine", confidence=1.0)
             
-        # Pattern: analyze screen / what is on my screen / summarize this page
-        m = re.match(r'^(?:analyze\s+screen|what\s+is\s+on\s+my\s+screen\??|summarize\s+this\s+page)$', clean_text, re.IGNORECASE)
+        # Pattern: analyze screen
+        m = re.match(r'^analyze\s+screen$', clean_text, re.IGNORECASE)
         if m:
             return IntentResult(action="screen_analyze", parameters={"question": "What is on my screen?"}, source="rule_engine", confidence=1.0)
 

@@ -41,7 +41,7 @@ def test_terminal_moderate_becomes_confirmation_required(manager):
 def test_terminal_dangerous(manager):
     res = manager.evaluate(IntentResult(action="terminal_run", parameters={"command": "git push origin main"}))
     assert res.is_allowed is True
-    assert res.risk == RiskLevel.DANGEROUS
+    assert res.risk == RiskLevel.CONFIRMATION_REQUIRED
 
 def test_terminal_denied(manager):
     res = manager.evaluate(IntentResult(action="terminal_run", parameters={"command": "rm -rf /"}))

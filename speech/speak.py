@@ -1,10 +1,12 @@
+import threading
+from typing import Optional
 from logs.logger import logger
 from speech.speech_worker import get_speech_worker
 
-def speak(text: str) -> None:
+def speak(text: str, completed_event: Optional[threading.Event] = None) -> None:
     """Speaks the given text asynchronously using the SpeechWorker thread."""
     logger.info(f"Buddy says (enqueued): '{text}'")
-    get_speech_worker().speak(text)
+    get_speech_worker().speak(text, completed_event)
 
 def interrupt_speech() -> None:
     """Interrupt any active speech immediately and flush the queue."""

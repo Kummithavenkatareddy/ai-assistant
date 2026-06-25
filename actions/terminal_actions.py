@@ -29,7 +29,26 @@ DENYLIST = [
     "mkfs",
     "passwd",
     "net user",
+    "reg delete",
+    "reg add",
+    "bcdedit",
+    "sfc",
+    "dism",
 ]
+
+# Shell escape prefixes — block commands that wrap other commands to bypass denylist
+SHELL_ESCAPE_PREFIXES = [
+    "cmd /c", "cmd.exe /c", "cmd /k", "cmd.exe /k",
+    "powershell -c", "powershell.exe -c",
+    "powershell -command", "powershell.exe -command",
+    "powershell -encodedcommand", "powershell.exe -encodedcommand",
+    "pwsh -c", "pwsh.exe -c",
+    "pwsh -command", "pwsh.exe -command",
+    "bash -c", "sh -c", "wsl",
+]
+
+# Dangerous compound operators that chain commands
+_COMPOUND_OPERATORS = ["|", "&&", "||", ";", "`", "$("]
 
 # Allowlist defines the risk level for known commands based on their prefix.
 ALLOWLIST: dict[str, RiskLevel] = {
@@ -75,7 +94,19 @@ def evaluate_risk(command: str) -> tuple[bool, RiskLevel, str]:
             logger.warning(f"[Terminal] Command blocked by denylist: {command!r}")
             return False, RiskLevel.DANGEROUS, f"Command '{bad_prefix}' is on the denylist."
 
-    # 2. Check Allowlist (longest prefix match first)
+    # 2. Check shell escape prefixes (prevent denylist bypass)
+    for escape_prefix in SHELL_ESCAPE_PREFIXES:
+        if cmd_lower.startswith(escape_prefix):
+            logger.warning(f"[Terminal] Command blocked — shell escape prefix detected: {command!r}")
+            return False, RiskLevel.DANGEROUS, f"Shell escape prefix '{escape_prefix}' is blocked for security."
+
+    # 3. Check for compound command operators (prevent chained injection)
+    for op in _COMPOUND_OPERATORS:
+        if op in command:
+            logger.warning(f"[Terminal] Command blocked — compound operator '{op}' detected: {command!r}")
+            return False, RiskLevel.DANGEROUS, f"Compound operator '{op}' is blocked for security."
+
+    # 4. Check Allowlist (longest prefix match first)
     # Sort prefixes by length descending so "git push" matches before "git"
     sorted_prefixes = sorted(ALLOWLIST.keys(), key=len, reverse=True)
     
@@ -84,7 +115,7 @@ def evaluate_risk(command: str) -> tuple[bool, RiskLevel, str]:
             risk = ALLOWLIST[prefix]
             return True, risk, f"Matched allowlist prefix '{prefix}' ({risk.name})."
 
-    # 3. Default for unknown commands
+    # 5. Default for unknown commands
     logger.info(f"[Terminal] Unknown command '{command}', defaulting to {DEFAULT_UNKNOWN_RISK.name}")
     return True, DEFAULT_UNKNOWN_RISK, "Command not in allowlist, assuming dangerous."
 

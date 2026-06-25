@@ -13,7 +13,12 @@ from speech.vad import SileroVADDetector
 from speech.audio_utils import resample_audio, normalize_audio, trim_silence, convert_to_mono
 from speech.speak import speak
 from ws.events import emit_event, increment_audio_frames, set_vad_active
+from speech.audio_lock import acquire_microphone
 
+last_metrics = {
+    "speech_capture_sec": 0.0,
+    "whisper_sec": 0.0
+}
 
 logger.info("Initializing Speech Recognition and Whisper Model...")
 # Load whisper model
@@ -40,117 +45,126 @@ def _record_and_transcribe(
 
     set_vad_active(True)
     try:
-        p = pyaudio.PyAudio()
-        RATE = 16000
-        CHANNELS = 1
-        FORMAT = pyaudio.paInt16
-        CHUNK_SIZE = 512  # 32 ms at 16kHz
-        VAD_THRESHOLD = 0.4  # Slightly sensitive to catch beginning of speech
+        with acquire_microphone("SpeechListener"):
+            p = pyaudio.PyAudio()
+            RATE = 16000
+            CHANNELS = 1
+            FORMAT = pyaudio.paInt16
+            CHUNK_SIZE = 512  # 32 ms at 16kHz
+            VAD_THRESHOLD = 0.4  # Slightly sensitive to catch beginning of speech
 
-        # Pre-roll configuration
-        # 0.5s pre-roll is 0.5 * 16000 = 8000 samples, which is ~16 chunks of 512
-        max_pre_roll = int(0.5 * RATE / CHUNK_SIZE)
-        pre_roll_chunks = []
+            # Pre-roll configuration
+            # 0.5s pre-roll is 0.5 * 16000 = 8000 samples, which is ~16 chunks of 512
+            max_pre_roll = int(0.5 * RATE / CHUNK_SIZE)
+            pre_roll_chunks = []
 
-        logger.info("Initializing VAD detector...")
-        vad = SileroVADDetector(threshold=VAD_THRESHOLD, sampling_rate=RATE, min_silence_duration_ms=min_silence_ms)
-
-        try:
-            device_info = p.get_default_input_device_info()
-            logger.info(f"[Audio] Selected input device: {device_info.get('name')} (Index: {device_info.get('index')})")
-        except Exception as e:
-            logger.warning(f"[Audio] Failed to get default input device info: {e}")
-
-        try:
-            stream = p.open(
-                format=FORMAT,
-                channels=CHANNELS,
-                rate=RATE,
-                input=True,
-                frames_per_buffer=CHUNK_SIZE
+            logger.info("Initializing VAD detector...")
+            vad = SileroVADDetector(
+                threshold=VAD_THRESHOLD,
+                sampling_rate=RATE,
+                min_silence_duration_ms=min_silence_ms,
+                speech_pad_ms=400,
+                min_speech_duration_ms=250
             )
-            logger.info("[Audio] Device Opened")
-        except Exception as e:
-            logger.error(f"Failed to open audio input stream: {e}")
-            speak("Microphone connection failed. Please check your audio settings or permissions.")
-            return ""
 
-        logger.info("Listening...")
-        # Emit Speech Recognition Started
-        emit_event("LISTENING", {"status": "recording"})
-        
-        recorded_chunks = []
-        speech_started = False
-        start_time = time.time()
-        speech_start_time = None
-        max_amplitude = 0.0
-
-        try:
-            while True:
-                current_time = time.time()
-                try:
-                    data = stream.read(CHUNK_SIZE, exception_on_overflow=False)
-                    logger.info(f"[Audio] Samples Received: {len(data)} bytes")
-                    increment_audio_frames()
-                except Exception as e:
-                    logger.warning(f"Audio read warning: {e}")
-                    continue
-
-                chunk_int16 = np.frombuffer(data, dtype=np.int16)
-                chunk_float32 = chunk_int16.astype(np.float32) / 32768.0
-
-                # Calculate and emit live amplitude
-                peak = float(np.max(np.abs(chunk_float32)))
-                max_amplitude = max(max_amplitude, peak)
-                emit_event("LISTENING", {"amplitude": peak})
-
-                # Feed to VAD iterator
-                vad_res = vad.process_chunk(chunk_float32)
-
-                if not speech_started:
-                    # Keep rolling pre-roll buffer
-                    pre_roll_chunks.append(data)
-                    if len(pre_roll_chunks) > max_pre_roll:
-                        pre_roll_chunks.pop(0)
-
-                    if vad_res and 'start' in vad_res:
-                        logger.info("[VAD] Speech Detected")
-                        logger.info("[Speech] Detected speech start!")
-                        speech_started = True
-                        speech_start_time = current_time
-                        # Collect pre-roll chunks
-                        recorded_chunks.extend(pre_roll_chunks)
-                        pre_roll_chunks.clear()
-                    else:
-                        if current_time - start_time > timeout:
-                            logger.info(f"[Speech] Timeout: No speech detected within {timeout}s.")
-                            break
-                else:
-                    recorded_chunks.append(data)
-
-                    if vad_res and 'end' in vad_res:
-                        logger.info("[Speech] Detected speech end.")
-                        break
-
-                    if current_time - speech_start_time > phrase_time_limit:
-                        logger.info(f"[Speech] Reached phrase time limit of {phrase_time_limit}s.")
-                        break
-        finally:
             try:
-                stream.stop_stream()
-                stream.close()
-            except Exception:
-                pass
-            p.terminate()
+                device_info = p.get_default_input_device_info()
+                logger.info(f"[Audio] Selected input device: {device_info.get('name')} (Index: {device_info.get('index')})")
+            except Exception as e:
+                logger.warning(f"[Audio] Failed to get default input device info: {e}")
+
+            try:
+                stream = p.open(
+                    format=FORMAT,
+                    channels=CHANNELS,
+                    rate=RATE,
+                    input=True,
+                    frames_per_buffer=CHUNK_SIZE
+                )
+                logger.info("[Audio] Device Opened")
+            except Exception as e:
+                logger.error(f"Failed to open audio input stream: {e}")
+                speak("Microphone connection failed. Please check your audio settings or permissions.")
+                return ""
+
+            logger.info("Listening...")
+            # Emit Speech Recognition Started
+            emit_event("LISTENING", {"status": "recording"})
+            
+            recorded_chunks = []
+            speech_started = False
+            start_time = time.time()
+            speech_start_time = None
+            max_amplitude = 0.0
+
+            try:
+                while True:
+                    current_time = time.time()
+                    try:
+                        data = stream.read(CHUNK_SIZE, exception_on_overflow=False)
+                        logger.info(f"[Audio] Samples Received: {len(data)} bytes")
+                        increment_audio_frames()
+                    except Exception as e:
+                        logger.warning(f"Audio read warning: {e}")
+                        continue
+
+                    chunk_int16 = np.frombuffer(data, dtype=np.int16)
+                    chunk_float32 = chunk_int16.astype(np.float32) / 32768.0
+
+                    # Calculate and emit live amplitude
+                    peak = float(np.max(np.abs(chunk_float32)))
+                    max_amplitude = max(max_amplitude, peak)
+                    emit_event("LISTENING", {"amplitude": peak})
+
+                    # Feed to VAD iterator
+                    vad_res = vad.process_chunk(chunk_float32)
+
+                    if not speech_started:
+                        # Keep rolling pre-roll buffer
+                        pre_roll_chunks.append(data)
+                        if len(pre_roll_chunks) > max_pre_roll:
+                            pre_roll_chunks.pop(0)
+
+                        if vad_res and 'start' in vad_res:
+                            logger.info("[VAD] Speech Detected")
+                            logger.info("[Speech] Detected speech start!")
+                            speech_started = True
+                            speech_start_time = current_time
+                            # Collect pre-roll chunks
+                            recorded_chunks.extend(pre_roll_chunks)
+                            pre_roll_chunks.clear()
+                        else:
+                            if current_time - start_time > timeout:
+                                logger.info(f"[Speech] Timeout: No speech detected within {timeout}s.")
+                                break
+                    else:
+                        recorded_chunks.append(data)
+
+                        if vad_res and 'end' in vad_res:
+                            logger.info("[Speech] Detected speech end.")
+                            break
+
+                        if current_time - speech_start_time > phrase_time_limit:
+                            logger.info(f"[Speech] Reached phrase time limit of {phrase_time_limit}s.")
+                            break
+            finally:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+                p.terminate()
     finally:
         set_vad_active(False)
+
+    capture_dur = time.time() - start_time
+    last_metrics["speech_capture_sec"] = capture_dur
+    logger.info(f"[Timing] Speech captured: {capture_dur:.2f} sec")
 
     if not speech_started or len(recorded_chunks) == 0:
         logger.info(f"[Speech] No speech segment recorded. Max amplitude: {max_amplitude:.6f}")
         if max_amplitude < 0.001:
             speak("I didn't hear any audio. Is your microphone muted?")
-        else:
-            speak("I didn't catch that, please repeat.")
         return ""
 
     # Concatenate all recorded chunks
@@ -167,7 +181,6 @@ def _record_and_transcribe(
 
     if len(clean_audio) == 0:
         logger.info("[Speech] Trimmed audio is empty.")
-        speak("I didn't catch that, please repeat.")
         return ""
 
     audio_len_sec = len(clean_audio) / 16000.0
@@ -175,11 +188,12 @@ def _record_and_transcribe(
 
     if whisper_model is None:
         logger.error("Whisper model is not available.")
-        speak("I didn't catch that, please repeat.")
         return ""
 
     # Transcribe clean audio segment
     try:
+        logger.info("[Timing] Whisper started")
+        whisper_start = time.time()
         segments, info = whisper_model.transcribe(clean_audio, beam_size=beam_size)
         segments = list(segments)
 
@@ -229,8 +243,12 @@ def _record_and_transcribe(
             else:
                 logger.warning("[Speech] Retry did not yield high-quality transcription.")
 
-        if not transcribed_text:
-            speak("I didn't catch that, please repeat.")
+        whisper_dur = time.time() - whisper_start
+        last_metrics["whisper_sec"] = whisper_dur
+        logger.info(f"[Timing] Whisper completed: {whisper_dur:.2f} sec")
+
+        if not transcribed_text or confidence == "low":
+            logger.info("[Speech] Empty or low-confidence transcription.")
             return ""
 
         # Post-process for quick confirmations
@@ -241,7 +259,6 @@ def _record_and_transcribe(
 
     except Exception as e:
         logger.error(f"Whisper transcription error: {e}")
-        speak("I didn't catch that, please repeat.")
         return ""
 
 def listen() -> str:

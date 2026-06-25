@@ -26,6 +26,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import math
+import time
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Optional
@@ -105,12 +107,64 @@ class _DB:
                     timestamp TEXT    NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS projects (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name        TEXT    NOT NULL UNIQUE,
+                    objective   TEXT    NOT NULL DEFAULT '',
+                    status      TEXT    NOT NULL DEFAULT 'active',
+                    created_at  TEXT    NOT NULL,
+                    updated_at  TEXT    NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS project_tasks (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id  INTEGER NOT NULL,
+                    task_text   TEXT    NOT NULL,
+                    status      TEXT    NOT NULL DEFAULT 'pending',
+                    created_at  TEXT    NOT NULL,
+                    updated_at  TEXT    NOT NULL,
+                    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS session_summaries (
+                    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                    summary_text        TEXT    NOT NULL,
+                    achievements        TEXT    NOT NULL DEFAULT '[]',
+                    next_suggested_task TEXT    NOT NULL DEFAULT '',
+                    timestamp           TEXT    NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS working_memories (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_name TEXT    NOT NULL DEFAULT 'global',
+                    content      TEXT    NOT NULL,
+                    importance   REAL    NOT NULL DEFAULT 5.0,
+                    frequency    INTEGER NOT NULL DEFAULT 1,
+                    is_pinned    INTEGER NOT NULL DEFAULT 0,
+                    created_at   TEXT    NOT NULL,
+                    updated_at   TEXT    NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS vision_history (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp   TEXT    NOT NULL,
+                    question    TEXT    NOT NULL,
+                    active_app  TEXT    NOT NULL,
+                    analysis    TEXT    NOT NULL, -- JSON string
+                    provider    TEXT    NOT NULL,
+                    metrics     TEXT    NOT NULL  -- JSON string
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_contacts_name
                     ON contacts(name COLLATE NOCASE);
                 CREATE INDEX IF NOT EXISTS idx_shortcuts_name
                     ON shortcuts(name COLLATE NOCASE);
                 CREATE INDEX IF NOT EXISTS idx_history_ts
                     ON history(timestamp DESC);
+                CREATE INDEX IF NOT EXISTS idx_working_memories_proj
+                    ON working_memories(project_name);
+                CREATE INDEX IF NOT EXISTS idx_vision_history_ts
+                    ON vision_history(timestamp DESC);
             """)
         logger.info(f"[Memory] DB ready: {self.path}")
 
@@ -493,17 +547,351 @@ class MemoryManager:
 
 
 # ===========================================================================
+# MemoryManagerV2 — persistent project aware working memory
+# ===========================================================================
+
+class MemoryManagerV2(MemoryManager):
+    """
+    Persistent memory manager V2 with working memory and project awareness tables.
+    """
+    
+    # --- Projects API ---
+    def add_project(self, name: str, objective: str = "") -> bool:
+        now = _now()
+        try:
+            with self._db.conn() as c:
+                c.execute(
+                    "INSERT INTO projects (name, objective, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET objective=excluded.objective, updated_at=excluded.updated_at",
+                    (name, objective, now, now)
+                )
+            logger.info(f"[MemoryV2] Project '{name}' objective saved.")
+            return True
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to add project '{name}': {e}")
+            return False
+
+    def get_project(self, name: str) -> Optional[dict]:
+        try:
+            with self._db.conn() as c:
+                row = c.execute("SELECT * FROM projects WHERE name = ?", (name,)).fetchone()
+            return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to get project '{name}': {e}")
+            return None
+
+    def all_projects(self) -> list[dict]:
+        try:
+            with self._db.conn() as c:
+                rows = c.execute("SELECT * FROM projects ORDER BY name").fetchall()
+            return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to fetch all projects: {e}")
+            return []
+
+    # --- Project Tasks API ---
+    def add_project_task(self, project_name: str, task_text: str) -> bool:
+        now = _now()
+        try:
+            with self._db.conn() as c:
+                proj = c.execute("SELECT id FROM projects WHERE name = ?", (project_name,)).fetchone()
+                if not proj:
+                    c.execute(
+                        "INSERT INTO projects (name, created_at, updated_at) VALUES (?, ?, ?)",
+                        (project_name, now, now)
+                    )
+                    proj_id = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+                else:
+                    proj_id = proj["id"]
+                
+                c.execute(
+                    "INSERT INTO project_tasks (project_id, task_text, status, created_at, updated_at) "
+                    "VALUES (?, ?, 'pending', ?, ?)",
+                    (proj_id, task_text, now, now)
+                )
+            logger.info(f"[MemoryV2] Added task '{task_text}' to project '{project_name}'.")
+            return True
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to add task to project '{project_name}': {e}")
+            return False
+
+    def toggle_project_task(self, task_id: int) -> bool:
+        now = _now()
+        try:
+            with self._db.conn() as c:
+                task = c.execute("SELECT status FROM project_tasks WHERE id = ?", (task_id,)).fetchone()
+                if not task:
+                    logger.warning(f"[MemoryV2] Task {task_id} not found to toggle.")
+                    return False
+                new_status = "completed" if task["status"] == "pending" else "pending"
+                c.execute(
+                    "UPDATE project_tasks SET status = ?, updated_at = ? WHERE id = ?",
+                    (new_status, now, task_id)
+                )
+            logger.info(f"[MemoryV2] Toggled task {task_id} status to '{new_status}'.")
+            return True
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to toggle task {task_id}: {e}")
+            return False
+
+    def delete_project_task(self, task_id: int) -> bool:
+        try:
+            with self._db.conn() as c:
+                c.execute("DELETE FROM project_tasks WHERE id = ?", (task_id,))
+            logger.info(f"[MemoryV2] Deleted task {task_id}.")
+            return True
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to delete task {task_id}: {e}")
+            return False
+
+    def get_project_tasks(self, project_name: str) -> list[dict]:
+        try:
+            with self._db.conn() as c:
+                rows = c.execute(
+                    "SELECT t.* FROM project_tasks t "
+                    "JOIN projects p ON t.project_id = p.id "
+                    "WHERE p.name = ? ORDER BY t.status DESC, t.id ASC",
+                    (project_name,)
+                ).fetchall()
+            return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to fetch tasks for project '{project_name}': {e}")
+            return []
+
+    # --- Session Summaries API ---
+    def add_session_summary(self, summary_text: str, achievements: list[str], next_suggested_task: str) -> bool:
+        try:
+            achievements_json = json.dumps(achievements)
+            with self._db.conn() as c:
+                c.execute(
+                    "INSERT INTO session_summaries (summary_text, achievements, next_suggested_task, timestamp) "
+                    "VALUES (?, ?, ?, ?)",
+                    (summary_text, achievements_json, next_suggested_task, _now())
+                )
+            logger.info("[MemoryV2] Added new session summary.")
+            return True
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to add session summary: {e}")
+            return False
+
+    def get_latest_session_summary(self) -> Optional[dict]:
+        try:
+            with self._db.conn() as c:
+                row = c.execute(
+                    "SELECT * FROM session_summaries ORDER BY timestamp DESC, id DESC LIMIT 1"
+                ).fetchone()
+            if row:
+                d = dict(row)
+                try:
+                    d["achievements"] = json.loads(d["achievements"])
+                except Exception:
+                    d["achievements"] = []
+                return d
+            return None
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to get latest session summary: {e}")
+            return None
+
+    def all_session_summaries(self) -> list[dict]:
+        try:
+            with self._db.conn() as c:
+                rows = c.execute("SELECT * FROM session_summaries ORDER BY timestamp DESC").fetchall()
+            res = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["achievements"] = json.loads(d["achievements"])
+                except Exception:
+                    d["achievements"] = []
+                res.append(d)
+            return res
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to fetch all session summaries: {e}")
+            return []
+
+    # --- Working Memories API ---
+    def add_working_memory(self, content: str, project_name: str = "global", importance: float = 5.0) -> bool:
+        now = _now()
+        try:
+            with self._db.conn() as c:
+                c.execute(
+                    "INSERT INTO working_memories (project_name, content, importance, frequency, is_pinned, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 1, 0, ?, ?)",
+                    (project_name, content, importance, now, now)
+                )
+            logger.info(f"[MemoryV2] Saved working memory: '{content[:30]}...'")
+            return True
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to save working memory: {e}")
+            return False
+
+    def pin_working_memory(self, memory_id: int, is_pinned: bool) -> bool:
+        now = _now()
+        val = 1 if is_pinned else 0
+        try:
+            with self._db.conn() as c:
+                c.execute(
+                    "UPDATE working_memories SET is_pinned = ?, updated_at = ? WHERE id = ?",
+                    (val, now, memory_id)
+                )
+            logger.info(f"[MemoryV2] Toggled pin on memory {memory_id} to {is_pinned}.")
+            return True
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to pin working memory {memory_id}: {e}")
+            return False
+
+    def delete_working_memory(self, memory_id: int) -> bool:
+        try:
+            with self._db.conn() as c:
+                c.execute("DELETE FROM working_memories WHERE id = ?", (memory_id,))
+            logger.info(f"[MemoryV2] Deleted working memory {memory_id}.")
+            return True
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to delete working memory {memory_id}: {e}")
+            return False
+
+    def edit_working_memory(self, memory_id: int, new_content: str) -> bool:
+        now = _now()
+        try:
+            with self._db.conn() as c:
+                c.execute(
+                    "UPDATE working_memories SET content = ?, updated_at = ? WHERE id = ?",
+                    (new_content, now, memory_id)
+                )
+            logger.info(f"[MemoryV2] Updated working memory {memory_id} content.")
+            return True
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to edit working memory {memory_id}: {e}")
+            return False
+
+    def all_working_memories(self) -> list[dict]:
+        try:
+            with self._db.conn() as c:
+                rows = c.execute("SELECT * FROM working_memories ORDER BY created_at DESC").fetchall()
+            return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to fetch all working memories: {e}")
+            return []
+
+    def get_ranked_memories(self, query_text: str = "", active_project: str = "global", limit: int = 10) -> list[dict]:
+        try:
+            with self._db.conn() as c:
+                rows = c.execute("SELECT * FROM working_memories").fetchall()
+            memories = [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to fetch memories for ranking: {e}")
+            return []
+
+        if not memories:
+            return []
+            
+        now_ts = time.time()
+        query_words = set(query_text.lower().split()) if query_text else set()
+        
+        ranked = []
+        for m in memories:
+            # 1. Recency Score
+            try:
+                dt = datetime.strptime(m["created_at"], "%Y-%m-%d %H:%M:%S")
+                created_ts = time.mktime(dt.timetuple())
+            except Exception:
+                created_ts = now_ts
+            time_delta_days = max(0.0, (now_ts - created_ts) / 86400.0)
+            s_recency = 1.0 / (1.0 + time_delta_days)
+            
+            # 2. Importance Score (1.0 to 10.0 scale, normalized to 0.0 - 1.0)
+            s_importance = float(m["importance"]) / 10.0
+            
+            # 3. Project Relevance Score
+            s_relevance = 0.0
+            if m["project_name"].lower() == active_project.lower():
+                s_relevance = 1.0
+            elif m["project_name"].lower() == "global":
+                s_relevance = 0.5
+                
+            # Content relevance (keyword match)
+            if query_words:
+                content_lower = m["content"].lower()
+                matches = sum(1 for w in query_words if w in content_lower)
+                if matches > 0:
+                    s_relevance += min(1.0, float(matches) / len(query_words))
+            
+            # 4. Frequency Score
+            freq = int(m["frequency"])
+            s_frequency = float(math.log1p(freq)) / 5.0
+            
+            # 5. Pinned constant bonus
+            pinned_bonus = 10.0 if int(m["is_pinned"]) == 1 else 0.0
+            
+            # Weighted sum score
+            score = (0.3 * s_recency) + (0.25 * s_importance) + (0.35 * s_relevance) + (0.1 * s_frequency) + pinned_bonus
+            
+            m["rank_score"] = score
+            ranked.append(m)
+            
+        ranked.sort(key=lambda x: x["rank_score"], reverse=True)
+        
+        # Increment frequency of top elements retrieved
+        top_memories = ranked[:limit]
+        try:
+            with self._db.conn() as c:
+                for tm in top_memories:
+                    c.execute(
+                        "UPDATE working_memories SET frequency = frequency + 1 WHERE id = ?",
+                        (tm["id"],)
+                    )
+        except Exception as e:
+            logger.warning(f"[MemoryV2] Failed to increment retrieval frequency: {e}")
+            
+        return top_memories
+
+    # --- Vision History API ---
+    def log_vision_analysis(self, timestamp: str, question: str, active_app: str, analysis: dict, provider: str, metrics: dict) -> bool:
+        """Saves a vision screen analysis result and metrics to SQLite vision_history table."""
+        try:
+            with self._db.conn() as c:
+                c.execute(
+                    "INSERT INTO vision_history (timestamp, question, active_app, analysis, provider, metrics) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (timestamp, question, active_app, json.dumps(analysis), provider, json.dumps(metrics))
+                )
+            logger.info(f"[MemoryV2] Vision analysis for app '{active_app}' logged.")
+            return True
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to log vision analysis: {e}")
+            return False
+
+    def get_latest_vision_analysis(self) -> Optional[dict]:
+        """Retrieves the most recent screen analysis log from the vision_history table."""
+        try:
+            with self._db.conn() as c:
+                row = c.execute(
+                    "SELECT * FROM vision_history ORDER BY timestamp DESC LIMIT 1"
+                ).fetchone()
+            if row:
+                res = dict(row)
+                res["analysis"] = json.loads(res["analysis"])
+                res["metrics"] = json.loads(res["metrics"])
+                return res
+            return None
+        except Exception as e:
+            logger.error(f"[MemoryV2] Failed to get latest vision analysis: {e}")
+            return None
+
+
+# ===========================================================================
 # Module-level singleton
 # ===========================================================================
 
-_manager: Optional[MemoryManager] = None
+_manager: Optional[MemoryManagerV2] = None
 
 
-def get_memory() -> MemoryManager:
-    """Return the shared MemoryManager instance."""
+def get_memory() -> MemoryManagerV2:
+    """Return the shared MemoryManagerV2 instance."""
     global _manager
     if _manager is None:
-        _manager = MemoryManager()
+        _manager = MemoryManagerV2()
     return _manager
 
 

@@ -198,9 +198,16 @@ export default function BuddyOrb() {
   const stateVal = useMemo(() => {
     switch (assistantState) {
       case 'LISTENING': return 1.0;
-      case 'THINKING': return 2.0;
+      case 'THINKING':
+      case 'PROACTIVE_SUGGESTION':
+        return 2.0;
       case 'EXECUTING': return 3.0;
-      case 'SPEAKING': return 4.0;
+      case 'SPEAKING':
+      case 'STARTUP_GREETING':
+        return 4.0;
+      case 'CONVERSATION_MODE_STARTED':
+      case 'CONVERSATION_MODE_ACTIVE':
+        return 0.0;
       case 'IDLE':
       default: return 0.0;
     }
@@ -211,8 +218,13 @@ export default function BuddyOrb() {
     switch (assistantState) {
       case 'LISTENING': return new THREE.Color('#00e1ff');
       case 'THINKING': return new THREE.Color('#9400d3');
+      case 'PROACTIVE_SUGGESTION': return new THREE.Color('#bb00ff');
       case 'EXECUTING': return new THREE.Color('#ff4500');
       case 'SPEAKING': return new THREE.Color('#00fa9a');
+      case 'STARTUP_GREETING': return new THREE.Color('#ff00bb');
+      case 'CONVERSATION_MODE_STARTED':
+      case 'CONVERSATION_MODE_ACTIVE':
+        return new THREE.Color('#ff0077');
       case 'IDLE':
       default: return new THREE.Color('#0055ff');
     }
@@ -256,8 +268,9 @@ export default function BuddyOrb() {
       } else if (assistantState === 'EXECUTING') {
         // Intense heartbeat scale pulsing
         baseScale = 1.0 + Math.abs(Math.sin(time * 12)) * 0.18;
-      } else if (assistantState === 'SPEAKING') {
-        baseScale = 1.0 + amplitude * 0.2;
+      } else if (assistantState === 'SPEAKING' || assistantState === 'STARTUP_GREETING') {
+        const activeAmp = amplitude > 0 ? amplitude : (0.08 + 0.08 * Math.abs(Math.sin(time * 7.0)));
+        baseScale = 1.0 + activeAmp * 0.3;
       } else {
         // Slow breathing scale
         baseScale = 1.0 + Math.sin(time * 2.0) * 0.03;

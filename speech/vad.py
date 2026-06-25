@@ -5,16 +5,20 @@ from logs.logger import logger
 
 class SileroVADDetector:
     """Wrapper for Silero VAD to detect speech start/end and extract active speech."""
-    def __init__(self, threshold: float = 0.5, sampling_rate: int = 16000, min_silence_duration_ms: int = 800):
+    def __init__(self, threshold: float = 0.5, sampling_rate: int = 16000, min_silence_duration_ms: int = 800, speech_pad_ms: int = 400, min_speech_duration_ms: int = 250):
         self.sampling_rate = sampling_rate
         self.threshold = threshold
+        self.min_silence_duration_ms = min_silence_duration_ms
+        self.speech_pad_ms = speech_pad_ms
+        self.min_speech_duration_ms = min_speech_duration_ms
         try:
             self.model = load_silero_vad()
             self.iterator = VADIterator(
                 self.model,
                 threshold=threshold,
                 sampling_rate=sampling_rate,
-                min_silence_duration_ms=min_silence_duration_ms
+                min_silence_duration_ms=min_silence_duration_ms,
+                speech_pad_ms=speech_pad_ms
             )
         except Exception as e:
             logger.error(f"Failed to load Silero VAD model: {e}")
@@ -56,7 +60,10 @@ class SileroVADDetector:
                 tensor_audio,
                 self.model,
                 sampling_rate=self.sampling_rate,
-                threshold=self.threshold
+                threshold=self.threshold,
+                min_speech_duration_ms=self.min_speech_duration_ms,
+                min_silence_duration_ms=self.min_silence_duration_ms,
+                speech_pad_ms=self.speech_pad_ms
             )
             if not timestamps:
                 return np.array([], dtype=np.float32)

@@ -80,35 +80,116 @@ def _normalize_llm_json(data: Any, source: str = "ollama", fallback_count: int =
         return results[0]
     return results
 
+def _get_conversation_context() -> str:
+    """Formats the recent history logs to provide conversational context."""
+    try:
+        from memory.memory_manager import get_memory
+        history = get_memory().history.recent(5)
+        
+        lines = []
+        # Inject latest vision analysis if available
+        try:
+            from services.vision_manager import VisionManager
+            screen_ctx = VisionManager.get_screen_context()
+            if screen_ctx:
+                lines.append(
+                    f"Current Screen Context (analyzed at {screen_ctx['timestamp']}):\n"
+                    f"- Application: {screen_ctx['application']}\n"
+                    f"- Screen Type: {screen_ctx['screen_type']}\n"
+                    f"- Summary: {screen_ctx['summary']}\n"
+                    f"- Errors: {', '.join(screen_ctx['errors']) if screen_ctx['errors'] else 'None'}"
+                )
+        except Exception as ve:
+            logger.warning(f"Failed to fetch vision context: {ve}")
+
+        if history:
+            # history is returned in desc order (newest first). Let's reverse to show chronologically
+            for entry in reversed(history):
+                cmd = entry.get("command", "")
+                act = entry.get("action", "")
+                params = entry.get("params", "{}")
+                res = entry.get("result", "success")
+                lines.append(f"User: {cmd}\nAssistant Action: {act} (params: {params}, status: {res})")
+        
+        if not lines:
+            return ""
+        return "Recent interaction history and context:\n" + "\n".join(lines) + "\n\n"
+    except Exception as e:
+        logger.warning(f"Failed to fetch conversation context: {e}")
+        return ""
+
+def _get_working_memory_context(text: str) -> str:
+    """
+    Retrieves and formats relevant working memories for prompt injection.
+    """
+    try:
+        from ws.server import assistant
+        active_project = "global"
+        if assistant and getattr(assistant, "project_tracker", None):
+            active_project = assistant.project_tracker.active_project_name
+            
+        from memory.memory_manager import get_memory
+        db = get_memory()
+        
+        memories = db.get_ranked_memories(query_text=text, active_project=active_project, limit=5)
+        if not memories:
+            return ""
+            
+        lines = []
+        for m in memories:
+            proj = m.get("project_name", "global")
+            content = m.get("content", "")
+            lines.append(f"- [{proj}] {content}")
+            
+        return "Relevant project context and working memories:\n" + "\n".join(lines) + "\n\n"
+    except Exception as e:
+        logger.warning(f"Failed to fetch working memory context: {e}")
+        return ""
+
 def _ollama_llm(text: str, fallback_count: int = 0) -> Any:
     """
     Sends the user input to Ollama and parses the response.
     Implements a single-retry Failure Guard on invalid JSON.
     """
-    prompt = """You are an AI command parser for a desktop assistant.
+    context = ""
+    try:
+        from ws.server import assistant
+        if assistant and getattr(assistant, "conversation_mode", False):
+            context = _get_conversation_context()
+    except Exception as e:
+        logger.warning(f"Error checking assistant conversation mode for Ollama: {e}")
+
+    # Inject working memory context
+    memory_context = _get_working_memory_context(text)
+    context = memory_context + context
+
+    prompt = f"""You are an AI command parser for a desktop assistant.
 
 Convert user input into STRICT JSON only.
 No explanation. No markdown. No extra text.
 
 Supported actions:
-- open_app: {"action": "open_app", "target": "<app_name>"} (targets: chrome, spotify, vscode, notepad, calculator, file_explorer)
-- close_app: {"action": "close_app", "target": "<app_name>"}
-- browser_open: {"action": "browser_open", "url": "<url>"}
-- browser_search: {"action": "browser_search", "engine": "<google|youtube|bing|github>", "query": "<query>"}
-- whatsapp_send: {"action": "whatsapp_send", "contact": "<contact>", "message": "<message>"}
-- memory_store: {"action": "memory_store", "category": "<contact|preference|shortcut>", "key": "<key>", "value": "<value>"}
-- memory_recall: {"action": "memory_recall", "query": "<query>"}
-- memory_forget: {"action": "memory_forget", "category": "<contact|preference|shortcut>", "key": "<key>"}
-- terminal_run: {"action": "terminal_run", "command": "<command>"}
-- screen_analyze: {"action": "screen_analyze", "question": "<question>"}
-- unknown: {"action": "unknown", "reason": "<reason>"}
+- open_app: {{"action": "open_app", "target": "<app_name>"}} (targets: chrome, spotify, vscode, notepad, calculator, file_explorer)
+- close_app: {{"action": "close_app", "target": "<app_name>"}}
+- browser_open: {{"action": "browser_open", "url": "<url>"}}
+- browser_search: {{"action": "browser_search", "engine": "<google|youtube|bing|github>", "query": "<query>"}}
+- whatsapp_send: {{"action": "whatsapp_send", "contact": "<contact>", "message": "<message>"}}
+- memory_store: {{"action": "memory_store", "category": "<contact|preference|shortcut>", "key": "<key>", "value": "<value>"}}
+- memory_recall: {{"action": "memory_recall", "query": "<query>"}}
+- memory_forget: {{"action": "memory_forget", "category": "<contact|preference|shortcut>", "key": "<key>"}}
+- terminal_run: {{"action": "terminal_run", "command": "<command>"}}
+- screen_analyze: {{"action": "screen_analyze", "question": "<question>"}}
+- describe_screen: {{"action": "describe_screen", "question": "<question>"}}
+- screen_summary: {{"action": "screen_summary", "question": "<question>"}}
+- screen_error_analysis: {{"action": "screen_error_analysis", "question": "<question>"}}
+- unknown: {{"action": "unknown", "reason": "<reason>"}}
 
-User input:
+{context}User input:
 {text}
 
 Return format:
-[ { "action": "...", "target/query": "..." } ]
-""".replace("{text}", text)
+[ {{ "action": "...", "target/query": "..." }} ]
+"""
 
     try:
         raw_response = _ollama_client.ask(prompt)
@@ -118,18 +199,18 @@ Return format:
     except (json.JSONDecodeError, ValueError) as exc:
         logger.warning(f"[llm_router] Initial Ollama response was not valid JSON: {exc}. Retrying once...")
         
-        retry_prompt = """You are an AI command parser for a desktop assistant.
+        retry_prompt = f"""You are an AI command parser for a desktop assistant.
 
 Convert user input into STRICT JSON only.
 No explanation. No markdown. No extra text.
 
 Your previous response was NOT valid JSON. You must return ONLY a valid JSON list.
 Return format:
-[ { "action": "...", "target/query": "..." } ]
+[ {{ "action": "...", "target/query": "..." }} ]
 
-Original user input:
+{context}Original user input:
 {text}
-""".replace("{text}", text)
+"""
         try:
             raw_response = _ollama_client.ask(retry_prompt)
             cleaned_response = _clean_json_text(raw_response)
@@ -160,40 +241,53 @@ def _gemini_fallback(text: str, fallback_count: int = 1) -> IntentResult:
         fallback_count=fallback_count
     )
 
+last_llm_sec = 0.0
+
 def route_intent(text: str) -> Any:
     """
     Unified AI intent router.
     Rule Engine → Ollama (Llama 3) → Gemini Fallback → Safe Response
     """
-    if not text or not text.strip():
-        return IntentResult(action="unknown", parameters={"reason": "Empty input"}, matched_by="fallback")
-
-    # 1. Rule Engine (fast deterministic commands)
-    rule_result = _rule_engine.match(text)
-    if rule_result is not None:
-        logger.info(f"[llm_router] Resolved via Rule Engine (direct bypass) → action={rule_result.action}")
-        rule_result.matched_by = "rule_engine"
-        rule_result.fallback_count = 0
-        return rule_result
-
-    # 2. Try Ollama local Llama 3
+    import time
+    global last_llm_sec
+    start_time = time.time()
     try:
-        logger.info(f"[llm_router] Querying Ollama local Llama 3 for: '{text}'")
-        return _ollama_llm(text, fallback_count=0)
-    except Exception as exc:
-        # Fallback to Gemini on Ollama JSON or connection/timeout exceptions
-        logger.warning(f"[llm_router] Ollama execution failed/JSON invalid ({exc}). Cascading to Gemini...")
+        if not text or not text.strip():
+            return IntentResult(action="unknown", parameters={"reason": "Empty input"}, matched_by="fallback")
+
+        # 1. Rule Engine (fast deterministic commands)
+        rule_result = _rule_engine.match(text)
+        if rule_result is not None:
+            logger.info(f"[llm_router] Resolved via Rule Engine (direct bypass) → action={rule_result.action}")
+            rule_result.matched_by = "rule_engine"
+            rule_result.fallback_count = 0
+            return rule_result
+
+        logger.info("[LLM] Sending request")
+        # 2. Try Ollama local Llama 3
         try:
-            return _gemini_fallback(text, fallback_count=1)
-        except AIUnavailableException as ai_exc:
-            logger.error(f"[llm_router] Gemini AI service unavailable: {ai_exc}")
-            return IntentResult(
-                action="ai_unavailable",
-                parameters={"reason": str(ai_exc)},
-                source="gemini",
-                matched_by="gemini",
-                fallback_count=1
-            )
-        except Exception as gem_exc:
-            logger.error(f"[llm_router] Gemini fallback failed: {gem_exc}. Returning safe response.")
-            return SAFE_FALLBACK_RESPONSE
+            logger.info(f"[llm_router] Querying Ollama local Llama 3 for: '{text}'")
+            res = _ollama_llm(text, fallback_count=0)
+            logger.info("[LLM] Response received")
+            return res
+        except Exception as exc:
+            # Fallback to Gemini on Ollama JSON or connection/timeout exceptions
+            logger.warning(f"[llm_router] Ollama execution failed/JSON invalid ({exc}). Cascading to Gemini...")
+            try:
+                res = _gemini_fallback(text, fallback_count=1)
+                logger.info("[LLM] Response received")
+                return res
+            except AIUnavailableException as ai_exc:
+                logger.error(f"[llm_router] Gemini AI service unavailable: {ai_exc}")
+                return IntentResult(
+                    action="ai_unavailable",
+                    parameters={"reason": str(ai_exc)},
+                    source="gemini",
+                    matched_by="gemini",
+                    fallback_count=1
+                )
+            except Exception as gem_exc:
+                logger.error(f"[llm_router] Gemini fallback failed: {gem_exc}. Returning safe response.")
+                return SAFE_FALLBACK_RESPONSE
+    finally:
+        last_llm_sec = time.time() - start_time

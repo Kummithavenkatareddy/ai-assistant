@@ -100,6 +100,11 @@ export function connectWebSocket() {
       console.log('[WebSocket] Connected to backend Python assistant.');
       store.setConnectionStatus('CONNECTED');
       stopMockSimulator();
+      
+      // Fetch initial memory and project lists
+      sendWebSocketEvent('FETCH_MEMORIES');
+      sendWebSocketEvent('FETCH_PROJECTS');
+      
       if (reconnectTimeout) {
         clearTimeout(reconnectTimeout);
         reconnectTimeout = null;
@@ -110,6 +115,57 @@ export function connectWebSocket() {
       try {
         const data = JSON.parse(event.data);
         console.log('[WebSocket] Message received:', data);
+        
+        // Handle timeline broadcasts
+        if (data.event === 'MEMORIES_LIST') {
+          if (data.data) {
+            store.setMemories(data.data.memories || []);
+            store.setSessionSummaries(data.data.summaries || []);
+          }
+          return;
+        }
+        
+        if (data.event === 'PROJECTS_LIST') {
+          if (data.data) {
+            store.setActiveProject(data.data.active_project || 'global');
+            store.setProjects(data.data.projects || []);
+            store.setProjectTasks(data.data.tasks || []);
+          }
+          return;
+        }
+
+        if (data.event === 'VISION_PROVIDER_CHANGED') {
+          if (data.data && data.data.provider) {
+            store.setVisionProvider(data.data.provider);
+          }
+          return;
+        }
+        
+        if (data.event === 'SCREEN_CAPTURED') {
+          if (data.data && data.data.image_b64) {
+            store.setLatestScreenshot(data.data.image_b64);
+            const appName = (data.data.metadata && data.data.metadata.active_application) || 'active window';
+            const res = (data.data.metadata && data.data.metadata.resolution) || [1920, 1080];
+            store.addChatMessage('system', `Screen captured successfully: ${appName} (${res.join('x')})`);
+          }
+          return;
+        }
+        
+        if (data.event === 'VISION_ANALYSIS_STARTED') {
+          store.setVisionActive(true);
+          store.addChatMessage('system', `Vision analysis started using ${data.data.provider || 'gemini'} provider...`);
+          return;
+        }
+        
+        if (data.event === 'VISION_ANALYSIS_COMPLETED') {
+          store.setVisionActive(false);
+          if (data.data && data.data.analysis) {
+            store.setLatestAnalysis(data.data.analysis);
+            const app = data.data.analysis.application || 'active window';
+            store.addChatMessage('buddy', `Screen analysis complete for ${app}.`);
+          }
+          return;
+        }
         
         const state = data.state;
         const amplitude = data.amplitude !== undefined ? data.amplitude : (data.data && data.data.amplitude);
@@ -126,8 +182,69 @@ export function connectWebSocket() {
             store.setCurrentCommand(`Thinking (${data.data.source})...`);
           } else if (state === 'THINKING' && command) {
             store.setCurrentCommand(command);
+            const history = store.chatHistory;
+            const lastMsg = history[history.length - 1];
+            if (!lastMsg || lastMsg.text !== command) {
+              store.addChatMessage('user', command);
+            }
           } else if (state === 'SPEAKING' && command) {
             store.setCurrentCommand(command);
+            const history = store.chatHistory;
+            const lastMsg = history[history.length - 1];
+            if (!lastMsg || lastMsg.text !== command) {
+              store.addChatMessage('buddy', command);
+            }
+          } else if (state === 'STARTUP_GREETING') {
+            store.setCurrentCommand('Analyzing workspace and greeting Reddy...');
+            store.setCurrentAction('');
+          } else if (state === 'SESSION_ANALYZED') {
+            const summary = data.data && data.data.context;
+            if (summary) {
+              const activeApp = summary.active_app || 'unknown';
+              const project = summary.current_project || 'unknown';
+              store.addChatMessage('system', `Collected Context: Active App = ${activeApp}, Project = ${project}`);
+            }
+          } else if (state === 'GREETING_COMPLETED') {
+            const greeting = data.data && data.data.greeting;
+            if (greeting) {
+              const history = store.chatHistory;
+              const lastMsg = history[history.length - 1];
+              if (!lastMsg || lastMsg.text !== greeting) {
+                store.addChatMessage('buddy', greeting);
+              }
+            }
+            store.setCurrentCommand('');
+            store.setCurrentAction('');
+          } else if (state === 'CONVERSATION_MODE_STARTED') {
+            store.setCurrentCommand('Conversation Mode Activated');
+            store.setCurrentAction('');
+          } else if (state === 'CONVERSATION_MODE_ACTIVE') {
+            store.setCurrentCommand('Conversation Active... Say anything!');
+            store.setCurrentAction('');
+          } else if (state === 'CONVERSATION_MODE_ENDED') {
+            store.setCurrentCommand('Conversation Mode Ended');
+            store.setCurrentAction('');
+          } else if (state === 'PROACTIVE_SUGGESTION') {
+            const details = data.data;
+            const suggestionText = details ? details.text : '';
+            if (suggestionText) {
+              store.setCurrentCommand(suggestionText);
+              const history = store.chatHistory;
+              const lastMsg = history[history.length - 1];
+              if (!lastMsg || lastMsg.text !== suggestionText) {
+                store.addChatMessage('system', `Proactive Opportunity: ${details.trigger_reason || 'Unknown'} (Category: ${details.category || 'General'}, Confidence: ${details.score || 0.0})`);
+                store.addChatMessage('buddy', suggestionText);
+              }
+            }
+            store.setCurrentAction('');
+          } else if (state === 'SUGGESTION_ACCEPTED') {
+            store.setCurrentCommand('Suggestion Accepted');
+            store.addChatMessage('system', 'User accepted the suggestion.');
+            store.setCurrentAction('');
+          } else if (state === 'SUGGESTION_DISMISSED') {
+            store.setCurrentCommand('Suggestion Dismissed');
+            store.addChatMessage('system', 'User dismissed the suggestion.');
+            store.setCurrentAction('');
           } else if (state === 'IDLE') {
             store.setCurrentCommand('');
             store.setCurrentAction('');

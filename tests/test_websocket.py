@@ -10,6 +10,7 @@ def test_websocket_lifecycle_and_events():
     """
     with patch.object(assistant, 'start') as mock_start, \
          patch.object(assistant, 'stop') as mock_stop, \
+         patch.object(assistant, 'trigger_startup_greeting') as mock_greeting, \
          patch.object(assistant, 'listen_and_process') as mock_listen, \
          patch.object(assistant, 'speak_text') as mock_speak, \
          patch.object(assistant, 'execute_last_intent') as mock_execute, \

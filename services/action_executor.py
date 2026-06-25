@@ -187,9 +187,195 @@ class ActionExecutor:
         elif action == "screen_analyze":
             question = parameters.get("question", "What is on my screen?")
             self.speech.speak("Taking a look at your screen...")
-            answer = vision_actions.understand_screen(question)
-            self.speech.speak(answer)
-            return "success"
+            
+            try:
+                from services.vision_manager import VisionManager
+                vision_mgr = VisionManager()
+                
+                # Check user settings/preferences for active vision provider
+                try:
+                    pref_provider = get_memory().preferences.get("vision_provider")
+                    if pref_provider:
+                        vision_mgr.set_provider(pref_provider)
+                except Exception:
+                    pass
+                
+                # Run structured screen analysis
+                analysis = vision_mgr.capture_and_analyze(question, intent_type="screen_analyze")
+                
+                # Synthesize a natural spoken response from structured fields
+                app = analysis.get("application", "an application")
+                screen_type = analysis.get("screen_type", "unknown screen type")
+                visible = analysis.get("visible_elements", [])
+                important = analysis.get("important_text", [])
+                errors = analysis.get("errors", [])
+                recommendations = analysis.get("recommended_actions", [])
+                
+                spoken_parts = []
+                if app and app != "unknown":
+                    if screen_type and screen_type != "unknown":
+                        spoken_parts.append(f"I see {app} displaying a {screen_type.replace('_', ' ')}.")
+                    else:
+                        spoken_parts.append(f"I see {app} open on your screen.")
+                else:
+                    spoken_parts.append("Looking at your screen.")
+
+                if errors:
+                    spoken_parts.append(f"I detected some errors: {'. '.join(errors)}")
+                elif important:
+                    spoken_parts.append(f"I notice: {'. '.join(important[:2])}")
+                elif visible:
+                    spoken_parts.append(f"Visible elements include {', '.join(visible[:3])}.")
+
+                if recommendations:
+                    spoken_parts.append(f"I recommend that you {', or '.join(recommendations[:2])}.")
+                
+                answer = " ".join(spoken_parts)
+                self.speech.speak(answer)
+                return "success"
+                
+            except Exception as exc:
+                logger.error(f"[Executor] Vision capture or analysis failed: {exc}")
+                self.speech.speak("Sorry, I had trouble analyzing the screen.")
+                return "failure"
+
+        elif action == "describe_screen":
+            question = parameters.get("question", "Describe everything visible on my screen.")
+            self.speech.speak("Let me take a look at your screen...")
+            
+            try:
+                from services.vision_manager import VisionManager
+                vision_mgr = VisionManager()
+                
+                try:
+                    pref_provider = get_memory().preferences.get("vision_provider")
+                    if pref_provider:
+                        vision_mgr.set_provider(pref_provider)
+                except Exception:
+                    pass
+                
+                analysis = vision_mgr.capture_and_analyze(question, intent_type="describe_screen")
+                
+                app = analysis.get("application", "an application")
+                screen_type = analysis.get("screen_type", "")
+                visible = analysis.get("visible_elements", [])
+                important = analysis.get("important_text", [])
+                errors = analysis.get("errors", [])
+                
+                spoken_parts = []
+                if app and app != "unknown":
+                    spoken_parts.append(f"I can see you're currently on {app}.")
+                else:
+                    spoken_parts.append("Here's what I see on your screen.")
+                
+                if screen_type and screen_type != "unknown":
+                    spoken_parts.append(f"It appears to be a {screen_type.replace('_', ' ')}.")
+                
+                if important:
+                    spoken_parts.append(f"I can see: {'. '.join(important[:3])}.")
+                
+                if visible:
+                    spoken_parts.append(f"The visible elements include {', '.join(visible[:4])}.")
+                
+                if errors:
+                    spoken_parts.append(f"I also notice some errors: {'. '.join(errors[:2])}.")
+                
+                answer = " ".join(spoken_parts)
+                self.speech.speak(answer)
+                return "success"
+                
+            except Exception as exc:
+                logger.error(f"[Executor] Describe screen failed: {exc}")
+                self.speech.speak("Sorry, I had trouble describing your screen.")
+                return "failure"
+
+        elif action == "screen_summary":
+            question = parameters.get("question", "Summarize what is on my screen.")
+            self.speech.speak("Let me quickly summarize what I see...")
+            
+            try:
+                from services.vision_manager import VisionManager
+                vision_mgr = VisionManager()
+                
+                try:
+                    pref_provider = get_memory().preferences.get("vision_provider")
+                    if pref_provider:
+                        vision_mgr.set_provider(pref_provider)
+                except Exception:
+                    pass
+                
+                analysis = vision_mgr.capture_and_analyze(question, intent_type="screen_summary")
+                
+                app = analysis.get("application", "an application")
+                important = analysis.get("important_text", [])
+                visible = analysis.get("visible_elements", [])
+                
+                spoken_parts = []
+                if app and app != "unknown":
+                    summary_content = ". ".join(important[:2]) if important else ", ".join(visible[:3])
+                    if summary_content:
+                        spoken_parts.append(f"You're viewing {app}. {summary_content}.")
+                    else:
+                        spoken_parts.append(f"You're currently viewing {app}.")
+                else:
+                    if important:
+                        spoken_parts.append(f"Here's a quick summary: {'. '.join(important[:2])}.")
+                    else:
+                        spoken_parts.append("I can see your screen but couldn't extract a clear summary.")
+                
+                answer = " ".join(spoken_parts)
+                self.speech.speak(answer)
+                return "success"
+                
+            except Exception as exc:
+                logger.error(f"[Executor] Screen summary failed: {exc}")
+                self.speech.speak("Sorry, I had trouble summarizing your screen.")
+                return "failure"
+
+        elif action == "screen_error_analysis":
+            question = parameters.get("question", "Identify and explain any errors visible on my screen.")
+            self.speech.speak("Let me check for any errors on your screen...")
+            
+            try:
+                from services.vision_manager import VisionManager
+                vision_mgr = VisionManager()
+                
+                try:
+                    pref_provider = get_memory().preferences.get("vision_provider")
+                    if pref_provider:
+                        vision_mgr.set_provider(pref_provider)
+                except Exception:
+                    pass
+                
+                analysis = vision_mgr.capture_and_analyze(question, intent_type="screen_error_analysis")
+                
+                app = analysis.get("application", "an application")
+                errors = analysis.get("errors", [])
+                recommendations = analysis.get("recommended_actions", [])
+                
+                spoken_parts = []
+                if errors:
+                    if app and app != "unknown":
+                        spoken_parts.append(f"I found errors in {app}.")
+                    else:
+                        spoken_parts.append("I found some errors on your screen.")
+                    spoken_parts.append(f"{'. '.join(errors[:3])}.")
+                    if recommendations:
+                        spoken_parts.append(f"I'd suggest you {', or '.join(recommendations[:2])}.")
+                else:
+                    if app and app != "unknown":
+                        spoken_parts.append(f"I don't see any errors on your screen in {app}. Everything looks fine.")
+                    else:
+                        spoken_parts.append("I don't see any errors on your screen right now.")
+                
+                answer = " ".join(spoken_parts)
+                self.speech.speak(answer)
+                return "success"
+                
+            except Exception as exc:
+                logger.error(f"[Executor] Screen error analysis failed: {exc}")
+                self.speech.speak("Sorry, I had trouble analyzing errors on your screen.")
+                return "failure"
 
         elif action == "unknown":
             reason = parameters.get("reason", "")
@@ -225,7 +411,7 @@ class ActionExecutor:
                 self.speech.speak("Unmuting sound")
                 pyautogui.press("volumemute")
                 return "success"
-            elif action == "close_app":
+            elif action == "close_window":
                 self.speech.speak("Closing current window")
                 pyautogui.hotkey("alt", "f4")
                 return "success"

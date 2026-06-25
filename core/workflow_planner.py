@@ -117,6 +117,9 @@ def _map_action_to_step_type(action: str) -> str:
         "memory_recall": "MEMORY_RECALL",
         "memory_forget": "MEMORY_FORGET",
         "screen_analyze": "SCREEN_ANALYZE",
+        "describe_screen": "DESCRIBE_SCREEN",
+        "screen_summary": "SCREEN_SUMMARY",
+        "screen_error_analysis": "SCREEN_ERROR_ANALYSIS",
     }
     # Handle RuleEngine open_xxx actions (e.g. open_chrome → OPEN_APP)
     if action.startswith("open_") and action != "open_app":

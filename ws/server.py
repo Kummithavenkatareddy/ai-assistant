@@ -129,6 +129,53 @@ async def run_execute_task():
 async def run_inject_text_task(text: str):
     async with assistant_lock:
         await asyncio.to_thread(assistant.process_text_pipeline, text)
+        # Wait for all enqueued speech to complete and then transition to IDLE
+        completed_event = threading.Event()
+        assistant.speech.speak("", completed_event)
+        await asyncio.to_thread(completed_event.wait)
+        emit_event("IDLE")
+
+async def run_accept_suggestion_task():
+    async with assistant_lock:
+        await asyncio.to_thread(assistant.accept_suggestion)
+
+async def run_dismiss_suggestion_task():
+    async with assistant_lock:
+        await asyncio.to_thread(assistant.dismiss_suggestion)
+
+async def broadcast_memories_list():
+    try:
+        from memory.memory_manager import get_memory
+        db = get_memory()
+        memories = db.all_working_memories()
+        summaries = db.all_session_summaries()
+        await manager.broadcast({
+            "event": "MEMORIES_LIST",
+            "data": {
+                "memories": memories,
+                "summaries": summaries
+            }
+        })
+    except Exception as e:
+        logger.error(f"[WS] Error broadcasting memories list: {e}")
+
+async def broadcast_projects_list():
+    try:
+        from memory.memory_manager import get_memory
+        db = get_memory()
+        active_project = assistant.project_tracker.active_project_name
+        projects = db.all_projects()
+        tasks = db.get_project_tasks(active_project)
+        await manager.broadcast({
+            "event": "PROJECTS_LIST",
+            "data": {
+                "active_project": active_project,
+                "projects": projects,
+                "tasks": tasks
+            }
+        })
+    except Exception as e:
+        logger.error(f"[WS] Error broadcasting projects list: {e}")
 
 async def event_broadcaster_task():
     """Continuously consumes from event_queue and broadcasts to all WebSocket clients."""
@@ -205,12 +252,29 @@ def health_check():
     # 4. audio_frames_received & vad_active
     from ws import events
     
+    # 5. Expose wake word supervisor health and diagnostics
+    supervisor_health = None
+    if assistant and getattr(assistant, "supervisor", None):
+        try:
+            supervisor_health = assistant.supervisor.get_health()
+        except Exception as e:
+            logger.error(f"[HealthCheck] Error checking supervisor health: {e}")
+
+    from wakeword.diagnostics import get_diagnostics
+    ww_diagnostics = None
+    try:
+        ww_diagnostics = get_diagnostics().get_report()
+    except Exception as e:
+        logger.error(f"[HealthCheck] Error checking wakeword diagnostics: {e}")
+
     health_report.update({
         "wakeword_running": wakeword_running,
         "microphone_available": microphone_available,
         "audio_frames_received": events.audio_frames_received,
         "vad_active": events.vad_active,
-        "websocket_connected": websocket_connected
+        "websocket_connected": websocket_connected,
+        "supervisor": supervisor_health,
+        "wakeword_diagnostics": ww_diagnostics
     })
     
     return health_report
@@ -219,10 +283,22 @@ def health_check():
 async def websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
     
+    # Broadcast current vision provider configuration to user on connect
+    try:
+        from memory.memory_manager import get_memory
+        prov = get_memory().preferences.get("vision_provider") or "gemini"
+        await websocket.send_json({
+            "event": "VISION_PROVIDER_CHANGED",
+            "data": {"provider": prov}
+        })
+    except Exception as e:
+        logger.error(f"[WS] Error sending initial vision provider: {e}")
+    
     if len(manager.active_connections) == 1:
         assistant.start()
-        
-    emit_event("IDLE")
+        assistant.trigger_startup_greeting()
+    else:
+        emit_event("IDLE")
     
     try:
         while True:
@@ -247,6 +323,109 @@ async def websocket_endpoint(websocket: WebSocket):
                 text = event_data.get("text", "")
                 if text:
                     asyncio.create_task(run_inject_text_task(text))
+            elif event_type == "SUGGESTION_ACCEPTED":
+                asyncio.create_task(run_accept_suggestion_task())
+            elif event_type == "SUGGESTION_DISMISSED":
+                asyncio.create_task(run_dismiss_suggestion_task())
+            elif event_type == "FETCH_MEMORIES":
+                asyncio.create_task(broadcast_memories_list())
+            elif event_type == "PIN_MEMORY":
+                async def handle_pin():
+                    from memory.memory_manager import get_memory
+                    mem_id = event_data.get("id")
+                    is_pinned = event_data.get("is_pinned", False)
+                    if mem_id is not None:
+                        await asyncio.to_thread(get_memory().pin_working_memory, mem_id, is_pinned)
+                        await broadcast_memories_list()
+                asyncio.create_task(handle_pin())
+            elif event_type == "DELETE_MEMORY":
+                async def handle_delete():
+                    from memory.memory_manager import get_memory
+                    mem_id = event_data.get("id")
+                    if mem_id is not None:
+                        await asyncio.to_thread(get_memory().delete_working_memory, mem_id)
+                        await broadcast_memories_list()
+                asyncio.create_task(handle_delete())
+            elif event_type == "EDIT_MEMORY":
+                async def handle_edit():
+                    from memory.memory_manager import get_memory
+                    mem_id = event_data.get("id")
+                    content = event_data.get("content", "")
+                    if mem_id is not None:
+                        await asyncio.to_thread(get_memory().edit_working_memory, mem_id, content)
+                        await broadcast_memories_list()
+                asyncio.create_task(handle_edit())
+            elif event_type == "ADD_MEMORY":
+                async def handle_add():
+                    from memory.memory_manager import get_memory
+                    content = event_data.get("content", "")
+                    proj = event_data.get("project_name", "global")
+                    imp = event_data.get("importance", 5.0)
+                    if content:
+                        await asyncio.to_thread(get_memory().add_working_memory, content, proj, imp)
+                        await broadcast_memories_list()
+                asyncio.create_task(handle_add())
+            elif event_type == "FETCH_PROJECTS":
+                asyncio.create_task(broadcast_projects_list())
+            elif event_type == "ADD_PROJECT_TASK":
+                async def handle_add_task():
+                    from memory.memory_manager import get_memory
+                    proj = event_data.get("project_name", "global")
+                    text = event_data.get("task_text", "")
+                    if text:
+                        await asyncio.to_thread(get_memory().add_project_task, proj, text)
+                        await broadcast_projects_list()
+                asyncio.create_task(handle_add_task())
+            elif event_type == "TOGGLE_PROJECT_TASK":
+                async def handle_toggle_task():
+                    from memory.memory_manager import get_memory
+                    task_id = event_data.get("id")
+                    if task_id is not None:
+                        await asyncio.to_thread(get_memory().toggle_project_task, task_id)
+                        await broadcast_projects_list()
+                asyncio.create_task(handle_toggle_task())
+            elif event_type == "DELETE_PROJECT_TASK":
+                async def handle_delete_task():
+                    from memory.memory_manager import get_memory
+                    task_id = event_data.get("id")
+                    if task_id is not None:
+                        await asyncio.to_thread(get_memory().delete_project_task, task_id)
+                        await broadcast_projects_list()
+                asyncio.create_task(handle_delete_task())
+            elif event_type == "SET_ACTIVE_PROJECT":
+                async def handle_set_active():
+                    name = event_data.get("name", "global")
+                    await asyncio.to_thread(assistant.project_tracker.set_active_project, name)
+                    await broadcast_projects_list()
+                asyncio.create_task(handle_set_active())
+            elif event_type == "SET_VISION_PROVIDER":
+                async def handle_set_provider():
+                    prov = event_data.get("provider", "gemini")
+                    from memory.memory_manager import get_memory
+                    await asyncio.to_thread(get_memory().preferences.set, "vision_provider", prov)
+                    await manager.broadcast({
+                        "event": "VISION_PROVIDER_CHANGED",
+                        "data": {"provider": prov}
+                    })
+                asyncio.create_task(handle_set_provider())
+            elif event_type == "CAPTURE_SCREEN_MANUALLY":
+                async def handle_manual_capture():
+                    q = event_data.get("question", "What is on my screen?")
+                    ctype = event_data.get("capture_type", "primary")
+                    bbox = event_data.get("bbox", None)
+                    if isinstance(bbox, list):
+                        bbox = tuple(bbox)
+                    from services.vision_manager import VisionManager
+                    vision_mgr = VisionManager()
+                    try:
+                        from memory.memory_manager import get_memory
+                        pref_provider = get_memory().preferences.get("vision_provider")
+                        if pref_provider:
+                            vision_mgr.set_provider(pref_provider)
+                    except Exception:
+                        pass
+                    await asyncio.to_thread(vision_mgr.capture_and_analyze, q, ctype, bbox)
+                asyncio.create_task(handle_manual_capture())
                     
     except WebSocketDisconnect:
         logger.info("[WS] Client disconnected via WebSocketDisconnect.")
