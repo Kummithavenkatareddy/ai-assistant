@@ -295,7 +295,6 @@ async def websocket_endpoint(websocket: WebSocket):
         logger.error(f"[WS] Error sending initial vision provider: {e}")
     
     if len(manager.active_connections) == 1:
-        assistant.start()
         assistant.trigger_startup_greeting()
     else:
         emit_event("IDLE")
@@ -434,4 +433,4 @@ async def websocket_endpoint(websocket: WebSocket):
     finally:
         manager.disconnect(websocket)
         if len(manager.active_connections) == 0:
-            assistant.stop()
+            emit_event("IDLE")

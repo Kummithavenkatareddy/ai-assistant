@@ -27,43 +27,47 @@ Previous Work Session Summary:
 - Achievements: {sum_data.get('achievements')}
 - Next Suggested Task: {sum_data.get('next_suggested_task')}
 """
+        if context.get("yesterday_summary"):
+            prompt += f"""
+Yesterday's Memory Summary:
+{context.get('yesterday_summary')}
+"""
         logger.info("[GreetingEngine] Generating greeting...")
         start_time = time.time()
         greeting = ""
         source = "unknown"
 
-        # 1. Try local Ollama first
+        # 1. Try active provider first
+        import os
+        import ai
+        active_provider = os.getenv("AI_PROVIDER", "gemini").lower().strip()
         try:
-            logger.info("[GreetingEngine] Querying Ollama...")
-            full_prompt = f"{GreetingEngine.SYSTEM_INSTRUCTION}\n\n{prompt}"
-            raw = self.ollama_client.ask(full_prompt)
-            if raw and raw.strip():
-                greeting = raw.strip()
-                source = "ollama"
+            logger.info(f"[GreetingEngine] Querying Gateway active provider: {active_provider}...")
+            res = ai.generate_chat(
+                prompt=prompt,
+                system_instruction=GreetingEngine.SYSTEM_INSTRUCTION,
+                temperature=0.7,
+                provider=active_provider
+            )
+            greeting = res["text"]
+            source = active_provider
         except Exception as e:
-            logger.warning(f"[GreetingEngine] Ollama query failed: {e}. Falling back to Gemini.")
+            logger.warning(f"[GreetingEngine] Active provider {active_provider} query failed: {e}. Falling back to Gemini.")
 
         # 2. Fallback to Gemini
-        if not greeting:
+        if not greeting and active_provider != "gemini":
             try:
-                logger.info("[GreetingEngine] Querying Gemini fallback...")
-                from brain.gemini_client import _client, MODELS
-                from google.genai import types
-                
-                if _client:
-                    response = _client.models.generate_content(
-                        model=MODELS[0],
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            system_instruction=GreetingEngine.SYSTEM_INSTRUCTION,
-                            temperature=0.7,
-                        ),
-                    )
-                    if response and response.text:
-                        greeting = response.text.strip()
-                        source = "gemini"
+                logger.info("[GreetingEngine] Querying Gemini fallback via Gateway...")
+                res = ai.generate_chat(
+                    prompt=prompt,
+                    system_instruction=GreetingEngine.SYSTEM_INSTRUCTION,
+                    temperature=0.7,
+                    provider="gemini"
+                )
+                greeting = res["text"]
+                source = "gemini"
             except Exception as e:
-                logger.error(f"[GreetingEngine] Gemini query failed: {e}")
+                logger.error(f"[GreetingEngine] Gemini fallback failed: {e}")
 
         # 3. Hardcoded Fallback (if both LLMs fail)
         if not greeting:
@@ -96,7 +100,7 @@ Rules:
 2. Be friendly, curious, and professional. Avoid robotic or standard assistant phrases.
 3. NEVER say "Hello sir", "How can I help you", or similar generic templates.
 4. Mention details from the context summary (like open apps, time of day, active project, or day of week) naturally to show session awareness.
-5. If a 'Previous Work Session Summary' is provided, you MUST greet Reddy by recalling what was achieved last time and asking if he wants to continue with the next suggested task (e.g., 'Good evening Reddy. Last time we completed proactive suggestions. The next planned milestone was project memory. Would you like to continue?').
+5. If a 'Previous Work Session Summary' or 'Yesterday's Memory Summary' is provided, you MUST greet Reddy by recalling what was achieved last time/yesterday and asking if he wants to continue with the next suggested task or reference the previous work naturally.
 6. Keep your response brief, natural, and conversational (1-3 sentences maximum).
 7. Return ONLY the plain text of your greeting. No markdown, no JSON, no quotes.
 """

@@ -1,15 +1,10 @@
 import json
 import os
 from typing import Optional
-
-from google import genai
-from google.genai import types
-from dotenv import load_dotenv
 from PIL.Image import Image
 
 from logs.logger import logger
-
-load_dotenv()
+import ai
 
 # ---------------------------------------------------------------------------
 # System prompt – instructs Gemini to return structured JSON only
@@ -113,23 +108,8 @@ class AIUnavailableException(Exception):
     pass
 
 
-def _init_client() -> Optional[genai.Client]:
-    """Initialize and return the Gemini client, or None on failure."""
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        logger.error("GEMINI_API_KEY not found in .env file.")
-        return None
-    try:
-        client = genai.Client(api_key=api_key)
-        logger.info("Gemini client initialized")
-        return client
-    except Exception as exc:
-        logger.error(f"Failed to initialize Gemini client: {exc}")
-        return None
-
-
 MODELS = ["gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash-lite", "gemini-2.0-flash"]
-_client: Optional[genai.Client] = _init_client()
+_client = None  # Kept as placeholder for compatibility / mocks
 
 
 def ask_gemini(user_text: str) -> Optional[dict]:
@@ -143,10 +123,6 @@ def ask_gemini(user_text: str) -> Optional[dict]:
     Returns:
         A dict parsed from Gemini's JSON response, or None if parsing fails.
     """
-    if _client is None:
-        logger.error("Gemini client not initialized. Cannot process command.")
-        raise AIUnavailableException("Gemini client is not initialized.")
-
     context = ""
     try:
         from ws.server import assistant
@@ -174,47 +150,19 @@ def ask_gemini(user_text: str) -> Optional[dict]:
     full_prompt = f"{screen_context}{context}Convert the following user input: {user_text}" if (context or screen_context) else user_text
     logger.info(f"[Gemini] Prompt: {full_prompt!r}")
 
-    for i, model_name in enumerate(MODELS):
-        try:
-            response = _client.models.generate_content(
-                model=model_name,
-                contents=full_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    temperature=0.1,   # low temperature for deterministic JSON output
-                ),
-            )
-            raw = response.text.strip()
-            logger.info(f"[Gemini] Raw response: {raw!r}")
-            return _parse_response(raw)
-        except Exception as exc:
-            # Check if this is a quota / rate limit error
-            is_quota = False
-            from google.genai.errors import APIError
-            if isinstance(exc, APIError):
-                if exc.code == 429 or exc.code == 403:
-                    is_quota = True
-                else:
-                    msg = str(exc).upper()
-                    if "RESOURCE_EXHAUSTED" in msg or "RATE LIMIT" in msg or "QUOTA" in msg:
-                        is_quota = True
-            else:
-                msg = str(exc).upper()
-                if "RESOURCE_EXHAUSTED" in msg or "RATE LIMIT" in msg or "QUOTA" in msg or "429" in msg:
-                    is_quota = True
-
-            if is_quota:
-                logger.warning(f"[Gemini] Quota exceeded for {model_name}")
-            else:
-                logger.warning(f"[Gemini] API failure with {model_name}: {exc}")
-
-            if i < len(MODELS) - 1:
-                next_model = MODELS[i + 1]
-                logger.info(f"[Gemini] Switching to {next_model}")
-                continue
-            else:
-                logger.error("[Gemini] Fallback chain exhausted. All models failed.")
-                raise AIUnavailableException("All Gemini models failed in the fallback chain.") from exc
+    try:
+        res = ai.generate_chat(
+            prompt=full_prompt,
+            system_instruction=SYSTEM_PROMPT,
+            temperature=0.1,
+            provider="gemini"
+        )
+        raw = res["text"]
+        logger.info(f"[Gemini] Raw response: {raw!r}")
+        return _parse_response(raw)
+    except Exception as exc:
+        logger.error(f"[Gemini] AI Gateway call failed: {exc}")
+        raise AIUnavailableException("All Gemini models failed or gateway error.") from exc
 
 
 def analyze_image(prompt: str, image: Image) -> str:
@@ -222,29 +170,17 @@ def analyze_image(prompt: str, image: Image) -> str:
     Send an image and a prompt to Gemini and return the textual analysis.
     Tries the fallback model chain if API failures occur.
     """
-    if _client is None:
-        logger.error("Gemini client not initialized. Cannot process image.")
-        return "Gemini client is not initialized."
-
-    for i, model_name in enumerate(MODELS):
-        try:
-            response = _client.models.generate_content(
-                model=model_name,
-                contents=[prompt, image],
-                config=types.GenerateContentConfig(
-                    temperature=0.3,
-                ),
-            )
-            return response.text.strip()
-        except Exception as exc:
-            logger.warning(f"[Gemini] Vision API failure with {model_name}: {exc}")
-            if i < len(MODELS) - 1:
-                next_model = MODELS[i + 1]
-                logger.info(f"[Gemini] Switching to {next_model}")
-                continue
-            else:
-                logger.error("[Gemini] Fallback chain exhausted for vision task.")
-                return "I had trouble analyzing the image. All Gemini models failed."
+    try:
+        res = ai.generate_vision(
+            prompt=prompt,
+            image_data=image,
+            temperature=0.3,
+            provider="gemini"
+        )
+        return res["text"]
+    except Exception as exc:
+        logger.error(f"[Gemini] Vision Gateway call failed: {exc}")
+        return "I had trouble analyzing the image. All Gemini models failed."
 
 
 def _parse_response(raw: str) -> Optional[dict]:

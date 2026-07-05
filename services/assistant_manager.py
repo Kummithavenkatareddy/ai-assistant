@@ -42,8 +42,8 @@ class AssistantManager:
 
         # Proactive Suggestion attributes
         self.active_suggestion = None
-        from services.proactive_suggestion_engine import ProactiveSuggestionEngine
-        self.proactive_engine = ProactiveSuggestionEngine(self)
+        from core.proactive_engine import ProactiveEngine
+        self.proactive_engine = ProactiveEngine(self)
 
         # Project Tracker attributes
         from services.project_tracker import ProjectTracker
@@ -163,6 +163,18 @@ class AssistantManager:
         logger.info("[AssistantManager] Initializing services for active session...")
         self.lifecycle.start()
         
+        # Start DesktopContextManager
+        try:
+            from core.desktop_context_manager import get_desktop_context_manager
+            desktop_mgr = get_desktop_context_manager()
+            desktop_mgr.start()
+            
+            # Subscribe EpisodicMemoryManager to context changes
+            from memory.episodic_memory import get_episodic_memory_manager
+            desktop_mgr.subscribe(get_episodic_memory_manager().handle_context_changed)
+        except Exception as e:
+            logger.error(f"Failed to start DesktopContextManager / subscribe EpisodicMemoryManager: {e}")
+
         # Initialize and start wake word background thread
         if self._running or (self.supervisor and self.is_wakeword_running()):
             logger.warning("[AssistantManager] Assistant is already running.")
@@ -188,6 +200,22 @@ class AssistantManager:
         if self.conversation_mode:
             self.stop_conversation_mode(reason="shutdown")
             
+        # Stop DesktopContextManager
+        try:
+            from core.desktop_context_manager import get_desktop_context_manager
+            get_desktop_context_manager().stop()
+        except Exception as e:
+            logger.error(f"Failed to stop DesktopContextManager: {e}")
+
+        # Commit active episodic memory and compile daily memory summary on exit
+        try:
+            from memory.episodic_memory import get_episodic_memory_manager
+            episodic_mgr = get_episodic_memory_manager()
+            episodic_mgr.commit_current_episode("Assistant session ended")
+            episodic_mgr.generate_daily_summary()
+        except Exception as e:
+            logger.error(f"[AssistantManager] Failed to compile daily memory summary: {e}")
+
         # Compile session summary on exit
         try:
             from services.session_summary_engine import SessionSummaryEngine
@@ -369,11 +397,8 @@ class AssistantManager:
         Core command pipeline with workflow support.
         
         Flow:
-        Text → WorkflowPlanner → WorkflowEngine → (per-step: IntentRouter/RuleEngine/Gemini → Executor)
-        
-        Single-command fast path:
-        If workflow has exactly 1 step AND it's a direct IntentRouter match (OPEN_APP/SYSTEM_ACTION),
-        the original fast path runs with zero workflow overhead.
+        Text → ConversationManager → CHAT (Speak, Return)
+                                   → ACTION → WorkflowPlanner → WorkflowEngine → Executor
         """
         if not self.lifecycle.is_active:
             return
@@ -382,6 +407,35 @@ class AssistantManager:
         
         # Speech Recognized: Emit THINKING state
         emit_event("THINKING", {"text": text})
+
+        # Intercept with ConversationManager
+        from core.conversation_manager import get_conversation_manager
+        conv_mgr = get_conversation_manager()
+        conv_res = conv_mgr.process_message(text)
+        
+        if conv_res["classification"] == "CHAT":
+            response_text = conv_res["response"]
+            logger.info(f"[AssistantManager] Handled as CHAT. Response: {response_text}")
+            
+            # Speak the response
+            completed_event = threading.Event()
+            self.speech.speak(response_text, completed_event)
+            completed_event.wait()
+            
+            # Record log
+            get_memory().log(
+                command=text,
+                action="chat_response",
+                params={"response": response_text},
+                result="success"
+            )
+            return
+
+        if conv_res["classification"] == "ACTION":
+            logger.info(f"[AssistantManager] Handled as ACTION. Routing to ExecutiveAgent: '{text}'")
+            from core.executive_agent import get_executive_agent
+            get_executive_agent().set_goal(text)
+            return
 
         # 1. Compile workflow from text
         from core.workflow_planner import build_workflow
@@ -412,12 +466,14 @@ class AssistantManager:
                     
                 status = self.executor.execute(direct_intent, text)
                 
+                action_name = direct_intent.get("app") or direct_intent.get("action")
                 get_memory().log(
                     command=text,
-                    action=direct_intent.get("app") or direct_intent.get("action"),
+                    action=action_name,
                     params=direct_intent,
                     result=status
                 )
+                conv_mgr.add_action(action_name)
                 return
 
             # RuleEngine / Gemini fallback single command — also use direct path
@@ -446,6 +502,7 @@ class AssistantManager:
                 params=intent_result.parameters,
                 result=status
             )
+            conv_mgr.add_action(intent_result.action)
             return
 
         # 3. Multi-step workflow execution
@@ -475,6 +532,7 @@ class AssistantManager:
             params={"steps": len(workflow), "summary": summary},
             result="complete"
         )
+        conv_mgr.add_action("workflow")
 
     def speak_text(self, text: str) -> None:
         """TTS playback triggered by the event system."""
@@ -618,6 +676,9 @@ class AssistantManager:
                 },
                 result="accepted"
             )
+            if hasattr(self, "proactive_engine") and self.proactive_engine:
+                sugg_type = self.active_suggestion.get("category", "Reminder")
+                self.proactive_engine.record_feedback(sugg_type, "accepted")
             
         emit_event("SUGGESTION_ACCEPTED")
         
@@ -653,7 +714,8 @@ class AssistantManager:
             )
             
             if hasattr(self, "proactive_engine") and self.proactive_engine:
-                self.proactive_engine.cooldown.dismiss_suggestion(self.active_suggestion["text"])
+                sugg_type = self.active_suggestion.get("category", "Reminder")
+                self.proactive_engine.record_feedback(sugg_type, "dismissed")
                 
         emit_event("SUGGESTION_DISMISSED")
         

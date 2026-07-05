@@ -13,8 +13,8 @@ def main() -> None:
     # 1. Import Singleton Core Manager from WS Server
     from ws.server import assistant
     
-    # 2. Defer start until frontend client connects via WebSocket
-    # assistant.start()
+    # 2. Start core services immediately on application launch
+    assistant.start()
     
     # 2.5 Start WebSocket Web Server (FastAPI + uvicorn)
     import uvicorn

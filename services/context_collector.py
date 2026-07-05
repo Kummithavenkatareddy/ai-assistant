@@ -115,6 +115,14 @@ class SystemContextCollector:
         except Exception as e:
             logger.warning(f"[ContextCollector] Failed to query history logs: {e}")
 
+        # 8. Yesterday's summary from EpisodicMemoryManager
+        yesterday_summary = None
+        try:
+            from memory.episodic_memory import get_episodic_memory_manager
+            yesterday_summary = get_episodic_memory_manager().get_yesterday_summary()
+        except Exception as e:
+            logger.warning(f"[ContextCollector] Failed to fetch yesterday's summary: {e}")
+
         active_app = "Desktop"
         if foreground_app:
             active_app = foreground_app.split(" - ")[-1] if " - " in foreground_app else foreground_app
@@ -131,5 +139,6 @@ class SystemContextCollector:
             "running_ides": running_ides,
             "browser_activity": browser_activity,
             "current_project": current_project,
-            "recent_interactions": recent_interactions
+            "recent_interactions": recent_interactions,
+            "yesterday_summary": yesterday_summary
         }

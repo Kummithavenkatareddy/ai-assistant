@@ -68,28 +68,25 @@ def test_context_collector(mock_win32api, mock_win32gui):
     assert context["browser_activity"] == "Google Chrome"
     assert context["current_project"] == "ai-assistant"
 
-@patch("services.greeting_engine.OllamaClient")
-@patch("services.greeting_engine.ask_gemini")
-def test_greeting_engine(mock_ask_gemini, mock_ollama_client_class):
-    mock_ollama = MagicMock()
-    mock_ollama.ask.return_value = "Hello Reddy, welcome back."
-    mock_ollama_client_class.return_value = mock_ollama
+@patch("ai.generate_chat")
+def test_greeting_engine(mock_generate_chat):
+    mock_generate_chat.return_value = {"text": "Hello Reddy, welcome back."}
     
-    engine = GreetingEngine()
-    context = {"time_of_day": "morning", "current_project": "ai-assistant"}
-    
-    greeting, source, duration = engine.generate_greeting(context)
-    assert greeting == "Hello Reddy, welcome back."
-    assert source == "ollama"
-    
-    # Verify fallback if Ollama fails
-    mock_ollama.ask.side_effect = Exception("Ollama offline")
-    
-    # Mock Gemini Client generate_content directly
-    with patch("brain.gemini_client._client") as mock_gemini_client:
-        mock_response = MagicMock()
-        mock_response.text = "Good morning Reddy. Ready to code?"
-        mock_gemini_client.models.generate_content.return_value = mock_response
+    import os
+    with patch.dict(os.environ, {"AI_PROVIDER": "ollama"}):
+        engine = GreetingEngine()
+        context = {"time_of_day": "morning", "current_project": "ai-assistant"}
+        
+        greeting, source, duration = engine.generate_greeting(context)
+        assert greeting == "Hello Reddy, welcome back."
+        assert source == "ollama"
+        
+        # Verify fallback if Ollama fails
+        mock_generate_chat.reset_mock()
+        mock_generate_chat.side_effect = [
+            Exception("Ollama offline"),
+            {"text": "Good morning Reddy. Ready to code?"}
+        ]
         
         greeting_fallback, source_fallback, duration_fallback = engine.generate_greeting(context)
         assert greeting_fallback == "Good morning Reddy. Ready to code?"

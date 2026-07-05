@@ -1,0 +1,363 @@
+import json
+import time
+import os
+import threading
+from datetime import datetime
+from typing import Optional, Dict, Any
+from logs.logger import logger
+from ws.events import emit_event
+
+class ProactiveEngine:
+    """Buddy's Attention System. Continuously monitors system context and decides if/when to speak proactively."""
+    def __init__(self, assistant=None) -> None:
+        self.assistant = assistant
+        self.interruption_threshold: float = 0.70
+        self.last_proactive_suggestion: Optional[Dict[str, Any]] = None
+        self.last_initiative_times: Dict[str, float] = {}
+        self.last_interruption_time: float = 0.0
+        self.global_cooldown: float = 300.0  # 5 minutes
+        
+        self.running: bool = False
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        
+        self._load_learning()
+
+    def start(self) -> None:
+        """Starts the proactive engine's background monitoring thread."""
+        with self._lock:
+            if not self.running:
+                self.running = True
+                self._thread = threading.Thread(
+                    target=self._run_loop,
+                    daemon=True,
+                    name="ProactiveEngineThread"
+                )
+                self._thread.start()
+                logger.info("[ProactiveEngine] Engine started.")
+
+    def stop(self) -> None:
+        """Stops the proactive engine's background monitoring thread."""
+        with self._lock:
+            if self.running:
+                self.running = False
+                logger.info("[ProactiveEngine] Engine stopping...")
+
+    def can_interrupt(self) -> bool:
+        """Determines if Buddy is allowed to interrupt the user for a standard proactive suggestion."""
+        now = time.time()
+        # 1. Enforce global cooldown between suggestions
+        if now - self.last_interruption_time < self.global_cooldown:
+            return False
+            
+        return self.can_interrupt_urgent()
+
+    def can_interrupt_urgent(self) -> bool:
+        """Determines if Buddy is allowed to interrupt the user for an urgent system alert (bypasses global cooldown)."""
+        from ws.events import get_system_state, vad_active
+        
+        # 1. TTS is speaking
+        if self.assistant and self.assistant.speech.is_speaking_or_queued():
+            logger.debug("[ProactiveEngine] cannot interrupt: TTS speaking or queued.")
+            return False
+            
+        # 2. Whisper is recording or VAD is active
+        if vad_active or get_system_state() == "LISTENING":
+            logger.debug(f"[ProactiveEngine] cannot interrupt: vad_active={vad_active}, state={get_system_state()}")
+            return False
+            
+        # 3. System is thinking or executing an action
+        if get_system_state() in ("THINKING", "EXECUTING"):
+            logger.debug(f"[ProactiveEngine] cannot interrupt: state={get_system_state()}")
+            return False
+            
+        # 4. ExecutiveAgent is executing a goal
+        try:
+            from core.executive_agent import get_executive_agent
+            if get_executive_agent().goal_status == "RUNNING":
+                logger.debug("[ProactiveEngine] cannot interrupt: ExecutiveAgent running.")
+                return False
+        except Exception:
+            pass
+            
+        return True
+
+    def handle_user_input(self, text: str) -> None:
+        """Checks if user input is positive or negative feedback to a recent suggestion."""
+        with self._lock:
+            sugg = self.last_proactive_suggestion
+            if not sugg or sugg.get("status") != "PENDING":
+                return
+                
+            elapsed = time.time() - sugg["timestamp"]
+            if elapsed > 30.0:
+                self.last_proactive_suggestion = None
+                return
+                
+            lower_text = text.lower().strip()
+            positive_keywords = ["yes", "yeah", "sure", "ok", "okay", "please", "go ahead", "continue", "do that", "sounds good"]
+            negative_keywords = ["no", "nope", "cancel", "stop", "don't", "dont", "skip", "shut up", "dismiss", "go away"]
+            
+            sig = sugg["type"]
+            if any(kw in lower_text for kw in positive_keywords):
+                self._record_feedback_locked(sig, "accepted")
+                self.last_proactive_suggestion = None
+            elif any(kw in lower_text for kw in negative_keywords):
+                self._record_feedback_locked(sig, "dismissed")
+                self.last_proactive_suggestion = None
+
+    def record_feedback(self, initiative_type: str, outcome: str) -> None:
+        """Public feedback recording function."""
+        with self._lock:
+            self._record_feedback_locked(initiative_type, outcome)
+
+    def _record_feedback_locked(self, initiative_type: str, outcome: str) -> None:
+        logger.info(f"[ProactiveEngine] Recording feedback for '{initiative_type}': {outcome}")
+        if outcome == "accepted":
+            self.interruption_threshold = max(0.40, self.interruption_threshold - 0.05)
+        elif outcome == "dismissed":
+            self.interruption_threshold = min(0.95, self.interruption_threshold + 0.05)
+        elif outcome == "ignored":
+            self.interruption_threshold = min(0.95, self.interruption_threshold + 0.02)
+            
+        self.interruption_threshold = round(self.interruption_threshold, 3)
+        logger.info(f"[ProactiveEngine] New interruption threshold: {self.interruption_threshold}")
+        self._save_learning()
+
+    def _run_loop(self) -> None:
+        time.sleep(2.0)  # Wait for startup stability
+        while True:
+            with self._lock:
+                if not self.running:
+                    break
+                    
+            try:
+                # 1. Check for stale pending suggestions (ignored feedback)
+                with self._lock:
+                    sugg = self.last_proactive_suggestion
+                if sugg and sugg.get("status") == "PENDING":
+                    if time.time() - sugg["timestamp"] > 30.0:
+                        self.record_feedback(sugg["type"], "ignored")
+                        with self._lock:
+                            self.last_proactive_suggestion = None
+                            
+                # 2. Evaluate observations
+                self._evaluate_observations()
+            except Exception as e:
+                logger.error(f"[ProactiveEngine] Monitoring loop error: {e}", exc_info=True)
+                
+            time.sleep(5.0)
+
+    def _evaluate_observations(self) -> None:
+        from core.desktop_context_manager import get_desktop_context_manager
+        context = get_desktop_context_manager().context or {}
+        now = time.time()
+        
+        # --- A. Urgent/Deterministic alerts ---
+        if self.can_interrupt_urgent():
+            # 1. Battery alert
+            battery_str = context.get("battery", "")
+            if "discharging" in battery_str.lower():
+                try:
+                    percent = int(''.join(filter(str.isdigit, battery_str)))
+                    if percent < 20:
+                        if self._check_cooldown("Battery alert", 1800.0):
+                            if 0.95 > self.interruption_threshold:
+                                self._speak_initiative("Battery alert", "Battery has dropped below 20%. I recommend plugging in.")
+                                return
+                except Exception:
+                    pass
+
+            # 2. Network alert
+            network_status = context.get("network", "")
+            if network_status.lower() == "offline":
+                if self._check_cooldown("Network alert", 1200.0):
+                    if 0.90 > self.interruption_threshold:
+                        self._speak_initiative("Network alert", "The internet connection disappeared. I'll automatically switch to local models.")
+                        return
+
+            # 3. High CPU
+            try:
+                cpu_val = float(context.get("cpu", 0.0))
+                if cpu_val > 90.0:
+                    if self._check_cooldown("Warning", 1200.0):
+                        if 0.85 > self.interruption_threshold:
+                            self._speak_initiative("Warning", "I noticed CPU usage is very high. Should I close any intensive background processes?")
+                            return
+            except Exception:
+                pass
+
+        # --- B. Non-urgent suggestions ---
+        if self.can_interrupt():
+            # 1. VS Code Break reminder / long editing detection (deterministic heuristic check)
+            # If foreground app is code and active_file is open for long, check if we need to remind.
+            # (We will rely on the general LLM planner for context-rich advice below)
+            
+            # 2. General LLM-based proactivity query (throttled to once every 2 minutes)
+            if now - getattr(self, "_last_llm_attempt", 0.0) >= 120.0:
+                self._last_llm_attempt = now
+                self._run_llm_proactivity_check(context, battery_str, network_status)
+
+    def _run_llm_proactivity_check(self, context: dict, battery_str: str, network_status: str) -> None:
+        active_goal = "None"
+        try:
+            from core.executive_agent import get_executive_agent
+            active_goal = get_executive_agent().active_goal or "None"
+        except Exception:
+            pass
+            
+        history_str = ""
+        try:
+            from core.conversation_manager import get_conversation_manager
+            conv_mgr = get_conversation_manager()
+            hist = []
+            for msg in conv_mgr.messages[-6:]:
+                hist.append(f"{msg['role'].capitalize()}: {msg['content']}")
+            history_str = "\n".join(hist)
+        except Exception:
+            pass
+            
+        time_now = datetime.now().strftime("%I:%M %p")
+        
+        prompt = f"""You are the Attention System for Buddy, a proactive desktop AI companion.
+Your job is to evaluate current desktop metrics and decide if Buddy should proactively speak to Reddy.
+
+Buddy must only speak if something is genuinely worth mentioning (importance * confidence > threshold).
+
+Current Context:
+- Foreground Application: {context.get('foreground_app')}
+- Window Title: {context.get('window_title')}
+- Workspace/Project Folder: {context.get('workspace')}
+- Active File: {context.get('active_file')}
+- Active Website/URL: {context.get('browser_url')}
+- Music (Spotify): {context.get('music')}
+- Battery: {battery_str}
+- CPU Usage: {context.get('cpu')}%
+- RAM Usage: {context.get('ram')}%
+- Network status: {network_status}
+- Current Time: {time_now}
+- Active Goal: {active_goal}
+- Recent Conversation History:
+{history_str or 'None'}
+
+Supported Initiative Types:
+- Workspace continuation
+- Coding suggestion
+- Reminder
+- Research suggestion
+- Break reminder
+- Achievement recognition
+- Goal progress
+- Context question
+- Conversation starter
+- Humorous observation
+- Positive encouragement
+- Productivity suggestion
+
+Respond ONLY with a JSON object in the following format:
+{{
+  "should_speak": true, // or false if everything is normal and Buddy should remain silent
+  "initiative_type": "InitiativeType",
+  "text": "Exact text Buddy will speak (e.g. 'I see you're watching a Python tutorial. Should I summarize it while you watch?').",
+  "importance": 0.8, // Float between 0.0 and 1.0
+  "confidence": 0.9, // Float between 0.0 and 1.0
+  "reasoning": "Brief rationale for this decision."
+}}
+"""
+        try:
+            from services.proactive_suggestion_engine import ask_ai_general, _clean_json_text
+            raw_res = ask_ai_general(prompt)
+            cleaned = _clean_json_text(raw_res)
+            res = json.loads(cleaned)
+            
+            if res.get("should_speak", False):
+                sig = res.get("initiative_type", "Reminder")
+                text = res.get("text", "")
+                importance = float(res.get("importance", 0.5))
+                confidence = float(res.get("confidence", 0.5))
+                
+                cooldown_durations = {
+                    "Greeting": 86400.0,
+                    "Workspace continuation": 3600.0,
+                    "Coding suggestion": 1800.0,
+                    "Research suggestion": 1800.0,
+                    "Break reminder": 2700.0,
+                    "Achievement recognition": 3600.0,
+                    "Goal progress": 900.0,
+                    "Context question": 1200.0,
+                    "Conversation starter": 1800.0,
+                    "Humorous observation": 1800.0,
+                    "Positive encouragement": 1800.0,
+                    "Productivity suggestion": 1800.0,
+                    "Warning": 1200.0,
+                    "Reminder": 1200.0
+                }
+                dur = cooldown_durations.get(sig, 1200.0)
+                
+                if self._check_cooldown(sig, dur):
+                    score = importance * confidence
+                    if score > self.interruption_threshold:
+                        self._speak_initiative(sig, text)
+        except Exception as e:
+            logger.error(f"[ProactiveEngine] LLM proactive check failed: {e}")
+
+    def _check_cooldown(self, initiative_type: str, duration: float) -> bool:
+        with self._lock:
+            last_time = self.last_initiative_times.get(initiative_type, 0.0)
+        elapsed = time.time() - last_time
+        return elapsed >= duration
+
+    def _speak_initiative(self, initiative_type: str, text: str) -> None:
+        logger.info(f"[ProactiveEngine] Speaking initiative '{initiative_type}': '{text}'")
+        
+        # 1. Update status and cooldown trackers
+        now = time.time()
+        with self._lock:
+            self.last_initiative_times[initiative_type] = now
+            self.last_interruption_time = now
+            self.last_proactive_suggestion = {
+                "type": initiative_type,
+                "text": text,
+                "timestamp": now,
+                "status": "PENDING"
+            }
+            self._save_learning()
+            
+        # 2. Trigger speech
+        if self.assistant:
+            completed_event = threading.Event()
+            self.assistant.speech.speak(text, completed_event)
+            completed_event.wait()
+
+    def _load_learning(self) -> None:
+        path = "logs/proactive_learning.json"
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    self.interruption_threshold = float(data.get("threshold", 0.70))
+                    self.last_initiative_times = data.get("cooldowns", {})
+            except Exception:
+                pass
+                
+    def _save_learning(self) -> None:
+        path = "logs/proactive_learning.json"
+        try:
+            os.makedirs("logs", exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "threshold": self.interruption_threshold,
+                    "cooldowns": self.last_initiative_times
+                }, f, indent=2)
+        except Exception as e:
+            logger.error(f"[ProactiveEngine] Failed to save learning: {e}")
+
+_engine: Optional[ProactiveEngine] = None
+
+def get_proactive_engine() -> ProactiveEngine:
+    """Returns the shared global ProactiveEngine instance."""
+    global _engine
+    if _engine is None:
+        from ws.server import assistant
+        _engine = ProactiveEngine(assistant)
+    return _engine

@@ -1,48 +1,13 @@
-import json
-import requests
+import ai
 from logs.logger import logger
 
 def ask_ollama(prompt: str) -> str:
     """
     Sends prompt to local Llama 3 model via Ollama API.
-    Returns raw response text.
+    Routes through AI Gateway.
     """
-    url = "http://localhost:11434/api/chat"
-    payload = {
-        "model": "llama3",
-        "messages": [
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ],
-        "options": {
-            "temperature": 0.1
-        },
-        "stream": False
-    }
-
-    try:
-        logger.info(f"[OllamaClient] Querying Llama 3 with prompt length: {len(prompt)}")
-        response = requests.post(url, json=payload, timeout=10)
-        response.raise_for_status()
-        data = response.json()
-        content = data["message"]["content"]
-        logger.debug(f"[OllamaClient] Received raw response: {content!r}")
-        return content
-    except Exception as exc:
-        logger.warning(f"[OllamaClient] Primary llama3 call failed: {exc}. Retrying with model 'llama3:8b'...")
-        payload["model"] = "llama3:8b"
-        try:
-            response = requests.post(url, json=payload, timeout=10)
-            response.raise_for_status()
-            data = response.json()
-            content = data["message"]["content"]
-            logger.debug(f"[OllamaClient] Received raw response (fallback model): {content!r}")
-            return content
-        except Exception as retry_exc:
-            logger.error(f"[OllamaClient] Fallback llama3:8b call failed: {retry_exc}")
-            raise retry_exc
+    res = ai.generate_chat(prompt=prompt, provider="ollama")
+    return res["text"]
 
 
 class OllamaClient:

@@ -158,27 +158,25 @@ def _clean_json_text(text: str) -> str:
 
 def ask_ai_general(prompt: str) -> str:
     """
-    Queries Ollama first, and falls back to Gemini if Ollama fails.
+    Queries active provider via AI Gateway, and falls back to Gemini if it fails.
     """
+    import os
+    import ai
+    active_provider = os.getenv("AI_PROVIDER", "gemini").lower().strip()
     try:
-        from core.llm_providers.ollama_client import ask_ollama
-        return ask_ollama(prompt)
+        logger.info(f"[ProactiveEngine] Querying Gateway active provider: {active_provider}...")
+        res = ai.generate_chat(prompt=prompt, provider=active_provider)
+        return res["text"]
     except Exception as exc:
-        logger.warning(f"[ProactiveEngine] Ollama query failed: {exc}. Trying Gemini fallback...")
-        from brain.gemini_client import _client, MODELS, AIUnavailableException
-        if _client is not None:
-            for model_name in MODELS:
-                try:
-                    response = _client.models.generate_content(
-                        model=model_name,
-                        contents=prompt,
-                    )
-                    return response.text.strip()
-                except Exception as g_exc:
-                    logger.warning(f"[ProactiveEngine] Gemini model {model_name} failed: {g_exc}")
-            raise AIUnavailableException("All Gemini models failed.")
-        else:
-            raise RuntimeError("Gemini client not initialized and Ollama failed.")
+        logger.warning(f"[ProactiveEngine] Active provider {active_provider} query failed: {exc}. Trying Gemini fallback...")
+        if active_provider != "gemini":
+            try:
+                res = ai.generate_chat(prompt=prompt, provider="gemini")
+                return res["text"]
+            except Exception as g_exc:
+                logger.error(f"[ProactiveEngine] Gemini fallback failed: {g_exc}")
+                raise g_exc
+        raise exc
 
 
 class CooldownManager:

@@ -1,0 +1,512 @@
+import os
+import json
+import uuid
+import time
+from typing import Optional, Dict, Any, List
+from logs.logger import logger
+import ai
+
+SYSTEM_PROMPT = """You are the Conversation Manager and Brain for Buddy, an intelligent, personal desktop AI assistant.
+Your job is to analyze the user's input in the context of the conversation history, developer activities, and system memories, update the conversation state, and determine if the input is a conversational 'CHAT' or a desktop 'ACTION'.
+
+CLASSIFICATION RULES:
+- Classify as 'ACTION' if the user is explicitly requesting a computer task or desktop action, such as:
+  * Opening or closing applications (e.g., "open VS Code", "start Spotify", "close chrome")
+  * Searching or opening websites (e.g., "search weather on Google", "open YouTube")
+  * Sending WhatsApp messages
+  * Managing memories directly (e.g., "remember my birthday is May 5", "forget Rahul")
+  * Executing terminal commands (e.g., "run git push", "dir")
+  * Visual/Screen analysis actions (e.g., "what's on my screen", "explain this error", "summarize this page")
+  Note: When a request is classified as 'ACTION', Buddy will route it to the intent planner/router to execute it directly.
+
+- Classify as 'CHAT' for all other conversational inputs, including:
+  * Greetings and farewells (e.g., "Good morning", "Goodbye")
+  * Social talk, jokes, thoughts, mood shares (e.g., "I'm tired today", "Tell me a joke", "How are you doing?")
+  * Inquiries about personal facts, database memories, or past activities (e.g., "What was I doing yesterday?", "Who is Rahul?", "What is my project path?")
+  * Clarifications or chatting about a task.
+  For 'CHAT' requests, you must formulate an empathetic, friendly, and professional response using the context.
+
+CONVERSATION STATE FIELDS:
+- active_topic: A short phrase representing the current subject of conversation (e.g., "Debugging wake word", "Morning greeting", "General chat").
+- current_task: The active task the developer is working on, if any (e.g., "Implementing AI Gateway", "None").
+- user_mood: The developer's estimated mood (e.g., "tired", "focused", "frustrated", "happy", "neutral").
+- pending_question: A question you want to ask the user next, or "None".
+- conversation_summary: A concise running summary of what has been discussed/achieved in the conversation.
+
+PERSONALITY RULES:
+1. Speak directly to the developer, Reddy.
+2. Be friendly, empathetic, natural, and professional. Avoid robotic or template-like phrases.
+3. NEVER say generic things like "How can I help you today?" or "Hello sir".
+4. If the user expresses fatigue or emotion (e.g., "I'm tired today"), respond empathetically and conversationally first without initiating any system command.
+
+You must respond ONLY with a single valid JSON object following this format:
+{
+  "classification": "CHAT" | "ACTION",
+  "response": "The spoken response to Reddy (required if classification is CHAT, empty string if ACTION)",
+  "state": {
+    "active_topic": "string",
+    "current_task": "string",
+    "user_mood": "string",
+    "pending_question": "string",
+    "conversation_summary": "string"
+  }
+}
+"""
+
+def _clean_json_text(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        end_idx = len(lines) - 1
+        for i in range(len(lines) - 1, 0, -1):
+            if lines[i].strip() == "```":
+                end_idx = i
+                break
+        text = "\n".join(lines[1:end_idx])
+    return text.strip()
+
+
+class ConversationManager:
+    """Manages persistent session conversation, memory contextualization, and classification routing."""
+
+    def __init__(self) -> None:
+        self.conversation_id: str = str(uuid.uuid4())
+        self.last_user_message: str = ""
+        self.last_assistant_message: str = ""
+        self.active_topic: str = "General"
+        self.current_task: str = "None"
+        self.user_mood: str = "neutral"
+        self.pending_question: str = "None"
+        self.recent_actions: List[str] = []
+        self.conversation_summary: str = ""
+        self.messages: List[Dict[str, str]] = []
+        self.load_state()
+
+    def load_state(self) -> None:
+        """Loads conversation state from preferences database table."""
+        try:
+            from memory.memory_manager import get_memory
+            raw = get_memory().preferences.get("conversation_state")
+            if raw:
+                state = json.loads(raw)
+                self.conversation_id = state.get("conversation_id", self.conversation_id)
+                self.last_user_message = state.get("last_user_message", "")
+                self.last_assistant_message = state.get("last_assistant_message", "")
+                self.active_topic = state.get("active_topic", "General")
+                self.current_task = state.get("current_task", "None")
+                self.user_mood = state.get("user_mood", "neutral")
+                self.pending_question = state.get("pending_question", "None")
+                self.recent_actions = state.get("recent_actions", [])
+                self.conversation_summary = state.get("conversation_summary", "")
+                self.messages = state.get("messages", [])
+                logger.info(f"[ConversationManager] Loaded active conversation: {self.conversation_id}")
+        except Exception as e:
+            logger.error(f"[ConversationManager] Failed to load state: {e}")
+
+    def save_state(self) -> None:
+        """Saves conversation state to preferences database table."""
+        try:
+            state = {
+                "conversation_id": self.conversation_id,
+                "last_user_message": self.last_user_message,
+                "last_assistant_message": self.last_assistant_message,
+                "active_topic": self.active_topic,
+                "current_task": self.current_task,
+                "user_mood": self.user_mood,
+                "pending_question": self.pending_question,
+                "recent_actions": self.recent_actions,
+                "conversation_summary": self.conversation_summary,
+                "messages": self.messages
+            }
+            from memory.memory_manager import get_memory
+            get_memory().preferences.set("conversation_state", json.dumps(state))
+        except Exception as e:
+            logger.error(f"[ConversationManager] Failed to save state: {e}")
+
+    def add_action(self, action_name: str) -> None:
+        """Logs an action in the recent actions list."""
+        self.recent_actions.append(action_name)
+        if len(self.recent_actions) > 10:
+            self.recent_actions.pop(0)
+        self.save_state()
+
+    def get_llm_context(self, user_input: str) -> str:
+        """Gathers system memories, logs, active project, and screen context for prompt injection."""
+        from memory.memory_manager import get_memory
+        db = get_memory()
+        
+        active_project = "global"
+        try:
+            from ws.server import assistant
+            if assistant and getattr(assistant, "project_tracker", None):
+                active_project = assistant.project_tracker.active_project_name
+        except Exception:
+            pass
+            
+        context = f"Current Active Project: {active_project}\n"
+        
+        # Desktop context from DesktopContextManager
+        try:
+            from core.desktop_context_manager import get_desktop_context_manager
+            ctx = get_desktop_context_manager().get_desktop_context()
+            if ctx:
+                context += (
+                    f"Current Desktop Context:\n"
+                    f"- Foreground App: {ctx.get('foreground_app')}\n"
+                    f"- Window Title: {ctx.get('window_title')}\n"
+                    f"- Active Browser: {ctx.get('browser')} (URL: {ctx.get('browser_url')}, Tab: {ctx.get('browser_title')})\n"
+                    f"- Active IDE Workspace: {ctx.get('workspace')} (Active File: {ctx.get('active_file')})\n"
+                    f"- Music Playing: {ctx.get('music')}\n"
+                    f"- System Status: CPU {ctx.get('cpu')}% | RAM {ctx.get('ram')}% | Battery {ctx.get('battery')} | Network {ctx.get('network')}\n\n"
+                )
+        except Exception as e:
+            logger.warning(f"[ConversationManager] Failed to get desktop context: {e}")
+
+        # Screen / Active App context
+        try:
+            from services.vision_manager import VisionManager
+            screen_ctx = VisionManager.get_screen_context()
+            if screen_ctx:
+                context += (
+                    f"Current Screen/Foreground App:\n"
+                    f"- Application: {screen_ctx.get('application')}\n"
+                    f"- Screen Type: {screen_ctx.get('screen_type')}\n"
+                    f"- Summary: {screen_ctx.get('summary')}\n"
+                    f"- Errors: {screen_ctx.get('errors')}\n\n"
+                )
+        except Exception:
+            pass
+
+        # Ranked memories context
+        memories = db.get_ranked_memories(user_input, active_project=active_project, limit=5)
+        if memories:
+            context += "Relevant Working Memories:\n"
+            for m in memories:
+                context += f"- [{m.get('project_name')}] {m.get('content')}\n"
+            context += "\n"
+
+        # Episodic memories semantic context
+        try:
+            from memory.episodic_memory import get_episodic_memory_manager
+            episodic_mgr = get_episodic_memory_manager()
+            relevant_episodics = episodic_mgr.retrieve_relevant_memories(user_input, active_project=active_project, limit=5, threshold=0.7)
+            if relevant_episodics:
+                context += "Relevant Past Experiences / Episodic Memories:\n"
+                for em in relevant_episodics:
+                    context += f"- [{em.get('timestamp')}] {em.get('summary')} (topic: {em.get('topic')}, project: {em.get('project')}, people: {', '.join(em.get('people', []))}, apps: {', '.join(em.get('applications', []))}, emotion: {em.get('emotion')})\n"
+                    if em.get("follow_up"):
+                        context += f"  * Follow-up: {em.get('follow_up')}\n"
+                context += "\n"
+        except Exception as e:
+            logger.warning(f"[ConversationManager] Failed to get episodic memories context: {e}")
+
+        # Action history context
+        history = db.history.recent(10)
+        if history:
+            context += "Recent Commands/Actions Executed (Newest First):\n"
+            for entry in history:
+                context += f"- [{entry.get('timestamp')}] Command: '{entry.get('command')}', Action: '{entry.get('action')}', Result: '{entry.get('result')}'\n"
+            context += "\n"
+
+        # Session summaries context
+        try:
+            with db._db.conn() as c:
+                rows = c.execute("SELECT * FROM session_summaries ORDER BY timestamp DESC LIMIT 3").fetchall()
+            summaries = [dict(r) for r in rows]
+            if summaries:
+                context += "Recent Work Session Summaries:\n"
+                for s in summaries:
+                    context += f"- [{s.get('timestamp')}] Summary: {s.get('summary_text')}, Achievements: {s.get('achievements')}, Next Suggested Task: {s.get('next_suggested_task')}\n"
+                context += "\n"
+        except Exception as e:
+            logger.warning(f"Error loading session summaries context: {e}")
+
+        # Contacts / People Notes
+        try:
+            contacts = db.contacts.search("")
+            if contacts:
+                context += "Known Contacts/People Facts:\n"
+                for c in contacts:
+                    notes = c.get("notes", "")
+                    relation = c.get("relation", "")
+                    context += f"- Name: {c.get('name')}"
+                    if relation:
+                        context += f" (relation: {relation})"
+                    if notes:
+                        context += f" - Notes: {notes}"
+                    context += "\n"
+                context += "\n"
+        except Exception:
+            pass
+
+        # Shortcuts
+        try:
+            shortcuts = db.shortcuts.search("")
+            if shortcuts:
+                context += "System Shortcuts:\n"
+                for s in shortcuts:
+                    context += f"- Name: {s.get('name')} -> Target: {s.get('target')} ({s.get('description')})\n"
+                context += "\n"
+        except Exception:
+            pass
+
+        # Recent Actions tracked by ConversationManager
+        if self.recent_actions:
+            context += f"Recent Actions Logged by ConversationManager: {', '.join(self.recent_actions)}\n\n"
+
+        # Current conversation summary
+        if self.conversation_summary:
+            context += f"Current Conversation Summary: {self.conversation_summary}\n\n"
+
+        return context
+
+    def process_message(self, text: str) -> Dict[str, Any]:
+        """
+        Processes a user message, updates conversation state, and returns classification & response.
+        """
+        logger.info(f"[ConversationManager] Processing message: '{text}'")
+        
+        # Feed user input to proactive engine for feedback learning
+        try:
+            from core.proactive_engine import get_proactive_engine
+            get_proactive_engine().handle_user_input(text)
+        except Exception:
+            pass
+        
+        # Intercept ExecutiveAgent control commands and confirmations
+        from core.executive_agent import get_executive_agent
+        exec_agent = get_executive_agent()
+        lower_text = text.lower().strip()
+        
+        if exec_agent.goal_status == "PAUSED" and exec_agent.pending_question:
+            positive_keywords = ["yes", "yeah", "sure", "ok", "okay", "please", "go ahead", "continue"]
+            negative_keywords = ["no", "nope", "cancel", "stop", "don't", "dont", "skip"]
+            
+            if any(kw in lower_text for kw in positive_keywords):
+                exec_agent.pending_question = None
+                exec_agent.resume_goal()
+                response = "Okay, let's continue."
+                self.messages.append({"role": "user", "content": text})
+                self.messages.append({"role": "assistant", "content": response})
+                self.last_user_message = text
+                self.last_assistant_message = response
+                self.save_state()
+                return {
+                    "classification": "CHAT",
+                    "response": response
+                }
+            elif any(kw in lower_text for kw in negative_keywords):
+                exec_agent.pending_question = None
+                exec_agent.cancel_goal()
+                response = "Okay, goal cancelled."
+                self.messages.append({"role": "user", "content": text})
+                self.messages.append({"role": "assistant", "content": response})
+                self.last_user_message = text
+                self.last_assistant_message = response
+                self.save_state()
+                return {
+                    "classification": "CHAT",
+                    "response": response
+                }
+
+        if lower_text in ("pause goal", "pause execution", "pause buddy", "pause"):
+            exec_agent.pause_goal()
+            response = "I have paused the current goal."
+            self.messages.append({"role": "user", "content": text})
+            self.messages.append({"role": "assistant", "content": response})
+            self.last_user_message = text
+            self.last_assistant_message = response
+            self.save_state()
+            return {
+                "classification": "CHAT",
+                "response": response
+            }
+        elif lower_text in ("resume goal", "resume execution", "resume buddy", "resume"):
+            exec_agent.resume_goal()
+            response = "Resuming goal execution."
+            self.messages.append({"role": "user", "content": text})
+            self.messages.append({"role": "assistant", "content": response})
+            self.last_user_message = text
+            self.last_assistant_message = response
+            self.save_state()
+            return {
+                "classification": "CHAT",
+                "response": response
+            }
+        elif lower_text in ("cancel goal", "cancel execution", "cancel buddy", "cancel", "stop goal"):
+            exec_agent.cancel_goal()
+            response = "I have cancelled the active goal."
+            self.messages.append({"role": "user", "content": text})
+            self.messages.append({"role": "assistant", "content": response})
+            self.last_user_message = text
+            self.last_assistant_message = response
+            self.save_state()
+            return {
+                "classification": "CHAT",
+                "response": response
+            }
+        elif lower_text in ("repeat last task", "repeat task", "repeat last step", "repeat"):
+            exec_agent.repeat_last_task()
+            response = "Repeating the last task."
+            self.messages.append({"role": "user", "content": text})
+            self.messages.append({"role": "assistant", "content": response})
+            self.last_user_message = text
+            self.last_assistant_message = response
+            self.save_state()
+            return {
+                "classification": "CHAT",
+                "response": response
+            }
+
+        # Check if the user is explicitly asking to remember something
+        if "remember this" in lower_text:
+            try:
+                from memory.episodic_memory import get_episodic_memory_manager
+                episodic_mgr = get_episodic_memory_manager()
+                
+                # Format history for manual memory parsing context
+                hist = []
+                for msg in self.messages:
+                    hist.append({"role": msg["role"], "content": msg["content"]})
+                    
+                summary = episodic_mgr.remember_explicitly(text, hist)
+                response = f"I've logged that memory: '{summary}'."
+                self.messages.append({"role": "user", "content": text})
+                self.messages.append({"role": "assistant", "content": response})
+                self.last_user_message = text
+                self.last_assistant_message = response
+                self.save_state()
+                return {
+                    "classification": "CHAT",
+                    "response": response
+                }
+            except Exception as e:
+                logger.error(f"[ConversationManager] Explicit remember failed: {e}")
+
+        # Log conversation to episodic memory
+        try:
+            from memory.episodic_memory import get_episodic_memory_manager
+            get_episodic_memory_manager().log_conversation_message("user", text)
+        except Exception:
+            pass
+
+        # 1. Update rolling user history
+        self.messages.append({"role": "user", "content": text})
+        if len(self.messages) > 12:
+            self.messages = self.messages[-12:]
+        self.last_user_message = text
+
+        # 2. Get system context
+        context = self.get_llm_context(text)
+
+        # 3. Format chat history
+        history_str = ""
+        if len(self.messages) > 1:
+            history_str = "Recent Chat History:\n"
+            for msg in self.messages[:-1]:
+                role = "User" if msg["role"] == "user" else "Assistant"
+                history_str += f"{role}: {msg['content']}\n"
+            history_str += "\n"
+
+        prompt = f"{context}\n\n{history_str}User: {text}"
+
+        # 4. Query AI Gateway
+        try:
+            res = ai.generate_chat(
+                prompt=prompt,
+                system_instruction=SYSTEM_PROMPT,
+                temperature=0.3,
+                response_format="json"
+            )
+            raw = res["text"]
+            cleaned = _clean_json_text(raw)
+            data = json.loads(cleaned)
+
+            # 5. Extract state variables and classification
+            classification = data.get("classification", "CHAT").upper()
+            response = data.get("response", "")
+            
+            state_data = data.get("state", {})
+            new_topic = state_data.get("active_topic", self.active_topic)
+            topic_changed = False
+            if new_topic != self.active_topic and self.active_topic != "General":
+                topic_changed = True
+                
+            self.active_topic = new_topic
+            self.current_task = state_data.get("current_task", self.current_task)
+            self.user_mood = state_data.get("user_mood", self.user_mood)
+            self.pending_question = state_data.get("pending_question", self.pending_question)
+            self.conversation_summary = state_data.get("conversation_summary", self.conversation_summary)
+
+            logger.info(
+                f"[ConversationManager] Classification: {classification} | "
+                f"Topic: {self.active_topic} | Mood: {self.user_mood} | Task: {self.current_task}"
+            )
+            
+            if topic_changed:
+                try:
+                    from memory.episodic_memory import get_episodic_memory_manager
+                    get_episodic_memory_manager().commit_current_episode(f"Topic changed to {new_topic}")
+                except Exception as e:
+                    logger.warning(f"[ConversationManager] Failed to commit episode on topic change: {e}")
+
+            # 6. Update rolling assistant history if CHAT
+            if classification == "CHAT" and response:
+                self.messages.append({"role": "assistant", "content": response})
+                self.last_assistant_message = response
+                
+                # Log to active episodic context
+                try:
+                    from memory.episodic_memory import get_episodic_memory_manager
+                    get_episodic_memory_manager().log_conversation_message("assistant", response)
+                except Exception:
+                    pass
+            
+            self.save_state()
+            return {
+                "classification": classification,
+                "response": response
+            }
+
+        except Exception as e:
+            logger.error(f"[ConversationManager] LLM processing failed: {e}. Falling back to default heuristics.")
+            # Fallback heuristic rules
+            lower_text = text.lower().strip()
+            is_chat = False
+            fallback_response = ""
+            
+            # Simple keyword heuristic
+            chat_keywords = ["hello", "hi", "good morning", "good evening", "how are you", "tired", "joke", "who is", "what was i doing"]
+            for kw in chat_keywords:
+                if kw in lower_text:
+                    is_chat = True
+                    break
+            
+            if is_chat:
+                if "tired" in lower_text:
+                    fallback_response = "I hear you, Reddy. Take a deep breath. Would you like me to summarize what we were doing, or should we take a quick break?"
+                else:
+                    fallback_response = "Hey Reddy, Buddy here. How can I help with your coding workspace today?"
+                
+                self.messages.append({"role": "assistant", "content": fallback_response})
+                self.last_assistant_message = fallback_response
+                self.save_state()
+                return {
+                    "classification": "CHAT",
+                    "response": fallback_response
+                }
+            else:
+                # Default to ACTION so planner/intent router can try executing it
+                return {
+                    "classification": "ACTION",
+                    "response": ""
+                }
+
+
+_instance: Optional[ConversationManager] = None
+
+def get_conversation_manager() -> ConversationManager:
+    global _instance
+    if _instance is None:
+        _instance = ConversationManager()
+    return _instance

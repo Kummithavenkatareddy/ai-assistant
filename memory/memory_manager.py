@@ -155,6 +155,29 @@ class _DB:
                     metrics     TEXT    NOT NULL  -- JSON string
                 );
 
+                CREATE TABLE IF NOT EXISTS episodic_memories (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp    TEXT    NOT NULL,
+                    summary      TEXT    NOT NULL,
+                    people       TEXT    NOT NULL DEFAULT '[]', -- JSON list
+                    applications TEXT    NOT NULL DEFAULT '[]', -- JSON list
+                    project      TEXT    NOT NULL DEFAULT 'global',
+                    websites     TEXT    NOT NULL DEFAULT '[]', -- JSON list
+                    topic        TEXT    NOT NULL DEFAULT '',
+                    duration     REAL    NOT NULL DEFAULT 0.0,
+                    importance   INTEGER NOT NULL DEFAULT 5,
+                    emotion      TEXT    NOT NULL DEFAULT 'neutral',
+                    follow_up    TEXT    NOT NULL DEFAULT '',
+                    embedding    TEXT    NOT NULL DEFAULT '[]'  -- JSON list of floats
+                );
+
+                CREATE TABLE IF NOT EXISTS daily_summaries (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    date         TEXT    NOT NULL UNIQUE, -- YYYY-MM-DD
+                    summary_text TEXT    NOT NULL,        -- Markdown summary
+                    timestamp    TEXT    NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_contacts_name
                     ON contacts(name COLLATE NOCASE);
                 CREATE INDEX IF NOT EXISTS idx_shortcuts_name
@@ -165,6 +188,8 @@ class _DB:
                     ON working_memories(project_name);
                 CREATE INDEX IF NOT EXISTS idx_vision_history_ts
                     ON vision_history(timestamp DESC);
+                CREATE INDEX IF NOT EXISTS idx_episodic_memories_ts
+                    ON episodic_memories(timestamp DESC);
             """)
         logger.info(f"[Memory] DB ready: {self.path}")
 
@@ -544,6 +569,11 @@ class MemoryManager:
     def log(self, command: str, action: str, params: dict | None = None, result: str = "success") -> None:
         """Convenience wrapper for history.add()."""
         self.history.add(command, action, params, result)
+        try:
+            from memory.episodic_memory import get_episodic_memory_manager
+            get_episodic_memory_manager().log_command(command, action, result)
+        except Exception:
+            pass
 
 
 # ===========================================================================

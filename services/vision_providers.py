@@ -72,146 +72,54 @@ class VisionProvider:
         raise NotImplementedError("Subclasses must implement analyze()")
 
 class GeminiVisionProvider(VisionProvider):
-    """Gemini Vision provider using google-genai SDK."""
+    """Gemini Vision provider using google-genai SDK via AI Gateway."""
     
     def analyze(self, image: Image.Image, prompt: str) -> str:
-        logger.info("[GeminiVisionProvider] Querying Gemini Vision API...")
-        # Resolve client from brain.gemini_client
-        from brain.gemini_client import _client, MODELS
-        from google.genai import types
-        
-        if _client is None:
-            raise ValueError("Gemini client is not initialized or GEMINI_API_KEY is missing.")
-
+        logger.info("[GeminiVisionProvider] Querying Gemini Vision API via Gateway...")
+        import ai
         full_prompt = f"{VISION_SYSTEM_INSTRUCTION}\n\nQuestion about screen: {prompt}"
-        
-        # Ensure image is in RGB format for Gemini API
-        if image.mode in ("RGBA", "P"):
-            image = image.convert("RGB")
-
-        for i, model_name in enumerate(MODELS):
-            try:
-                response = _client.models.generate_content(
-                    model=model_name,
-                    contents=[full_prompt, image],
-                    config=types.GenerateContentConfig(
-                        temperature=0.2,
-                        response_mime_type="application/json"
-                    )
-                )
-                raw = response.text.strip()
-                if raw:
-                    return raw
-            except Exception as e:
-                logger.warning(f"[GeminiVisionProvider] Failed with model {model_name}: {e}")
-                if i == len(MODELS) - 1:
-                    raise e
-        raise ValueError("All Gemini Vision models failed in the fallback chain.")
+        res = ai.generate_vision(
+            prompt=full_prompt,
+            image_data=image,
+            provider="gemini",
+            response_mime_type="application/json"
+        )
+        return res["text"]
 
 class OpenAIVisionProvider(VisionProvider):
-    """OpenAI Vision provider using HTTP requests (e.g. gpt-4o-mini)."""
+    """OpenAI Vision provider using HTTP requests via AI Gateway."""
     
     def __init__(self, api_key: Optional[str] = None, model: str = "gpt-4o-mini"):
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
         self.model = model
 
     def analyze(self, image: Image.Image, prompt: str) -> str:
-        logger.info(f"[OpenAIVisionProvider] Querying OpenAI API model={self.model}...")
-        if not self.api_key:
-            raise ValueError("OPENAI_API_KEY is not set in environment.")
-
-        # Convert PIL Image to base64 JPEG
-        buffered = io.BytesIO()
-        if image.mode in ("RGBA", "P"):
-            image = image.convert("RGB")
-        image.save(buffered, format="JPEG")
-        img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
-        data_url = f"data:image/jpeg;base64,{img_str}"
-
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}"
-        }
-
+        logger.info(f"[OpenAIVisionProvider] Querying OpenAI API via Gateway model={self.model}...")
+        import ai
         full_prompt = f"{VISION_SYSTEM_INSTRUCTION}\n\nQuestion about screen: {prompt}"
-
-        payload = {
-            "model": self.model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": full_prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": data_url
-                            }
-                        }
-                    ]
-                }
-            ],
-            "response_format": {"type": "json_object"},
-            "temperature": 0.2
-        }
-
-        response = requests.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers=headers,
-            json=payload,
-            timeout=30
+        res = ai.generate_vision(
+            prompt=full_prompt,
+            image_data=image,
+            model=self.model,
+            provider="openrouter"
         )
-        
-        if response.status_code != 200:
-            raise ValueError(f"OpenAI API request failed: status={response.status_code} response={response.text}")
-
-        res_data = response.json()
-        choice_text = res_data["choices"][0]["message"]["content"]
-        return choice_text.strip()
+        return res["text"]
 
 class LocalVisionProvider(VisionProvider):
-    """Local Vision provider querying Ollama multimodal model (e.g. llava)."""
+    """Local Vision provider querying Ollama multimodal model via AI Gateway."""
     
     def __init__(self, model_name: str = "llava:latest", base_url: str = "http://localhost:11434"):
         self.model_name = model_name
         self.base_url = base_url
 
     def analyze(self, image: Image.Image, prompt: str) -> str:
-        logger.info(f"[LocalVisionProvider] Querying Ollama endpoint model={self.model_name}...")
-        
-        # Convert PIL Image to base64 JPEG (raw, no mime type prefix)
-        buffered = io.BytesIO()
-        if image.mode in ("RGBA", "P"):
-            image = image.convert("RGB")
-        image.save(buffered, format="JPEG")
-        img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
-
+        logger.info(f"[LocalVisionProvider] Querying Ollama multimodal model via Gateway model={self.model_name}...")
+        import ai
         full_prompt = f"{VISION_SYSTEM_INSTRUCTION}\n\nQuestion about screen: {prompt}"
-
-        payload = {
-            "model": self.model_name,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": full_prompt,
-                    "images": [img_str]
-                }
-            ],
-            "stream": False,
-            "options": {
-                "temperature": 0.2
-            }
-        }
-
-        response = requests.post(
-            f"{self.base_url}/api/chat",
-            json=payload,
-            timeout=45
+        res = ai.generate_vision(
+            prompt=full_prompt,
+            image_data=image,
+            model=self.model_name,
+            provider="ollama"
         )
-
-        if response.status_code != 200:
-            raise ValueError(f"Ollama local multimodal API request failed: status={response.status_code} response={response.text}")
-
-        res_data = response.json()
-        choice_text = res_data["message"]["content"]
-        return choice_text.strip()
+        return res["text"]
