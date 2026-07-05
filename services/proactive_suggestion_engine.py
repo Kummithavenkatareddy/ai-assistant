@@ -223,6 +223,10 @@ class CooldownManager:
 
 
 class ProactiveSuggestionEngine:
+    """
+    DEPRECATED: This class is obsolete and has been replaced by ProactiveEngine in core/proactive_engine.py.
+    It is kept here solely for compatibility with existing tests in tests/test_proactive_intelligence.py.
+    """
     def __init__(self, assistant_manager) -> None:
         self.assistant = assistant_manager
         self.cooldown = CooldownManager()

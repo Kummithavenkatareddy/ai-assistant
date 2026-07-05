@@ -155,18 +155,21 @@ class EpisodicMemoryManager:
             except Exception:
                 pass
 
-    def commit_current_episode(self, reason: str) -> None:
+    def commit_current_episode(self, reason: str, synchronous: bool = False) -> None:
         """Explicitly commits the current episodic context (e.g. on shutdown or topic change)."""
         with self._lock:
             episode_to_commit = self.current_episode
             self.current_episode = EpisodeState()
             
-        threading.Thread(
-            target=self._commit_episode_in_background,
-            args=(episode_to_commit, reason),
-            daemon=True,
-            name="CommitEpisodeThread"
-        ).start()
+        if synchronous:
+            self._commit_episode_in_background(episode_to_commit, reason)
+        else:
+            threading.Thread(
+                target=self._commit_episode_in_background,
+                args=(episode_to_commit, reason),
+                daemon=True,
+                name="CommitEpisodeThread"
+            ).start()
 
     def _commit_episode_in_background(self, episode: EpisodeState, reason: str) -> None:
         duration = time.time() - episode.start_time
@@ -522,10 +525,13 @@ Only return the formatted markdown text and nothing else. Do not include markdow
         return None
 
 _manager: Optional[EpisodicMemoryManager] = None
+_manager_lock = threading.Lock()
 
 def get_episodic_memory_manager() -> EpisodicMemoryManager:
     """Return the shared global EpisodicMemoryManager instance."""
     global _manager
     if _manager is None:
-        _manager = EpisodicMemoryManager()
+        with _manager_lock:
+            if _manager is None:
+                _manager = EpisodicMemoryManager()
     return _manager

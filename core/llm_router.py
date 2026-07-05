@@ -1,4 +1,5 @@
 import json
+import threading
 from typing import Any
 from logs.logger import logger
 from brain.rule_engine import RuleEngine
@@ -242,6 +243,7 @@ def _gemini_fallback(text: str, fallback_count: int = 1) -> IntentResult:
     )
 
 last_llm_sec = 0.0
+last_llm_sec_lock = threading.Lock()
 
 def route_intent(text: str) -> Any:
     """
@@ -256,6 +258,9 @@ def route_intent(text: str) -> Any:
             return IntentResult(action="unknown", parameters={"reason": "Empty input"}, matched_by="fallback")
 
         # 1. Rule Engine (fast deterministic commands)
+        # NOTE: This is a duplicate lookup. The WorkflowPlanner already runs rule matching
+        # during compiling, but we do it again here as a final fallback safety bypass for
+        # direct execution calls that bypass the planner, or dynamic executions.
         rule_result = _rule_engine.match(text)
         if rule_result is not None:
             logger.info(f"[llm_router] Resolved via Rule Engine (direct bypass) → action={rule_result.action}")
@@ -290,4 +295,5 @@ def route_intent(text: str) -> Any:
                 logger.error(f"[llm_router] Gemini fallback failed: {gem_exc}. Returning safe response.")
                 return SAFE_FALLBACK_RESPONSE
     finally:
-        last_llm_sec = time.time() - start_time
+        with last_llm_sec_lock:
+            last_llm_sec = time.time() - start_time

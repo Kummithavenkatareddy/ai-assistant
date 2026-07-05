@@ -127,6 +127,7 @@ def ask_gemini(user_text: str) -> Optional[dict]:
     try:
         from ws.server import assistant
         if assistant and getattr(assistant, "conversation_mode", False):
+            # Lazy import to break circular dependency: core.llm_router -> brain.gemini_client -> core.llm_router
             from core.llm_router import _get_conversation_context, _get_working_memory_context
             context = _get_working_memory_context(user_text) + _get_conversation_context()
     except Exception as e:

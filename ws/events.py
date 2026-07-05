@@ -37,7 +37,13 @@ def increment_audio_frames() -> None:
 def set_vad_active(active: bool) -> None:
     """Sets whether the Voice Activity Detection pipeline is actively processing."""
     global vad_active
-    vad_active = active
+    with _frames_lock:
+        vad_active = active
+
+def get_vad_active() -> bool:
+    """Returns whether VAD is currently active (thread-safe)."""
+    with _frames_lock:
+        return vad_active
 
 def set_loop(loop: asyncio.AbstractEventLoop) -> None:
     """Sets the active asyncio loop for cross-thread event dispatching."""

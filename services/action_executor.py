@@ -21,6 +21,24 @@ class ActionExecutor:
         from core.app_intelligence import AppIntelligence, AppResolver, APP_INTENTS
         from actions.app_actions import _REGISTRY
         self.app_intelligence = AppIntelligence(AppResolver(), _REGISTRY, APP_INTENTS)
+        self.custom_handlers: Dict[str, Any] = {}
+
+    def register_action_handler(self, action_name: str, handler: Any) -> None:
+        """Registers a custom action handler dynamically (e.g. for vision automation)."""
+        self.custom_handlers[action_name] = handler
+        logger.info(f"[ActionExecutor] Registered action handler for: {action_name}")
+
+    def _get_vision_manager(self):
+        """Helper to instantiate VisionManager and configure preferred provider."""
+        from services.vision_manager import VisionManager
+        vision_mgr = VisionManager()
+        try:
+            pref_provider = get_memory().preferences.get("vision_provider")
+            if pref_provider:
+                vision_mgr.set_provider(pref_provider)
+        except Exception as e:
+            logger.warning(f"[ActionExecutor] Failed to configure preferred vision provider: {e}")
+        return vision_mgr
 
     def execute(self, result: Any, raw_text: str = "") -> str:
         # If result is a list of multiple actions, execute sequentially
@@ -103,6 +121,14 @@ class ActionExecutor:
             return "error"
 
     def _route_action(self, action: str, parameters: dict) -> str:
+        if action in self.custom_handlers:
+            try:
+                return self.custom_handlers[action](parameters)
+            except Exception as e:
+                logger.error(f"[ActionExecutor] Custom handler for {action} failed: {e}")
+                self.speech.speak(f"I encountered an issue executing {action}.")
+                return "error"
+
         if action == "open_app":
             target = parameters.get("target", "")
             display = app_actions.get_display_name(target)
@@ -189,16 +215,7 @@ class ActionExecutor:
             self.speech.speak("Taking a look at your screen...")
             
             try:
-                from services.vision_manager import VisionManager
-                vision_mgr = VisionManager()
-                
-                # Check user settings/preferences for active vision provider
-                try:
-                    pref_provider = get_memory().preferences.get("vision_provider")
-                    if pref_provider:
-                        vision_mgr.set_provider(pref_provider)
-                except Exception:
-                    pass
+                vision_mgr = self._get_vision_manager()
                 
                 # Run structured screen analysis
                 analysis = vision_mgr.capture_and_analyze(question, intent_type="screen_analyze")
@@ -244,15 +261,7 @@ class ActionExecutor:
             self.speech.speak("Let me take a look at your screen...")
             
             try:
-                from services.vision_manager import VisionManager
-                vision_mgr = VisionManager()
-                
-                try:
-                    pref_provider = get_memory().preferences.get("vision_provider")
-                    if pref_provider:
-                        vision_mgr.set_provider(pref_provider)
-                except Exception:
-                    pass
+                vision_mgr = self._get_vision_manager()
                 
                 analysis = vision_mgr.capture_and_analyze(question, intent_type="describe_screen")
                 
@@ -294,15 +303,7 @@ class ActionExecutor:
             self.speech.speak("Let me quickly summarize what I see...")
             
             try:
-                from services.vision_manager import VisionManager
-                vision_mgr = VisionManager()
-                
-                try:
-                    pref_provider = get_memory().preferences.get("vision_provider")
-                    if pref_provider:
-                        vision_mgr.set_provider(pref_provider)
-                except Exception:
-                    pass
+                vision_mgr = self._get_vision_manager()
                 
                 analysis = vision_mgr.capture_and_analyze(question, intent_type="screen_summary")
                 
@@ -337,15 +338,7 @@ class ActionExecutor:
             self.speech.speak("Let me check for any errors on your screen...")
             
             try:
-                from services.vision_manager import VisionManager
-                vision_mgr = VisionManager()
-                
-                try:
-                    pref_provider = get_memory().preferences.get("vision_provider")
-                    if pref_provider:
-                        vision_mgr.set_provider(pref_provider)
-                except Exception:
-                    pass
+                vision_mgr = self._get_vision_manager()
                 
                 analysis = vision_mgr.capture_and_analyze(question, intent_type="screen_error_analysis")
                 

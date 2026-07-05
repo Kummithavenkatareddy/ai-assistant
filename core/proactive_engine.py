@@ -20,6 +20,7 @@ class ProactiveEngine:
         self.running: bool = False
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._stop_event = threading.Event()
         
         self._load_learning()
 
@@ -28,6 +29,7 @@ class ProactiveEngine:
         with self._lock:
             if not self.running:
                 self.running = True
+                self._stop_event.clear()
                 self._thread = threading.Thread(
                     target=self._run_loop,
                     daemon=True,
@@ -39,9 +41,16 @@ class ProactiveEngine:
     def stop(self) -> None:
         """Stops the proactive engine's background monitoring thread."""
         with self._lock:
-            if self.running:
-                self.running = False
-                logger.info("[ProactiveEngine] Engine stopping...")
+            if not self.running:
+                return
+            self.running = False
+            self._stop_event.set()
+            logger.info("[ProactiveEngine] Engine stopping...")
+            
+        if self._thread:
+            self._thread.join(timeout=2.0)
+            if self._thread.is_alive():
+                logger.warning("[ProactiveEngine] Monitoring thread did not terminate within timeout on stop().")
 
     def can_interrupt(self) -> bool:
         """Determines if Buddy is allowed to interrupt the user for a standard proactive suggestion."""
@@ -54,7 +63,7 @@ class ProactiveEngine:
 
     def can_interrupt_urgent(self) -> bool:
         """Determines if Buddy is allowed to interrupt the user for an urgent system alert (bypasses global cooldown)."""
-        from ws.events import get_system_state, vad_active
+        from ws.events import get_system_state, get_vad_active
         
         # 1. TTS is speaking
         if self.assistant and self.assistant.speech.is_speaking_or_queued():
@@ -62,8 +71,9 @@ class ProactiveEngine:
             return False
             
         # 2. Whisper is recording or VAD is active
-        if vad_active or get_system_state() == "LISTENING":
-            logger.debug(f"[ProactiveEngine] cannot interrupt: vad_active={vad_active}, state={get_system_state()}")
+        _vad_active = get_vad_active()
+        if _vad_active or get_system_state() == "LISTENING":
+            logger.debug(f"[ProactiveEngine] cannot interrupt: vad_active={_vad_active}, state={get_system_state()}")
             return False
             
         # 3. System is thinking or executing an action
@@ -125,7 +135,12 @@ class ProactiveEngine:
         self._save_learning()
 
     def _run_loop(self) -> None:
-        time.sleep(2.0)  # Wait for startup stability
+        # Wait 2.0s for startup stability, checking stop_event every 0.1s
+        for _ in range(20):
+            if self._stop_event.is_set():
+                return
+            time.sleep(0.1)
+
         while True:
             with self._lock:
                 if not self.running:
@@ -135,18 +150,20 @@ class ProactiveEngine:
                 # 1. Check for stale pending suggestions (ignored feedback)
                 with self._lock:
                     sugg = self.last_proactive_suggestion
-                if sugg and sugg.get("status") == "PENDING":
-                    if time.time() - sugg["timestamp"] > 30.0:
-                        self.record_feedback(sugg["type"], "ignored")
-                        with self._lock:
+                    if sugg and sugg.get("status") == "PENDING":
+                        if time.time() - sugg["timestamp"] > 30.0:
+                            # Record ignored feedback while still holding the lock
+                            self._record_feedback_locked(sugg["type"], "ignored")
                             self.last_proactive_suggestion = None
+                            sugg = None  # Prevent re-processing below
                             
                 # 2. Evaluate observations
                 self._evaluate_observations()
             except Exception as e:
                 logger.error(f"[ProactiveEngine] Monitoring loop error: {e}", exc_info=True)
                 
-            time.sleep(5.0)
+            if self._stop_event.wait(5.0):
+                break
 
     def _evaluate_observations(self) -> None:
         from core.desktop_context_manager import get_desktop_context_manager
@@ -323,11 +340,10 @@ Respond ONLY with a JSON object in the following format:
             }
             self._save_learning()
             
-        # 2. Trigger speech
+        # 2. Trigger speech (non-blocking — do NOT wait for TTS completion
+        #    to avoid blocking the observation thread from detecting urgent alerts)
         if self.assistant:
-            completed_event = threading.Event()
-            self.assistant.speech.speak(text, completed_event)
-            completed_event.wait()
+            self.assistant.speech.speak(text)
 
     def _load_learning(self) -> None:
         path = "logs/proactive_learning.json"
@@ -353,11 +369,14 @@ Respond ONLY with a JSON object in the following format:
             logger.error(f"[ProactiveEngine] Failed to save learning: {e}")
 
 _engine: Optional[ProactiveEngine] = None
+_engine_lock = threading.Lock()
 
 def get_proactive_engine() -> ProactiveEngine:
     """Returns the shared global ProactiveEngine instance."""
     global _engine
     if _engine is None:
-        from ws.server import assistant
-        _engine = ProactiveEngine(assistant)
+        with _engine_lock:
+            if _engine is None:
+                from ws.server import assistant
+                _engine = ProactiveEngine(assistant)
     return _engine

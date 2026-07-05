@@ -253,6 +253,8 @@ class WakeWordDetector:
                                             self._fallback_checking = False
                                         
                                 threading.Thread(target=run_check, daemon=True).start()
+                            else:
+                                logger.warning("[WakeWord] Skipping keyword fallback check because the previous query is still in progress.")
                                 
                             fallback_buffer.clear()
                             fallback_counter = 0

@@ -5,6 +5,7 @@ WorkflowEngine — Stateless, dependency-aware sequential executor.
 import os
 import json
 import time as time_module
+import threading
 from logs.logger import logger
 from core.workflow_context import (
     WorkflowContext,
@@ -18,6 +19,7 @@ from ws.events import emit_event, emit_chain_event
 from core.request_context import get_request_id
 
 _APP_LAUNCH_DELAY_SEC = 2.0
+_metrics_lock = threading.Lock()
 
 
 def execute_workflow(
@@ -176,44 +178,53 @@ def execute_workflow(
     emit_chain_event("WORKFLOW_COMPLETE", {"summary": summary})
     logger.info(f"[WorkflowEngine] Workflow complete: {summary}")
 
-    # Write Execution Metrics to logs/buddy_metrics.json
+    # Write Execution Metrics to logs/buddy_metrics.json (thread-safe and atomic)
     metrics_path = "logs/buddy_metrics.json"
+    temp_path = "logs/buddy_metrics.json.tmp"
     try:
-        os.makedirs(os.path.dirname(metrics_path), exist_ok=True)
-        existing_metrics = []
-        if os.path.exists(metrics_path):
-            try:
-                with open(metrics_path, "r", encoding="utf-8") as f:
-                    existing_metrics = json.load(f)
-                    if not isinstance(existing_metrics, list):
-                        existing_metrics = []
-            except Exception:
-                existing_metrics = []
+        with _metrics_lock:
+            os.makedirs(os.path.dirname(metrics_path), exist_ok=True)
+            existing_metrics = []
+            if os.path.exists(metrics_path):
+                try:
+                    with open(metrics_path, "r", encoding="utf-8") as f:
+                        existing_metrics = json.load(f)
+                        if not isinstance(existing_metrics, list):
+                            existing_metrics = []
+                except Exception:
+                    existing_metrics = []
 
-        new_entry = {
-            "timestamp": time_module.strftime("%Y-%m-%d %H:%M:%S"),
-            "request_id": get_request_id(),
-            "total_steps": total,
-            "summary": summary,
-            "steps": [
-                {
-                    "step_id": s["step_id"],
-                    "type": s["type"],
-                    "status": context.get_status(s["step_id"]),
-                    "duration": s.get("duration", 0.0),
-                    "retry_count": s.get("retry_count", 0),
-                    "source_text": s.get("source_text", "")
-                }
-                for s in workflow
-            ]
-        }
-        existing_metrics.append(new_entry)
-        existing_metrics = existing_metrics[-100:]  # cap at 100 entries
+            new_entry = {
+                "timestamp": time_module.strftime("%Y-%m-%d %H:%M:%S"),
+                "request_id": get_request_id(),
+                "total_steps": total,
+                "summary": summary,
+                "steps": [
+                    {
+                        "step_id": s["step_id"],
+                        "type": s["type"],
+                        "status": context.get_status(s["step_id"]),
+                        "duration": s.get("duration", 0.0),
+                        "retry_count": s.get("retry_count", 0),
+                        "source_text": s.get("source_text", "")
+                    }
+                    for s in workflow
+                ]
+            }
+            existing_metrics.append(new_entry)
+            existing_metrics = existing_metrics[-100:]  # cap at 100 entries
 
-        with open(metrics_path, "w", encoding="utf-8") as f:
-            json.dump(existing_metrics, f, indent=2)
+            # Atomic write via temp file
+            with open(temp_path, "w", encoding="utf-8") as f:
+                json.dump(existing_metrics, f, indent=2)
+            os.replace(temp_path, metrics_path)
     except Exception as exc:
         logger.error(f"[WorkflowEngine] Failed to write metrics: {exc}")
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except Exception:
+                pass
 
     context.clear()
     return summary

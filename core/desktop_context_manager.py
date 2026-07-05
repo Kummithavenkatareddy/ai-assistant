@@ -9,6 +9,7 @@ import win32process
 import win32api
 import win32con
 from logs.logger import logger
+from core.vision_interfaces import ContextPlugin
 
 # Native structures for Power Status
 class SYSTEM_POWER_STATUS(ctypes.Structure):
@@ -227,6 +228,14 @@ class DesktopContextManager:
         self._thread: Optional[threading.Thread] = None
         self._running: bool = False
         self._lock: threading.Lock = threading.Lock()
+        self.plugins: List[ContextPlugin] = []
+
+    def register_plugin(self, plugin: ContextPlugin) -> None:
+        """Registers a context plugin (e.g. OCR/Vision context)."""
+        with self._lock:
+            if plugin not in self.plugins:
+                self.plugins.append(plugin)
+                logger.info(f"[DesktopContextManager] Registered context plugin: {plugin.__class__.__name__}")
 
     def start(self) -> None:
         """Starts background context polling thread."""
@@ -251,24 +260,32 @@ class DesktopContextManager:
             
         if self._thread:
             self._thread.join(timeout=2.0)
+            if self._thread.is_alive():
+                logger.warning("[DesktopContextManager] Polling thread did not terminate within timeout on stop().")
         logger.info("[DesktopContextManager] Subsystem stopped.")
 
     def subscribe(self, callback: Callable[[Dict[str, Any]], None]) -> None:
         """Subscribes callback to changes in desktop context."""
-        if callback not in self.subscribers:
-            self.subscribers.append(callback)
+        with self._lock:
+            if callback not in self.subscribers:
+                self.subscribers.append(callback)
 
     def on_context_changed(self) -> None:
         """Invokes all subscribed callbacks when state changes."""
-        for cb in self.subscribers:
+        # Copy subscribers and context under lock to prevent concurrent modification
+        with self._lock:
+            callbacks = list(self.subscribers)
+            ctx_snapshot = dict(self.context)
+        for cb in callbacks:
             try:
-                cb(self.context)
+                cb(ctx_snapshot)
             except Exception as e:
                 logger.error(f"[DesktopContextManager] Callback error: {e}")
 
     def get_desktop_context(self) -> Dict[str, Any]:
-        """Returns the current desktop context dict."""
-        return self.context
+        """Returns the current desktop context dict (thread-safe copy)."""
+        with self._lock:
+            return dict(self.context)
 
     def _poll_loop(self) -> None:
         try:
@@ -339,23 +356,32 @@ class DesktopContextManager:
                     "last_changed": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 }
                 
-                state_changed = False
-                if not self.context:
-                    state_changed = True
-                else:
-                    check_fields = [
-                        "foreground_app", "window_title", "browser_url",
-                        "workspace", "active_file", "music", "network"
-                    ]
-                    for f in check_fields:
-                        if self.context.get(f) != new_context.get(f):
-                            state_changed = True
-                            break
-                            
-                self.context = new_context
+                with self._lock:
+                    plugins_snapshot = list(self.plugins)
+                for plugin in plugins_snapshot:
+                    try:
+                        plugin.on_poll(new_context)
+                    except Exception as pe:
+                        logger.error(f"[DesktopContextManager] Plugin error in {plugin.__class__.__name__}: {pe}")
+                
+                # Compare and swap context under lock
+                with self._lock:
+                    state_changed = False
+                    if not self.context:
+                        state_changed = True
+                    else:
+                        check_fields = [
+                            "foreground_app", "window_title", "browser_url",
+                            "workspace", "active_file", "music", "network"
+                        ]
+                        for f in check_fields:
+                            if self.context.get(f) != new_context.get(f):
+                                state_changed = True
+                                break
+                    self.context = new_context
                 
                 if state_changed:
-                    logger.debug(f"[DesktopContextManager] State changed: {self.context.get('foreground_app')} | {self.context.get('window_title')}")
+                    logger.debug(f"[DesktopContextManager] State changed: {new_context.get('foreground_app')} | {new_context.get('window_title')}")
                     self.on_context_changed()
                     
             except Exception as e:
@@ -370,9 +396,12 @@ class DesktopContextManager:
 
 
 _instance: Optional[DesktopContextManager] = None
+_instance_lock = threading.Lock()
 
 def get_desktop_context_manager() -> DesktopContextManager:
     global _instance
     if _instance is None:
-        _instance = DesktopContextManager()
+        with _instance_lock:
+            if _instance is None:
+                _instance = DesktopContextManager()
     return _instance

@@ -128,7 +128,7 @@ def test_urgent_alerts_battery_and_network(mock_exec_agent, mock_get_state, mock
     }
     
     engine._evaluate_observations()
-    mock_speech.speak.assert_any_call("Battery has dropped below 20%. I recommend plugging in.", ANY)
+    mock_speech.speak.assert_any_call("Battery has dropped below 20%. I recommend plugging in.")
     
     # Reset mock
     mock_speech.speak.reset_mock()
@@ -141,7 +141,7 @@ def test_urgent_alerts_battery_and_network(mock_exec_agent, mock_get_state, mock
     }
     
     engine._evaluate_observations()
-    mock_speech.speak.assert_any_call("The internet connection disappeared. I'll automatically switch to local models.", ANY)
+    mock_speech.speak.assert_any_call("The internet connection disappeared. I'll automatically switch to local models.")
 
 def test_learning_feedback_loop():
     engine = ProactiveEngine()

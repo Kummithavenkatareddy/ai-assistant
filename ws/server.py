@@ -133,7 +133,10 @@ async def run_inject_text_task(text: str):
         completed_event = threading.Event()
         assistant.speech.speak("", completed_event)
         await asyncio.to_thread(completed_event.wait)
-        emit_event("IDLE")
+        from core.executive_agent import get_executive_agent
+        is_goal_active = get_executive_agent().goal_status in ("PLANNING", "RUNNING")
+        if not is_goal_active:
+            emit_event("IDLE")
 
 async def run_accept_suggestion_task():
     async with assistant_lock:
@@ -271,7 +274,7 @@ def health_check():
         "wakeword_running": wakeword_running,
         "microphone_available": microphone_available,
         "audio_frames_received": events.audio_frames_received,
-        "vad_active": events.vad_active,
+        "vad_active": events.get_vad_active(),
         "websocket_connected": websocket_connected,
         "supervisor": supervisor_health,
         "wakeword_diagnostics": ww_diagnostics

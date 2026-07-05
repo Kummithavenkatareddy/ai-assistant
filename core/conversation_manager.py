@@ -4,6 +4,7 @@ import uuid
 import time
 from typing import Optional, Dict, Any, List
 from logs.logger import logger
+from core.vision_interfaces import ContextInjector
 import ai
 
 SYSTEM_PROMPT = """You are the Conversation Manager and Brain for Buddy, an intelligent, personal desktop AI assistant.
@@ -80,7 +81,14 @@ class ConversationManager:
         self.recent_actions: List[str] = []
         self.conversation_summary: str = ""
         self.messages: List[Dict[str, str]] = []
+        self.context_injectors: List[ContextInjector] = []
         self.load_state()
+
+    def register_context_injector(self, injector: ContextInjector) -> None:
+        """Registers a context injector (e.g. OCR/Vision context injector)."""
+        if injector not in self.context_injectors:
+            self.context_injectors.append(injector)
+            logger.info(f"[ConversationManager] Registered context injector: {injector.__class__.__name__}")
 
     def load_state(self) -> None:
         """Loads conversation state from preferences database table."""
@@ -257,6 +265,13 @@ class ConversationManager:
         # Current conversation summary
         if self.conversation_summary:
             context += f"Current Conversation Summary: {self.conversation_summary}\n\n"
+
+        # Context Injectors loop
+        for injector in self.context_injectors:
+            try:
+                context = injector.inject_context(user_input, context)
+            except Exception as e:
+                logger.error(f"[ConversationManager] Context injector error in {injector.__class__.__name__}: {e}")
 
         return context
 

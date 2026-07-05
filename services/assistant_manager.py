@@ -211,7 +211,7 @@ class AssistantManager:
         try:
             from memory.episodic_memory import get_episodic_memory_manager
             episodic_mgr = get_episodic_memory_manager()
-            episodic_mgr.commit_current_episode("Assistant session ended")
+            episodic_mgr.commit_current_episode("Assistant session ended", synchronous=True)
             episodic_mgr.generate_daily_summary()
         except Exception as e:
             logger.error(f"[AssistantManager] Failed to compile daily memory summary: {e}")
@@ -368,13 +368,18 @@ class AssistantManager:
             completed_event.wait()
 
             # Print timing report
-            from core.llm_router import last_llm_sec
-            self._print_timing_report(llm_sec=last_llm_sec)
+            from core.llm_router import last_llm_sec, last_llm_sec_lock
+            with last_llm_sec_lock:
+                llm_sec_val = last_llm_sec
+            self._print_timing_report(llm_sec=llm_sec_val)
             
-            if self.conversation_mode:
-                emit_event("CONVERSATION_MODE_ACTIVE")
-            else:
-                emit_event("IDLE")
+            from core.executive_agent import get_executive_agent
+            is_goal_active = get_executive_agent().goal_status in ("PLANNING", "RUNNING")
+            if not is_goal_active:
+                if self.conversation_mode:
+                    emit_event("CONVERSATION_MODE_ACTIVE")
+                else:
+                    emit_event("IDLE")
         except Exception as e:
             logger.exception("[Assistant] Pipeline failure")
             completed_event = threading.Event()
@@ -382,10 +387,13 @@ class AssistantManager:
             completed_event.wait()
             self._print_timing_report(llm_sec=0.0)
             
-            if self.conversation_mode:
-                emit_event("CONVERSATION_MODE_ACTIVE")
-            else:
-                emit_event("IDLE")
+            from core.executive_agent import get_executive_agent
+            is_goal_active = get_executive_agent().goal_status in ("PLANNING", "RUNNING")
+            if not is_goal_active:
+                if self.conversation_mode:
+                    emit_event("CONVERSATION_MODE_ACTIVE")
+                else:
+                    emit_event("IDLE")
 
     def process_text_pipeline(self, text: str) -> None:
         """Core command pipeline with workflow support."""
@@ -437,102 +445,10 @@ class AssistantManager:
             get_executive_agent().set_goal(text)
             return
 
-        # 1. Compile workflow from text
-        from core.workflow_planner import build_workflow
-        workflow = build_workflow(text)
-
-        if not workflow:
-            logger.info("[AssistantManager] Empty workflow — nothing to execute.")
-            emit_event("IDLE")
-            return
-
-        # 2. Single-command fast path (preserves existing latency for simple commands)
-        if len(workflow) == 1:
-            step = workflow[0]
-
-            # IntentRouter direct match — use the original zero-overhead path
-            if "_resolved_intent" in step:
-                direct_intent = step["_resolved_intent"]
-                logger.info(f"[IntentRouter] Matched: {direct_intent['type']} → Skipping LLM call (fast path)")
-                self.last_intent = direct_intent
-                self.last_raw_text = text
-
-                emit_event("THINKING", {"source": "rule_engine"})
-
-                if direct_intent["type"] == "OPEN_APP":
-                    emit_event("EXECUTING", {"action": f"open_{direct_intent['app']}"})
-                elif direct_intent["type"] == "SYSTEM_ACTION":
-                    emit_event("EXECUTING", {"action": direct_intent["action"]})
-                    
-                status = self.executor.execute(direct_intent, text)
-                
-                action_name = direct_intent.get("app") or direct_intent.get("action")
-                get_memory().log(
-                    command=text,
-                    action=action_name,
-                    params=direct_intent,
-                    result=status
-                )
-                conv_mgr.add_action(action_name)
-                return
-
-            # RuleEngine / Gemini fallback single command — also use direct path
-            if "_resolved_result" in step:
-                intent_result = step["_resolved_result"]
-            else:
-                # GEMINI_FALLBACK for single command
-                intent_result = analyze_intent(text)
-                
-            if not intent_result:
-                completed_event = threading.Event()
-                self.speech.speak("I couldn't generate a response.", completed_event)
-                completed_event.wait()
-                return
-
-            self.last_intent = intent_result
-            self.last_raw_text = text
-
-            emit_event("THINKING", {"source": intent_result.source})
-            emit_event("EXECUTING", {"action": intent_result.action})
-            status = self.executor.execute(intent_result, text)
-
-            get_memory().log(
-                command=text,
-                action=intent_result.action,
-                params=intent_result.parameters,
-                result=status
-            )
-            conv_mgr.add_action(intent_result.action)
-            return
-
-        # 3. Multi-step workflow execution
-        logger.info(f"[AssistantManager] Multi-step workflow detected: {len(workflow)} steps")
-        emit_event("THINKING", {"source": "workflow_planner"})
-
-        from core.workflow_context import WorkflowContext
-        from core.workflow_engine import execute_workflow
-
-        context = WorkflowContext(total_steps=len(workflow))
-        summary = execute_workflow(workflow, self.executor, context)
-
-        # Update last_intent from the last successfully executed step
-        for step in reversed(workflow):
-            if context.get_status(step["step_id"]) == "DONE":
-                if "_resolved_intent" in step:
-                    self.last_intent = step["_resolved_intent"]
-                elif "_resolved_result" in step:
-                    self.last_intent = step["_resolved_result"]
-                self.last_raw_text = step.get("source_text", text)
-                break
-
-        # Log the full workflow to memory
-        get_memory().log(
-            command=text,
-            action="workflow",
-            params={"steps": len(workflow), "summary": summary},
-            result="complete"
-        )
-        conv_mgr.add_action("workflow")
+        # NOTE: ConversationManager always classifies as CHAT or ACTION.
+        # If we reach here, it indicates an unexpected classification value.
+        logger.error(f"[AssistantManager] Unexpected classification: {conv_res.get('classification')}")
+        emit_event("IDLE")
 
     def speak_text(self, text: str) -> None:
         """TTS playback triggered by the event system."""

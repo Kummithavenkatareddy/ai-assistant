@@ -30,14 +30,18 @@ class SpeechWorker:
         """Interrupt current speech playback immediately and clear remaining queue."""
         logger.info("[SpeechWorker] Interruption triggered. Clearing speech queue...")
         self.interrupt_event.set()
-        # Drain the queue
-        while not self.queue.empty():
+        # Drain the queue with a bounded loop to prevent TOCTOU races
+        # between queue.empty() and queue.get_nowait()
+        drained = 0
+        max_drain = 100  # Safety bound
+        while drained < max_drain:
             try:
                 item = self.queue.get_nowait()
                 if isinstance(item, tuple) and len(item) > 1 and item[1]:
                     item[1].set()
                 self.queue.task_done()
-            except (queue.Empty, ValueError):
+                drained += 1
+            except queue.Empty:
                 break
 
     def cancel(self) -> None:

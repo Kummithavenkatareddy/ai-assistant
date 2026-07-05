@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 from logs.logger import logger
 from ws.events import emit_event, emit_chain_event
+from core.vision_interfaces import GoalPlannerPlugin
 
 class ExecutiveAgent:
     """Subsystem coordinating high-level goal breakdown, execution, failure recovery, and conversational reporting."""
@@ -23,6 +24,14 @@ class ExecutiveAgent:
         
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
+        self.planners: List[GoalPlannerPlugin] = []
+
+    def register_planner_plugin(self, plugin: GoalPlannerPlugin) -> None:
+        """Registers an executive agent planner plugin (e.g. coordinates or visual feedback plugin)."""
+        with self._lock:
+            if plugin not in self.planners:
+                self.planners.append(plugin)
+                logger.info(f"[ExecutiveAgent] Registered planner plugin: {plugin.__class__.__name__}")
 
     def get_state(self) -> Dict[str, Any]:
         """Returns the current state dictionary of the agent."""
@@ -131,6 +140,13 @@ Respond ONLY with a valid JSON object in the following format:
             raw_res = ask_ai_general(prompt)
             cleaned = _clean_json_text(raw_res)
             res = json.loads(cleaned)
+            
+            # Goal Planner Plugins hook
+            for plugin in self.planners:
+                try:
+                    plugin.on_plan_goal(goal_text, res)
+                except Exception as pe:
+                    logger.error(f"[ExecutiveAgent] Planner plugin error in {plugin.__class__.__name__}: {pe}")
             
             with self._lock:
                 self.reasoning_summary = res.get("reasoning_summary", "")
@@ -250,9 +266,9 @@ Respond ONLY with a valid JSON object in the following format:
                 task = self.task_queue.pop(0)
                 self.current_step = task
                 
-            # Estimated progress calculation
-            total_tasks = len(self.completed_tasks) + len(self.task_queue) + 1
-            self.estimated_progress = (len(self.completed_tasks) / total_tasks) * 100.0
+                # Estimated progress calculation (inside lock to avoid data race)
+                total_tasks = len(self.completed_tasks) + len(self.task_queue) + 1
+                self.estimated_progress = (len(self.completed_tasks) / total_tasks) * 100.0
             
             emit_event("GOAL_UPDATED", self.get_state())
             
@@ -355,6 +371,13 @@ Respond ONLY with a valid JSON object in the following format:
             cleaned = _clean_json_text(raw_res)
             res = json.loads(cleaned)
             
+            # Goal Planner Plugins hook (replan)
+            for plugin in self.planners:
+                try:
+                    plugin.on_replan(failed_task, execution_summary, res)
+                except Exception as pe:
+                    logger.error(f"[ExecutiveAgent] Planner plugin error on replan in {plugin.__class__.__name__}: {pe}")
+            
             if res.get("recoverable", False):
                 with self._lock:
                     # Prepend new tasks to task queue
@@ -375,10 +398,13 @@ Respond ONLY with a valid JSON object in the following format:
         return False
 
 _agent: Optional[ExecutiveAgent] = None
+_agent_lock = threading.Lock()
 
 def get_executive_agent() -> ExecutiveAgent:
     """Return the shared global ExecutiveAgent instance."""
     global _agent
     if _agent is None:
-        _agent = ExecutiveAgent()
+        with _agent_lock:
+            if _agent is None:
+                _agent = ExecutiveAgent()
     return _agent
