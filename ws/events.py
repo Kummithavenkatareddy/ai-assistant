@@ -98,6 +98,11 @@ def emit_event(state: str, data: Optional[Dict[str, Any]] = None) -> None:
             logger.debug(f"[WS] STATE_CHANGE (update) → {state} | data={data}")
             
         _push_event(payload)
+        try:
+            from ui.terminal_ui import ui_events
+            ui_events.state_changed.emit(state, data or {})
+        except Exception:
+            pass
 
 def emit_chain_event(event_type: str, data: Optional[Dict[str, Any]] = None) -> None:
     """
@@ -116,4 +121,22 @@ def emit_chain_event(event_type: str, data: Optional[Dict[str, Any]] = None) -> 
         logger.info(f"[WS] EVENT_EMIT → {event_type} | state={_current_system_state} | data={data}")
         logger.info("[WS] Event Emitted")
         _push_event(payload)
+        try:
+            from ui.terminal_ui import ui_events
+            desc = ""
+            if event_type == "WORKFLOW_STARTED":
+                desc = "Starting workflow..."
+            elif event_type == "CHAIN_STEP":
+                step = data.get("step", "")
+                action = data.get("action", "")
+                desc = f"Executing: {action}..."
+            elif event_type == "WORKFLOW_COMPLETE":
+                desc = "Workflow complete."
+            elif event_type == "ERROR":
+                desc = f"Error: {data.get('error', '')}"
+                
+            if desc:
+                ui_events.action_log.emit(desc)
+        except Exception:
+            pass
 

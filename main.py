@@ -9,7 +9,6 @@ load_dotenv()
 import sys
 from logs.logger import logger
 from services.assistant_manager import AssistantManager
-from services.tray_service import TrayService
 
 def main() -> None:
     logger.info("Initializing Buddy (Service Architecture)...")
@@ -46,9 +45,9 @@ def main() -> None:
             print('Say "Buddy" to begin...')
         print("------------------------------------\n")
     
-    # 3. Start System Tray (Blocks the main thread, keeping the app alive)
-    tray = TrayService(assistant)
-    tray.start()
+    # 3. Start Qt-based Terminal UI (Blocks the main thread, keeping the app alive)
+    from ui.terminal_ui import start_ui
+    start_ui(assistant)
 
     
     logger.info("Buddy has fully shut down.")

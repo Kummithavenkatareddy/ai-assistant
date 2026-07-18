@@ -419,6 +419,23 @@ class AssistantManager:
                 else:
                     emit_event("IDLE")
 
+    def process_text(self, text: str) -> None:
+        """Wrapper for native UI text command processing."""
+        threading.Thread(
+            target=self.process_text_pipeline,
+            args=(text,),
+            daemon=True,
+            name="UIProcessTextThread"
+        ).start()
+
+    def process_voice(self) -> None:
+        """Wrapper for native UI voice command processing."""
+        threading.Thread(
+            target=self.listen_and_process,
+            daemon=True,
+            name="UIProcessVoiceThread"
+        ).start()
+
     def process_text_pipeline(self, text: str) -> None:
         """Core command pipeline with workflow support."""
         with request_scope():

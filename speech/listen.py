@@ -24,6 +24,15 @@ last_metrics = {
 _whisper_model = None
 _whisper_model_lock = threading.Lock()
 
+cancel_listening_event = threading.Event()
+
+def cancel_listening():
+    logger.info("[Speech] Set cancel_listening_event")
+    cancel_listening_event.set()
+
+def reset_cancel_listening():
+    cancel_listening_event.clear()
+
 def get_whisper_model():
     """Lazily load the Whisper Model to prevent blocking application startup."""
     global _whisper_model
@@ -60,6 +69,7 @@ def _record_and_transcribe(
         logger.error("PyAudio is not installed. Speech input is unavailable.")
         return ""
 
+    reset_cancel_listening()
     set_vad_active(True)
     try:
         with acquire_microphone("SpeechListener"):
@@ -151,6 +161,9 @@ def _record_and_transcribe(
 
             try:
                 while True:
+                    if cancel_listening_event.is_set():
+                        logger.info("[Speech] cancel_listening_event is set. Exiting recording loop.")
+                        break
                     current_time = time.time()
                     try:
                         data = stream.read(NATIVE_CHUNK, exception_on_overflow=False)
