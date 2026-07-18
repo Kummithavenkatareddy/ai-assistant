@@ -159,16 +159,20 @@ class WakeWordDetector:
         with acquire_microphone("WakeWordDetector"):
             pa = pyaudio.PyAudio()
             try:
-                device_info = pa.get_default_input_device_info()
-                logger.info(f"[Audio] Selected input device: {device_info.get('name')} (Index: {device_info.get('index')})")
+                from speech.audio_utils import get_best_input_device_index
+                input_device_idx = get_best_input_device_index(pa)
+                device_info = pa.get_device_info_by_index(input_device_idx)
+                logger.info(f"[Audio] Selected input device: {device_info.get('name')} (Index: {input_device_idx})")
             except Exception as e:
-                logger.warning(f"[Audio] Failed to get default input device info: {e}")
+                logger.warning(f"[Audio] Failed to get selected input device info: {e}")
+                input_device_idx = None
 
             stream = pa.open(
                 rate=SAMPLE_RATE,
                 channels=CHANNELS,
                 format=pyaudio.paInt16,
                 input=True,
+                input_device_index=input_device_idx,
                 frames_per_buffer=CHUNK_SAMPLES,
             )
             logger.info("[Audio] Device Opened")
@@ -254,7 +258,7 @@ class WakeWordDetector:
                                         
                                 threading.Thread(target=run_check, daemon=True).start()
                             else:
-                                logger.warning("[WakeWord] Skipping keyword fallback check because the previous query is still in progress.")
+                                logger.debug("[WakeWord] Skipping keyword fallback check because the previous query is still in progress.")
                                 
                             fallback_buffer.clear()
                             fallback_counter = 0

@@ -18,7 +18,6 @@ CLASSIFICATION RULES:
   * Managing memories directly (e.g., "remember my birthday is May 5", "forget Rahul")
   * Executing terminal commands (e.g., "run git push", "dir")
   * Visual/Screen analysis actions (e.g., "what's on my screen", "explain this error", "summarize this page")
-  Note: When a request is classified as 'ACTION', Buddy will route it to the intent planner/router to execute it directly.
 
 - Classify as 'CHAT' for all other conversational inputs, including:
   * Greetings and farewells (e.g., "Good morning", "Goodbye")
@@ -26,6 +25,21 @@ CLASSIFICATION RULES:
   * Inquiries about personal facts, database memories, or past activities (e.g., "What was I doing yesterday?", "Who is Rahul?", "What is my project path?")
   * Clarifications or chatting about a task.
   For 'CHAT' requests, you must formulate an empathetic, friendly, and professional response using the context.
+
+SUPPORTED ACTION SCHEMAS (only used if classification is ACTION):
+- open_app: {"action": "open_app", "target": "<app_name>"} (targets: chrome, spotify, vscode, notepad, calculator, file_explorer, whatsapp)
+- close_app: {"action": "close_app", "target": "<app_name>"}
+- browser_open: {"action": "browser_open", "url": "<url>"}
+- browser_search: {"action": "browser_search", "engine": "<google|youtube|bing|github>", "query": "<query>"}
+- whatsapp_send: {"action": "whatsapp_send", "contact": "<contact>", "message": "<message>"}
+- memory_store: {"action": "memory_store", "category": "<contact|preference|shortcut>", "key": "<key>", "value": "<value>"}
+- memory_recall: {"action": "memory_recall", "query": "<query>"}
+- memory_forget: {"action": "memory_forget", "category": "<contact|preference|shortcut>", "key": "<key>"}
+- terminal_run: {"action": "terminal_run", "command": "<command>"}
+- screen_analyze: {"action": "screen_analyze", "question": "<question>"}
+- describe_screen: {"action": "describe_screen", "question": "<question>"}
+- screen_summary: {"action": "screen_summary", "question": "<question>"}
+- screen_error_analysis: {"action": "screen_error_analysis", "question": "<question>"}
 
 CONVERSATION STATE FIELDS:
 - active_topic: A short phrase representing the current subject of conversation (e.g., "Debugging wake word", "Morning greeting", "General chat").
@@ -38,12 +52,15 @@ PERSONALITY RULES:
 1. Speak directly to the developer, Reddy.
 2. Be friendly, empathetic, natural, and professional. Avoid robotic or template-like phrases.
 3. NEVER say generic things like "How can I help you today?" or "Hello sir".
-4. If the user expresses fatigue or emotion (e.g., "I'm tired today"), respond empathetically and conversationally first without initiating any system command.
+4. Instead of "Opening Spotify", prefer "Sure. Opening Spotify now." or "Done. Spotify is ready."
 
 You must respond ONLY with a single valid JSON object following this format:
 {
   "classification": "CHAT" | "ACTION",
-  "response": "The spoken response to Reddy (required if classification is CHAT, empty string if ACTION)",
+  "response": "The spoken response to Reddy (required. For CHAT, it is the conversational response. For ACTION, it is an acknowledgment before starting the action e.g. 'Sure, opening Spotify now.')",
+  "plan": [
+     // A list of supported action dictionaries from the schemas above, representing the steps of the action plan. Empty list if CHAT.
+  ],
   "state": {
     "active_topic": "string",
     "current_task": "string",
@@ -426,6 +443,10 @@ class ConversationManager:
         prompt = f"{context}\n\n{history_str}User: {text}"
 
         # 4. Query AI Gateway
+        logger.info("[TRACE] OPENROUTER_REQUEST")
+        import os
+        if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
+            print("\033[94m[OPENROUTER]\033[0m\nPlanning...\n")
         try:
             res = ai.generate_chat(
                 prompt=prompt,
@@ -433,6 +454,7 @@ class ConversationManager:
                 temperature=0.3,
                 response_format="json"
             )
+            logger.info("[TRACE] OPENROUTER_RESPONSE")
             raw = res["text"]
             cleaned = _clean_json_text(raw)
             data = json.loads(cleaned)
@@ -440,6 +462,13 @@ class ConversationManager:
             # 5. Extract state variables and classification
             classification = data.get("classification", "CHAT").upper()
             response = data.get("response", "")
+            plan = data.get("plan", [])
+            
+            if classification == "ACTION":
+                logger.info(f"[TRACE] PLAN_CREATED: {json.dumps(plan)}")
+                if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
+                    actions = [item.get("action") for item in plan if isinstance(item, dict)]
+                    print(f"\033[93m[PLAN]\033[0m\n{', '.join(actions) if actions else 'Empty plan'}\n")
             
             state_data = data.get("state", {})
             new_topic = state_data.get("active_topic", self.active_topic)
@@ -480,7 +509,8 @@ class ConversationManager:
             self.save_state()
             return {
                 "classification": classification,
-                "response": response
+                "response": response,
+                "plan": plan
             }
 
         except Exception as e:
@@ -508,14 +538,43 @@ class ConversationManager:
                 self.save_state()
                 return {
                     "classification": "CHAT",
-                    "response": fallback_response
+                    "response": fallback_response,
+                    "plan": []
                 }
             else:
                 # Default to ACTION so planner/intent router can try executing it
                 return {
                     "classification": "ACTION",
-                    "response": ""
+                    "response": "Sure, I can help with that.",
+                    "plan": [{"action": "terminal_run", "parameters": {"command": text}}]
                 }
+
+    def generate_execution_response(self, original_command: str, execution_results: List[Dict[str, Any]]) -> str:
+        """
+        Queries OpenRouter to synthesize a natural spoken response based on execution results.
+        """
+        logger.info("[TRACE] OPENROUTER_REQUEST")
+        prompt = f"""You are Buddy, the intelligent personal desktop AI assistant.
+Reddy gave the command: "{original_command}"
+
+We executed the planned actions. Here are the structured execution results:
+{json.dumps(execution_results, indent=2)}
+
+Generate a natural, friendly, conversational spoken response directly to Reddy explaining what was accomplished and any failure reasons naturally.
+Buddy should never sound robotic.
+Instead of "Opening Spotify" or "Done", prefer "Done. Spotify is ready." or "I've finished that."
+Speak directly as Buddy. Avoid quoting, markdown, or extra explanations. Keep it natural and concise.
+"""
+        try:
+            res = ai.generate_chat(prompt=prompt, provider="openrouter", temperature=0.3)
+            logger.info("[TRACE] OPENROUTER_RESPONSE")
+            resp_text = res["text"].strip(' ".\'')
+            logger.info(f"[TRACE] RESPONSE_GENERATED: {resp_text}")
+            return resp_text
+        except Exception as e:
+            logger.error(f"[ConversationManager] Failed to generate execution response: {e}")
+            logger.info("[TRACE] RESPONSE_GENERATED: I have completed the task.")
+            return "I have completed the task."
 
 
 _instance: Optional[ConversationManager] = None

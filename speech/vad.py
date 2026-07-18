@@ -1,7 +1,12 @@
 import numpy as np
-import torch
-from silero_vad import load_silero_vad, VADIterator, get_speech_timestamps, collect_chunks
 from logs.logger import logger
+
+def __getattr__(name):
+    if name in ('load_silero_vad', 'VADIterator', 'get_speech_timestamps', 'collect_chunks'):
+        import silero_vad
+        return getattr(silero_vad, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 class SileroVADDetector:
     """Wrapper for Silero VAD to detect speech start/end and extract active speech."""
@@ -12,6 +17,11 @@ class SileroVADDetector:
         self.speech_pad_ms = speech_pad_ms
         self.min_speech_duration_ms = min_speech_duration_ms
         try:
+            import sys
+            curr_mod = sys.modules[__name__]
+            load_silero_vad = curr_mod.load_silero_vad
+            VADIterator = curr_mod.VADIterator
+
             self.model = load_silero_vad()
             self.iterator = VADIterator(
                 self.model,
@@ -41,6 +51,7 @@ class SileroVADDetector:
         if not self.iterator:
             return None
         try:
+            import torch
             # Convert numpy array to torch tensor
             tensor_chunk = torch.from_numpy(chunk)
             return self.iterator(tensor_chunk)
@@ -55,6 +66,12 @@ class SileroVADDetector:
         if self.model is None or len(audio) == 0:
             return audio
         try:
+            import torch
+            import sys
+            curr_mod = sys.modules[__name__]
+            get_speech_timestamps = curr_mod.get_speech_timestamps
+            collect_chunks = curr_mod.collect_chunks
+            
             tensor_audio = torch.from_numpy(audio)
             timestamps = get_speech_timestamps(
                 tensor_audio,

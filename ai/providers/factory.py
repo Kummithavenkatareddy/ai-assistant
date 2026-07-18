@@ -4,6 +4,7 @@ from ai.providers.base import BaseProvider
 from ai.providers.gemini_provider import GeminiProvider
 from ai.providers.ollama_provider import OllamaProvider
 from ai.providers.openrouter_provider import OpenRouterProvider
+from ai.providers.openai_provider import OpenAIProvider
 
 def get_provider(provider_name: Optional[str] = None) -> BaseProvider:
     """
@@ -11,7 +12,7 @@ def get_provider(provider_name: Optional[str] = None) -> BaseProvider:
     or the AI_PROVIDER environment variable.
     """
     if not provider_name:
-        provider_name = os.getenv("AI_PROVIDER", "gemini")
+        provider_name = os.getenv("AI_PROVIDER", "openrouter")
         
     provider_name = provider_name.lower().strip()
     
@@ -21,5 +22,7 @@ def get_provider(provider_name: Optional[str] = None) -> BaseProvider:
         return OllamaProvider()
     elif provider_name == "openrouter":
         return OpenRouterProvider()
+    elif provider_name == "openai":
+        return OpenAIProvider()
     else:
         raise ValueError(f"Unknown AI provider: {provider_name}")

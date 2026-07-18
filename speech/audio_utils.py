@@ -63,3 +63,81 @@ def trim_silence(audio: np.ndarray, model=None, sampling_rate: int = 16000) -> n
         logger.error(f"Error trimming silence: {e}")
         return audio
 
+def get_best_input_device_index(pa) -> dict:
+    """
+    Scans the available audio input devices and selects the most optimal one.
+    On Windows, prefers WASAPI (hostApi containing 'WASAPI') over DirectSound/MME
+    because DirectSound on Intel Smart Sound mic arrays often returns digital noise
+    instead of real speech audio.
+
+    Returns a dict with:
+        index: int - device index
+        native_rate: int - device's native sample rate
+        native_channels: int - device's native channel count
+    """
+    try:
+        from config.settings import load_settings
+        settings = load_settings()
+        # Allow hardcoding a specific index in settings.json if needed
+        configured_index = settings.get("audio", {}).get("input_device_index")
+        if configured_index is not None:
+            logger.info(f"[Audio] Using configured input device index: {configured_index}")
+            info = pa.get_device_info_by_index(int(configured_index))
+            return {
+                "index": int(configured_index),
+                "native_rate": int(info.get("defaultSampleRate", 16000)),
+                "native_channels": int(info.get("maxInputChannels", 1)),
+            }
+    except Exception as e:
+        logger.warning(f"[Audio] Failed to load input_device_index from settings: {e}")
+
+    try:
+        default_info = pa.get_default_input_device_info()
+        default_index = default_info.get('index', 0)
+        default_name = default_info.get('name', '')
+    except Exception as e:
+        logger.error(f"[Audio] Failed to query default input device: {e}")
+        return {"index": 0, "native_rate": 16000, "native_channels": 1}
+
+    logger.info(f"[Audio] System default input device: '{default_name}' (Index {default_index})")
+
+    # On Windows, try to find a WASAPI (non-loopback) device matching the default mic name.
+    # WASAPI provides the most reliable audio capture on modern Windows systems.
+    import sys
+    if sys.platform == "win32":
+        clean_default = default_name.replace('\x00', '').replace('\ufffd', '').strip()
+        prefix = clean_default[:20].lower()
+
+        # Priority: WASAPI > DirectSound > MME
+        wasapi_candidate = None
+        for i in range(pa.get_device_count()):
+            try:
+                info = pa.get_device_info_by_index(i)
+                if info.get('maxInputChannels', 0) <= 0:
+                    continue
+                name = info.get('name', '')
+                if 'Loopback' in name:
+                    continue
+                host_api = pa.get_host_api_info_by_index(info.get('hostApi', 0))
+                host_name = host_api.get('name', '')
+                if 'WASAPI' in host_name and name.lower().replace('\x00', '').replace('\ufffd', '')[:20].startswith(prefix[:15]):
+                    wasapi_candidate = {
+                        "index": i,
+                        "native_rate": int(info.get("defaultSampleRate", 48000)),
+                        "native_channels": int(info.get("maxInputChannels", 1)),
+                    }
+                    logger.info(f"[Audio] Found WASAPI input device: '{name}' (Index {i}, Rate: {wasapi_candidate['native_rate']}Hz, Ch: {wasapi_candidate['native_channels']})")
+                    break
+            except Exception:
+                continue
+
+        if wasapi_candidate:
+            logger.info(f"[Audio] Selected WASAPI device [{wasapi_candidate['index']}] for best audio quality")
+            return wasapi_candidate
+
+    # Fallback to system default
+    return {
+        "index": default_index,
+        "native_rate": int(default_info.get("defaultSampleRate", 16000)),
+        "native_channels": int(default_info.get("maxInputChannels", 1)),
+    }

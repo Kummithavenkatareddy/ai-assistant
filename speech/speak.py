@@ -6,6 +6,10 @@ from speech.speech_worker import get_speech_worker
 def speak(text: str, completed_event: Optional[threading.Event] = None) -> None:
     """Speaks the given text asynchronously using the SpeechWorker thread."""
     logger.info(f"Buddy says (enqueued): '{text}'")
+    import os
+    if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
+        if text.strip():
+            print(f"\033[96m[BUDDY]\033[0m\n{text}\n")
     get_speech_worker().speak(text, completed_event)
 
 def interrupt_speech() -> None:

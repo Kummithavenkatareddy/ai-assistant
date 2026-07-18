@@ -21,28 +21,43 @@ def test_websocket_lifecycle_and_events():
         # Test connection triggers startup greeting (instead of starting the service)
         with client.websocket_connect("/ws") as websocket:
             # Wait briefly for start task to invoke
-            time.sleep(0.1)
+            for _ in range(20):
+                if mock_greeting.call_count == 1:
+                    break
+                time.sleep(0.05)
             mock_greeting.assert_called_once()
             mock_start.assert_not_called()
             
             # Trigger LISTEN event
             websocket.send_json({"event": "LISTEN"})
-            time.sleep(0.1)
+            for _ in range(20):
+                if mock_listen.call_count == 1:
+                    break
+                time.sleep(0.05)
             mock_listen.assert_called_once()
             
             # Trigger SPEAK event
             websocket.send_json({"event": "SPEAK", "data": {"text": "hello"}})
-            time.sleep(0.1)
+            for _ in range(20):
+                if mock_speak.call_count == 1:
+                    break
+                time.sleep(0.05)
             mock_speak.assert_called_with("hello")
             
             # Trigger EXECUTE event
             websocket.send_json({"event": "EXECUTE"})
-            time.sleep(0.1)
+            for _ in range(20):
+                if mock_execute.call_count == 1:
+                    break
+                time.sleep(0.05)
             mock_execute.assert_called_once()
             
             # Trigger INJECT_TEXT event
             websocket.send_json({"event": "INJECT_TEXT", "data": {"text": "Open Spotify"}})
-            time.sleep(0.1)
+            for _ in range(20):
+                if mock_inject.call_count == 1:
+                    break
+                time.sleep(0.05)
             mock_inject.assert_called_with("Open Spotify")
             
         # Test disconnection does not stop the assistant

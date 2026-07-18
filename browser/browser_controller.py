@@ -14,6 +14,9 @@ browser commands in a single Buddy session.
 
 from __future__ import annotations
 
+import os
+import json
+import subprocess
 import urllib.parse
 from datetime import datetime
 from typing import Optional
@@ -54,6 +57,37 @@ _SEARCH_ENGINES: dict[str, str] = {
 CDP_ENDPOINT = "http://localhost:9222"
 
 
+import queue
+import threading
+import asyncio
+
+class BrowserWorkerThread(threading.Thread):
+    """
+    Dedicated background thread to run Playwright commands.
+    This isolates Playwright from any thread-pool/asyncio event loops.
+    """
+    def __init__(self):
+        super().__init__(name="BrowserWorkerThread", daemon=True)
+        self.work_queue = queue.Queue()
+
+    def run(self):
+        try:
+            asyncio.set_event_loop(None)
+        except Exception:
+            pass
+            
+        while True:
+            item = self.work_queue.get()
+            if item is None:
+                break
+            func, args, kwargs, res_queue = item
+            try:
+                res = func(*args, **kwargs)
+                res_queue.put((True, res))
+            except Exception as e:
+                res_queue.put((False, e))
+            self.work_queue.task_done()
+
 class BrowserController:
     """
     Singleton browser controller.
@@ -69,6 +103,7 @@ class BrowserController:
         self._context: Optional[BrowserContext] = None
         self._via_cdp: bool = False
         self._started: bool = False
+        self._worker: Optional[BrowserWorkerThread] = None
 
     # ------------------------------------------------------------------
     # Singleton access
@@ -81,6 +116,18 @@ class BrowserController:
             cls._instance = cls()
         return cls._instance
 
+    def run_on_thread(self, func, *args, **kwargs):
+        if not self._worker or not self._worker.is_alive():
+            self._worker = BrowserWorkerThread()
+            self._worker.start()
+        res_queue = queue.Queue()
+        self._worker.work_queue.put((func, args, kwargs, res_queue))
+        success, val = res_queue.get()
+        if success:
+            return val
+        else:
+            raise val
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -91,16 +138,82 @@ class BrowserController:
 
         Returns True on success, False on failure.
         """
+        return self.run_on_thread(self._start_impl)
+
+    def _start_impl(self) -> bool:
         if self._started:
             return True
         try:
             self._playwright = sync_playwright().start()
+            
+            # 1. Try to connect to an existing Chrome instance via CDP
             if self._try_cdp_connect():
                 logger.info("[Browser] Connected to existing Chrome via CDP.")
                 self._via_cdp = True
-            else:
-                self._launch_new_browser()
-                logger.info("[Browser] Launched new Playwright Chromium instance.")
+                self._started = True
+                return True
+
+            # 2. Check if Chrome is already running on the system (non-CDP debug mode)
+            try:
+                from actions.app_actions import find_pids_by_name
+                chrome_running = len(find_pids_by_name("chrome.exe")) > 0
+            except Exception as e:
+                logger.warning(f"[Browser] Error checking running Chrome processes: {e}")
+                chrome_running = False
+
+            if chrome_running:
+                speech = self._get_speech_service()
+                if speech:
+                    import threading
+                    evt = threading.Event()
+                    speech.speak("Chrome is already running. Please close all Chrome windows so I can launch it with your profile. I am waiting.", evt)
+                    logger.warning("[Browser] Chrome is already running without debugging. Prompting user and waiting for speech to complete.")
+                    evt.wait(timeout=10.0)
+                else:
+                    logger.warning("[Browser] Chrome is already running without debugging.")
+                
+                # Wait for up to 10 seconds for user to close Chrome
+                import time
+                for _ in range(20):
+                    time.sleep(0.5)
+                    try:
+                        if len(find_pids_by_name("chrome.exe")) == 0:
+                            chrome_running = False
+                            break
+                    except Exception:
+                        break
+
+            # 3. Locate Chrome executable
+            chrome_path = self._find_chrome_exe()
+
+            # 4. If Chrome is not running and we found the executable, launch it with chosen profile
+            if not chrome_running and chrome_path:
+                profiles = self._get_chrome_profiles()
+                profile_key = self._select_chrome_profile(profiles)
+                logger.info(f"[Browser] Launching Google Chrome from {chrome_path} with profile: {profile_key}")
+                
+                subprocess.Popen([chrome_path, "--remote-debugging-port=9222", f"--profile-directory={profile_key}"])
+                
+                # Wait/Poll for connection
+                connected = False
+                import time
+                for _ in range(10):
+                    time.sleep(0.5)
+                    if self._try_cdp_connect():
+                        connected = True
+                        break
+                
+                if connected:
+                    logger.info("[Browser] Connected to newly launched Chrome via CDP.")
+                    self._via_cdp = True
+                    self._started = True
+                    return True
+                else:
+                    logger.warning("[Browser] Failed to connect to launched Chrome via CDP.")
+
+            # 5. Fallback: Launch Playwright's default Chromium
+            self._launch_new_browser()
+            logger.info("[Browser] Launched new Playwright Chromium instance.")
             self._started = True
             return True
         except Exception as exc:
@@ -109,6 +222,15 @@ class BrowserController:
 
     def stop(self) -> None:
         """Close the browser session and stop Playwright."""
+        if self._worker and self._worker.is_alive():
+            try:
+                self.run_on_thread(self._stop_impl)
+            except Exception:
+                pass
+            self._worker.work_queue.put(None)
+            self._worker = None
+
+    def _stop_impl(self) -> None:
         try:
             if self._browser and not self._via_cdp:
                 self._browser.close()
@@ -137,6 +259,9 @@ class BrowserController:
         Returns:
             True on success, False otherwise.
         """
+        return self.run_on_thread(self._open_url_impl, url)
+
+    def _open_url_impl(self, url: str) -> bool:
         resolved = _NAMED_URLS.get(url.lower(), url)
         if not resolved.startswith(("http://", "https://")):
             resolved = "https://" + resolved
@@ -164,6 +289,9 @@ class BrowserController:
         Returns:
             True on success, False if engine is unsupported.
         """
+        return self.run_on_thread(self._search_impl, engine, query)
+
+    def _search_impl(self, engine: str, query: str) -> bool:
         template = _SEARCH_ENGINES.get(engine.lower())
         if template is None:
             logger.warning(f"[Browser] Unsupported search engine: {engine!r}")
@@ -172,11 +300,170 @@ class BrowserController:
         encoded = urllib.parse.quote_plus(query)
         url = template.format(query=encoded)
         logger.info(f"[Browser] search | engine={engine!r}, query={query!r} => {url!r}")
-        return self.open_url(url)
+        return self._open_url_impl(url)
 
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
+
+    def _find_chrome_exe(self) -> Optional[str]:
+        # Try registry
+        try:
+            from core.app_resolver import get_app_resolver
+            path = get_app_resolver().get_registry_path("chrome")
+            if path and os.path.exists(path):
+                return path
+        except Exception:
+            pass
+            
+        # Common paths
+        paths = [
+            "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+            os.path.expandvars("%LOCALAPPDATA%\\Google\\Chrome\\Application\\chrome.exe")
+        ]
+        for p in paths:
+            if os.path.exists(p):
+                return p
+                
+        # System path
+        import shutil
+        path = shutil.which("chrome.exe")
+        if path:
+            return path
+            
+        return None
+
+    def _get_chrome_profiles(self) -> dict:
+        path = os.path.expandvars('%LOCALAPPDATA%/Google/Chrome/User Data/Local State')
+        if not os.path.exists(path):
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            info = data.get("profile", {}).get("info_cache", {})
+            return {
+                k: {
+                    "name": v.get("name", ""),
+                    "user_name": v.get("user_name", "")
+                }
+                for k, v in info.items()
+            }
+        except Exception as e:
+            logger.error(f"[Browser] Error reading Chrome profiles: {e}")
+            return {}
+
+    def _get_speech_service(self):
+        try:
+            from ws.server import assistant
+            return assistant.speech
+        except Exception:
+            try:
+                from services.speech_service import SpeechService
+                return SpeechService()
+            except Exception:
+                return None
+
+    def _select_chrome_profile(self, profiles: dict) -> str:
+        if not profiles:
+            return "Default"
+            
+        if len(profiles) == 1:
+            return list(profiles.keys())[0]
+
+        profile_details = []
+        for k, v in profiles.items():
+            name = v.get("name")
+            email = v.get("user_name")
+            if name:
+                if email:
+                    profile_details.append(f"{name} ({email})")
+                else:
+                    profile_details.append(name)
+            else:
+                profile_details.append(k)
+        
+        prompt = f"Which Chrome profile would you like to use? {', '.join(profile_details)}."
+        speech = self._get_speech_service()
+        
+        if speech:
+            try:
+                import threading
+                evt = threading.Event()
+                speech.speak(prompt, evt)
+                evt.wait(timeout=10.0)
+                answer = speech.listen_quick(timeout=6, phrase_time_limit=6)
+                if answer:
+                    logger.info(f"[Browser] Speech profile selection received: '{answer}'")
+                    answer_clean = answer.lower().strip()
+                    keys = list(profiles.keys())
+                    
+                    if any(w in answer_clean for w in ["first", "1st", "one"]):
+                        return keys[0]
+                    elif any(w in answer_clean for w in ["second", "2nd", "two"]):
+                        return keys[1] if len(keys) > 1 else keys[0]
+                    elif any(w in answer_clean for w in ["third", "3rd", "three"]):
+                        return keys[2] if len(keys) > 2 else keys[0]
+                        
+                    for key, info in profiles.items():
+                        name = info.get("name", "").lower()
+                        email = info.get("user_name", "").lower()
+                        if name and name in answer_clean:
+                            return key
+                        if email and email.split('@')[0] in answer_clean:
+                            return key
+            except Exception as e:
+                logger.warning(f"[Browser] Failed to get speech selection: {e}")
+                
+        # Console input fallback if speech not available / didn't get answer
+        print(f"\n[Chrome Profile Selection]")
+        keys = list(profiles.keys())
+        for idx, (key, info) in enumerate(profiles.items()):
+            print(f"  {idx + 1}. {info.get('name')} ({info.get('user_name')}) [Dir: {key}]")
+        print("Select profile (1-{}): ".format(len(keys)), end="", flush=True)
+        
+        import msvcrt
+        import time
+        # Flush the console input buffer to discard any residual keys
+        while msvcrt.kbhit():
+            try:
+                msvcrt.getch()
+            except Exception:
+                pass
+        start_time = time.time()
+        input_str = ""
+        while time.time() - start_time < 5.0:
+            if msvcrt.kbhit():
+                try:
+                    ch = msvcrt.getwche()
+                    if ch in ('\r', '\n'):
+                        break
+                    input_str += ch
+                except Exception:
+                    try:
+                        ch_bytes = msvcrt.getche()
+                        if ch_bytes in (b'\r', b'\n'):
+                            break
+                        ch_str = ch_bytes.decode('utf-8', errors='ignore')
+                        input_str += ch_str
+                    except Exception:
+                        pass
+            time.sleep(0.1)
+        print()
+        
+        if input_str:
+            try:
+                val = int(input_str.strip())
+                if 1 <= val <= len(keys):
+                    return keys[val - 1]
+            except ValueError:
+                input_clean = input_str.lower().strip()
+                for key, info in profiles.items():
+                    name = info.get("name", "").lower()
+                    if name and name in input_clean:
+                        return key
+                        
+        return "Default" if "Default" in profiles else keys[0]
 
     def _try_cdp_connect(self) -> bool:
         """
@@ -207,7 +494,7 @@ class BrowserController:
         Ensures the browser is started first.
         """
         if not self._started:
-            if not self.start():
+            if not self._start_impl():
                 logger.error("[Browser] Cannot get page — browser not started.")
                 return None
 

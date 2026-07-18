@@ -248,19 +248,21 @@ last_llm_sec_lock = threading.Lock()
 def route_intent(text: str) -> Any:
     """
     Unified AI intent router.
-    Rule Engine → Ollama (Llama 3) → Gemini Fallback → Safe Response
+    Rule Engine → OpenRouter → Safe Response
+    (Ollama and Gemini fallbacks are deprecated/inactive).
     """
     import time
+    import ai
+    import os
     global last_llm_sec
     start_time = time.time()
     try:
+        provider = os.getenv("AI_PROVIDER", "ollama").lower().strip()
+        
         if not text or not text.strip():
             return IntentResult(action="unknown", parameters={"reason": "Empty input"}, matched_by="fallback")
 
         # 1. Rule Engine (fast deterministic commands)
-        # NOTE: This is a duplicate lookup. The WorkflowPlanner already runs rule matching
-        # during compiling, but we do it again here as a final fallback safety bypass for
-        # direct execution calls that bypass the planner, or dynamic executions.
         rule_result = _rule_engine.match(text)
         if rule_result is not None:
             logger.info(f"[llm_router] Resolved via Rule Engine (direct bypass) → action={rule_result.action}")
@@ -268,32 +270,70 @@ def route_intent(text: str) -> Any:
             rule_result.fallback_count = 0
             return rule_result
 
-        logger.info("[LLM] Sending request")
-        # 2. Try Ollama local Llama 3
-        try:
-            logger.info(f"[llm_router] Querying Ollama local Llama 3 for: '{text}'")
-            res = _ollama_llm(text, fallback_count=0)
-            logger.info("[LLM] Response received")
-            return res
-        except Exception as exc:
-            # Fallback to Gemini on Ollama JSON or connection/timeout exceptions
-            logger.warning(f"[llm_router] Ollama execution failed/JSON invalid ({exc}). Cascading to Gemini...")
+        if provider == "openrouter":
+            logger.info("[LLM] Sending request to OpenRouter")
+            # 2. OpenRouter only
             try:
-                res = _gemini_fallback(text, fallback_count=1)
+                logger.info(f"[llm_router] Querying OpenRouter for: '{text}'")
+                prompt = f"""You are an AI command parser for a desktop assistant.
+Convert user input into STRICT JSON only.
+No explanation. No markdown. No extra text.
+
+Supported actions:
+- open_app: {{"action": "open_app", "target": "<app_name>"}} (targets: chrome, spotify, vscode, notepad, calculator, file_explorer)
+- close_app: {{"action": "close_app", "target": "<app_name>"}}
+- browser_open: {{"action": "browser_open", "url": "<url>"}}
+- browser_search: {{"action": "browser_search", "engine": "<google|youtube|bing|github>", "query": "<query>"}}
+- whatsapp_send: {{"action": "whatsapp_send", "contact": "<contact>", "message": "<message>"}}
+- memory_store: {{"action": "memory_store", "category": "<contact|preference|shortcut>", "key": "<key>", "value": "<value>"}}
+- memory_recall: {{"action": "memory_recall", "query": "<query>"}}
+- memory_forget: {{"action": "memory_forget", "category": "<contact|preference|shortcut>", "key": "<key>"}}
+- terminal_run: {{"action": "terminal_run", "command": "<command>"}}
+- screen_analyze: {{"action": "screen_analyze", "question": "<question>"}}
+- describe_screen: {{"action": "describe_screen", "question": "<question>"}}
+- screen_summary: {{"action": "screen_summary", "question": "<question>"}}
+- screen_error_analysis: {{"action": "screen_error_analysis", "question": "<question>"}}
+- unknown: {{"action": "unknown", "reason": "<reason>"}}
+
+User input:
+{text}
+
+Return format:
+[ {{ "action": "...", "target/query": "..." }} ]
+"""
+                res = ai.generate_chat(prompt=prompt, provider="openrouter", response_format="json")
+                cleaned = _clean_json_text(res["text"])
+                parsed_data = json.loads(cleaned)
+                return _normalize_llm_json(parsed_data, source="openrouter", fallback_count=0)
+            except Exception as exc:
+                logger.error(f"[llm_router] OpenRouter execution failed: {exc}")
+                return SAFE_FALLBACK_RESPONSE
+        else:
+            # 2. Try Ollama local Llama 3
+            try:
+                logger.info(f"[llm_router] Querying Ollama local Llama 3 for: '{text}'")
+                res = _ollama_llm(text, fallback_count=0)
                 logger.info("[LLM] Response received")
                 return res
-            except AIUnavailableException as ai_exc:
-                logger.error(f"[llm_router] Gemini AI service unavailable: {ai_exc}")
-                return IntentResult(
-                    action="ai_unavailable",
-                    parameters={"reason": str(ai_exc)},
-                    source="gemini",
-                    matched_by="gemini",
-                    fallback_count=1
-                )
-            except Exception as gem_exc:
-                logger.error(f"[llm_router] Gemini fallback failed: {gem_exc}. Returning safe response.")
-                return SAFE_FALLBACK_RESPONSE
+            except Exception as exc:
+                # Fallback to Gemini on Ollama JSON or connection/timeout exceptions
+                logger.warning(f"[llm_router] Ollama execution failed/JSON invalid ({exc}). Cascading to Gemini...")
+                try:
+                    res = _gemini_fallback(text, fallback_count=1)
+                    logger.info("[LLM] Response received")
+                    return res
+                except AIUnavailableException as ai_exc:
+                    logger.error(f"[llm_router] Gemini AI service unavailable: {ai_exc}")
+                    return IntentResult(
+                        action="ai_unavailable",
+                        parameters={"reason": str(ai_exc)},
+                        source="gemini",
+                        matched_by="gemini",
+                        fallback_count=1
+                    )
+                except Exception as gem_exc:
+                    logger.error(f"[llm_router] Gemini fallback failed: {gem_exc}. Returning safe response.")
+                    return SAFE_FALLBACK_RESPONSE
     finally:
         with last_llm_sec_lock:
             last_llm_sec = time.time() - start_time

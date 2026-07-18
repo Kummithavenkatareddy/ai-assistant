@@ -1,13 +1,14 @@
 import io
 import time
+import threading
 import numpy as np
+import scipy.signal
 try:
     import pyaudio
 except ImportError:
     pyaudio = None
 
 from config.settings import WHISPER_MODEL_SIZE
-from faster_whisper import WhisperModel
 from logs.logger import logger
 from speech.vad import SileroVADDetector
 from speech.audio_utils import resample_audio, normalize_audio, trim_silence, convert_to_mono
@@ -20,13 +21,29 @@ last_metrics = {
     "whisper_sec": 0.0
 }
 
-logger.info("Initializing Speech Recognition and Whisper Model...")
-# Load whisper model
-try:
-    whisper_model = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
-except Exception as e:
-    logger.error(f"Failed to load Whisper model: {e}")
-    whisper_model = None
+_whisper_model = None
+_whisper_model_lock = threading.Lock()
+
+def get_whisper_model():
+    """Lazily load the Whisper Model to prevent blocking application startup."""
+    global _whisper_model
+    if _whisper_model is None:
+        with _whisper_model_lock:
+            if _whisper_model is None:
+                logger.info("Initializing Speech Recognition and Whisper Model...")
+                try:
+                    from faster_whisper import WhisperModel
+                    _whisper_model = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
+                except Exception as e:
+                    logger.error(f"Failed to load Whisper model: {e}")
+                    _whisper_model = None
+    return _whisper_model
+
+def __getattr__(name):
+    if name == 'whisper_model':
+        return get_whisper_model()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 def _record_and_transcribe(
     timeout: int,
@@ -47,39 +64,53 @@ def _record_and_transcribe(
     try:
         with acquire_microphone("SpeechListener"):
             p = pyaudio.PyAudio()
-            RATE = 16000
-            CHANNELS = 1
+            TARGET_RATE = 16000
             FORMAT = pyaudio.paInt16
-            CHUNK_SIZE = 512  # 32 ms at 16kHz
+            VAD_CHUNK = 512  # 32 ms at 16kHz — required by Silero VAD
             VAD_THRESHOLD = 0.4  # Slightly sensitive to catch beginning of speech
 
-            # Pre-roll configuration
-            # 0.5s pre-roll is 0.5 * 16000 = 8000 samples, which is ~16 chunks of 512
-            max_pre_roll = int(0.5 * RATE / CHUNK_SIZE)
+            # Get optimal device with native rate/channels
+            try:
+                from speech.audio_utils import get_best_input_device_index
+                device_meta = get_best_input_device_index(p)
+                input_device_idx = device_meta["index"]
+                native_rate = device_meta["native_rate"]
+                native_channels = device_meta["native_channels"]
+                device_info = p.get_device_info_by_index(input_device_idx)
+                logger.info(f"[Audio] Selected input device: {device_info.get('name')} (Index: {input_device_idx}, Rate: {native_rate}Hz, Ch: {native_channels})")
+            except Exception as e:
+                logger.warning(f"[Audio] Failed to get selected input device info: {e}. Falling back to defaults.")
+                input_device_idx = None
+                native_rate = TARGET_RATE
+                native_channels = 1
+
+            # Calculate native chunk size to produce ~32ms of audio
+            native_rate = max(native_rate, TARGET_RATE)  # safeguard against invalid rates
+            NATIVE_CHUNK = max(int(native_rate * 0.032), 512)  # e.g. 48000 * 0.032 = 1536, min 512
+            needs_resample = (native_rate != TARGET_RATE)
+            needs_stereo_convert = (native_channels >= 2)
+
+            # Pre-roll configuration (in native chunks)
+            max_pre_roll = max(int(0.5 * native_rate / NATIVE_CHUNK), 1)
             pre_roll_chunks = []
 
             logger.info("Initializing VAD detector...")
             vad = SileroVADDetector(
                 threshold=VAD_THRESHOLD,
-                sampling_rate=RATE,
+                sampling_rate=TARGET_RATE,
                 min_silence_duration_ms=min_silence_ms,
                 speech_pad_ms=400,
                 min_speech_duration_ms=250
             )
 
             try:
-                device_info = p.get_default_input_device_info()
-                logger.info(f"[Audio] Selected input device: {device_info.get('name')} (Index: {device_info.get('index')})")
-            except Exception as e:
-                logger.warning(f"[Audio] Failed to get default input device info: {e}")
-
-            try:
                 stream = p.open(
                     format=FORMAT,
-                    channels=CHANNELS,
-                    rate=RATE,
+                    channels=native_channels,
+                    rate=native_rate,
                     input=True,
-                    frames_per_buffer=CHUNK_SIZE
+                    input_device_index=input_device_idx,
+                    frames_per_buffer=NATIVE_CHUNK
                 )
                 logger.info("[Audio] Device Opened")
             except Exception as e:
@@ -91,33 +122,60 @@ def _record_and_transcribe(
             # Emit Speech Recognition Started
             emit_event("LISTENING", {"status": "recording"})
             
-            recorded_chunks = []
+            recorded_chunks = []  # stores raw bytes from stream
             speech_started = False
             start_time = time.time()
             speech_start_time = None
             max_amplitude = 0.0
+            read_count = 0
+            chunk_duration = NATIVE_CHUNK / native_rate  # seconds per read
+
+            def _to_vad_chunk(raw_data: bytes) -> np.ndarray:
+                """Convert raw native audio bytes to a 16kHz mono float32 VAD chunk."""
+                arr = np.frombuffer(raw_data, dtype=np.int16).astype(np.float32) / 32768.0
+                # Stereo to mono
+                if needs_stereo_convert and len(arr) % native_channels == 0:
+                    arr = arr.reshape(-1, native_channels).mean(axis=1)
+                # Resample to 16kHz
+                if needs_resample:
+                    target_len = int(len(arr) * TARGET_RATE / native_rate)
+                    if target_len == 0:
+                        return np.zeros(VAD_CHUNK, dtype=np.float32)
+                    arr = scipy.signal.resample(arr, target_len).astype(np.float32)
+                # Pad or trim to exactly VAD_CHUNK samples
+                if len(arr) >= VAD_CHUNK:
+                    arr = arr[:VAD_CHUNK]
+                else:
+                    arr = np.pad(arr, (0, VAD_CHUNK - len(arr)))
+                return arr
 
             try:
                 while True:
                     current_time = time.time()
                     try:
-                        data = stream.read(CHUNK_SIZE, exception_on_overflow=False)
+                        data = stream.read(NATIVE_CHUNK, exception_on_overflow=False)
+                        read_count += 1
+                        # Throttle reads to real-time to prevent non-blocking overflow
+                        expected_time = read_count * chunk_duration
+                        actual_elapsed = time.time() - start_time
+                        if actual_elapsed < expected_time:
+                            time.sleep(expected_time - actual_elapsed)
                         logger.debug(f"[Audio] Samples Received: {len(data)} bytes")
                         increment_audio_frames()
                     except Exception as e:
                         logger.warning(f"Audio read warning: {e}")
                         continue
 
-                    chunk_int16 = np.frombuffer(data, dtype=np.int16)
-                    chunk_float32 = chunk_int16.astype(np.float32) / 32768.0
+                    # Convert to 16kHz mono for VAD
+                    vad_chunk = _to_vad_chunk(data)
 
                     # Calculate and emit live amplitude
-                    peak = float(np.max(np.abs(chunk_float32)))
+                    peak = float(np.max(np.abs(vad_chunk)))
                     max_amplitude = max(max_amplitude, peak)
                     emit_event("LISTENING", {"amplitude": peak})
 
                     # Feed to VAD iterator
-                    vad_res = vad.process_chunk(chunk_float32)
+                    vad_res = vad.process_chunk(vad_chunk)
 
                     if not speech_started:
                         # Keep rolling pre-roll buffer
@@ -128,6 +186,9 @@ def _record_and_transcribe(
                         if vad_res and 'start' in vad_res:
                             logger.info("[VAD] Speech Detected")
                             logger.info("[Speech] Detected speech start!")
+                            import os
+                            if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
+                                print("\033[96m[VAD]\033[0m\nSpeech started\n")
                             speech_started = True
                             speech_start_time = current_time
                             # Collect pre-roll chunks
@@ -141,8 +202,15 @@ def _record_and_transcribe(
                         recorded_chunks.append(data)
 
                         if vad_res and 'end' in vad_res:
-                            logger.info("[Speech] Detected speech end.")
-                            break
+                            segment_duration = current_time - speech_start_time
+                            if segment_duration >= 0.5:
+                                logger.info("[Speech] Detected speech end.")
+                                import os
+                                if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
+                                    print("\033[96m[VAD]\033[0m\nSpeech ended\n")
+                                break
+                            else:
+                                logger.info(f"[Speech] Ignored end signal since segment duration was too short ({segment_duration:.2f}s < 0.5s)")
 
                         if current_time - speech_start_time > phrase_time_limit:
                             logger.info(f"[Speech] Reached phrase time limit of {phrase_time_limit}s.")
@@ -167,17 +235,21 @@ def _record_and_transcribe(
             speak("I didn't hear any audio. Is your microphone muted?")
         return ""
 
-    # Concatenate all recorded chunks
+    # Concatenate all recorded chunks and convert to 16kHz mono float32
     full_wav_bytes = b"".join(recorded_chunks)
     audio_data = np.frombuffer(full_wav_bytes, dtype=np.int16).astype(np.float32) / 32768.0
 
-    # Apply preprocessing utilities
-    audio_data = convert_to_mono(audio_data)
-    audio_data = resample_audio(audio_data, RATE, 16000)
+    # Stereo to mono
+    if needs_stereo_convert and len(audio_data) % native_channels == 0:
+        audio_data = audio_data.reshape(-1, native_channels).mean(axis=1)
+
+    # Resample to 16kHz
+    audio_data = resample_audio(audio_data, native_rate, TARGET_RATE)
+    # Peak-normalize to amplify weak microphone signals
     audio_data = normalize_audio(audio_data)
     
     # Trim silence to isolate the clean speech utterance
-    clean_audio = trim_silence(audio_data, vad.model, 16000)
+    clean_audio = trim_silence(audio_data, vad.model, TARGET_RATE)
 
     if len(clean_audio) == 0:
         logger.info("[Speech] Trimmed audio is empty.")
@@ -186,7 +258,8 @@ def _record_and_transcribe(
     audio_len_sec = len(clean_audio) / 16000.0
     logger.info(f"[Speech] Detected {audio_len_sec:.1f}s of speech")
 
-    if whisper_model is None:
+    model = get_whisper_model()
+    if model is None:
         logger.error("Whisper model is not available.")
         return ""
 
@@ -194,7 +267,7 @@ def _record_and_transcribe(
     try:
         logger.info("[Timing] Whisper started")
         whisper_start = time.time()
-        segments, info = whisper_model.transcribe(clean_audio, beam_size=beam_size)
+        segments, info = model.transcribe(clean_audio, beam_size=beam_size)
         segments = list(segments)
 
         avg_logprob = sum(seg.avg_logprob for seg in segments) / len(segments) if segments else 0.0
@@ -210,6 +283,9 @@ def _record_and_transcribe(
             confidence = "low"
 
         logger.info(f"[Whisper] Transcript: \"{transcribed_text}\"")
+        import os
+        if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
+            print(f"\033[92m[WHISPER]\033[0m\n{transcribed_text}\n")
         logger.info(f"[Confidence] {confidence} (avg_logprob: {avg_logprob:.2f}, no_speech_prob: {no_speech_prob:.2f})")
 
         # Retry with extended (untrimmed) buffer if confidence is low, or output is empty
@@ -217,7 +293,7 @@ def _record_and_transcribe(
             logger.warning("[Speech] Low confidence or empty transcription. Retrying with extended buffer.")
             
             # The untrimmed audio_data already contains pre-roll and extra tail silence
-            segments_retry, _ = whisper_model.transcribe(audio_data, beam_size=beam_size)
+            segments_retry, _ = model.transcribe(audio_data, beam_size=beam_size)
             segments_retry = list(segments_retry)
 
             avg_logprob_retry = sum(seg.avg_logprob for seg in segments_retry) / len(segments_retry) if segments_retry else 0.0

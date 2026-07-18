@@ -2,6 +2,10 @@
 Main entry point for Buddy AI Assistant (Production Version).
 """
 
+import os
+from dotenv import load_dotenv
+load_dotenv()
+
 import sys
 from logs.logger import logger
 from services.assistant_manager import AssistantManager
@@ -17,18 +21,30 @@ def main() -> None:
     assistant.start()
     
     # 2.5 Start WebSocket Web Server (FastAPI + uvicorn)
-    import uvicorn
-    import threading
-    
-    def run_server():
-        logger.info("[Main] Launching FastAPI server on port 8000...")
-        try:
-            uvicorn.run("ws.server:app", host="0.0.0.0", port=8000, log_level="warning")
-        except Exception as e:
-            logger.error(f"[Main] FastAPI server encountered an error: {e}")
+    enable_frontend = os.getenv("ENABLE_FRONTEND", "true").lower().strip() != "false"
+    if enable_frontend:
+        import uvicorn
+        import threading
         
-    server_thread = threading.Thread(target=run_server, daemon=True, name="UvicornServerThread")
-    server_thread.start()
+        def run_server():
+            logger.info("[Main] Launching FastAPI server on port 8000...")
+            try:
+                uvicorn.run("ws.server:app", host="0.0.0.0", port=8000, log_level="warning")
+            except Exception as e:
+                logger.error(f"[Main] FastAPI server encountered an error: {e}")
+            
+        server_thread = threading.Thread(target=run_server, daemon=True, name="UvicornServerThread")
+        server_thread.start()
+    else:
+        logger.info("[Main] Frontend is disabled (ENABLE_FRONTEND=false). Running in standalone terminal mode.")
+        print("\n------------------------------------")
+        print("Buddy AI Assistant")
+        print("Ready.")
+        if os.getenv("CONTINUOUS_LISTEN", "false").lower().strip() == "true":
+            print("Listening continuously for commands...")
+        else:
+            print('Say "Buddy" to begin...')
+        print("------------------------------------\n")
     
     # 3. Start System Tray (Blocks the main thread, keeping the app alive)
     tray = TrayService(assistant)

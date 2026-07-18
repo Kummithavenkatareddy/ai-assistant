@@ -158,24 +158,15 @@ def _clean_json_text(text: str) -> str:
 
 def ask_ai_general(prompt: str) -> str:
     """
-    Queries active provider via AI Gateway, and falls back to Gemini if it fails.
+    Queries active provider via AI Gateway (forced to openrouter).
     """
-    import os
     import ai
-    active_provider = os.getenv("AI_PROVIDER", "gemini").lower().strip()
     try:
-        logger.info(f"[ProactiveEngine] Querying Gateway active provider: {active_provider}...")
-        res = ai.generate_chat(prompt=prompt, provider=active_provider)
+        logger.info("[ProactiveEngine] Querying OpenRouter...")
+        res = ai.generate_chat(prompt=prompt, provider="openrouter")
         return res["text"]
     except Exception as exc:
-        logger.warning(f"[ProactiveEngine] Active provider {active_provider} query failed: {exc}. Trying Gemini fallback...")
-        if active_provider != "gemini":
-            try:
-                res = ai.generate_chat(prompt=prompt, provider="gemini")
-                return res["text"]
-            except Exception as g_exc:
-                logger.error(f"[ProactiveEngine] Gemini fallback failed: {g_exc}")
-                raise g_exc
+        logger.error(f"[ProactiveEngine] OpenRouter query failed: {exc}")
         raise exc
 
 

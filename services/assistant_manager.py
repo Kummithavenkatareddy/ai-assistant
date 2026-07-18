@@ -175,24 +175,36 @@ class AssistantManager:
         except Exception as e:
             logger.error(f"Failed to start DesktopContextManager / subscribe EpisodicMemoryManager: {e}")
 
-        # Initialize and start wake word background thread
+        # Initialize and start wake word background thread or continuous listening loop
         if self._running or (self.supervisor and self.is_wakeword_running()):
             logger.warning("[AssistantManager] Assistant is already running.")
             return
 
         try:
-            if self.wake_word.start():
+            import os
+            continuous_listen = os.getenv("CONTINUOUS_LISTEN", "false").lower().strip() == "true"
+            if continuous_listen:
                 self._running = True
+                self.conversation_mode = True
                 if self.supervisor is None:
                     self.supervisor = WakeWordSupervisor(self._run_loop)
                 self.supervisor.start()
-                logger.info("[AssistantManager] Wake-word detection thread started successfully via Supervisor.")
+                logger.info("[AssistantManager] Standalone continuous listening thread started via Supervisor.")
                 if self.proactive_engine:
                     self.proactive_engine.start()
             else:
-                logger.error("[AssistantManager] Failed to start wake word service.")
+                if self.wake_word.start():
+                    self._running = True
+                    if self.supervisor is None:
+                        self.supervisor = WakeWordSupervisor(self._run_loop)
+                    self.supervisor.start()
+                    logger.info("[AssistantManager] Wake-word detection thread started successfully via Supervisor.")
+                    if self.proactive_engine:
+                        self.proactive_engine.start()
+                else:
+                    logger.error("[AssistantManager] Failed to start wake word service.")
         except Exception as e:
-            logger.error(f"Failed to start wake word service: {e}")
+            logger.error(f"Failed to start supervisor loop: {e}")
 
     def stop(self) -> None:
         """Deactivates session when frontend disconnects."""
@@ -233,9 +245,15 @@ class AssistantManager:
     def _run_loop(self) -> None:
         """Background loop thread that waits for wake word, then triggers listening."""
         logger.info("[AssistantManager] Thread lifecycle: Starting wake-word detection loop.")
+        import os
+        continuous_listen = os.getenv("CONTINUOUS_LISTEN", "false").lower().strip() == "true"
         while self._running:
             try:
-                if self.conversation_mode:
+                if continuous_listen:
+                    self.conversation_mode = True
+                    logger.info("[ContinuousListen] Active. Listening for command...")
+                    self.listen_and_process()
+                elif self.conversation_mode:
                     # Check inactivity timeout before listening
                     elapsed = time.time() - self.last_interaction_time
                     timeout = self.get_conversation_timeout()
@@ -260,6 +278,9 @@ class AssistantManager:
                         break
 
                     if wake_word:
+                        import os
+                        if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
+                            print(f"\n\033[95m[WAKE]\033[0m\nDetected: {wake_word}\n")
                         wake_received_time = time.time()
                         propagation_delta = (wake_received_time - self.wake_word.last_detection_timestamp) * 1000
                         logger.info("[Timing] Wake detected")
@@ -340,7 +361,10 @@ class AssistantManager:
 
         try:
             logger.info("[Timing] Listening started")
+            logger.info("[TRACE] VOICE_RECEIVED")
             command_text = self.speech.listen()
+            if command_text:
+                logger.info(f"[TRACE] TRANSCRIBED: {command_text}")
             
             if not command_text:
                 logger.info("[AssistantManager] No command text heard or empty transcription.")
@@ -441,8 +465,13 @@ class AssistantManager:
 
         if conv_res["classification"] == "ACTION":
             logger.info(f"[AssistantManager] Handled as ACTION. Routing to ExecutiveAgent: '{text}'")
+            acknowledgment = conv_res.get("response", "")
+            if acknowledgment:
+                completed_event = threading.Event()
+                self.speech.speak(acknowledgment, completed_event)
+                completed_event.wait()
             from core.executive_agent import get_executive_agent
-            get_executive_agent().set_goal(text)
+            get_executive_agent().set_goal(text, plan=conv_res.get("plan", []))
             return
 
         # NOTE: ConversationManager always classifies as CHAT or ACTION.

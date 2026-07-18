@@ -6,6 +6,7 @@ from ai.providers.factory import get_provider
 from ai.providers.gemini_provider import GeminiProvider
 from ai.providers.ollama_provider import OllamaProvider
 from ai.providers.openrouter_provider import OpenRouterProvider
+from ai.providers.openai_provider import OpenAIProvider
 from ai.gateway import generate_chat, generate_vision, generate_embeddings, health_check
 
 def test_provider_factory():
@@ -18,6 +19,9 @@ def test_provider_factory():
 
     p_openrouter = get_provider("openrouter")
     assert isinstance(p_openrouter, OpenRouterProvider)
+
+    p_openai = get_provider("openai")
+    assert isinstance(p_openai, OpenAIProvider)
 
     # Test factory default from env
     with patch.dict(os.environ, {"AI_PROVIDER": "ollama"}):
@@ -83,3 +87,37 @@ def test_gateway_health_check(mock_or_health, mock_ollama_health, mock_gemini_he
     assert status["gemini"] is True
     assert status["ollama"] is False
     assert status["openrouter"] is True
+
+@patch("ai.providers.openrouter_provider.OpenRouterProvider.chat", side_effect=Exception("OpenRouter failed"))
+@patch("ai.providers.gemini_provider.GeminiProvider.chat")
+def test_gateway_fallback_to_gemini(mock_gemini_chat, mock_or_chat):
+    mock_gemini_chat.return_value = {
+        "text": "Gemini fallback text",
+        "model": "gemini-2.5-flash",
+        "usage": {}
+    }
+    
+    with patch.dict(os.environ, {"AI_PROVIDER": "openrouter", "GEMINI_API_KEY": "dummy_gemini_key", "OPENAI_API_KEY": ""}):
+        res = generate_chat(prompt="Hello")
+        assert res["text"] == "Gemini fallback text"
+        assert res["provider"] == "gemini"
+        mock_or_chat.assert_called_once()
+        mock_gemini_chat.assert_called_once()
+
+@patch("ai.providers.openrouter_provider.OpenRouterProvider.chat", side_effect=Exception("OpenRouter failed"))
+@patch("ai.providers.gemini_provider.GeminiProvider.chat", side_effect=Exception("Gemini failed"))
+@patch("ai.providers.openai_provider.OpenAIProvider.chat")
+def test_gateway_fallback_to_openai(mock_openai_chat, mock_gemini_chat, mock_or_chat):
+    mock_openai_chat.return_value = {
+        "text": "OpenAI fallback text",
+        "model": "gpt-4o-mini",
+        "usage": {}
+    }
+    
+    with patch.dict(os.environ, {"AI_PROVIDER": "openrouter", "GEMINI_API_KEY": "dummy_gemini_key", "OPENAI_API_KEY": "dummy_openai_key"}):
+        res = generate_chat(prompt="Hello")
+        assert res["text"] == "OpenAI fallback text"
+        assert res["provider"] == "openai"
+        mock_or_chat.assert_called_once()
+        mock_gemini_chat.assert_called_once()
+        mock_openai_chat.assert_called_once()

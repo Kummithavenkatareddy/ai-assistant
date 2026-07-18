@@ -53,6 +53,9 @@ def set_loop(loop: asyncio.AbstractEventLoop) -> None:
 
 def _push_event(payload: Dict[str, Any]) -> None:
     """Schedule the coroutine in the running FastAPI event loop thread-safely."""
+    import os
+    if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
+        return
     global _running_loop
     with _loop_lock:
         loop = _running_loop

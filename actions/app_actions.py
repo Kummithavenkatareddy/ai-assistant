@@ -161,6 +161,17 @@ def open_app(target: str, retry_policy: Optional[RetryPolicy] = None, check_wind
     Launch a Windows application. Resolves via AppResolver,
     verifies via process handle checks, and retries on failures.
     """
+    if target.lower() == "chrome":
+        logger.info("[app_actions] Special case: Chrome requested, delegating to browser_controller.")
+        from browser import browser_controller
+        ok = browser_controller.open_url("about:blank")
+        return ActionResult(
+            success=ok,
+            pid=None,
+            execution_time=0.0,
+            output="Successfully opened Chrome via browser controller." if ok else "Failed to open Chrome."
+        )
+
     if retry_policy is None:
         # Default retry policy
         retry_policy = RetryPolicy(max_retries=1, backoff_factor=1.0)
