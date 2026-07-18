@@ -250,14 +250,22 @@ class BuddyTerminalWindow(QMainWindow):
             speech_text = data.get("text")
             if speech_text:
                 self.start_typing_stream("Buddy", speech_text)
-        elif state == "IDLE":
+        elif state == "PASSIVE_MODE":
             self.mic_btn.setText("Mic: Idle 🎤")
             self.mic_btn.setStyleSheet("")
-            self.status_label.setText("> Status: Idle")
-        elif state == "CONVERSATION_MODE_ACTIVE":
+            self.status_label.setText("> Status: Passive Mode")
+        elif state == "CONVERSATION_SESSION":
             self.mic_btn.setText("Mic: Idle 🎤")
             self.mic_btn.setStyleSheet("")
-            self.status_label.setText("> Status: Passive Listening")
+            self.status_label.setText("> Status: Conversation Session")
+        elif state == "PLANNING":
+            self.mic_btn.setText("Mic: Processing ⚙️")
+            self.mic_btn.setStyleSheet("border: 1px solid #FFCC00; color: #FFCC00;")
+            self.status_label.setText("> Status: Planning...")
+        elif state == "EXECUTING":
+            self.mic_btn.setText("Mic: Processing ⚙️")
+            self.mic_btn.setStyleSheet("border: 1px solid #FFCC00; color: #FFCC00;")
+            self.status_label.setText("> Status: Executing...")
 
     def handle_action_log(self, text: str):
         self.chat_history.append(f"<span style='color:#888888; font-style:italic;'>{text}</span>")

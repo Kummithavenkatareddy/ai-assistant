@@ -76,7 +76,7 @@ class AssistantManager:
         self.last_greeting_time = now
         logger.info("[StartupGreeting] Starting startup greeting workflow...")
         
-        emit_event("STARTUP_GREETING")
+        emit_event("GREETING")
 
         from services.context_collector import SystemContextCollector
         collector = SystemContextCollector(assistant_start_time=self.start_time)
@@ -101,19 +101,17 @@ class AssistantManager:
         self.speech.speak(greeting, completed_event)
         completed_event.wait()
 
-        emit_event("GREETING_COMPLETED", {"greeting": greeting, "source": source, "duration": duration})
-
         self.start_conversation_mode()
 
     def get_conversation_timeout(self) -> float:
-        """Gets configurable conversation mode timeout from settings. Default is 300.0 seconds."""
+        """Gets configurable conversation mode timeout from settings. Default is 15.0 seconds."""
         try:
             settings = self.config.settings
             ww_cfg = settings.get("wake_words", {})
-            return float(ww_cfg.get("conversation_mode_timeout", 300.0))
+            return float(ww_cfg.get("conversation_mode_timeout", 15.0))
         except Exception as e:
-            logger.warning(f"Error reading conversation_mode_timeout from config, using default 300s: {e}")
-            return 300.0
+            logger.warning(f"Error reading conversation_mode_timeout from config, using default 15s: {e}")
+            return 15.0
 
     def start_conversation_mode(self) -> None:
         """Activates conversation mode and starts/resets the rolling inactivity timer."""
@@ -121,12 +119,14 @@ class AssistantManager:
             self.conversation_mode = True
             self.conversation_start_time = time.time()
             self.last_interaction_time = time.time()
-            logger.info("[ConversationMode] Entering Conversation Mode.")
-            emit_event("CONVERSATION_MODE_STARTED")
+            self.prompted_anything_else = False
+            logger.info("[SESSION] Started")
+            emit_event("CONVERSATION_SESSION")
         else:
             self.last_interaction_time = time.time()
-            logger.info("[ConversationMode] Resetting rolling inactivity timer.")
-            emit_event("CONVERSATION_MODE_ACTIVE")
+            self.prompted_anything_else = False
+            logger.info("[SESSION] Resetting rolling inactivity timer.")
+            emit_event("CONVERSATION_SESSION")
 
     def stop_conversation_mode(self, reason: str = "exit") -> None:
         """Exits conversation mode and logs the duration."""
@@ -136,17 +136,14 @@ class AssistantManager:
             if self.conversation_start_time:
                 duration = time.time() - self.conversation_start_time
             
-            logger.info(
-                f"[ConversationMode] Exiting Conversation Mode. Reason: {reason} | "
-                f"Conversation Duration: {duration:.2f}s"
-            )
+            logger.info(f"[SESSION] Ended (reason: {reason}) | Duration: {duration:.2f}s")
             
-            # Emit WebSocket events
-            emit_event("CONVERSATION_MODE_ENDED")
-            emit_event("IDLE")
+            # Emit PASSIVE_MODE state
+            emit_event("PASSIVE_MODE")
             
             self.conversation_start_time = None
             self.last_interaction_time = None
+            self.prompted_anything_else = False
 
     def is_wakeword_running(self) -> bool:
         """Checks if the wake-word detector thread is alive."""
@@ -160,6 +157,8 @@ class AssistantManager:
 
     def start(self) -> None:
         """Initializes services and sets active state upon frontend connection."""
+        emit_event("BOOT")
+        emit_event("INITIALIZING")
         logger.info("[AssistantManager] Initializing services for active session...")
         self.lifecycle.start()
         
@@ -201,8 +200,10 @@ class AssistantManager:
                     logger.info("[AssistantManager] Wake-word detection thread started successfully via Supervisor.")
                     if self.proactive_engine:
                         self.proactive_engine.start()
+                    emit_event("PASSIVE_MODE")
                 else:
                     logger.error("[AssistantManager] Failed to start wake word service.")
+            emit_event("PASSIVE_MODE")
         except Exception as e:
             logger.error(f"Failed to start supervisor loop: {e}")
 
@@ -258,12 +259,28 @@ class AssistantManager:
                     elapsed = time.time() - self.last_interaction_time
                     timeout = self.get_conversation_timeout()
                     if elapsed >= timeout:
-                        logger.info(f"[ConversationMode] Inactivity timeout: {elapsed:.2f}s >= {timeout:.2f}s")
-                        self.stop_conversation_mode(reason="timeout")
-                        continue
-                    
-                    logger.info("[ConversationMode] Active. Listening for follow-up command...")
-                    self.listen_and_process()
+                        if not getattr(self, "prompted_anything_else", False):
+                            logger.info(f"[ConversationMode] Timeout {elapsed:.1f}s. Asking 'Anything else?'")
+                            self.prompted_anything_else = True
+                            self.last_interaction_time = time.time() # Reset timer for response
+                            
+                            completed_event = threading.Event()
+                            self.speech.speak("Anything else?", completed_event)
+                            completed_event.wait()
+                            
+                            logger.info("[SESSION] Waiting for follow-up")
+                            self.listen_and_process()
+                        else:
+                            logger.info("[SESSION] Timeout")
+                            completed_event = threading.Event()
+                            self.speech.speak("Alright. I'll be here if you need me.", completed_event)
+                            completed_event.wait()
+                            
+                            self.stop_conversation_mode(reason="timeout")
+                            continue
+                    else:
+                        logger.info("[SESSION] Waiting for follow-up")
+                        self.listen_and_process()
                 else:
                     logger.info("[WakeWord] Listening")
                     
@@ -302,7 +319,7 @@ class AssistantManager:
                         if self.last_greeting_time is None or (now - self.last_greeting_time) >= cooldown:
                             logger.info("[WakeWord] Cooldown expired. Running wake greeting workflow...")
                             self.last_greeting_time = now
-                            emit_event("STARTUP_GREETING")
+                            emit_event("GREETING")
                             
                             from services.context_collector import SystemContextCollector
                             collector = SystemContextCollector(assistant_start_time=self.start_time)
@@ -318,7 +335,6 @@ class AssistantManager:
                             self.speech.speak(greeting, completed_event)
                             completed_event.wait()
                             
-                            emit_event("GREETING_COMPLETED", {"greeting": greeting, "source": source, "duration": duration})
                             self.start_conversation_mode()
                             
                             logger.info("[Assistant] Entering LISTENING (Conversation Mode after wake greeting)")
@@ -360,10 +376,12 @@ class AssistantManager:
             return
 
         try:
+            logger.info("[SESSION] Listening")
             logger.info("[Timing] Listening started")
             logger.info("[TRACE] VOICE_RECEIVED")
             command_text = self.speech.listen()
             if command_text:
+                logger.info("[SESSION] Whisper complete")
                 logger.info(f"[TRACE] TRANSCRIBED: {command_text}")
             
             if not command_text:
@@ -371,17 +389,18 @@ class AssistantManager:
                 if self.conversation_mode:
                     # In Conversation Mode, silence is natural, so do not prompt to repeat.
                     self._print_timing_report(llm_sec=0.0)
-                    emit_event("CONVERSATION_MODE_ACTIVE")
+                    emit_event("CONVERSATION_SESSION")
                 else:
                     completed_event = threading.Event()
                     self.speech.speak("I'm not sure I heard that correctly. Could you repeat?", completed_event)
                     completed_event.wait()
                     self._print_timing_report(llm_sec=0.0)
-                    emit_event("IDLE")
+                    emit_event("PASSIVE_MODE")
                 return
 
             if self.conversation_mode:
                 self.last_interaction_time = time.time()
+                self.prompted_anything_else = False
                 logger.info("[ConversationMode] Resetting rolling inactivity timer due to command interaction.")
 
             self.process_text_pipeline(command_text)
@@ -401,9 +420,9 @@ class AssistantManager:
             is_goal_active = get_executive_agent().goal_status in ("PLANNING", "RUNNING")
             if not is_goal_active:
                 if self.conversation_mode:
-                    emit_event("CONVERSATION_MODE_ACTIVE")
+                    emit_event("CONVERSATION_SESSION")
                 else:
-                    emit_event("IDLE")
+                    emit_event("PASSIVE_MODE")
         except Exception as e:
             logger.exception("[Assistant] Pipeline failure")
             completed_event = threading.Event()
@@ -415,12 +434,26 @@ class AssistantManager:
             is_goal_active = get_executive_agent().goal_status in ("PLANNING", "RUNNING")
             if not is_goal_active:
                 if self.conversation_mode:
-                    emit_event("CONVERSATION_MODE_ACTIVE")
+                    emit_event("CONVERSATION_SESSION")
                 else:
-                    emit_event("IDLE")
+                    emit_event("PASSIVE_MODE")
 
     def process_text(self, text: str) -> None:
         """Wrapper for native UI text command processing."""
+        try:
+            from speech.speech_worker import get_speech_worker
+            get_speech_worker().interrupt()
+        except Exception:
+            pass
+        try:
+            from speech.listen import cancel_listening
+            cancel_listening()
+        except Exception:
+            pass
+
+        if not self.conversation_mode:
+            self.start_conversation_mode()
+
         threading.Thread(
             target=self.process_text_pipeline,
             args=(text,),
@@ -430,11 +463,31 @@ class AssistantManager:
 
     def process_voice(self) -> None:
         """Wrapper for native UI voice command processing."""
+        try:
+            from speech.speech_worker import get_speech_worker
+            get_speech_worker().interrupt()
+        except Exception:
+            pass
+        try:
+            from speech.listen import cancel_listening
+            cancel_listening()
+        except Exception:
+            pass
+
+        if not self.conversation_mode:
+            self.start_conversation_mode()
+
         threading.Thread(
-            target=self.listen_and_process,
+            target=self.process_voice_action,
             daemon=True,
             name="UIProcessVoiceThread"
         ).start()
+
+    def process_voice_action(self) -> None:
+        """Process voice action initiated via button press."""
+        self.last_interaction_time = time.time()
+        self.prompted_anything_else = False
+        self.listen_and_process()
 
     def process_text_pipeline(self, text: str) -> None:
         """Core command pipeline with workflow support."""
@@ -454,6 +507,18 @@ class AssistantManager:
 
         logger.info(f"[AssistantManager] Processing: '{text}'")
         
+        # Check for explicit session termination commands
+        termination_phrases = ["goodbye", "stop listening", "exit conversation"]
+        text_clean = text.lower().strip().rstrip('.')
+        if text_clean in termination_phrases:
+            logger.info(f"[SESSION] Termination command received: '{text}'")
+            completed_event = threading.Event()
+            self.speech.speak("Alright. I'll be here if you need me.", completed_event)
+            completed_event.wait()
+            self.stop_conversation_mode(reason="explicit_exit")
+            return
+
+        logger.info("[SESSION] Thinking")
         # Speech Recognized: Emit THINKING state
         emit_event("THINKING", {"text": text})
 
@@ -482,6 +547,7 @@ class AssistantManager:
 
         if conv_res["classification"] == "ACTION":
             logger.info(f"[AssistantManager] Handled as ACTION. Routing to ExecutiveAgent: '{text}'")
+            logger.info("[SESSION] Executing goal")
             acknowledgment = conv_res.get("response", "")
             if acknowledgment:
                 completed_event = threading.Event()
@@ -494,7 +560,7 @@ class AssistantManager:
         # NOTE: ConversationManager always classifies as CHAT or ACTION.
         # If we reach here, it indicates an unexpected classification value.
         logger.error(f"[AssistantManager] Unexpected classification: {conv_res.get('classification')}")
-        emit_event("IDLE")
+        emit_event("PASSIVE_MODE")
 
     def speak_text(self, text: str) -> None:
         """TTS playback triggered by the event system."""
@@ -505,7 +571,10 @@ class AssistantManager:
         completed_event = threading.Event()
         self.speech.speak(text, completed_event)
         completed_event.wait()
-        emit_event("IDLE")
+        if self.conversation_mode:
+            emit_event("CONVERSATION_SESSION")
+        else:
+            emit_event("PASSIVE_MODE")
 
     def execute_last_intent(self) -> None:
         """Executes the last resolved intent again."""

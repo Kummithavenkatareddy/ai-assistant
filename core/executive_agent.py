@@ -71,7 +71,7 @@ class ExecutiveAgent:
                 self.goal_status = "RUNNING"
             
         if self.goal_status == "PLANNING":
-            emit_event("THINKING", {"action": "planning_goal", "text": goal_text})
+            emit_event("PLANNING", {"action": "planning_goal", "text": goal_text})
             self._plan_goal(goal_text)
         else:
             self._start_execution_thread()
@@ -189,6 +189,7 @@ Respond ONLY with a valid JSON object in the following format:
             completed_event.wait()
 
     def _start_execution_thread(self) -> None:
+        emit_event("EXECUTING", {"action": "executing_goal", "text": self.active_goal})
         self._thread = threading.Thread(
             target=self._execute_loop,
             daemon=True,
@@ -279,6 +280,7 @@ Respond ONLY with a valid JSON object in the following format:
                 total_tasks = len(self.completed_tasks) + len(self.task_queue) + 1
                 self.estimated_progress = (len(self.completed_tasks) / total_tasks) * 100.0
             
+            emit_event("EXECUTING", {"task": str(task), "progress": self.estimated_progress})
             emit_event("GOAL_UPDATED", self.get_state())
             
             if type(assistant.speech).__name__ in ("MagicMock", "Mock"):

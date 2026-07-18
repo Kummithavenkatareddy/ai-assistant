@@ -197,6 +197,18 @@ def _record_and_transcribe(
                             pre_roll_chunks.pop(0)
 
                         if vad_res and 'start' in vad_res:
+                            # Barge-in check: If speech is currently playing, check peak volume to differentiate feedback
+                            from speech.speech_worker import get_speech_worker
+                            is_speaking = get_speech_worker().is_speaking_or_queued()
+                            if is_speaking:
+                                if peak > 0.08:
+                                    logger.info("[Speech] Barge-in detected! Interrupting active speech playback.")
+                                    get_speech_worker().interrupt()
+                                else:
+                                    # Quiet feedback noise, ignore VAD trigger
+                                    continue
+
+                            logger.info("[SESSION] User speaking")
                             logger.info("[VAD] Speech Detected")
                             logger.info("[Speech] Detected speech start!")
                             import os

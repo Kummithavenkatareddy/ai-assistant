@@ -117,13 +117,12 @@ def test_startup_greeting_triggers_conversation_mode(mock_get_memory, mock_greet
     assistant._run_startup_greeting()
     
     # Verify events were emitted in order
-    mock_emit.assert_any_call("STARTUP_GREETING")
+    mock_emit.assert_any_call("GREETING")
     mock_emit.assert_any_call("SESSION_ANALYZED", {"context": {"time_of_day": "morning", "active_project": "global"}})
-    mock_emit.assert_any_call("GREETING_COMPLETED", {"greeting": "Good morning Reddy.", "source": "gemini", "duration": 0.5})
     
     # Verify Conversation Mode is active
     assert assistant.conversation_mode
-    mock_emit.assert_any_call("CONVERSATION_MODE_STARTED")
+    mock_emit.assert_any_call("CONVERSATION_SESSION")
 
 @patch("services.assistant_manager.emit_event")
 @patch("services.context_collector.SystemContextCollector")

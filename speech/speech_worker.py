@@ -117,6 +117,7 @@ class SpeechWorker:
                 
                 if text:
                     emit_event("SPEAKING", {"text": text})
+                    logger.info("[SESSION] Speaking")
                     logger.info(f"[SpeechWorker] Speaking: '{text}'")
                     
                     self.is_speaking = True

@@ -43,7 +43,7 @@ def test_get_conversation_timeout(assistant):
 
     # Default fallback
     assistant.config.settings = {}
-    assert assistant.get_conversation_timeout() == 300.0
+    assert assistant.get_conversation_timeout() == 15.0
 
 @patch("services.assistant_manager.emit_event")
 def test_start_stop_conversation_mode(mock_emit, assistant):
@@ -52,7 +52,7 @@ def test_start_stop_conversation_mode(mock_emit, assistant):
     assert assistant.conversation_mode
     assert assistant.conversation_start_time is not None
     assert assistant.last_interaction_time is not None
-    mock_emit.assert_called_with("CONVERSATION_MODE_STARTED")
+    mock_emit.assert_called_with("CONVERSATION_SESSION")
 
     # Reset mock and test stop
     mock_emit.reset_mock()
@@ -60,8 +60,7 @@ def test_start_stop_conversation_mode(mock_emit, assistant):
     assert not assistant.conversation_mode
     assert assistant.conversation_start_time is None
     assert assistant.last_interaction_time is None
-    mock_emit.assert_any_call("CONVERSATION_MODE_ENDED")
-    mock_emit.assert_any_call("IDLE")
+    mock_emit.assert_any_call("PASSIVE_MODE")
 
 @patch("services.assistant_manager.emit_event")
 def test_listen_and_process_success_resets_timer(mock_emit, assistant):
@@ -74,7 +73,7 @@ def test_listen_and_process_success_resets_timer(mock_emit, assistant):
     # We need to mock lifecycle to be active
     assistant.lifecycle = MagicMock()
     assistant.lifecycle.is_active = True
-
+ 
     # Sleep briefly to ensure time difference
     time.sleep(0.01)
 
@@ -83,8 +82,8 @@ def test_listen_and_process_success_resets_timer(mock_emit, assistant):
         mock_pipeline.assert_called_once_with("Open VS Code")
         
     assert assistant.last_interaction_time > initial_time
-    # Should emit CONVERSATION_MODE_ACTIVE at the end of command processing
-    mock_emit.assert_any_call("CONVERSATION_MODE_ACTIVE")
+    # Should emit CONVERSATION_SESSION at the end of command processing
+    mock_emit.assert_any_call("CONVERSATION_SESSION")
 
 @patch("services.assistant_manager.emit_event")
 def test_listen_and_process_silence_keeps_active_but_does_not_reset_timer(mock_emit, assistant):
@@ -107,13 +106,14 @@ def test_listen_and_process_silence_keeps_active_but_does_not_reset_timer(mock_e
     assert assistant.last_interaction_time == initial_time
     # Speech speak should not be called with repeat prompts
     assistant.speech.speak.assert_not_called()
-    mock_emit.assert_called_with("CONVERSATION_MODE_ACTIVE")
+    mock_emit.assert_called_with("CONVERSATION_SESSION")
 
 @patch("services.assistant_manager.emit_event")
 def test_run_loop_handles_timeout(mock_emit, assistant):
     # Set timeout to very small value (e.g. 0.01 seconds)
     assistant.config.settings["wake_words"]["conversation_mode_timeout"] = 0.01
     assistant.start_conversation_mode()
+    assistant.prompted_anything_else = True # Ensure second timeout triggers shutdown
     
     assistant._running = True
     
