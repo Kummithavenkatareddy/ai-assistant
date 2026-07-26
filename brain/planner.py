@@ -34,6 +34,8 @@ _ACTION_SCHEMAS: dict[str, set[str]] = {
     "describe_screen":       {"question"},
     "screen_summary":        {"question"},
     "screen_error_analysis": {"question"},
+    "click_element":         set(),
+    "input_text":            {"text"},
     "unknown":        set(),
     "ai_unavailable": set(),
 }

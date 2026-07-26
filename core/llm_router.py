@@ -88,17 +88,15 @@ def _get_conversation_context() -> str:
         history = get_memory().history.recent(5)
         
         lines = []
-        # Inject latest vision analysis if available
         try:
-            from services.vision_manager import VisionManager
-            screen_ctx = VisionManager.get_screen_context()
-            if screen_ctx:
+            from core.vision_manager import get_vision_manager
+            vision_ctx = get_vision_manager().get_cached_context()
+            if vision_ctx:
                 lines.append(
-                    f"Current Screen Context (analyzed at {screen_ctx['timestamp']}):\n"
-                    f"- Application: {screen_ctx['application']}\n"
-                    f"- Screen Type: {screen_ctx['screen_type']}\n"
-                    f"- Summary: {screen_ctx['summary']}\n"
-                    f"- Errors: {', '.join(screen_ctx['errors']) if screen_ctx['errors'] else 'None'}"
+                    f"Current Screen Context (analyzed at {vision_ctx['timestamp']}):\n"
+                    f"- Summary: {vision_ctx['summary']}\n"
+                    f"- Visible Elements: {len(vision_ctx['elements'])} detected\n"
+                    f"- OCR Text Excerpt: {vision_ctx['ocr_text'][:100]}\n"
                 )
         except Exception as ve:
             logger.warning(f"Failed to fetch vision context: {ve}")
@@ -179,6 +177,8 @@ Supported actions:
 - memory_recall: {{"action": "memory_recall", "query": "<query>"}}
 - memory_forget: {{"action": "memory_forget", "category": "<contact|preference|shortcut>", "key": "<key>"}}
 - terminal_run: {{"action": "terminal_run", "command": "<command>"}}
+- click_element: {{"action": "click_element", "target": "<text_label_or_description_of_element>", "element_id": "<optional_id>", "x": <optional_x>, "y": <optional_y>}}
+- input_text: {{"action": "input_text", "text": "<text_to_type>", "target": "<textbox_label_or_description>", "element_id": "<optional_id>", "x": <optional_x>, "y": <optional_y>}}
 - screen_analyze: {{"action": "screen_analyze", "question": "<question>"}}
 - describe_screen: {{"action": "describe_screen", "question": "<question>"}}
 - screen_summary: {{"action": "screen_summary", "question": "<question>"}}
@@ -289,6 +289,8 @@ Supported actions:
 - memory_recall: {{"action": "memory_recall", "query": "<query>"}}
 - memory_forget: {{"action": "memory_forget", "category": "<contact|preference|shortcut>", "key": "<key>"}}
 - terminal_run: {{"action": "terminal_run", "command": "<command>"}}
+- click_element: {{"action": "click_element", "target": "<text_label_or_description_of_element>", "element_id": "<optional_id>", "x": <optional_x>, "y": <optional_y>}}
+- input_text: {{"action": "input_text", "text": "<text_to_type>", "target": "<textbox_label_or_description>", "element_id": "<optional_id>", "x": <optional_x>, "y": <optional_y>}}
 - screen_analyze: {{"action": "screen_analyze", "question": "<question>"}}
 - describe_screen: {{"action": "describe_screen", "question": "<question>"}}
 - screen_summary: {{"action": "screen_summary", "question": "<question>"}}

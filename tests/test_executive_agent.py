@@ -200,6 +200,11 @@ def test_workspace_continuation_question(mock_assistant, mock_ask_ai):
     
     agent.set_goal("Continue yesterday's work")
     
+    timeout = time.time() + 5.0
+    while agent.goal_status in ("PLANNING", "PENDING") and time.time() < timeout:
+        time.sleep(0.1)
+        
     state = agent.get_state()
     assert state["goal_status"] == "PAUSED"
     assert state["pending_question"] == "Should we continue from the buddy_project memory subsystem?"
+

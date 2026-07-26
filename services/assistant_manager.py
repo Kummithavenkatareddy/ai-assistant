@@ -48,6 +48,19 @@ class AssistantManager:
         # Project Tracker attributes
         from services.project_tracker import ProjectTracker
         self.project_tracker = ProjectTracker()
+        
+        # Event Bus subscription for WebSocket event compatibility
+        from core.event_bus import get_event_bus
+        get_event_bus().subscribe("*", self._on_event_bus_event)
+
+    def _on_event_bus_event(self, event_type: str, data: Any) -> None:
+        """Map Goal Scheduler event bus states to standard emit_event websocket payloads."""
+        if event_type == "goal_planning":
+            emit_event("PLANNING", data)
+        elif event_type in ("goal_running", "task_started"):
+            emit_event("EXECUTING", data)
+        elif event_type in ("goal_completed", "goal_cancelled", "goal_failed"):
+            emit_event("IDLE")
 
     def trigger_startup_greeting(self) -> None:
         """Triggers the startup greeting process in a background thread."""
@@ -284,10 +297,10 @@ class AssistantManager:
                 else:
                     logger.info("[WakeWord] Listening")
                     
-                    # Stop condition: stops if manager is not running, or system state is not IDLE
+                    # Stop condition: stops if manager is not running
                     def stop_condition():
-                        from ws.events import get_system_state
-                        return not self._running or get_system_state() != "IDLE"
+                        return not self._running
+
 
                     wake_word = self.wake_word.wait_for_wake_word(should_stop=stop_condition)
                     
@@ -387,7 +400,6 @@ class AssistantManager:
             if not command_text:
                 logger.info("[AssistantManager] No command text heard or empty transcription.")
                 if self.conversation_mode:
-                    # In Conversation Mode, silence is natural, so do not prompt to repeat.
                     self._print_timing_report(llm_sec=0.0)
                     emit_event("CONVERSATION_SESSION")
                 else:
@@ -403,26 +415,14 @@ class AssistantManager:
                 self.prompted_anything_else = False
                 logger.info("[ConversationMode] Resetting rolling inactivity timer due to command interaction.")
 
-            self.process_text_pipeline(command_text)
-
-            # Wait for all enqueued speech (from action execution) to complete
-            completed_event = threading.Event()
-            self.speech.speak("", completed_event)
-            completed_event.wait()
-
-            # Print timing report
-            from core.llm_router import last_llm_sec, last_llm_sec_lock
-            with last_llm_sec_lock:
-                llm_sec_val = last_llm_sec
-            self._print_timing_report(llm_sec=llm_sec_val)
+            # Run pipeline asynchronously in a background thread so VAD listening can resume immediately!
+            threading.Thread(
+                target=self.process_text_pipeline,
+                args=(command_text,),
+                daemon=True,
+                name="VoiceCommandPipelineThread"
+            ).start()
             
-            from core.executive_agent import get_executive_agent
-            is_goal_active = get_executive_agent().goal_status in ("PLANNING", "RUNNING")
-            if not is_goal_active:
-                if self.conversation_mode:
-                    emit_event("CONVERSATION_SESSION")
-                else:
-                    emit_event("PASSIVE_MODE")
         except Exception as e:
             logger.exception("[Assistant] Pipeline failure")
             completed_event = threading.Event()
@@ -437,6 +437,7 @@ class AssistantManager:
                     emit_event("CONVERSATION_SESSION")
                 else:
                     emit_event("PASSIVE_MODE")
+
 
     def process_text(self, text: str) -> None:
         """Wrapper for native UI text command processing."""
@@ -493,6 +494,32 @@ class AssistantManager:
         """Core command pipeline with workflow support."""
         with request_scope():
             self._process_text_pipeline_impl(text)
+            
+            # Wait for all enqueued speech (from action execution) to complete
+            try:
+                completed_event = threading.Event()
+                self.speech.speak("", completed_event)
+                completed_event.wait()
+            except Exception:
+                pass
+                
+            # Print timing report
+            try:
+                from core.llm_router import last_llm_sec, last_llm_sec_lock
+                with last_llm_sec_lock:
+                    llm_sec_val = last_llm_sec
+                self._print_timing_report(llm_sec=llm_sec_val)
+            except Exception:
+                pass
+                
+            from core.executive_agent import get_executive_agent
+            is_goal_active = get_executive_agent().goal_status in ("PLANNING", "RUNNING")
+            if not is_goal_active:
+                if self.conversation_mode:
+                    emit_event("CONVERSATION_SESSION")
+                else:
+                    emit_event("PASSIVE_MODE")
+
 
     def _process_text_pipeline_impl(self, text: str) -> None:
         """

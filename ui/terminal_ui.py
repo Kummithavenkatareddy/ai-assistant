@@ -2,6 +2,8 @@ import sys
 import os
 import threading
 import json
+import datetime
+from typing import Any
 from PySide6.QtCore import Qt, QObject, Signal, Slot, QTimer
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -13,6 +15,7 @@ from PySide6.QtGui import QFont, QIcon, QKeySequence, QShortcut
 class UIEventsBridge(QObject):
     state_changed = Signal(str, dict)
     action_log = Signal(str)
+    goal_event = Signal(str, dict)
 
 ui_events = UIEventsBridge()
 
@@ -43,10 +46,10 @@ class BuddyTerminalWindow(QMainWindow):
         self.assistant = assistant_manager
         
         self.setWindowTitle("Buddy AI Assistant")
-        self.resize(700, 550)
-        self.setMinimumSize(500, 400)
+        self.resize(950, 600)
+        self.setMinimumSize(700, 450)
         
-        # Dark theme stylesheet
+        # Dark theme stylesheet with rich aesthetics
         self.setStyleSheet("""
             QMainWindow {
                 background-color: #0c0c0c;
@@ -94,30 +97,40 @@ class BuddyTerminalWindow(QMainWindow):
         # Central Widget Layout
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
-        layout = QVBoxLayout(central_widget)
-        layout.setContentsMargins(15, 15, 15, 15)
-        layout.setSpacing(10)
+        main_v_layout = QVBoxLayout(central_widget)
+        main_v_layout.setContentsMargins(15, 15, 15, 15)
+        main_v_layout.setSpacing(10)
         
         # Status Label
         self.status_label = QLabel("> Status: Idle")
         self.status_label.setStyleSheet("color: #00FF66; font-weight: bold; font-size: 14px;")
-        layout.addWidget(self.status_label)
+        main_v_layout.addWidget(self.status_label)
         
-        divider = QLabel("-" * 75)
-        layout.addWidget(divider)
+        divider = QLabel("-" * 110)
+        main_v_layout.addWidget(divider)
+        
+        # Horizontal Split: Chat area on the Left, Goals sidebar on the Right
+        main_h_layout = QHBoxLayout()
+        main_h_layout.setSpacing(15)
+        main_v_layout.addLayout(main_h_layout)
+        
+        # Left Side (Chat Area)
+        chat_layout = QVBoxLayout()
+        chat_layout.setSpacing(10)
+        main_h_layout.addLayout(chat_layout, 3)  # Stretch factor 3
         
         # Conversation title
         conv_title = QLabel("Conversation")
         conv_title.setStyleSheet("color: #888888; font-weight: bold;")
-        layout.addWidget(conv_title)
+        chat_layout.addWidget(conv_title)
         
         # Chat history text log
         self.chat_history = QTextEdit()
         self.chat_history.setReadOnly(True)
-        layout.addWidget(self.chat_history)
+        chat_layout.addWidget(self.chat_history)
         
         divider2 = QLabel("-" * 75)
-        layout.addWidget(divider2)
+        chat_layout.addWidget(divider2)
         
         # Bottom controls (Mic button and multiline text input)
         bottom_layout = QHBoxLayout()
@@ -133,11 +146,41 @@ class BuddyTerminalWindow(QMainWindow):
         self.input_field.setPlaceholderText("Type a command (Shift+Enter for newline, Enter to send)...")
         bottom_layout.addWidget(self.input_field)
         
-        layout.addLayout(bottom_layout)
+        chat_layout.addLayout(bottom_layout)
+        
+        # Right Side (Active Goals Sidebar panel)
+        goal_widget_area = QWidget()
+        goal_widget_area.setFixedWidth(270)
+        goal_widget_area.setStyleSheet("""
+            QWidget {
+                background-color: #0d0d0d;
+                border: 1px solid #1c1c1c;
+                border-radius: 4px;
+            }
+        """)
+        goal_layout = QVBoxLayout(goal_widget_area)
+        goal_layout.setContentsMargins(12, 12, 12, 12)
+        goal_layout.setSpacing(8)
+        
+        goal_header = QLabel("ACTIVE GOALS")
+        goal_header.setStyleSheet("color: #00FF66; font-weight: bold; font-size: 13px; border: none; background: transparent;")
+        goal_layout.addWidget(goal_header)
+        
+        self.goal_progress_text = QTextEdit()
+        self.goal_progress_text.setReadOnly(True)
+        self.goal_progress_text.setStyleSheet("background-color: #0a0a0a; border: none; color: #a0a0a0;")
+        goal_layout.addWidget(self.goal_progress_text)
+        
+        main_h_layout.addWidget(goal_widget_area)
         
         # Connect bridge events to slot handlers
         ui_events.state_changed.connect(self.handle_state_changed)
         ui_events.action_log.connect(self.handle_action_log)
+        ui_events.goal_event.connect(self.handle_goal_event)
+        
+        # Subscribe to global Event Bus
+        from core.event_bus import get_event_bus
+        get_event_bus().subscribe("*", self._on_event_bus_event)
         
         # Setup shortcut keys
         self.setup_shortcuts()
@@ -154,6 +197,9 @@ class BuddyTerminalWindow(QMainWindow):
         self.append_system_msg("Desktop context ready...")
         self.append_system_msg("Wake word active...")
         self.append_chat_msg("Buddy", "Good evening, Reddy.\nReady when you are.")
+        
+        # Initialize goals sidebar content
+        self.handle_goal_event("", {})
 
     def setup_shortcuts(self):
         # Esc: Cancel active voice actions
@@ -168,29 +214,105 @@ class BuddyTerminalWindow(QMainWindow):
         self.ctrl_l_shortcut = QShortcut(QKeySequence("Ctrl+L"), self)
         self.ctrl_l_shortcut.activated.connect(self.clear_conversation)
 
+    def _on_event_bus_event(self, event_type: str, data: Any) -> None:
+        """Runs in background threads. Safely bridge to PySide thread using Qt Signals."""
+        if hasattr(data, "to_dict"):
+            data_dict = data.to_dict()
+        elif isinstance(data, dict):
+            data_dict = dict(data)
+        else:
+            data_dict = {"value": str(data)}
+        ui_events.goal_event.emit(event_type, data_dict)
+
+    def handle_goal_event(self, event_type: str, data: dict):
+        """Runs in GUI thread. Triggers progress widget updates."""
+        try:
+            from core.executive_agent import get_executive_agent
+            state = get_executive_agent().get_state()
+            goals = state.get("goals", [])
+            self.update_goal_progress_widget(goals)
+        except Exception as e:
+            logger.error(f"[UI] Error updating goals progress panel: {e}")
+
+    def update_goal_progress_widget(self, goals: list):
+        """Renders enqueued goals inside the Active Goals progress widget sidebar."""
+        lines = []
+        
+        running = [g for g in goals if g["status"] == "RUNNING"]
+        planning = [g for g in goals if g["status"] == "PLANNING"]
+        waiting = [g for g in goals if g["status"] in ("WAITING", "PENDING")]
+        completed = [g for g in goals if g["status"] == "COMPLETED"]
+        failed = [g for g in goals if g["status"] == "FAILED"]
+        
+        if running or planning:
+            lines.append("<span style='color: #00FF66; font-weight: bold;'>RUNNING / PLANNING</span>")
+            for i, g in enumerate(running + planning, 1):
+                prog = g.get("estimated_progress", 0.0)
+                filled = int(prog / 10)
+                bar = "█" * filled + "░" * (10 - filled)
+                lines.append(f"<b>{i}. {g['goal_text']}</b>")
+                lines.append(f"<span style='color: #00FF66;'>[{bar}] {prog:.0f}%</span>")
+                if g.get("current_step"):
+                    lines.append(f"<span style='color: #888888; font-size: 11px;'>Task: {g['current_step']}</span>")
+                lines.append("")
+                
+        if waiting:
+            lines.append("<span style='color: #FFCC00; font-weight: bold;'>PENDING / WAITING</span>")
+            for i, g in enumerate(waiting, 1):
+                lines.append(f"<span style='color: #cccccc;'>⏳ {g['goal_text']}</span>")
+                if g.get("dependencies"):
+                    lines.append(f"<span style='color: #888888; font-size: 11px;'>Deps: {len(g['dependencies'])} active</span>")
+                lines.append("")
+                
+        if completed:
+            lines.append("<span style='color: #888888; font-weight: bold;'>COMPLETED</span>")
+            for g in completed[-3:]:
+                lines.append(f"<span style='color: #888888;'>✅ {g['goal_text']}</span>")
+            lines.append("")
+            
+        if failed:
+            lines.append("<span style='color: #FF3B30; font-weight: bold;'>FAILED</span>")
+            for g in failed[-3:]:
+                lines.append(f"<span style='color: #FF3B30;'>❌ {g['goal_text']}</span>")
+            lines.append("")
+            
+        self.goal_progress_text.setHtml("<br/>".join(lines))
+
     def append_system_msg(self, msg: str):
         self.chat_history.append(f"<span style='color:#555555;'>{msg}</span>")
         self.scroll_to_bottom()
 
     def append_chat_msg(self, role: str, text: str):
-        color = "#00FF66" if role == "Buddy" else "#FFFFFF"
-        self.chat_history.append(f"<p style='margin: 0; padding: 0; color:{color}; font-weight:bold;'>{role}:</p>")
+        """Proper markdown-friendly render with timestamp, speaker badge, and line dividers."""
+        now_str = datetime.datetime.now().strftime("%H:%M")
+        
+        if role == "Buddy":
+            role_header = f"<span style='color: #888888;'>[{now_str}]</span> <span style='color: #00FF66; font-weight: bold;'>🟢 Buddy</span>"
+            text_style = "margin: 5px 0 10px 0; color: #00FF66;"
+        else:
+            role_header = f"<span style='color: #888888;'>[{now_str}]</span> <span style='color: #ffffff; font-weight: bold;'>👤 You</span>"
+            text_style = "margin: 5px 0 10px 0; color: #ffffff;"
+            
         html_text = text.replace('\n', '<br/>')
-        self.chat_history.append(f"<p style='margin: 0 0 10px 0; padding: 0; color:#e0e0e0;'>{html_text}</p>")
+        
+        self.chat_history.append(f"<div>{role_header}</div>")
+        self.chat_history.append(f"<div style='{text_style}'>{html_text}</div>")
+        self.chat_history.append("<div style='color: #1a1a1a;'>──────────────────────────────────────────────</div>")
         self.scroll_to_bottom()
 
     def start_typing_stream(self, role: str, text: str):
-        # If timer is running, stop and complete it instantly
+        """Typing stream utilizing timestamps and badges."""
         if self.typing_timer.isActive():
             self.typing_timer.stop()
-            self.chat_history.insertHtml("".join(self.typing_queue) + "</span><br/><br/>")
+            self.chat_history.insertHtml("</div><div style='color: #1a1a1a;'>──────────────────────────────────────────────</div>")
             self.scroll_to_bottom()
             
-        color = "#00FF66" if role == "Buddy" else "#FFFFFF"
-        self.chat_history.append(f"<p style='margin: 0; padding: 0; color:{color}; font-weight:bold;'>{role}:</p>")
-        self.chat_history.append("<span style='color:#e0e0e0;'>")
+        now_str = datetime.datetime.now().strftime("%H:%M")
+        role_header = f"<span style='color: #888888;'>[{now_str}]</span> <span style='color: #00FF66; font-weight: bold;'>🟢 Buddy</span>"
+        self.chat_history.append(f"<div>{role_header}</div>")
+        self.chat_history.append("<div style='margin: 5px 0 10px 0; color: #00FF66;'>")
         self.typing_queue = list(text)
-        self.typing_timer.start(15)  # append character every 15ms
+        self.typing_timer.start(15)  # Append character every 15ms
 
     def process_typing(self):
         if self.typing_queue:
@@ -208,7 +330,7 @@ class BuddyTerminalWindow(QMainWindow):
             self.scroll_to_bottom()
         else:
             self.typing_timer.stop()
-            self.chat_history.insertHtml("</span><br/><br/>")
+            self.chat_history.insertHtml("</div><div style='color: #1a1a1a;'>──────────────────────────────────────────────</div>")
             self.scroll_to_bottom()
 
     def scroll_to_bottom(self):
@@ -239,7 +361,6 @@ class BuddyTerminalWindow(QMainWindow):
             self.status_label.setText("> Status: Thinking...")
             self.chat_history.append("<span style='color:#888888; font-style:italic;'>Thinking...</span>")
             self.scroll_to_bottom()
-            # Append user spoken transcription if available
             user_text = data.get("text") or data.get("command")
             if user_text:
                 self.append_chat_msg("You", user_text)
@@ -319,112 +440,22 @@ class LogViewerWindow(QWidget):
         self.update_logs()
         
     def update_logs(self):
-        log_file = "logs/buddy.log"
-        if os.path.exists(log_file):
-            try:
-                with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-                    content = f.read()
-                if self.text_area.toPlainText() != content:
-                    self.text_area.setPlainText(content)
-                    self.text_area.verticalScrollBar().setValue(self.text_area.verticalScrollBar().maximum())
-            except Exception:
-                pass
-
-class SettingsWindow(QWidget):
-    """Qt-based settings JSON configuration window"""
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Buddy Settings")
-        self.resize(600, 450)
-        self.settings_path = "config/settings.json"
-        
-        layout = QVBoxLayout(self)
-        lbl = QLabel("Settings JSON Configuration:")
-        layout.addWidget(lbl)
-        
-        self.text_area = QTextEdit()
-        self.text_area.setFont(QFont("Consolas", 10))
-        self.text_area.setStyleSheet("background-color: #1e1e1e; color: #cccccc;")
-        layout.addWidget(self.text_area)
-        
-        if os.path.exists(self.settings_path):
-            try:
-                with open(self.settings_path, "r", encoding="utf-8") as f:
-                    self.text_area.setPlainText(f.read())
-            except Exception:
-                self.text_area.setPlainText("{}")
-        else:
-            self.text_area.setPlainText("{}")
-            
-        btn_layout = QHBoxLayout()
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(self.close)
-        btn_layout.addWidget(cancel_btn)
-        
-        save_btn = QPushButton("Save & Close")
-        save_btn.clicked.connect(self.save)
-        btn_layout.addWidget(save_btn)
-        
-        layout.addLayout(btn_layout)
-        
-    def save(self):
-        content = self.text_area.toPlainText()
         try:
-            parsed = json.loads(content)
-            with open(self.settings_path, "w", encoding="utf-8") as f:
-                json.dump(parsed, f, indent=2)
-            self.close()
-        except Exception as exc:
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "Error", f"Invalid JSON:\n{exc}")
+            log_path = "logs/assistant.log"
+            if os.path.exists(log_path):
+                with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                    lines = f.readlines()
+                    # Show last 200 lines
+                    self.text_area.setPlainText("".join(lines[-200:]))
+                    self.text_area.verticalScrollBar().setValue(self.text_area.verticalScrollBar().maximum())
+        except Exception as e:
+            self.text_area.setPlainText(f"Error reading log file: {e}")
 
-def start_ui(assistant_manager):
-    app = QApplication(sys.argv)
-    app.setQuitOnLastWindowClosed(False)
-    
+def start_ui(assistant_manager) -> None:
+    app = QApplication.instance()
+    if not app:
+        app = QApplication(sys.argv)
     window = BuddyTerminalWindow(assistant_manager)
     window.show()
-    
-    # System Tray
-    tray = QSystemTrayIcon(window)
-    if os.path.exists("assets/icon.ico"):
-        tray.setIcon(QIcon("assets/icon.ico"))
-    else:
-        tray.setIcon(QIcon())
-        
-    menu = QMenu()
-    settings_action = menu.addAction("Settings")
-    logs_action = menu.addAction("Logs")
-    show_action = menu.addAction("Show Chat")
-    quit_action = menu.addAction("Quit")
-    
-    def open_settings():
-        window.settings_win = SettingsWindow()
-        window.settings_win.show()
-        
-    def open_logs():
-        window.logs_win = LogViewerWindow()
-        window.logs_win.show()
-        
-    settings_action.triggered.connect(open_settings)
-    logs_action.triggered.connect(open_logs)
-    show_action.triggered.connect(window.showNormal)
-    
-    def on_quit():
-        assistant_manager.stop()
-        tray.hide()
-        QApplication.quit()
-        
-    quit_action.triggered.connect(on_quit)
-    
-    tray.setContextMenu(menu)
-    tray.show()
-    
-    def tray_activated(reason):
-        if reason == QSystemTrayIcon.DoubleClick or reason == QSystemTrayIcon.Trigger:
-            window.showNormal()
-            window.activateWindow()
-            
-    tray.activated.connect(tray_activated)
-    
     sys.exit(app.exec())
+

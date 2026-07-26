@@ -417,8 +417,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     bbox = event_data.get("bbox", None)
                     if isinstance(bbox, list):
                         bbox = tuple(bbox)
-                    from services.vision_manager import VisionManager
-                    vision_mgr = VisionManager()
+                    from core.vision_manager import get_vision_manager
+                    vision_mgr = get_vision_manager()
                     try:
                         from memory.memory_manager import get_memory
                         pref_provider = get_memory().preferences.get("vision_provider")

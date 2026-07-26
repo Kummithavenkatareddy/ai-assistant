@@ -238,3 +238,29 @@ def test_fallbacks(engine):
     assert engine.match("who is the president of the United States?") is None
     assert engine.match("why is the sky blue?") is None
     assert engine.match("tell me a joke") is None
+
+def test_click_and_input_rules(engine):
+    res = engine.match("click save button")
+    assert res is not None
+    assert res.action == "click_element"
+    assert res.parameters == {"target": "save button"}
+
+    res = engine.match("click on the first video")
+    assert res is not None
+    assert res.action == "click_element"
+    assert res.parameters == {"target": "first video"}
+
+    res = engine.match("tap first video thumbnail")
+    assert res is not None
+    assert res.action == "click_element"
+    assert res.parameters == {"target": "first video thumbnail"}
+
+    res = engine.match("type hello in search bar")
+    assert res is not None
+    assert res.action == "input_text"
+    assert res.parameters == {"text": "hello", "target": "search bar"}
+
+    res = engine.match("enter code in terminal")
+    assert res is not None
+    assert res.action == "input_text"
+    assert res.parameters == {"text": "code", "target": "terminal"}

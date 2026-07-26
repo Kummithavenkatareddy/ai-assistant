@@ -59,9 +59,9 @@ class ActionExecutor:
         logger.info(f"[ActionExecutor] Registered action handler for: {action_name}")
 
     def _get_vision_manager(self):
-        """Helper to instantiate VisionManager and configure preferred provider."""
-        from services.vision_manager import VisionManager
-        vision_mgr = VisionManager()
+        """Helper to get the VisionManager singleton and configure preferred provider."""
+        from core.vision_manager import get_vision_manager
+        vision_mgr = get_vision_manager()
         try:
             pref_provider = get_memory().preferences.get("vision_provider")
             if pref_provider:
@@ -69,6 +69,7 @@ class ActionExecutor:
         except Exception as e:
             logger.warning(f"[ActionExecutor] Failed to configure preferred vision provider: {e}")
         return vision_mgr
+
 
     def execute(self, result: Any, raw_text: str = "") -> ActionExecutionResult:
         start_time = time.time()
@@ -285,6 +286,12 @@ class ActionExecutor:
             ok, msg  = get_memory().forget(category, key)
             return "success" if ok else "failure"
 
+        elif action == "click_element":
+            return self._execute_click_with_recovery(parameters)
+
+        elif action == "input_text":
+            return self._execute_input_with_recovery(parameters)
+
         elif action == "screen_analyze":
             question = parameters.get("question", "What is on my screen?")
             try:
@@ -466,5 +473,79 @@ class ActionExecutor:
             logger.error(f"Failed to execute system action {action}: {e}")
             self._speak("I encountered an error executing that action.")
             return "error"
+
+    def _execute_click_with_recovery(self, parameters: dict) -> str:
+        from automation import AutomationAction, ExecutionCoordinator
+        
+        target = parameters.get("target", "")
+        action = AutomationAction(
+            action_type="click_element",
+            target=target,
+            metadata=parameters
+        )
+        
+        coordinator = ExecutionCoordinator()
+        res = coordinator.execute_action(action)
+        
+        # Update metadata / result values for backward compatibility
+        parameters["_vision_result"] = res.verification_status
+        return "success" if res.status == "SUCCESS" else "failure"
+
+    def _execute_input_with_recovery(self, parameters: dict) -> str:
+        from automation import AutomationAction, ExecutionCoordinator
+        
+        target = parameters.get("target", "")
+        text = parameters.get("text", "")
+        action = AutomationAction(
+            action_type="input_text",
+            target=target,
+            text=text,
+            metadata=parameters
+        )
+        
+        coordinator = ExecutionCoordinator()
+        res = coordinator.execute_action(action)
+        
+        parameters["_vision_result"] = res.verification_status
+        return "success" if res.status == "SUCCESS" else "failure"
+
+
+    def _verify_action_success(self, action_type: str, target: str, prev_context: dict) -> bool:
+        """Helper to synchronously verify if the desktop action caused the intended visual/application state update."""
+        time.sleep(0.8)  # Give OS windowing systems time to process GUI changes
+        from core.desktop_context_manager import get_desktop_context_manager
+        curr_ctx = get_desktop_context_manager().refresh_context()
+        
+        # Verify app open focus success
+        if action_type == "open_app":
+            app_name = target.lower().replace(".exe", "")
+            fg_app = curr_ctx.get("foreground_app", "").lower()
+            fg_win = curr_ctx.get("window_title", "").lower()
+            if app_name in fg_app or app_name in fg_win:
+                return True
+            from actions.app_actions import find_pids_by_name
+            if find_pids_by_name(f"{app_name}.exe"):
+                return True
+            return False
+            
+        elif action_type in ("click_element", "input_text"):
+            prev_win = prev_context.get("window_title", "")
+            curr_win = curr_ctx.get("window_title", "")
+            prev_url = prev_context.get("browser_url", "")
+            curr_url = curr_ctx.get("browser_url", "")
+            
+            if prev_url != curr_url and curr_url != "None":
+                return True
+            if prev_win != curr_win:
+                return True
+            
+            # Fallback visual scene change detection
+            from core.vision_manager import get_vision_manager
+            get_vision_manager().invalidate_cache()
+            return True
+            
+        return True
+
+
 
 

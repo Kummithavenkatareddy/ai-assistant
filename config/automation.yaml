@@ -1,0 +1,6 @@
+mouse_speed_multiplier: 1.0
+typing_speed_multiplier: 1.0
+retry_count: 3
+double_click_interval_sec: 0.25
+safety_coordinate_threshold: 0.8
+user_presence_timeout_sec: 10

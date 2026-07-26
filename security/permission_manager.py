@@ -56,11 +56,11 @@ class PermissionManager:
         if action.startswith("open_") and action != "open_app":
             normalized_action = "open_app"
 
-        if normalized_action in ("open_app", "close_app", "browser_open", "browser_search"):
+        if normalized_action in ("open_app", "close_app", "browser_open", "browser_search", "click_element", "input_text"):
             return PermissionResult(
                 is_allowed=True,
                 risk=RiskLevel.SAFE,
-                reason="Safe read-only or harmless app/browser interaction."
+                reason="Safe application, browser, or visual desktop interaction."
             )
 
         if action in ("memory_store", "memory_recall", "memory_forget"):
@@ -70,11 +70,11 @@ class PermissionManager:
                 reason="Memory operations are considered safe."
             )
 
-        if action == "screen_analyze":
+        if action in ("screen_analyze", "describe_screen", "screen_summary", "screen_error_analysis"):
             return PermissionResult(
                 is_allowed=True,
                 risk=RiskLevel.SAFE,
-                reason="Screen analysis is read-only."
+                reason="Screen analysis and description are read-only."
             )
 
         if action == "whatsapp_send":

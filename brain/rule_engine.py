@@ -442,5 +442,22 @@ class RuleEngine:
         if m:
             return IntentResult(action="screen_analyze", parameters={"question": "What is on my screen?"}, source="rule_engine", confidence=1.0)
 
+        # 10. Click Element
+        # Pattern: click [on] [the] <target> / tap [on] [the] <target>
+        m = re.match(r'^(?:click\s+(?:on\s+)?|tap\s+(?:on\s+)?)(?:the\s+)?(.+)$', clean_text, re.IGNORECASE)
+        if m:
+            return IntentResult(action="click_element", parameters={"target": m.group(1).strip()}, source="rule_engine", confidence=1.0)
+
+        # 11. Input Text
+        # Pattern: type/input/enter <text> in/into/on <target>
+        m = re.match(r'^(?:type|input|enter)\s+(.+?)\s+(?:in|into|on)\s+(?:the\s+)?(.+)$', clean_text, re.IGNORECASE)
+        if m:
+            return IntentResult(
+                action="input_text",
+                parameters={"text": m.group(1).strip(), "target": m.group(2).strip()},
+                source="rule_engine",
+                confidence=1.0
+            )
+
         # No local rule matched, fallback to Gemini
         return None

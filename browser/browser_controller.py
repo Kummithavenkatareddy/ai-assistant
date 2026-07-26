@@ -509,6 +509,83 @@ class BrowserController:
             logger.error(f"[Browser] Failed to get active page: {exc}")
             return None
 
+    def get_browser_pages_info(self) -> list[dict[str, str]]:
+        """Return a list of all open pages/tabs in the browser context (title and URL)."""
+        if not self._started:
+            return []
+        try:
+            return self.run_on_thread(self._get_pages_info_impl)
+        except Exception as e:
+            logger.debug(f"[Browser] Error fetching page titles: {e}")
+            return []
+
+    def _get_pages_info_impl(self) -> list[dict[str, str]]:
+        if not self._context:
+            return []
+        pages_info = []
+        try:
+            for page in self._context.pages:
+                try:
+                    pages_info.append({
+                        "title": page.title(),
+                        "url": page.url
+                    })
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.debug(f"[Browser] Error enumerating pages: {e}")
+        return pages_info
+
+    def switch_to_tab(self, query: str) -> bool:
+        """Switch to an existing tab matching title or url query."""
+        if not self._started:
+            if not self.start():
+                return False
+        try:
+            return self.run_on_thread(self._switch_to_tab_impl, query)
+        except Exception as e:
+            logger.error(f"[Browser] Error switching tab: {e}")
+            return False
+
+    def _switch_to_tab_impl(self, query: str) -> bool:
+        if not self._context:
+            return False
+        query_lower = query.lower()
+        try:
+            for page in self._context.pages:
+                if query_lower in page.title().lower() or query_lower in page.url.lower():
+                    page.bring_to_front()
+                    logger.info(f"[Browser] Switched to tab: {page.title()} ({page.url})")
+                    return True
+        except Exception as e:
+            logger.error(f"[Browser] Failed to switch tab: {e}")
+        return False
+
+    def open_new_tab(self, url: str) -> bool:
+        """Open a new tab with the specified URL."""
+        if not self._started:
+            if not self.start():
+                return False
+        try:
+            return self.run_on_thread(self._open_new_tab_impl, url)
+        except Exception as e:
+            logger.error(f"[Browser] Error opening new tab: {e}")
+            return False
+
+    def _open_new_tab_impl(self, url: str) -> bool:
+        if not self._context:
+            return False
+        try:
+            page = self._context.new_page()
+            resolved = _NAMED_URLS.get(url.lower(), url)
+            if not resolved.startswith(("http://", "https://")):
+                resolved = "https://" + resolved
+            page.goto(resolved, wait_until="domcontentloaded", timeout=15_000)
+            return True
+        except Exception as e:
+            logger.error(f"[Browser] Failed to open new tab: {e}")
+            return False
+
 
 # ---------------------------------------------------------------------------
 # Module-level convenience functions (used by main.py dispatcher)

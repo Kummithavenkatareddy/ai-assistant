@@ -58,34 +58,47 @@ Supported actions and their schemas:
      {"action": "terminal_run", "command": "dir"}
      {"action": "terminal_run", "command": "npm run build"}
 
-10. Analyze the screen (general structured analysis):
+10. Click an element on the screen:
+    {"action": "click_element", "target": "<text_label_or_description_of_element>", "element_id": "<optional_id>", "x": <optional_x_coordinate>, "y": <optional_y_coordinate>}
+    Use when the user requests to click or tap a button, link, video thumbnail, or element on screen.
+    Examples:
+      {"action": "click_element", "target": "first video thumbnail"}
+      {"action": "click_element", "target": "save button"}
+
+11. Input text into an element on the screen:
+    {"action": "input_text", "text": "<text_to_type>", "target": "<textbox_label_or_description>", "element_id": "<optional_id>", "x": <optional_x_coordinate>, "y": <optional_y_coordinate>}
+    Use when the user requests to type, enter, or input text into a search bar, text box, or field on screen.
+    Examples:
+      {"action": "input_text", "text": "how to code", "target": "search bar"}
+
+12. Analyze the screen (general structured analysis):
     {"action": "screen_analyze", "question": "<what the user wants to know>"}
     Examples:
       {"action": "screen_analyze", "question": "What is on my screen?"}
       {"action": "screen_analyze", "question": "Read the error message."}
 
-11. Describe the screen (detailed description):
+13. Describe the screen (detailed description):
     {"action": "describe_screen", "question": "<what to describe>"}
     Use when the user asks to describe, see, or look at their screen.
     Examples:
       {"action": "describe_screen", "question": "Describe everything visible on my screen."}
       {"action": "describe_screen", "question": "What am I looking at?"}
 
-12. Summarize the screen (concise summary):
+14. Summarize the screen (concise summary):
     {"action": "screen_summary", "question": "<what to summarize>"}
     Use when the user asks for a summary or explanation of the current page/screen.
     Examples:
       {"action": "screen_summary", "question": "Summarize this page."}
       {"action": "screen_summary", "question": "Explain what I'm viewing."}
 
-13. Screen error analysis (error-focused):
+15. Screen error analysis (error-focused):
     {"action": "screen_error_analysis", "question": "<what error to analyze>"}
     Use when the user asks about errors, warnings, or what went wrong.
     Examples:
       {"action": "screen_error_analysis", "question": "What error is shown?"}
       {"action": "screen_error_analysis", "question": "Explain this error."}
 
-14. Unknown / unsupported command:
+16. Unknown / unsupported command:
     {"action": "unknown", "reason": "<brief reason>"}
 
 Rules:
@@ -94,6 +107,8 @@ Rules:
 - Use "open_app" only for desktop applications (not websites).
 - Normalize app names to lowercase (e.g. "Google Chrome" → "chrome", "Visual Studio Code" → "vscode").
 - Normalize site names to lowercase (e.g. "YouTube" → "youtube", "GitHub" → "github").
+- Use "click_element" for click or tap instructions targeting screen elements.
+- Use "input_text" for typing or entering text into screen inputs or fields.
 - Use "describe_screen" for requests like "describe my screen", "what am I looking at", "what do you see".
 - Use "screen_summary" for requests like "summarize this page", "explain this screen".
 - Use "screen_error_analysis" for requests like "what error is this", "explain this error", "what went wrong".
@@ -136,12 +151,11 @@ def ask_gemini(user_text: str) -> Optional[dict]:
     # Inject screen context if available
     screen_context = ""
     try:
-        from services.vision_manager import VisionManager
-        ctx = VisionManager.get_screen_context()
+        from core.vision_manager import get_vision_manager
+        ctx = get_vision_manager().get_cached_context()
         if ctx:
             screen_context = (
                 f"Current Screen Context:\n"
-                f"Application: {ctx['application']}\n"
                 f"Summary: {ctx['summary']}\n"
                 f"Last Analyzed: {ctx['timestamp']}\n\n"
             )

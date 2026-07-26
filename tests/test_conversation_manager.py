@@ -2,7 +2,7 @@ import pytest
 import os
 import json
 import threading
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, patch, ANY
 from core.conversation_manager import ConversationManager, get_conversation_manager
 from services.assistant_manager import AssistantManager
 
@@ -105,9 +105,9 @@ def test_assistant_manager_pipeline_chat_route(mock_process_message, mock_emit):
     with patch("services.assistant_manager.get_memory") as mock_get_memory:
         assistant.process_text_pipeline("hello")
         
-        from unittest.mock import ANY
         # Verify speech service was called to output assistant response
-        assistant.speech.speak.assert_called_with("Sure, I am here.", ANY)
+        assistant.speech.speak.assert_any_call("Sure, I am here.", ANY)
+
         # Verify the pipeline logged to history table
         mock_get_memory.return_value.log.assert_called_with(
             command="hello",

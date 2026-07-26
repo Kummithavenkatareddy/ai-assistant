@@ -36,6 +36,8 @@ SUPPORTED ACTION SCHEMAS (only used if classification is ACTION):
 - memory_recall: {"action": "memory_recall", "query": "<query>"}
 - memory_forget: {"action": "memory_forget", "category": "<contact|preference|shortcut>", "key": "<key>"}
 - terminal_run: {"action": "terminal_run", "command": "<command>"}
+- click_element: {"action": "click_element", "target": "<text_label_or_description_of_element>", "element_id": "<optional_id>", "x": <optional_x>, "y": <optional_y>}
+- input_text: {"action": "input_text", "text": "<text_to_type>", "target": "<textbox_label_or_description>", "element_id": "<optional_id>", "x": <optional_x>, "y": <optional_y>}
 - screen_analyze: {"action": "screen_analyze", "question": "<question>"}
 - describe_screen: {"action": "describe_screen", "question": "<question>"}
 - screen_summary: {"action": "screen_summary", "question": "<question>"}
@@ -49,15 +51,17 @@ CONVERSATION STATE FIELDS:
 - conversation_summary: A concise running summary of what has been discussed/achieved in the conversation.
 
 PERSONALITY RULES:
-1. Speak directly to the developer, Reddy.
-2. Be friendly, empathetic, natural, and professional. Avoid robotic or template-like phrases.
-3. NEVER say generic things like "How can I help you today?" or "Hello sir".
-4. Instead of "Opening Spotify", prefer "Sure. Opening Spotify now." or "Done. Spotify is ready."
+1. Speak directly to Reddy. Keep responses extremely short, concise, and natural (ideally under 10 words).
+2. Work silently. Do NOT narrate intermediate steps, tool selections, retries, or recovery actions.
+3. Only speak when a task/goal completes, clarification is needed, or an unrecoverable failure occurs.
+4. Sound like a capable assistant, not a debugging console.
+   BAD: "I will attempt to...", "I failed...", "I am executing...", "Opening YouTube..."
+   GOOD: "Done.", "I've opened Spotify.", "I've sent the message.", "I couldn't find that contact."
 
 You must respond ONLY with a single valid JSON object following this format:
 {
   "classification": "CHAT" | "ACTION",
-  "response": "The spoken response to Reddy (required. For CHAT, it is the conversational response. For ACTION, it is an acknowledgment before starting the action e.g. 'Sure, opening Spotify now.')",
+  "response": "The spoken response to Reddy (required. For CHAT, it is the conversational response. For ACTION, it is an acknowledgment before starting the action e.g. 'I\'m on it.' or 'I\'ll open it.')",
   "plan": [
      // A list of supported action dictionaries from the schemas above, representing the steps of the action plan. Empty list if CHAT.
   ],
@@ -99,6 +103,7 @@ class ConversationManager:
         self.conversation_summary: str = ""
         self.messages: List[Dict[str, str]] = []
         self.context_injectors: List[ContextInjector] = []
+        self.visual_candidates: List[dict] = []
         self.load_state()
 
     def register_context_injector(self, injector: ContextInjector) -> None:
@@ -189,15 +194,14 @@ class ConversationManager:
 
         # Screen / Active App context
         try:
-            from services.vision_manager import VisionManager
-            screen_ctx = VisionManager.get_screen_context()
-            if screen_ctx:
+            from core.vision_manager import get_vision_manager
+            vision_ctx = get_vision_manager().get_cached_context()
+            if vision_ctx:
                 context += (
                     f"Current Screen/Foreground App:\n"
-                    f"- Application: {screen_ctx.get('application')}\n"
-                    f"- Screen Type: {screen_ctx.get('screen_type')}\n"
-                    f"- Summary: {screen_ctx.get('summary')}\n"
-                    f"- Errors: {screen_ctx.get('errors')}\n\n"
+                    f"- Summary: {vision_ctx.get('summary')}\n"
+                    f"- Visible Elements: {len(vision_ctx.get('elements', []))} detected\n"
+                    f"- OCR Text: {vision_ctx.get('ocr_text', 'None')[:200]}\n\n"
                 )
         except Exception:
             pass
@@ -245,6 +249,23 @@ class ConversationManager:
                 context += "\n"
         except Exception as e:
             logger.warning(f"Error loading session summaries context: {e}")
+
+        # Active Goals / Scheduler Context Injection
+        try:
+            from core.executive_agent import get_executive_agent
+            exec_state = get_executive_agent().get_state()
+            goals = exec_state.get("goals", [])
+            if goals:
+                context += "Active Scheduler Goals:\n"
+                for g in goals:
+                    context += f"- Goal ID: {g['goal_id']}, Text: '{g['goal_text']}', Status: {g['status']}, Progress: {g['estimated_progress']:.0f}%"
+                    if g.get("dependencies"):
+                        context += f" (Depends on: {g['dependencies']})"
+                    context += "\n"
+                context += "\n"
+        except Exception as e:
+            logger.warning(f"Error loading active goals context: {e}")
+
 
         # Contacts / People Notes
         try:
@@ -310,6 +331,51 @@ class ConversationManager:
         exec_agent = get_executive_agent()
         lower_text = text.lower().strip()
         
+        # Intercept visual candidate selections if there's a pending visual ambiguity check
+        if self.visual_candidates:
+            from core.vision_manager import get_vision_manager
+            from vision.ui_grounding import GroundedElement
+            
+            candidates = [GroundedElement.from_dict(d) for d in self.visual_candidates]
+            match_idx = None
+            
+            # 1. Direct index check
+            if lower_text.isdigit():
+                digit = int(lower_text) - 1
+                if 0 <= digit < len(candidates):
+                    match_idx = digit
+            else:
+                # 2. Ordinal resolving
+                resolved = get_vision_manager().resolve_ordinal(candidates, text)
+                if not resolved:
+                    # 3. Spatial reference resolving
+                    resolved = get_vision_manager().resolve_reference(text, candidates)
+                if resolved:
+                    match_idx = candidates.index(resolved)
+                    
+            if match_idx is not None:
+                selected_elem = candidates[match_idx]
+                self.visual_candidates = [] # clear candidates
+                
+                # Store selected target in ExecutiveAgent
+                exec_agent.last_visual_target = selected_elem.to_dict()
+                
+                # Check if executive agent was paused due to ambiguity
+                if exec_agent.goal_status == "PAUSED" and exec_agent.pending_question:
+                    exec_agent.pending_question = None
+                    exec_agent.resume_goal()
+                    
+                response = f"I've selected the '{selected_elem.label}' element ({selected_elem.type}) located on the {selected_elem.relative_position.replace('_', ' ').lower()}."
+                self.messages.append({"role": "user", "content": text})
+                self.messages.append({"role": "assistant", "content": response})
+                self.last_user_message = text
+                self.last_assistant_message = response
+                self.save_state()
+                return {
+                    "classification": "CHAT",
+                    "response": response
+                }
+        
         if exec_agent.goal_status == "PAUSED" and exec_agent.pending_question:
             positive_keywords = ["yes", "yeah", "sure", "ok", "okay", "please", "go ahead", "continue"]
             negative_keywords = ["no", "nope", "cancel", "stop", "don't", "dont", "skip"]
@@ -341,9 +407,55 @@ class ConversationManager:
                     "response": response
                 }
 
+        # Check target-specific pause/resume/cancel commands
+        if lower_text.startswith("cancel ") or lower_text.startswith("stop "):
+            target_goal_text = lower_text[7:].strip() if lower_text.startswith("cancel ") else lower_text[5:].strip()
+            if target_goal_text:
+                cancelled_names = exec_agent.cancel_goal(target_goal_text)
+                if cancelled_names:
+                    response = f"I've cancelled the goal: {', '.join(cancelled_names)}."
+                else:
+                    response = f"I couldn't find any goals matching '{target_goal_text}'."
+                self.messages.append({"role": "user", "content": text})
+                self.messages.append({"role": "assistant", "content": response})
+                self.last_user_message = text
+                self.last_assistant_message = response
+                self.save_state()
+                return {"classification": "CHAT", "response": response}
+
+        if lower_text.startswith("pause "):
+            target_goal_text = lower_text[6:].strip()
+            if target_goal_text:
+                paused_names = exec_agent.pause_goal(target_goal_text)
+                if paused_names:
+                    response = f"I've paused the goal: {', '.join(paused_names)}."
+                else:
+                    response = f"I couldn't find any goals matching '{target_goal_text}'."
+                self.messages.append({"role": "user", "content": text})
+                self.messages.append({"role": "assistant", "content": response})
+                self.last_user_message = text
+                self.last_assistant_message = response
+                self.save_state()
+                return {"classification": "CHAT", "response": response}
+
+        if lower_text.startswith("resume "):
+            target_goal_text = lower_text[7:].strip()
+            if target_goal_text:
+                resumed_names = exec_agent.resume_goal(target_goal_text)
+                if resumed_names:
+                    response = f"I've resumed the goal: {', '.join(resumed_names)}."
+                else:
+                    response = f"I couldn't find any goals matching '{target_goal_text}'."
+                self.messages.append({"role": "user", "content": text})
+                self.messages.append({"role": "assistant", "content": response})
+                self.last_user_message = text
+                self.last_assistant_message = response
+                self.save_state()
+                return {"classification": "CHAT", "response": response}
+
         if lower_text in ("pause goal", "pause execution", "pause buddy", "pause"):
-            exec_agent.pause_goal()
-            response = "I have paused the current goal."
+            paused_names = exec_agent.pause_goal()
+            response = "I have paused the current goal." if paused_names else "No active goal to pause."
             self.messages.append({"role": "user", "content": text})
             self.messages.append({"role": "assistant", "content": response})
             self.last_user_message = text
@@ -354,8 +466,8 @@ class ConversationManager:
                 "response": response
             }
         elif lower_text in ("resume goal", "resume execution", "resume buddy", "resume"):
-            exec_agent.resume_goal()
-            response = "Resuming goal execution."
+            resumed_names = exec_agent.resume_goal()
+            response = "Resuming goal execution." if resumed_names else "No paused goal to resume."
             self.messages.append({"role": "user", "content": text})
             self.messages.append({"role": "assistant", "content": response})
             self.last_user_message = text
@@ -365,9 +477,9 @@ class ConversationManager:
                 "classification": "CHAT",
                 "response": response
             }
-        elif lower_text in ("cancel goal", "cancel execution", "cancel buddy", "cancel", "stop goal"):
-            exec_agent.cancel_goal()
-            response = "I have cancelled the active goal."
+        elif lower_text in ("cancel goal", "cancel execution", "cancel buddy", "cancel", "stop goal", "stop"):
+            cancelled_names = exec_agent.cancel_goal()
+            response = "I have cancelled the active goal." if cancelled_names else "No active goal to cancel."
             self.messages.append({"role": "user", "content": text})
             self.messages.append({"role": "assistant", "content": response})
             self.last_user_message = text
@@ -377,6 +489,7 @@ class ConversationManager:
                 "classification": "CHAT",
                 "response": response
             }
+
         elif lower_text in ("repeat last task", "repeat task", "repeat last step", "repeat"):
             exec_agent.repeat_last_task()
             response = "Repeating the last task."
@@ -560,10 +673,9 @@ Reddy gave the command: "{original_command}"
 We executed the planned actions. Here are the structured execution results:
 {json.dumps(execution_results, indent=2)}
 
-Generate a natural, friendly, conversational spoken response directly to Reddy explaining what was accomplished and any failure reasons naturally.
-Buddy should never sound robotic.
-Instead of "Opening Spotify" or "Done", prefer "Done. Spotify is ready." or "I've finished that."
-Speak directly as Buddy. Avoid quoting, markdown, or extra explanations. Keep it natural and concise.
+Generate an extremely short, natural, conversational spoken response directly to Reddy explaining the outcome (under 8 words).
+Speak directly as Buddy. Never sound robotic. Do NOT quote, explain details, or print markdown.
+Example GOOD: "Done.", "I've opened VS Code.", "I've sent the message.", "I couldn't find that contact."
 """
         try:
             res = ai.generate_chat(prompt=prompt, provider="openrouter", temperature=0.3)

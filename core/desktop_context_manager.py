@@ -282,10 +282,132 @@ class DesktopContextManager:
             except Exception as e:
                 logger.error(f"[DesktopContextManager] Callback error: {e}")
 
+    # ── Vision-aware context properties ───────────────────────────────────
+
+    @property
+    def current_screen_summary(self) -> Optional[str]:
+        """Returns cached screen summary from VisionManager, or None."""
+        try:
+            from core.vision_manager import get_vision_manager
+            scene = get_vision_manager().cache.cached_scene
+            return scene.summary if scene else None
+        except Exception:
+            return None
+
+    @property
+    def visible_objects(self) -> list:
+        """Returns cached DetectedElement list from VisionManager, or empty list."""
+        try:
+            from core.vision_manager import get_vision_manager
+            scene = get_vision_manager().cache.cached_scene
+            return scene.elements if scene else []
+        except Exception:
+            return []
+
+    @property
+    def visible_text(self) -> list:
+        """Returns cached OCR text fragments from VisionManager, or empty list."""
+        try:
+            from core.vision_manager import get_vision_manager
+            scene = get_vision_manager().cache.cached_scene
+            if scene and scene.ocr_text:
+                return [t.strip() for t in scene.ocr_text.split("|") if t.strip()]
+            return []
+        except Exception:
+            return []
+
     def get_desktop_context(self) -> Dict[str, Any]:
         """Returns the current desktop context dict (thread-safe copy)."""
         with self._lock:
             return dict(self.context)
+
+    def refresh_context(self) -> Dict[str, Any]:
+        """Synchronously captures the latest foreground window, browser info, etc. and updates self.context."""
+        try:
+            hwnd = win32gui.GetForegroundWindow()
+            foreground_app = "unknown"
+            window_title = "None"
+            
+            if hwnd:
+                try:
+                    window_title = win32gui.GetWindowText(hwnd)
+                except Exception:
+                    pass
+                    
+                try:
+                    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                    handle = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                    exe = win32process.GetModuleFileNameEx(handle, 0)
+                    foreground_app = os.path.basename(exe)
+                except Exception:
+                    pass
+            
+            browser = "None"
+            browser_url = "None"
+            browser_title = "None"
+            workspace = "None"
+            active_file = "None"
+            
+            app_lower = foreground_app.lower()
+            if any(b in app_lower for b in ["chrome", "msedge", "firefox", "brave"]):
+                browser, browser_url, browser_title = get_browser_details(hwnd, foreground_app)
+            elif "code" in app_lower:
+                workspace, active_file = get_vscode_details(window_title)
+            elif "explorer" in app_lower:
+                folder = get_explorer_folder(hwnd)
+                if folder != "None":
+                    workspace = folder
+                    window_title = f"Explorer: {folder}"
+            
+            music = get_spotify_song()
+            battery = get_battery_info()
+            cpu = 0.0
+            ram = get_ram_usage()
+            network = get_network_status()
+            
+            new_context = {
+                "foreground_app": foreground_app,
+                "window_title": window_title,
+                "browser": browser,
+                "browser_url": browser_url,
+                "browser_title": browser_title,
+                "workspace": workspace,
+                "active_file": active_file,
+                "music": music,
+                "battery": battery,
+                "cpu": cpu,
+                "ram": ram,
+                "network": network,
+                "last_changed": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            }
+            
+            with self._lock:
+                state_changed = False
+                if not self.context:
+                    state_changed = True
+                else:
+                    check_fields = [
+                        "foreground_app", "window_title", "browser_url",
+                        "workspace", "active_file", "music", "network"
+                    ]
+                    for f in check_fields:
+                        if self.context.get(f) != new_context.get(f):
+                            state_changed = True
+                            break
+                self.context = new_context
+                
+            if state_changed:
+                try:
+                    from core.vision_manager import get_vision_manager
+                    get_vision_manager().invalidate_cache()
+                except Exception:
+                    pass
+                self.on_context_changed()
+                
+            return new_context
+        except Exception as e:
+            logger.error(f"[DesktopContextManager] Synchronous refresh error: {e}", exc_info=True)
+            return self.get_desktop_context()
 
     def _poll_loop(self) -> None:
         try:
@@ -382,6 +504,12 @@ class DesktopContextManager:
                 
                 if state_changed:
                     logger.debug(f"[DesktopContextManager] State changed: {new_context.get('foreground_app')} | {new_context.get('window_title')}")
+                    # Invalidate vision cache on context change
+                    try:
+                        from core.vision_manager import get_vision_manager
+                        get_vision_manager().invalidate_cache()
+                    except Exception:
+                        pass
                     self.on_context_changed()
                     
             except Exception as e:

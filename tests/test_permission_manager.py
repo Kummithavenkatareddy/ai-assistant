@@ -7,7 +7,11 @@ def manager():
     return PermissionManager()
 
 def test_safe_intents(manager):
-    safe_actions = ["open_app", "close_app", "browser_open", "browser_search", "memory_store", "memory_recall", "memory_forget", "screen_analyze"]
+    safe_actions = [
+        "open_app", "close_app", "browser_open", "browser_search", 
+        "memory_store", "memory_recall", "memory_forget", "screen_analyze",
+        "click_element", "input_text", "describe_screen", "screen_summary", "screen_error_analysis"
+    ]
     for action in safe_actions:
         res = manager.evaluate(IntentResult(action=action, parameters={}))
         assert res.is_allowed is True
