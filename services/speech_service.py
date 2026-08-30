@@ -2,6 +2,7 @@ import threading
 from typing import Optional
 from speech.speak import speak
 from speech.listen import listen, listen_quick, last_metrics
+from services.tts_service import get_tts_service
 
 class SpeechService:
     """Wrapper for STT and TTS functions."""
@@ -9,6 +10,9 @@ class SpeechService:
     def speak(self, text: str, completed_event: Optional[threading.Event] = None) -> None:
         speak(text, completed_event)
         
+    def interrupt(self) -> None:
+        get_tts_service().interrupt()
+
     def listen(self) -> str:
         return listen()
         
@@ -17,8 +21,7 @@ class SpeechService:
 
     def is_speaking_or_queued(self) -> bool:
         """Checks if the background TTS speaker is actively speaking or has items queued."""
-        from speech.speech_worker import get_speech_worker
-        return get_speech_worker().is_speaking_or_queued()
+        return get_tts_service().is_speaking_or_queued()
 
     def get_last_metrics(self) -> dict:
         """Retrieve the VAD speech capture and Whisper transcription durations."""

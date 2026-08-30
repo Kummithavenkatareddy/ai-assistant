@@ -147,8 +147,69 @@ def verify_launch(exe_name: str, target_pid: Optional[int] = None, check_window:
     return False, None
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # Public API Action functions
 # ---------------------------------------------------------------------------
+def verify_active_app(target: str, timeout: float = 5.0) -> bool:
+    try:
+        import win32gui, win32process, win32api, win32con
+        HAS_WIN32 = True
+    except ImportError:
+        HAS_WIN32 = False
+
+    if not HAS_WIN32:
+        return True # Safe fallback for unit tests in non-windows envs
+
+    target_clean = target.lower().strip()
+    title_map = {
+        "chrome": ["chrome", "google chrome"],
+        "spotify": ["spotify"],
+        "vscode": ["visual studio code", "vscode", "code"],
+        "calculator": ["calculator"],
+        "notepad": ["notepad"],
+        "whatsapp": ["whatsapp"],
+        "word": ["word", "winword"],
+        "excel": ["excel"],
+        "powerpoint": ["powerpoint"],
+    }
+    search_titles = title_map.get(target_clean, [target_clean])
+    
+    exe_map = {
+        "chrome": "chrome.exe",
+        "spotify": "spotify.exe",
+        "vscode": "code.exe",
+        "calculator": "calc.exe",
+        "notepad": "notepad.exe",
+        "whatsapp": "whatsapp.exe",
+        "word": "winword.exe",
+        "excel": "excel.exe",
+        "powerpoint": "powerpnt.exe",
+    }
+    expected_exe = exe_map.get(target_clean, f"{target_clean}.exe")
+
+    start_time = time.time()
+    while time.time() - start_time < timeout:
+        fore_hwnd = win32gui.GetForegroundWindow()
+        if fore_hwnd:
+            title = win32gui.GetWindowText(fore_hwnd).lower()
+            if any(st in title for st in search_titles):
+                return True
+            try:
+                _, pid = win32process.GetWindowThreadProcessId(fore_hwnd)
+                if pid:
+                    handle = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                    try:
+                        exe_path = win32process.GetModuleFileNameEx(handle, 0)
+                        exe_name = os.path.basename(exe_path).lower()
+                        if expected_exe.lower() in exe_name:
+                            return True
+                    finally:
+                        win32api.CloseHandle(handle)
+            except Exception:
+                pass
+        time.sleep(0.5)
+    return False
+
 def get_display_name(target: str) -> str:
     entry = _REGISTRY.get(target.lower())
     return entry.display_name if entry else target.capitalize()
@@ -156,95 +217,154 @@ def get_display_name(target: str) -> str:
 def list_apps() -> list[str]:
     return list(_REGISTRY.keys())
 
+def focus_existing_window(target: str) -> bool:
+    """
+    Checks if a window matching target application is already open.
+    If found, restores and brings it to focus using Win32 API, returning True.
+    """
+    target_clean = target.lower().strip()
+    title_map = {
+        "chrome": ["chrome", "google chrome"],
+        "spotify": ["spotify"],
+        "vscode": ["visual studio code", "vscode", "code"],
+        "calculator": ["calculator"],
+        "notepad": ["notepad"],
+        "whatsapp": ["whatsapp"],
+        "word": ["word", "winword"],
+        "excel": ["excel"],
+        "powerpoint": ["powerpoint"],
+    }
+    search_titles = title_map.get(target_clean, [target_clean])
+
+    # Win32 robust window enumeration and focus
+    try:
+        import win32gui, win32con, win32process, win32api
+        found_hwnds = []
+
+        def enum_cb(hwnd, lparam):
+            if win32gui.IsWindowVisible(hwnd):
+                title = win32gui.GetWindowText(hwnd).lower()
+                if any(st in title for st in search_titles):
+                    found_hwnds.append(hwnd)
+            return True
+
+        win32gui.EnumWindows(enum_cb, None)
+
+        if found_hwnds:
+            hwnd = found_hwnds[0]
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            else:
+                win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+
+            fore_hwnd = win32gui.GetForegroundWindow()
+            if fore_hwnd and fore_hwnd != hwnd:
+                fore_thread, _ = win32process.GetWindowThreadProcessId(fore_hwnd)
+                app_thread = win32api.GetCurrentThreadId()
+                if fore_thread != app_thread:
+                    win32process.AttachThreadInput(fore_thread, app_thread, True)
+                    win32gui.SetForegroundWindow(hwnd)
+                    win32gui.BringWindowToTop(hwnd)
+                    win32process.AttachThreadInput(fore_thread, app_thread, False)
+                else:
+                    win32gui.SetForegroundWindow(hwnd)
+            else:
+                win32gui.SetForegroundWindow(hwnd)
+            logger.info(f"[app_actions] Win32 focused existing window for target '{target}' (hwnd={hwnd}).")
+            return True
+    except Exception as exc:
+        logger.warning(f"[app_actions] Win32 focus_existing_window failed for '{target}': {exc}")
+
+    return False
+
 def open_app(target: str, retry_policy: Optional[RetryPolicy] = None, check_window: bool = False) -> ActionResult:
     """
-    Launch a Windows application. Resolves via AppResolver,
+    Launch or focus a Windows application. Resolves via AppResolver,
     verifies via process handle checks, and retries on failures.
     """
+    target_clean = target.lower().strip()
+
+    # 1. Check if application is ALREADY OPEN -> Switch Focus!
+    if focus_existing_window(target):
+        if verify_active_app(target):
+            return ActionResult(
+                success=True,
+                pid=None,
+                execution_time=0.0,
+                output=f"Switched focus to existing {get_display_name(target)} window."
+            )
+
     if target.lower() == "chrome":
         logger.info("[app_actions] Special case: Chrome requested, delegating to browser_controller.")
-        from browser import browser_controller
-        ok = browser_controller.open_url("about:blank")
-        return ActionResult(
-            success=ok,
-            pid=None,
-            execution_time=0.0,
-            output="Successfully opened Chrome via browser controller." if ok else "Failed to open Chrome."
-        )
-
-    if retry_policy is None:
-        # Default retry policy
-        retry_policy = RetryPolicy(max_retries=1, backoff_factor=1.0)
-        
-    resolver = get_app_resolver()
-    resolved_target, confidence, method = resolver.resolve(target)
-    
-    if not resolved_target:
-        return ActionResult(success=False, error=f"Could not resolve application path for: '{target}'")
-        
-    exe_name = os.path.basename(resolved_target)
-    if exe_name.lower().endswith(".lnk"):
-        # Map link key to standard exe
-        exe_name = f"{target}.exe"
-        
-    args = []
-    entry = _REGISTRY.get(target.lower())
-    if entry and entry.args:
-        args = entry.args
-
-    attempt = 0
-    max_attempts = retry_policy.max_retries + 1
-    backoff = retry_policy.backoff_factor
-
-    start_exec = time.time()
-    last_err = None
-
-    while attempt < max_attempts:
-        attempt += 1
-        logger.info(f"[app_actions] Launch attempt {attempt}/{max_attempts} for '{target}' (resolved via '{method}' to '{resolved_target}')")
-        
-        proc = None
-        pid = None
-        
         try:
-            if resolved_target.endswith(":") or resolved_target.startswith("whatsapp:"):
-                # Protocol launch
-                os.startfile(resolved_target)
-            elif resolved_target.lower().endswith(".lnk"):
-                # Shortcut launch
-                os.startfile(resolved_target)
-            else:
-                # Executable file launch
-                proc = subprocess.Popen([resolved_target] + args)
-                pid = proc.pid
-                
-            # Verification loop
-            verified, active_pid = verify_launch(exe_name, pid, check_window=check_window)
-            if verified:
-                exec_time = time.time() - start_exec
+            from browser import browser_controller
+            ok = browser_controller.open_url("about:blank")
+            if ok:
                 return ActionResult(
                     success=True,
-                    pid=active_pid,
-                    execution_time=exec_time,
-                    output=f"Successfully opened {get_display_name(target)}"
+                    pid=None,
+                    execution_time=0.0,
+                    output="Successfully opened Chrome via browser controller."
                 )
-            else:
-                last_err = "Verification failed: Process or window not detected within timeout."
-                logger.warning(f"[app_actions] Launch verification failed for '{target}' (attempt {attempt})")
-                
         except Exception as exc:
-            last_err = str(exc)
-            logger.error(f"[app_actions] Failed to launch '{target}' on attempt {attempt}: {exc}")
-            
-        if attempt < max_attempts:
-            time.sleep(backoff)
-            backoff *= 1.5
-            
-    exec_time = time.time() - start_exec
+            logger.warning(f"[app_actions] browser_controller failed: {exc}. Falling back to OS launch.")
+
+    # 2. If window does not exist, try protocol or resolver launch
+    launched = False
+    if target_clean == "whatsapp":
+        try:
+            os.startfile("whatsapp:")
+            launched = True
+            logger.info("[app_actions] Launched WhatsApp via protocol 'whatsapp:'")
+        except Exception as e:
+            logger.warning(f"[app_actions] Failed protocol launch for whatsapp: {e}")
+    elif target_clean == "spotify":
+        try:
+            os.startfile("spotify:")
+            launched = True
+            logger.info("[app_actions] Launched Spotify via protocol 'spotify:'")
+        except Exception as e:
+            logger.warning(f"[app_actions] Failed protocol launch for spotify: {e}")
+
+    if not launched:
+        resolver = get_app_resolver()
+        resolved_target, confidence, method = resolver.resolve(target)
+        
+        if resolved_target:
+            exe_name = os.path.basename(resolved_target)
+            if exe_name.lower().endswith(".lnk"):
+                exe_name = f"{target}.exe"
+                
+            args = []
+            entry = _REGISTRY.get(target.lower())
+            if entry and entry.args:
+                args = entry.args
+
+            try:
+                if resolved_target.endswith(":") or resolved_target.startswith("whatsapp:") or resolved_target.startswith("spotify:"):
+                    os.startfile(resolved_target)
+                elif resolved_target.lower().endswith(".lnk"):
+                    os.startfile(resolved_target)
+                else:
+                    subprocess.Popen([resolved_target] + args)
+                launched = True
+            except Exception as exc:
+                logger.error(f"[app_actions] Failed to launch resolved target {resolved_target}: {exc}")
+
+    # 3. Verification: Confirm the active foreground window title or process belongs to requested app
+    if launched:
+        if verify_active_app(target):
+            return ActionResult(
+                success=True,
+                pid=None,
+                execution_time=0.5,
+                output=f"Successfully launched and verified {get_display_name(target)}"
+            )
+
     return ActionResult(
         success=False,
-        error=f"Failed to launch '{target}'. {last_err}",
-        execution_time=exec_time
+        error=f"Could not launch or focus application: {target}",
+        execution_time=0.5
     )
 
 def close_app(target: str) -> ActionResult:

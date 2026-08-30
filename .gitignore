@@ -26,3 +26,11 @@ logs/*
 # OS generated files
 .DS_Store
 Thumbs.db
+
+# Large models and local state
+models/
+*.bin
+*.xml
+*.db
+debug_calls.txt
+

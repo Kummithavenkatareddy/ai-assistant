@@ -21,7 +21,7 @@ class AssistantManager:
         self.config = ConfigManager(config_dir="config")
         self.wake_word = WakeWordService()
         self.speech = SpeechService()
-        self.executor = ActionExecutor(self.speech)
+        self.executor = ActionExecutor(self.speech, wake_word_service=self.wake_word)
         self.lifecycle = LifecycleManager()
         
         self.last_intent = None
@@ -308,6 +308,7 @@ class AssistantManager:
                         break
 
                     if wake_word:
+                        self.wake_word.pause()
                         import os
                         if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
                             print(f"\n\033[95m[WAKE]\033[0m\nDetected: {wake_word}\n")
@@ -318,6 +319,7 @@ class AssistantManager:
                             f"[WakeWord] Event received by AssistantManager: '{wake_word}' "
                             f"| Propagation Latency: {propagation_delta:.2f}ms"
                         )
+
                         
                         # Check if cooldown has expired for wake-up greeting
                         cooldown = 1800.0
@@ -380,8 +382,13 @@ class AssistantManager:
 
     def listen_and_process(self) -> None:
         """Triggers microphone VAD audio capture, transcribes, and routes the command."""
-        with request_scope():
-            self._listen_and_process_impl()
+        self.wake_word.pause()
+        try:
+            with request_scope():
+                self._listen_and_process_impl()
+        finally:
+            if not self.conversation_mode:
+                self.wake_word.resume()
 
     def _listen_and_process_impl(self) -> None:
         if not self.lifecycle.is_active:

@@ -88,6 +88,93 @@ def _clean_json_text(text: str) -> str:
     return text.strip()
 
 
+_APP_ALIAS_MAP = {
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "browser": "chrome",
+    "spotify": "spotify",
+    "music": "spotify",
+    "vs code": "vscode",
+    "vscode": "vscode",
+    "code": "vscode",
+    "notepad": "notepad",
+    "calculator": "calculator",
+    "file explorer": "file_explorer",
+    "explorer": "file_explorer",
+    "whatsapp": "whatsapp",
+}
+
+
+def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
+    """
+    Deterministic fast-path matcher for simple app/browser commands.
+    Bypasses LLM planning & vision grounding for <100ms Tier 1 execution.
+    """
+    import re
+    clean = text.strip().lower()
+
+    # 1. open <website> in/on <browser>
+    m = re.match(r"^(?:open|launch|start|show)\s+(.+?)\s+(?:in|on|using)\s+(chrome|browser|google chrome)$", clean)
+    if m:
+        target_site = m.group(1).strip()
+        url = target_site if target_site.startswith(("http://", "https://")) else (
+            f"https://www.{target_site}" if not target_site.startswith("www.") else f"https://{target_site}"
+        )
+        return {
+            "classification": "ACTION",
+            "response": f"Opening {target_site}.",
+            "plan": [{"action": "browser_open", "url": url}]
+        }
+
+    # 2. search <query> on/in <engine>
+    m = re.match(r"^(?:search|look up|find)\s+(.+?)\s+(?:on|in|using)\s+(google|youtube|bing|github)$", clean)
+    if m:
+        query, engine = m.groups()
+        return {
+            "classification": "ACTION",
+            "response": f"Searching {query} on {engine}.",
+            "plan": [{"action": "browser_search", "engine": engine.lower(), "query": query.strip()}]
+        }
+
+    # 3. Media control commands
+    if clean in ("play music", "play song", "play songs", "resume music", "pause music", "stop music", "next song", "previous song", "next track", "previous track") or re.match(r"^(?:play|resume|pause|stop|next|previous)\s+(?:music|song|songs|track|tracks)$", clean):
+        cmd = "play_pause"
+        if "pause" in clean or "stop" in clean:
+            cmd = "pause"
+        elif "next" in clean:
+            cmd = "next"
+        elif "prev" in clean:
+            cmd = "previous"
+        return {
+            "classification": "ACTION",
+            "response": "Controlling media playback.",
+            "plan": [{"action": "media_control", "command": cmd}]
+        }
+
+    # 4. open/launch/start <app_or_url>
+    m = re.match(r"^(?:open|launch|start|run)\s+(.+)$", clean)
+    if m:
+        target = m.group(1).strip()
+        if target in _APP_ALIAS_MAP:
+            app_target = _APP_ALIAS_MAP[target]
+            return {
+                "classification": "ACTION",
+                "response": f"Opening {target}.",
+                "plan": [{"action": "open_app", "target": app_target}]
+            }
+        elif any(ext in target for ext in [".com", ".org", ".net", ".io", "www.", "http://", "https://"]):
+            url = target if target.startswith(("http://", "https://")) else f"https://{target}"
+            return {
+                "classification": "ACTION",
+                "response": f"Opening {target}.",
+                "plan": [{"action": "browser_open", "url": url}]
+            }
+
+    return None
+
+
+
+
 class ConversationManager:
     """Manages persistent session conversation, memory contextualization, and classification routing."""
 
@@ -503,8 +590,18 @@ class ConversationManager:
                 "response": response
             }
 
+        # Check if the user input matches a deterministic fast-path action schema
+        fast_path = _match_fast_path_action(text)
+        if fast_path:
+            logger.info(f"[ConversationManager] Fast-path action match: {fast_path['plan']}")
+            self.messages.append({"role": "user", "content": text})
+            self.last_user_message = text
+            self.save_state()
+            return fast_path
+
         # Check if the user is explicitly asking to remember something
         if "remember this" in lower_text:
+
             try:
                 from memory.episodic_memory import get_episodic_memory_manager
                 episodic_mgr = get_episodic_memory_manager()

@@ -154,8 +154,17 @@ def get_browser_details(hwnd, exe_name: str):
                         browser_url = str(val)
                         break
     except Exception as e:
-        logger.debug(f"[DesktopContextManager] Failed to get browser URL: {e}")
+        logger.debug(f"[DesktopContextManager] Failed to get browser URL via UIA: {e}")
         
+    if browser_url == "None" and "chrome" in exe_lower:
+        try:
+            from services.automation.browser_controller import find_existing_browser_target
+            info = find_existing_browser_target("")
+            if info.get("tab_url"):
+                browser_url = info["tab_url"]
+        except Exception:
+            pass
+
     return browser, browser_url, browser_title
 
 

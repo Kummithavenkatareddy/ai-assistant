@@ -41,5 +41,25 @@ def acquire_microphone(owner: str, timeout: float = 10.0):
     try:
         yield
     finally:
-        audio_device_lock.release()
-        logger.info(f"[AudioLock] '{owner}' released microphone access.")
+        if audio_device_lock.locked():
+            try:
+                audio_device_lock.release()
+                logger.info(f"[AudioLock] '{owner}' released microphone access.")
+            except RuntimeError:
+                pass
+
+
+def release_microphone_lock() -> None:
+    """Explicitly releases the global microphone lock if currently held."""
+    if audio_device_lock.locked():
+        try:
+            audio_device_lock.release()
+            logger.info("[AudioLock] Explicitly released microphone lock.")
+        except RuntimeError:
+            pass
+
+
+def is_microphone_locked() -> bool:
+    """Returns True if the microphone lock is currently held by any component."""
+    return audio_device_lock.locked()
+

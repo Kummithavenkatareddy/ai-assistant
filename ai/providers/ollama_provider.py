@@ -158,7 +158,7 @@ class OllamaProvider(BaseProvider):
         
         try:
             logger.info(f"[OllamaProvider] Generating embeddings via {model_name}...")
-            response = requests.post(url, json=payload, timeout=10)
+            response = requests.post(url, json=payload, timeout=2)
             response.raise_for_status()
             data = response.json()
             embedding = data.get("embedding", [])

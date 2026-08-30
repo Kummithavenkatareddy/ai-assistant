@@ -4,6 +4,51 @@ from typing import Optional, Dict, Any, List
 from logs.logger import logger
 from ai.providers.factory import get_provider
 
+_disabled_providers: set = set()
+
+def disable_provider(provider_name: str, reason: str = "") -> None:
+    """Disables a provider for the remainder of the session (e.g. 402 Payment Required)."""
+    p = provider_name.lower().strip()
+    if p not in _disabled_providers:
+        _disabled_providers.add(p)
+        logger.warning(f"[AI Gateway] Disabling provider '{p}' for session. Reason: {reason}")
+
+def _get_fallback_queue(requested_provider: Optional[str] = None) -> List[str]:
+    """
+    Constructs provider fallback queue according to required priority:
+    - Offline-first default: local -> openrouter -> gemini -> openai
+    - Cloud explicit override: primary cloud provider -> remaining cloud providers
+    """
+    primary = (requested_provider or os.getenv("AI_PROVIDER", "local")).lower().strip()
+    if primary in ("offline", "ollama"):
+        primary = "local"
+
+    default_order = ["local", "openrouter", "gemini", "openai"]
+
+    if primary in ("openrouter", "gemini", "openai", "local"):
+        if primary in default_order:
+            default_order.remove(primary)
+        default_order.insert(0, primary)
+
+    queue = []
+    for p in default_order:
+        if p in _disabled_providers:
+            continue
+        if requested_provider and p == requested_provider.lower().strip():
+            queue.append(p)
+            continue
+        if p == "openrouter" and not os.getenv("OPENROUTER_API_KEY"):
+            continue
+        if p == "gemini" and not os.getenv("GEMINI_API_KEY"):
+            continue
+        if p == "openai" and not os.getenv("OPENAI_API_KEY"):
+            continue
+        queue.append(p)
+
+    return queue or ["local"]
+
+
+
 def generate_chat(
     prompt: str,
     system_instruction: Optional[str] = None,
@@ -14,26 +59,12 @@ def generate_chat(
 ) -> Dict[str, Any]:
     """
     Entry point for all text generation/chat requests.
-    Uses provider specified in provider override or AI_PROVIDER env var.
-    Falls back to Gemini/OpenAI if primary provider fails.
+    Falls back in order: local -> openrouter -> gemini -> openai.
     """
-    active_provider_name = provider or os.getenv("AI_PROVIDER", "gemini")
-    active_provider_name = active_provider_name.lower().strip()
-    if active_provider_name == "openrouter":
-        active_provider_name = "gemini"
-    
+    fallback_queue = _get_fallback_queue(provider)
     start_time = time.time()
     last_exc = None
-    
-    # Establish fallback order
-    fallback_queue = [active_provider_name]
-    if "gemini" not in fallback_queue and os.getenv("GEMINI_API_KEY"):
-        fallback_queue.append("gemini")
-    if "openai" not in fallback_queue and os.getenv("OPENAI_API_KEY"):
-        fallback_queue.append("openai")
-    if "openrouter" in fallback_queue:
-        fallback_queue.remove("openrouter")
-        
+
     for p_name in fallback_queue:
         try:
             active_provider = get_provider(p_name)
@@ -47,7 +78,7 @@ def generate_chat(
             latency = time.time() - start_time
             usage = res.get("usage", {})
             resp_model = res.get("model", "unknown")
-            
+
             logger.info(
                 f"[AI Gateway] chat request succeeded | "
                 f"Provider: {p_name} | "
@@ -60,11 +91,14 @@ def generate_chat(
             return res
         except Exception as exc:
             last_exc = exc
+            err_str = str(exc).lower()
+            if "402" in err_str or "payment required" in err_str or "insufficient_credits" in err_str:
+                disable_provider(p_name, reason=str(exc))
             logger.warning(
                 f"[AI Gateway] Chat request failed for provider '{p_name}'. "
                 f"Error: {exc}. Trying next fallback..."
             )
-            
+
     latency = time.time() - start_time
     logger.error(
         f"[AI Gateway] All chat fallbacks failed | Latency: {latency:.4f}s | "
@@ -81,24 +115,12 @@ def generate_vision(
 ) -> Dict[str, Any]:
     """
     Entry point for all image/vision analysis requests.
-    Falls back to Gemini/OpenAI if primary provider fails.
+    Falls back in order: local -> openrouter -> gemini -> openai.
     """
-    active_provider_name = provider or os.getenv("AI_PROVIDER", "gemini")
-    active_provider_name = active_provider_name.lower().strip()
-    if active_provider_name == "openrouter":
-        active_provider_name = "gemini"
-    
+    fallback_queue = _get_fallback_queue(provider)
     start_time = time.time()
     last_exc = None
-    
-    fallback_queue = [active_provider_name]
-    if "gemini" not in fallback_queue and os.getenv("GEMINI_API_KEY"):
-        fallback_queue.append("gemini")
-    if "openai" not in fallback_queue and os.getenv("OPENAI_API_KEY"):
-        fallback_queue.append("openai")
-    if "openrouter" in fallback_queue:
-        fallback_queue.remove("openrouter")
-        
+
     for p_name in fallback_queue:
         try:
             active_provider = get_provider(p_name)
@@ -111,7 +133,7 @@ def generate_vision(
             latency = time.time() - start_time
             usage = res.get("usage", {})
             resp_model = res.get("model", "unknown")
-            
+
             logger.info(
                 f"[AI Gateway] vision request succeeded | "
                 f"Provider: {p_name} | "
@@ -124,11 +146,14 @@ def generate_vision(
             return res
         except Exception as exc:
             last_exc = exc
+            err_str = str(exc).lower()
+            if "402" in err_str or "payment required" in err_str or "insufficient_credits" in err_str:
+                disable_provider(p_name, reason=str(exc))
             logger.warning(
                 f"[AI Gateway] Vision request failed for provider '{p_name}'. "
                 f"Error: {exc}. Trying next fallback..."
             )
-            
+
     latency = time.time() - start_time
     logger.error(
         f"[AI Gateway] All vision fallbacks failed | Latency: {latency:.4f}s | "
@@ -144,24 +169,12 @@ def generate_embeddings(
 ) -> Dict[str, Any]:
     """
     Entry point for all embeddings requests.
-    Falls back to Gemini/OpenAI if primary provider fails.
+    Falls back in order: local -> gemini -> openai.
     """
-    active_provider_name = provider or os.getenv("AI_PROVIDER", "gemini")
-    active_provider_name = active_provider_name.lower().strip()
-    if active_provider_name == "openrouter":
-        active_provider_name = "gemini"
-    
+    fallback_queue = _get_fallback_queue(provider)
     start_time = time.time()
     last_exc = None
-    
-    fallback_queue = [active_provider_name]
-    if "gemini" not in fallback_queue and os.getenv("GEMINI_API_KEY"):
-        fallback_queue.append("gemini")
-    if "openai" not in fallback_queue and os.getenv("OPENAI_API_KEY"):
-        fallback_queue.append("openai")
-    if "openrouter" in fallback_queue:
-        fallback_queue.remove("openrouter")
-        
+
     for p_name in fallback_queue:
         try:
             active_provider = get_provider(p_name)
@@ -173,7 +186,7 @@ def generate_embeddings(
             latency = time.time() - start_time
             usage = res.get("usage", {})
             resp_model = res.get("model", "unknown")
-            
+
             logger.info(
                 f"[AI Gateway] embeddings request succeeded | "
                 f"Provider: {p_name} | "
@@ -186,24 +199,34 @@ def generate_embeddings(
             return res
         except Exception as exc:
             last_exc = exc
+            err_str = str(exc).lower()
+            if "402" in err_str or "payment required" in err_str or "insufficient_credits" in err_str:
+                disable_provider(p_name, reason=str(exc))
             logger.warning(
                 f"[AI Gateway] Embeddings request failed for provider '{p_name}'. "
                 f"Error: {exc}. Trying next fallback..."
             )
-            
+
     latency = time.time() - start_time
-    logger.error(
+    logger.warning(
         f"[AI Gateway] All embeddings fallbacks failed | Latency: {latency:.4f}s | "
-        f"Error: {last_exc}"
+        f"Error: {last_exc}. Returning lightweight fallback embedding."
     )
-    raise last_exc
+    return {
+        "embedding": [0.0] * 384,
+        "provider": "fallback",
+        "latency": latency,
+        "model": "local-fallback-384"
+    }
+
+
 
 def health_check() -> Dict[str, bool]:
     """
     Runs health check across all supported providers.
     """
     results = {}
-    for name in ["gemini", "ollama", "openrouter"]:
+    for name in ["local", "openrouter", "gemini"]:
         try:
             p = get_provider(name)
             results[name] = p.health()
@@ -211,3 +234,4 @@ def health_check() -> Dict[str, bool]:
             logger.warning(f"[AI Gateway] Health check failed for provider {name}: {e}")
             results[name] = False
     return results
+

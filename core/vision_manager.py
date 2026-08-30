@@ -9,6 +9,7 @@ Thread-safe singleton via get_vision_manager().
 """
 
 import json
+import os
 import time
 import threading
 from datetime import datetime
@@ -38,6 +39,12 @@ from vision.ui_grounding import GroundedElement, ground_scene_elements
 from vision.scene_tracker import SceneTracker
 from vision.spatial_reasoner import SpatialReasoner
 from vision.ranking_engine import RankingEngine, resolve_ordinal_match
+
+# Minimum mean confidence for local vision results to be trusted.
+_LOCAL_VISION_CONFIDENCE_THRESHOLD = 0.65
+
+# Timeout (seconds) for local vision inference before falling back to cloud.
+_LOCAL_VISION_TIMEOUT = int(os.getenv("LOCAL_VISION_TIMEOUT_SEC", "45"))
 
 
 class VisionManager:
@@ -105,12 +112,80 @@ class VisionManager:
         except Exception:
             return "unknown"
 
+    # ── Local model vision helper ─────────────────────────────────────────
+
+    def _analyze_with_local_model(
+        self, image: "Image.Image", prompt: str, capture: CaptureResult
+    ) -> Optional[VisualScene]:
+        """
+        Attempts scene analysis via the on-device LocalModelEngine.
+        Returns a VisualScene if the result passes the confidence gate,
+        otherwise returns None so the caller can fall through to cloud.
+        """
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+
+        try:
+            from core.local_model_engine import get_local_model_engine
+            from core.exceptions import LocalInferenceError
+        except Exception as exc:
+            logger.debug(f"[VisionManager] LocalModelEngine unavailable: {exc}")
+            return None
+
+        try:
+            engine = get_local_model_engine()
+
+            # Run with a timeout to avoid stalling the vision pipeline.
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="local_vision") as pool:
+                future = pool.submit(engine.analyze_image, image, prompt)
+                try:
+                    result_dict = future.result(timeout=_LOCAL_VISION_TIMEOUT)
+                except FuturesTimeoutError:
+                    future.cancel()
+                    logger.warning(
+                        f"[VisionManager] Local vision timed out after {_LOCAL_VISION_TIMEOUT}s."
+                    )
+                    return None
+
+            # If parsing failed inside the engine, result_dict has parse_error=True.
+            if result_dict.get("parse_error"):
+                logger.warning("[VisionManager] Local vision output was not parseable JSON.")
+                return None
+
+            # Build VisualScene from the result dict.
+            raw_json_text = json.dumps(result_dict)
+            scene = self._parse_scene_response(raw_json_text, capture)
+            scene.provider = "local"
+
+            # Confidence gate — reject if mean confidence is below threshold.
+            if scene.elements:
+                mean_conf = sum(e.confidence for e in scene.elements) / len(scene.elements)
+                if mean_conf < _LOCAL_VISION_CONFIDENCE_THRESHOLD:
+                    logger.info(
+                        f"[VisionManager] Local vision confidence too low "
+                        f"({mean_conf:.2f} < {_LOCAL_VISION_CONFIDENCE_THRESHOLD}). "
+                        f"Falling back to cloud."
+                    )
+                    return None
+                logger.info(
+                    f"[VisionManager] Local vision accepted — "
+                    f"elements={len(scene.elements)}, mean_conf={mean_conf:.2f}"
+                )
+            else:
+                logger.info("[VisionManager] Local vision returned no elements — falling back to cloud.")
+                return None
+
+            return scene
+
+        except Exception as exc:
+            logger.warning(f"[VisionManager] Local vision failed ({exc}). Falling back to cloud.")
+            return None
+
     # ── Core vision methods ─────────────────────────────────────────────
 
     def describe_screen(self, question: str = "What is on the screen?") -> VisualScene:
         """
         Full scene description of the primary monitor.
-        Uses cache if available and context matches.
+        Local model first → cloud fallback. Uses cache if available.
         """
         context_key = self._get_context_key()
         cached = self._cache.get(context_key)
@@ -120,6 +195,16 @@ class VisionManager:
 
         start = time.time()
         capture = capture_entire_screen()
+
+        # 1. Try local model first
+        local_scene = self._analyze_with_local_model(capture.image, question, capture)
+        if local_scene is not None:
+            latency = time.time() - start
+            self._cache.put(context_key, local_scene)
+            self._log_and_persist(question, local_scene, latency)
+            return local_scene
+
+        # 2. Cloud provider fallback
         raw = self.active_provider.analyze(capture.image, question)
         scene = self._parse_scene_response(raw, capture)
         latency = time.time() - start
@@ -131,9 +216,21 @@ class VisionManager:
     def describe_region(
         self, bbox: Tuple[int, int, int, int], question: str = "What is in this region?"
     ) -> VisualScene:
-        """Scene description for a specific screen region (no caching)."""
+        """
+        Scene description for a specific screen region.
+        Local model first → cloud fallback (no caching).
+        """
         start = time.time()
         capture = capture_region(bbox)
+
+        # 1. Try local model first
+        local_scene = self._analyze_with_local_model(capture.image, question, capture)
+        if local_scene is not None:
+            latency = time.time() - start
+            self._log_and_persist(question, local_scene, latency)
+            return local_scene
+
+        # 2. Cloud provider fallback
         raw = self.active_provider.analyze(capture.image, question)
         scene = self._parse_scene_response(raw, capture)
         latency = time.time() - start
@@ -144,15 +241,31 @@ class VisionManager:
     def find_element(self, query: str) -> List[DetectedElement]:
         """
         Locates UI elements matching the query on the current screen.
-        Returns structured DetectedElement list.
+        Local model first → cloud fallback.
         """
         start = time.time()
         capture = capture_entire_screen()
+
+        # 1. Try local model grounding
+        local_scene = self._analyze_with_local_model(
+            capture.image,
+            f"Find all UI elements matching: {query}",
+            capture,
+        )
+        if local_scene is not None and local_scene.elements:
+            latency = time.time() - start
+            logger.info(
+                f"[VisionManager] find_element (local) — query='{query}', "
+                f"found={len(local_scene.elements)}, latency={latency:.2f}s"
+            )
+            return local_scene.elements
+
+        # 2. Cloud provider fallback
         elements = self.active_provider.find_element(capture.image, query)
         latency = time.time() - start
 
         logger.info(
-            f"[VisionManager] find_element — query='{query}', "
+            f"[VisionManager] find_element (cloud) — query='{query}', "
             f"found={len(elements)}, latency={latency:.2f}s, "
             f"provider={self._active_provider_name}"
         )

@@ -1,3 +1,4 @@
+import time
 from typing import Optional
 from logs.logger import logger
 from wakeword.detector import WakeWordDetector
@@ -5,6 +6,19 @@ from wakeword.detector import WakeWordDetector
 class WakeWordService:
     def __init__(self) -> None:
         self.detector: Optional[WakeWordDetector] = None
+        self._last_detection_timestamp: float = 0.0
+
+    @property
+    def last_detection_timestamp(self) -> float:
+        if self.detector and hasattr(self.detector, "last_detection_timestamp"):
+            return self.detector.last_detection_timestamp
+        return self._last_detection_timestamp
+
+    @last_detection_timestamp.setter
+    def last_detection_timestamp(self, value: float) -> None:
+        self._last_detection_timestamp = value
+        if self.detector and hasattr(self.detector, "last_detection_timestamp"):
+            self.detector.last_detection_timestamp = value
 
     def start(self) -> bool:
         try:
@@ -16,7 +30,21 @@ class WakeWordService:
             self.detector = None
             return False
 
+    def pause(self) -> None:
+        """Pause wake word detection to release the microphone for another component."""
+        if self.detector is not None:
+            self.detector.pause()
+
+    def resume(self) -> None:
+        """Resume wake word detection, allowing it to re-acquire the microphone."""
+        if self.detector is not None:
+            self.detector.resume()
+
     def wait_for_wake_word(self, should_stop=None) -> Optional[str]:
         if self.detector is None:
             return None
-        return self.detector.wait_for_wake_word(should_stop=should_stop)
+        res = self.detector.wait_for_wake_word(should_stop=should_stop)
+        if res:
+            self._last_detection_timestamp = time.time()
+        return res
+

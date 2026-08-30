@@ -177,38 +177,24 @@ def _get_sender() -> WhatsAppSender:
 def send_message(contact_name: str, message: str) -> tuple[bool, str]:
     """
     Look up a contact by name and send them a WhatsApp message.
-
-    Args:
-        contact_name: Name as spoken by the user (e.g. "Rahul").
-        message:      The message body to send.
-
-    Returns:
-        Tuple of (success: bool, status_message: str) for voice feedback.
     """
+    from services.automation.whatsapp_automation import WhatsAppAutomation
+    automation = WhatsAppAutomation()
+
     db = get_db()
     contact = db.find(contact_name)
 
-    if contact is None:
-        msg = f"I couldn't find a contact named {contact_name}."
-        logger.warning(f"[WhatsApp] {msg}")
-        return False, msg
-
-    logger.info(
-        f"[WhatsApp] Matched '{contact_name}' => {contact.name} ({contact.phone})"
-    )
-
-    sender = _get_sender()
-    success = sender.send(contact, message)
-
-    if success:
-        status = f"Message sent to {contact.name}."
-    else:
-        status = (
-            f"Failed to send message to {contact.name}. "
-            "Please check that WhatsApp Web is open and you are logged in."
+    if contact is not None:
+        logger.info(
+            f"[WhatsApp] Matched '{contact_name}' => {contact.name} ({contact.phone})"
         )
+        sender = _get_sender()
+        success = sender.send(contact, message)
+        if success:
+            return True, f"Message sent to {contact.name}."
 
-    return success, status
+    logger.info(f"[WhatsApp] Executing UI Automation send_message for '{contact_name}'...")
+    return automation.send_message(contact_name, message)
 
 
 def add_contact(name: str, phone: str, aliases: list[str] | None = None) -> bool:

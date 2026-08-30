@@ -1,6 +1,18 @@
 import uuid
 import threading
+from enum import Enum
 from typing import Optional, List, Dict, Any
+
+class GoalStatus(str, Enum):
+    """Lifecycle status enumeration for goals."""
+    PENDING = "PENDING"
+    PLANNING = "PLANNING"
+    RUNNING = "RUNNING"
+    WAITING = "WAITING"
+    PAUSED = "PAUSED"
+    COMPLETED = "COMPLETED"
+    CANCELLED = "CANCELLED"
+    FAILED = "FAILED"
 
 class ExecutionContext:
     """Snapshot of environment context at the time of Goal execution."""
@@ -67,7 +79,8 @@ class Goal:
         self.goal_text: str = goal_text
         self.parent_id: Optional[str] = parent_id
         self.priority: int = priority
-        self.status: str = "PENDING"  # PENDING, PLANNING, RUNNING, WAITING, COMPLETED, CANCELLED, FAILED
+        self.status: str = GoalStatus.PENDING  # PENDING, PLANNING, RUNNING, WAITING, COMPLETED, CANCELLED, FAILED
+
         self.dependencies: List[str] = dependencies or []
         self.required_resources: List[str] = required_resources or []
         

@@ -338,9 +338,39 @@ class WindowAutomation(AutomationCapability):
             return ActionResult("FAILED", duration, failure_reason=f"Window controller failed: {e}")
 
 
+class AppLaunchAutomation(AutomationCapability):
+    """Native strategy for launching and focusing applications."""
+
+    @property
+    def priority(self) -> int:
+        return 100
+
+    def get_health(self) -> str:
+        return "AVAILABLE"
+
+    def supports(self, action: AutomationAction, context: AutomationContext) -> bool:
+        return action.action_type in ("open_app", "launch_app")
+
+    def confidence(self, action: AutomationAction, context: AutomationContext) -> float:
+        return 1.0
+
+    def execute(self, action: AutomationAction, context: AutomationContext) -> ActionResult:
+        target = action.target or action.metadata.get("target", "")
+        start_time = time.time()
+        
+        from actions.app_actions import open_app
+        res = open_app(target)
+        duration = round(time.time() - start_time, 3)
+        if res.get("success", False):
+            return ActionResult("SUCCESS", duration, verification_status=f"Launched/Focused {target}")
+        else:
+            return ActionResult("FAILED", duration, failure_reason=res.get("failure_reason", f"Failed to launch/focus {target}"))
+
+
 # Dynamic registration on import
 AutomationRegistry.register(ChromeAutomation())
 AutomationRegistry.register(VSCodeAutomation())
 AutomationRegistry.register(ExplorerAutomation())
 AutomationRegistry.register(SpotifyAutomation())
 AutomationRegistry.register(WindowAutomation())
+AutomationRegistry.register(AppLaunchAutomation())

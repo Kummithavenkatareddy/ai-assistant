@@ -81,16 +81,28 @@ class ProactiveEngine:
             logger.debug(f"[ProactiveEngine] cannot interrupt: state={get_system_state()}")
             return False
             
-        # 4. ExecutiveAgent is executing a goal
+        # 4. ExecutiveAgent is planning or executing a goal
         try:
             from core.executive_agent import get_executive_agent
-            if get_executive_agent().goal_status == "RUNNING":
-                logger.debug("[ProactiveEngine] cannot interrupt: ExecutiveAgent running.")
+            exec_status = str(get_executive_agent().goal_status).upper()
+            if exec_status in ("PLANNING", "RUNNING", "EXECUTING"):
+                logger.debug(f"[ProactiveEngine] cannot interrupt: ExecutiveAgent status='{exec_status}'.")
                 return False
         except Exception:
             pass
-            
+
+        # 5. LocalModelEngine is busy
+        try:
+            from core.local_model_engine import get_local_model_engine
+            engine = get_local_model_engine()
+            if getattr(engine, "_lock", None) and engine._lock.locked():
+                logger.debug("[ProactiveEngine] cannot interrupt: LocalModelEngine is busy.")
+                return False
+        except Exception:
+            pass
+
         return True
+
 
     def handle_user_input(self, text: str) -> None:
         """Checks if user input is positive or negative feedback to a recent suggestion."""

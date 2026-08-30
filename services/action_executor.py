@@ -40,8 +40,9 @@ class ActionExecutionResult(dict):
 class ActionExecutor:
     """Executes validated intents after passing them through the Permission Engine."""
 
-    def __init__(self, speech_service: SpeechService) -> None:
+    def __init__(self, speech_service: SpeechService, wake_word_service=None) -> None:
         self.speech = speech_service
+        self._wake_word_service = wake_word_service
         self.permissions = get_permission_manager()
         from core.app_intelligence import AppIntelligence, AppResolver, APP_INTENTS
         from actions.app_actions import _REGISTRY
@@ -58,6 +59,22 @@ class ActionExecutor:
         self.custom_handlers[action_name] = handler
         logger.info(f"[ActionExecutor] Registered action handler for: {action_name}")
 
+    def _pause_wake_word(self) -> None:
+        """Pause wake-word detection so the microphone can be used for confirmation listening."""
+        try:
+            if self._wake_word_service:
+                self._wake_word_service.pause()
+        except Exception as exc:
+            logger.debug(f"[ActionExecutor] Could not pause wake word: {exc}")
+
+    def _resume_wake_word(self) -> None:
+        """Resume wake-word detection after confirmation listening is done."""
+        try:
+            if self._wake_word_service:
+                self._wake_word_service.resume()
+        except Exception as exc:
+            logger.debug(f"[ActionExecutor] Could not resume wake word: {exc}")
+
     def _get_vision_manager(self):
         """Helper to get the VisionManager singleton and configure preferred provider."""
         from core.vision_manager import get_vision_manager
@@ -69,6 +86,55 @@ class ActionExecutor:
         except Exception as e:
             logger.warning(f"[ActionExecutor] Failed to configure preferred vision provider: {e}")
         return vision_mgr
+
+    def _try_local_vision_analysis(self, image) -> dict | None:
+        """
+        Attempts UI element grounding via the on-device LocalModelEngine.
+        Returns a parsed dict of elements or None if local vision is
+        unavailable / confidence is below threshold.
+        """
+        _CONFIDENCE_THRESHOLD = 0.65
+        try:
+            from core.local_model_engine import get_local_model_engine
+            from core.exceptions import LocalInferenceError
+            engine = get_local_model_engine()
+
+            result = engine.analyze_image(
+                image,
+                prompt=(
+                    "Identify all UI elements on this screen. "
+                    "Return JSON with keys: application, screen_type, summary, "
+                    "visible_elements (array of {type, label, confidence, bounding_box, text}), "
+                    "important_text, errors, ocr_text."
+                ),
+            )
+
+            if result.get("parse_error"):
+                logger.warning("[ActionExecutor] Local vision returned unparseable output.")
+                return None
+
+            # Confidence gate
+            elements = result.get("visible_elements", [])
+            if elements:
+                confs = [
+                    float(e.get("confidence", 0)) for e in elements if isinstance(e, dict)
+                ]
+                if confs and (sum(confs) / len(confs)) < _CONFIDENCE_THRESHOLD:
+                    logger.info(
+                        f"[ActionExecutor] Local vision confidence too low "
+                        f"({sum(confs)/len(confs):.2f}). Falling back to cloud."
+                    )
+                    return None
+
+            logger.info(
+                f"[ActionExecutor] Local vision grounding succeeded — "
+                f"{len(elements)} elements detected."
+            )
+            return result
+
+        except Exception as exc:
+            logger.debug(f"[ActionExecutor] Local vision pre-step skipped: {exc}")
+            return None
 
 
     def execute(self, result: Any, raw_text: str = "") -> ActionExecutionResult:
@@ -186,7 +252,15 @@ class ActionExecutor:
             else:
                 self.speech.speak("This action requires confirmation. Proceed?")
 
-            answer = self.speech.listen_quick()
+            # Pause wake-word detection to release the microphone for confirmation listening
+            self._pause_wake_word()
+            try:
+                import time as _time
+                _time.sleep(0.3)  # Brief delay to allow wake-word loop to exit and release mic
+                answer = self.speech.listen_quick()
+            finally:
+                self._resume_wake_word()
+
             if "yes" not in answer.lower():
                 logger.info(f"[ActionExecutor] User cancelled execution (heard: {answer!r}).")
                 duration = round(time.time() - start_time, 3)
@@ -286,7 +360,28 @@ class ActionExecutor:
             ok, msg  = get_memory().forget(category, key)
             return "success" if ok else "failure"
 
+        elif action == "media_control":
+            command = parameters.get("command", "play_pause")
+            try:
+                import win32api
+                vk = 0xB3  # VK_MEDIA_PLAY_PAUSE
+                if command in ("next", "next_track"):
+                    vk = 0xB5
+                elif command in ("previous", "prev", "prev_track"):
+                    vk = 0xB6
+                elif command == "stop":
+                    vk = 0xB7
+                
+                win32api.keybd_event(vk, 0, 0, 0)
+                win32api.keybd_event(vk, 0, 2, 0)  # KEYEVENTF_KEYUP
+                logger.info(f"[ActionExecutor] Triggered media key event VK={hex(vk)} for command='{command}'.")
+                return "success"
+            except Exception as exc:
+                logger.warning(f"[ActionExecutor] Media key event failed: {exc}")
+                return "failure"
+
         elif action == "click_element":
+
             return self._execute_click_with_recovery(parameters)
 
         elif action == "input_text":
@@ -295,8 +390,18 @@ class ActionExecutor:
         elif action == "screen_analyze":
             question = parameters.get("question", "What is on my screen?")
             try:
-                vision_mgr = self._get_vision_manager()
-                analysis = vision_mgr.capture_and_analyze(question, intent_type="screen_analyze")
+                # Local-first: attempt on-device vision grounding
+                from vision.screen_capture import capture_entire_screen
+                capture = capture_entire_screen()
+                local_result = self._try_local_vision_analysis(capture.image)
+
+                if local_result is not None:
+                    analysis = local_result
+                else:
+                    # Cloud fallback via VisionManager
+                    vision_mgr = self._get_vision_manager()
+                    analysis = vision_mgr.capture_and_analyze(question, intent_type="screen_analyze")
+
                 app = analysis.get("application", "an application")
                 screen_type = analysis.get("screen_type", "unknown screen type")
                 visible = analysis.get("visible_elements", [])
@@ -318,7 +423,11 @@ class ActionExecutor:
                 elif important:
                     spoken_parts.append(f"I notice: {'. '.join(important[:2])}")
                 elif visible:
-                    spoken_parts.append(f"Visible elements include {', '.join(visible[:3])}.")
+                    visible_labels = [
+                        v if isinstance(v, str) else v.get("label", str(v))
+                        for v in visible[:3]
+                    ]
+                    spoken_parts.append(f"Visible elements include {', '.join(visible_labels)}.")
 
                 if recommendations:
                     spoken_parts.append(f"I recommend that you {', or '.join(recommendations[:2])}.")
@@ -333,8 +442,17 @@ class ActionExecutor:
         elif action == "describe_screen":
             question = parameters.get("question", "Describe everything visible on my screen.")
             try:
-                vision_mgr = self._get_vision_manager()
-                analysis = vision_mgr.capture_and_analyze(question, intent_type="describe_screen")
+                # Local-first: attempt on-device vision grounding
+                from vision.screen_capture import capture_entire_screen
+                capture = capture_entire_screen()
+                local_result = self._try_local_vision_analysis(capture.image)
+
+                if local_result is not None:
+                    analysis = local_result
+                else:
+                    vision_mgr = self._get_vision_manager()
+                    analysis = vision_mgr.capture_and_analyze(question, intent_type="describe_screen")
+
                 app = analysis.get("application", "an application")
                 screen_type = analysis.get("screen_type", "")
                 visible = analysis.get("visible_elements", [])
@@ -354,7 +472,11 @@ class ActionExecutor:
                     spoken_parts.append(f"I can see: {'. '.join(important[:3])}.")
                 
                 if visible:
-                    spoken_parts.append(f"The visible elements include {', '.join(visible[:4])}.")
+                    visible_labels = [
+                        v if isinstance(v, str) else v.get("label", str(v))
+                        for v in visible[:4]
+                    ]
+                    spoken_parts.append(f"The visible elements include {', '.join(visible_labels)}.")
                 
                 if errors:
                     spoken_parts.append(f"I also notice some errors: {'. '.join(errors[:2])}.")
@@ -369,15 +491,28 @@ class ActionExecutor:
         elif action == "screen_summary":
             question = parameters.get("question", "Summarize what is on my screen.")
             try:
-                vision_mgr = self._get_vision_manager()
-                analysis = vision_mgr.capture_and_analyze(question, intent_type="screen_summary")
+                # Local-first: attempt on-device vision grounding
+                from vision.screen_capture import capture_entire_screen
+                capture = capture_entire_screen()
+                local_result = self._try_local_vision_analysis(capture.image)
+
+                if local_result is not None:
+                    analysis = local_result
+                else:
+                    vision_mgr = self._get_vision_manager()
+                    analysis = vision_mgr.capture_and_analyze(question, intent_type="screen_summary")
+
                 app = analysis.get("application", "an application")
                 important = analysis.get("important_text", [])
                 visible = analysis.get("visible_elements", [])
                 
                 spoken_parts = []
                 if app and app != "unknown":
-                    summary_content = ". ".join(important[:2]) if important else ", ".join(visible[:3])
+                    visible_labels = [
+                        v if isinstance(v, str) else v.get("label", str(v))
+                        for v in visible[:3]
+                    ]
+                    summary_content = ". ".join(important[:2]) if important else ", ".join(visible_labels)
                     if summary_content:
                         spoken_parts.append(f"You're viewing {app}. {summary_content}.")
                     else:
@@ -398,8 +533,17 @@ class ActionExecutor:
         elif action == "screen_error_analysis":
             question = parameters.get("question", "Identify and explain any errors visible on my screen.")
             try:
-                vision_mgr = self._get_vision_manager()
-                analysis = vision_mgr.capture_and_analyze(question, intent_type="screen_error_analysis")
+                # Local-first: attempt on-device vision grounding
+                from vision.screen_capture import capture_entire_screen
+                capture = capture_entire_screen()
+                local_result = self._try_local_vision_analysis(capture.image)
+
+                if local_result is not None:
+                    analysis = local_result
+                else:
+                    vision_mgr = self._get_vision_manager()
+                    analysis = vision_mgr.capture_and_analyze(question, intent_type="screen_error_analysis")
+
                 app = analysis.get("application", "an application")
                 errors = analysis.get("errors", [])
                 recommendations = analysis.get("recommended_actions", [])
@@ -476,38 +620,54 @@ class ActionExecutor:
 
     def _execute_click_with_recovery(self, parameters: dict) -> str:
         from automation import AutomationAction, ExecutionCoordinator
-        
+        from core.exceptions import ElementNotFoundError
+
         target = parameters.get("target", "")
+        lookup_timeout = parameters.get("_lookup_timeout", 3.0)
         action = AutomationAction(
             action_type="click_element",
             target=target,
+            timeout=lookup_timeout,
             metadata=parameters
         )
-        
+
         coordinator = ExecutionCoordinator()
         res = coordinator.execute_action(action)
-        
-        # Update metadata / result values for backward compatibility
+
         parameters["_vision_result"] = res.verification_status
-        return "success" if res.status == "SUCCESS" else "failure"
+        if res.status != "SUCCESS":
+            failure_str = str(res.failure_reason).lower()
+            if "not found" in failure_str or "elementnotfound" in failure_str or res.status == "FAILED":
+                raise ElementNotFoundError(f"UI element '{target}' not found during Native/UIA lookup (timeout {lookup_timeout}s).")
+            return "failure"
+        return "success"
 
     def _execute_input_with_recovery(self, parameters: dict) -> str:
         from automation import AutomationAction, ExecutionCoordinator
-        
+        from core.exceptions import ElementNotFoundError
+
         target = parameters.get("target", "")
         text = parameters.get("text", "")
+        lookup_timeout = parameters.get("_lookup_timeout", 3.0)
         action = AutomationAction(
             action_type="input_text",
             target=target,
             text=text,
+            timeout=lookup_timeout,
             metadata=parameters
         )
-        
+
         coordinator = ExecutionCoordinator()
         res = coordinator.execute_action(action)
-        
+
         parameters["_vision_result"] = res.verification_status
-        return "success" if res.status == "SUCCESS" else "failure"
+        if res.status != "SUCCESS":
+            failure_str = str(res.failure_reason).lower()
+            if "not found" in failure_str or "elementnotfound" in failure_str or res.status == "FAILED":
+                raise ElementNotFoundError(f"UI element '{target}' not found during Native/UIA lookup (timeout {lookup_timeout}s).")
+            return "failure"
+        return "success"
+
 
 
     def _verify_action_success(self, action_type: str, target: str, prev_context: dict) -> bool:
@@ -518,15 +678,8 @@ class ActionExecutor:
         
         # Verify app open focus success
         if action_type == "open_app":
-            app_name = target.lower().replace(".exe", "")
-            fg_app = curr_ctx.get("foreground_app", "").lower()
-            fg_win = curr_ctx.get("window_title", "").lower()
-            if app_name in fg_app or app_name in fg_win:
-                return True
-            from actions.app_actions import find_pids_by_name
-            if find_pids_by_name(f"{app_name}.exe"):
-                return True
-            return False
+            from actions.app_actions import verify_active_app
+            return verify_active_app(target, timeout=2.0)
             
         elif action_type in ("click_element", "input_text"):
             prev_win = prev_context.get("window_title", "")

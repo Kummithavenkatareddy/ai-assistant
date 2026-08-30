@@ -135,6 +135,10 @@ class WakeWordDetector:
         self.last_detection_time_ms: float = 0.0
         self.last_detection_timestamp: float = 0.0
 
+        # Pause/resume support: when cleared, the streaming loop exits to release the mic
+        self._pause_event = threading.Event()
+        self._pause_event.set()  # Not paused by default
+
         logger.info(
             f"WakeWordDetector ready | "
             f"neural={'yes' if self._oww_model else 'no'} | "
@@ -144,6 +148,17 @@ class WakeWordDetector:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def pause(self):
+        """Signal the detector to release the microphone and stop streaming."""
+        logger.info("[WakeWord] Pause requested by external component.")
+        self._pause_event.clear()
+
+    def resume(self):
+        """Allow the detector to proceed on next wait_for_wake_word() call."""
+        logger.info("[WakeWord] Resume requested — detector will re-acquire mic on next loop.")
+        self._pause_event.set()
+
 
     def wait_for_wake_word(self, should_stop=None) -> Optional[str]:
         """
@@ -187,6 +202,11 @@ class WakeWordDetector:
                 while True:
                     if should_stop and should_stop():
                         logger.info("[WakeWord] Stop condition met, exiting wait_for_wake_word loop.")
+                        return None
+
+                    # Check if paused by another component needing the mic
+                    if not self._pause_event.is_set():
+                        logger.info("[WakeWord] Paused — releasing microphone for another component.")
                         return None
 
                     with self._kw_lock:

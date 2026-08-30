@@ -44,6 +44,7 @@ class BuddyTerminalWindow(QMainWindow):
     def __init__(self, assistant_manager):
         super().__init__()
         self.assistant = assistant_manager
+        self.active_waiting_goal_id = None
         
         self.setWindowTitle("Buddy AI Assistant")
         self.resize(950, 600)
@@ -101,11 +102,19 @@ class BuddyTerminalWindow(QMainWindow):
         main_v_layout.setContentsMargins(15, 15, 15, 15)
         main_v_layout.setSpacing(10)
         
-        # Status Label
+        # Top Header (Status Label + System Telemetry Bar)
+        header_h_layout = QHBoxLayout()
         self.status_label = QLabel("> Status: Idle")
         self.status_label.setStyleSheet("color: #00FF66; font-weight: bold; font-size: 14px;")
-        main_v_layout.addWidget(self.status_label)
-        
+        header_h_layout.addWidget(self.status_label)
+
+        self.telemetry_label = QLabel("[Profile: AUTO | CPU: 0% | RAM: 0/0GB | GPU: 0/0GB]")
+        self.telemetry_label.setStyleSheet("color: #00E5FF; font-size: 12px; font-weight: bold;")
+        self.telemetry_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        header_h_layout.addWidget(self.telemetry_label)
+
+        main_v_layout.addLayout(header_h_layout)
+
         divider = QLabel("-" * 110)
         main_v_layout.addWidget(divider)
         
@@ -198,8 +207,37 @@ class BuddyTerminalWindow(QMainWindow):
         self.append_system_msg("Wake word active...")
         self.append_chat_msg("Buddy", "Good evening, Reddy.\nReady when you are.")
         
+        # System Telemetry Polling Timer
+        telemetry_interval = int(float(os.getenv("TELEMETRY_REFRESH_INTERVAL", "2.0")) * 1000)
+        self.telemetry_timer = QTimer(self)
+        self.telemetry_timer.timeout.connect(self.update_telemetry_bar)
+        self.telemetry_timer.start(telemetry_interval)
+        self.update_telemetry_bar()
+
         # Initialize goals sidebar content
         self.handle_goal_event("", {})
+
+    def update_telemetry_bar(self):
+        """Polls real-time telemetry from core/hardware_inspector.py and updates UI label."""
+        try:
+            from core.hardware_inspector import get_system_telemetry
+            telem = get_system_telemetry()
+            prof = telem.get("active_profile", "AUTO")
+            cpu = telem.get("cpu_percent", 0.0)
+            ram = telem.get("ram", {})
+            ram_used = ram.get("used_gb", 0.0)
+            ram_tot = ram.get("total_gb", 0.0)
+            gpu = telem.get("gpu", {})
+
+            if gpu.get("has_cuda"):
+                gpu_str = f"GPU: {gpu.get('used_vram_gb', 0.0)}/{gpu.get('total_vram_gb', 0.0)}GB"
+            else:
+                gpu_str = "GPU: N/A"
+
+            telemetry_text = f"[Profile: {prof} | CPU: {cpu:.1f}% | RAM: {ram_used}/{ram_tot}GB | {gpu_str}]"
+            self.telemetry_label.setText(telemetry_text)
+        except Exception as e:
+            pass
 
     def setup_shortcuts(self):
         # Esc: Cancel active voice actions
@@ -225,14 +263,38 @@ class BuddyTerminalWindow(QMainWindow):
         ui_events.goal_event.emit(event_type, data_dict)
 
     def handle_goal_event(self, event_type: str, data: dict):
-        """Runs in GUI thread. Triggers progress widget updates."""
+        """Runs in GUI thread. Triggers progress widget updates and handles waiting state events."""
         try:
+            if event_type == "goal_waiting_user_input":
+                question = data.get("pending_question") or "I couldn't locate the target element on screen. Could you bring it into view?"
+                self.active_waiting_goal_id = data.get("goal_id")
+                self.status_label.setText("> Status: Waiting for User Input...")
+                self.status_label.setStyleSheet("color: #FFCC00; font-weight: bold; font-size: 14px;")
+                
+                # Highlight in chat area
+                self.chat_history.append(
+                    f"<div><span style='color: #FFCC00; font-weight: bold;'>⚠️ [BUDDY WAITING FOR INPUT]:</span> "
+                    f"<span style='color: #ffffff;'>{question}</span></div>"
+                )
+                self.chat_history.append("<div style='color: #1a1a1a;'>──────────────────────────────────────────────</div>")
+                self.scroll_to_bottom()
+                
+                # Highlight input field prompt
+                self.input_field.setPlaceholderText(f"Answer pending question: {question}")
+            elif event_type in ("goal_running", "goal_completed", "goal_cancelled", "goal_failed"):
+                if data.get("goal_id") == self.active_waiting_goal_id:
+                    self.active_waiting_goal_id = None
+                    self.status_label.setText("> Status: Running...")
+                    self.status_label.setStyleSheet("color: #00FF66; font-weight: bold; font-size: 14px;")
+                    self.input_field.setPlaceholderText("Type a command (Shift+Enter for newline, Enter to send)...")
+
             from core.executive_agent import get_executive_agent
             state = get_executive_agent().get_state()
             goals = state.get("goals", [])
             self.update_goal_progress_widget(goals)
         except Exception as e:
             logger.error(f"[UI] Error updating goals progress panel: {e}")
+
 
     def update_goal_progress_widget(self, goals: list):
         """Renders enqueued goals inside the Active Goals progress widget sidebar."""
@@ -342,7 +404,26 @@ class BuddyTerminalWindow(QMainWindow):
             return
         self.input_field.clear()
         self.append_chat_msg("You", text)
+
+        from core.executive_agent import get_executive_agent
+        agent = get_executive_agent()
+        waiting_goal = None
+        for g in agent.goals.values():
+            if str(g.status) in ("WAITING", "GoalStatus.WAITING"):
+                waiting_goal = g
+                break
+
+        if waiting_goal or getattr(self, "active_waiting_goal_id", None):
+            resumed = agent.answer_waiting_goal(text, getattr(self, "active_waiting_goal_id", None))
+            if resumed:
+                self.active_waiting_goal_id = None
+                self.input_field.setPlaceholderText("Type a command (Shift+Enter for newline, Enter to send)...")
+                self.status_label.setText("> Status: Executing...")
+                self.status_label.setStyleSheet("color: #00FF66; font-weight: bold; font-size: 14px;")
+                return
+
         self.assistant.process_text(text)
+
 
     def toggle_mic(self):
         self.assistant.process_voice()

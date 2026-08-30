@@ -79,8 +79,9 @@ def test_gemini_fallback_chain_exhausted():
             ask_gemini("open chrome")
         assert mock_client.models.generate_content.call_count == len(MODELS)
 
-@patch("core.llm_router._ollama_client.ask", side_effect=Exception("Ollama down"))
-def test_analyze_intent_graceful_handling_of_chain_exhaustion(mock_ollama_ask):
+@patch("core.llm_router._local_llm", side_effect=Exception("Local model down"))
+def test_analyze_intent_graceful_handling_of_chain_exhaustion(mock_local_ask):
+
     """Verify that analyze_intent does not crash and returns a structured IntentResult on exhaustion."""
     mock_client = MagicMock()
     err_general = Exception("API error")

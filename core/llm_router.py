@@ -1,14 +1,23 @@
 import json
+import os
+import time
 import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import Any
 from logs.logger import logger
 from brain.rule_engine import RuleEngine
 from brain.gemini_client import ask_gemini, AIUnavailableException
 from core.intent_result import IntentResult
-from core.llm_providers.ollama_client import OllamaClient
+from core.exceptions import LocalInferenceError
 
 _rule_engine = RuleEngine()
-_ollama_client = OllamaClient()
+
+
+# Timeout (seconds) for local model inference before falling back to cloud.
+_LOCAL_INFERENCE_TIMEOUT = int(os.getenv("LOCAL_INFERENCE_TIMEOUT_SEC", "30"))
+
+# Thread pool used to enforce the local-inference timeout.
+_local_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="local_llm")
 
 class OllamaInvalidJSONException(Exception):
     """Raised when Ollama output fails JSON decoding after retries."""
@@ -245,20 +254,112 @@ def _gemini_fallback(text: str, fallback_count: int = 1) -> IntentResult:
 last_llm_sec = 0.0
 last_llm_sec_lock = threading.Lock()
 
+# ---------------------------------------------------------------------------
+# Local model inference (new local-first tier)
+# ---------------------------------------------------------------------------
+
+_COMMAND_PARSER_SYSTEM_PROMPT = """You are an AI command parser for a desktop assistant.
+
+Convert user input into STRICT JSON only.
+No explanation. No markdown. No extra text.
+
+Supported actions:
+- open_app: {"action": "open_app", "target": "<app_name>"} (targets: chrome, spotify, vscode, notepad, calculator, file_explorer)
+- close_app: {"action": "close_app", "target": "<app_name>"}
+- browser_open: {"action": "browser_open", "url": "<url>"}
+- browser_search: {"action": "browser_search", "engine": "<google|youtube|bing|github>", "query": "<query>"}
+- whatsapp_send: {"action": "whatsapp_send", "contact": "<contact>", "message": "<message>"}
+- memory_store: {"action": "memory_store", "category": "<contact|preference|shortcut>", "key": "<key>", "value": "<value>"}
+- memory_recall: {"action": "memory_recall", "query": "<query>"}
+- memory_forget: {"action": "memory_forget", "category": "<contact|preference|shortcut>", "key": "<key>"}
+- terminal_run: {"action": "terminal_run", "command": "<command>"}
+- click_element: {"action": "click_element", "target": "<text_label_or_description_of_element>", "element_id": "<optional_id>", "x": <optional_x>, "y": <optional_y>}
+- input_text: {"action": "input_text", "text": "<text_to_type>", "target": "<textbox_label_or_description>", "element_id": "<optional_id>", "x": <optional_x>, "y": <optional_y>}
+- screen_analyze: {"action": "screen_analyze", "question": "<question>"}
+- describe_screen: {"action": "describe_screen", "question": "<question>"}
+- screen_summary: {"action": "screen_summary", "question": "<question>"}
+- screen_error_analysis: {"action": "screen_error_analysis", "question": "<question>"}
+- unknown: {"action": "unknown", "reason": "<reason>"}
+
+Return format:
+[ { "action": "...", "target/query": "..." } ]
+"""
+
+
+def _local_llm(text: str, fallback_count: int = 0) -> Any:
+    """
+    Attempts intent resolution via the on-device LocalModelEngine.
+    Wraps generate_plan() with a timeout and JSON parsing.
+    Raises LocalInferenceError on any failure so the caller can cascade.
+    """
+    from core.local_model_engine import get_local_model_engine
+
+    engine = get_local_model_engine()
+
+    # Build context-enriched user prompt
+    context = ""
+    try:
+        from ws.server import assistant
+        if assistant and getattr(assistant, "conversation_mode", False):
+            context = _get_conversation_context()
+    except Exception:
+        pass
+    memory_context = _get_working_memory_context(text)
+    context = memory_context + context
+
+    user_prompt = f"{context}User input:\n{text}"
+
+    # Run generation with a timeout to avoid blocking the router.
+    future = _local_executor.submit(
+        engine.generate_plan, user_prompt, _COMMAND_PARSER_SYSTEM_PROMPT
+    )
+    try:
+        raw_response = future.result(timeout=_LOCAL_INFERENCE_TIMEOUT)
+    except FuturesTimeoutError:
+        future.cancel()
+        raise LocalInferenceError(
+            f"Local inference timed out after {_LOCAL_INFERENCE_TIMEOUT}s",
+            user_message="Local model took too long. Falling back to cloud.",
+        )
+
+    # Parse the response as JSON → IntentResult
+    cleaned = _clean_json_text(raw_response)
+    try:
+        parsed_data = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise LocalInferenceError(
+            f"Local model returned invalid JSON: {exc}",
+            user_message="Local model output was not valid JSON.",
+            root_cause=exc,
+        )
+
+    return _normalize_llm_json(parsed_data, source="local", fallback_count=fallback_count)
+
+
+def switch_profile(profile_name: str) -> None:
+    """
+    Hot-swaps the active LocalModelEngine profile (e.g. BALANCED_7B → HEAVY_14B).
+    Unloads current models from VRAM and loads the new profile without restarting.
+    """
+    from core.local_model_engine import get_local_model_engine
+    engine = get_local_model_engine()
+    logger.info(f"[llm_router] Profile switch requested → '{profile_name}'")
+    engine.switch_profile(profile_name)
+    logger.info(f"[llm_router] Profile switch complete → '{profile_name}'")
+
+
 def route_intent(text: str) -> Any:
     """
     Unified AI intent router.
-    Rule Engine → OpenRouter → Safe Response
-    (Ollama and Gemini fallbacks are deprecated/inactive).
+    Rule Engine → Local Model → Cloud Provider → Safe Response
     """
-    import time
     import ai
-    import os
     global last_llm_sec
     start_time = time.time()
     try:
-        provider = os.getenv("AI_PROVIDER", "ollama").lower().strip()
-        
+        provider = os.getenv("AI_PROVIDER", "local").lower().strip()
+
+
         if not text or not text.strip():
             return IntentResult(action="unknown", parameters={"reason": "Empty input"}, matched_by="fallback")
 
@@ -270,72 +371,41 @@ def route_intent(text: str) -> Any:
             rule_result.fallback_count = 0
             return rule_result
 
-        if provider == "openrouter":
-            logger.info("[LLM] Sending request to OpenRouter")
-            # 2. OpenRouter only
+        # 2. Local Model (on-device Qwen 2.5 — primary AI tier)
+        try:
+            logger.info(f"[llm_router] Attempting local model inference for: '{text}'")
+            res = _local_llm(text, fallback_count=0)
+            logger.info("[llm_router] ✓ Resolved via local model.")
+            return res
+        except (LocalInferenceError, Exception) as local_exc:
+            logger.warning(f"[llm_router] Local model engine failed/unavailable ({local_exc}). Cascading to AI Gateway...")
+
+        # 3. AI Gateway Fallback Chain (Local Ollama -> OpenRouter -> Gemini -> OpenAI)
+        try:
+            prompt = f"""{_COMMAND_PARSER_SYSTEM_PROMPT}\nUser input:\n{text}"""
+            logger.info(f"[llm_router] Querying AI Gateway for intent parsing...")
+            res = ai.generate_chat(prompt=prompt, response_format="json")
+            cleaned = _clean_json_text(res["text"])
+            parsed_data = json.loads(cleaned)
+            source_provider = res.get("provider") or os.getenv("AI_PROVIDER", "openrouter")
+            return _normalize_llm_json(parsed_data, source=source_provider, fallback_count=1)
+        except Exception as exc:
+            logger.error(f"[llm_router] AI Gateway execution failed: {exc}. Trying Gemini client fallback...")
             try:
-                logger.info(f"[llm_router] Querying OpenRouter for: '{text}'")
-                prompt = f"""You are an AI command parser for a desktop assistant.
-Convert user input into STRICT JSON only.
-No explanation. No markdown. No extra text.
-
-Supported actions:
-- open_app: {{"action": "open_app", "target": "<app_name>"}} (targets: chrome, spotify, vscode, notepad, calculator, file_explorer)
-- close_app: {{"action": "close_app", "target": "<app_name>"}}
-- browser_open: {{"action": "browser_open", "url": "<url>"}}
-- browser_search: {{"action": "browser_search", "engine": "<google|youtube|bing|github>", "query": "<query>"}}
-- whatsapp_send: {{"action": "whatsapp_send", "contact": "<contact>", "message": "<message>"}}
-- memory_store: {{"action": "memory_store", "category": "<contact|preference|shortcut>", "key": "<key>", "value": "<value>"}}
-- memory_recall: {{"action": "memory_recall", "query": "<query>"}}
-- memory_forget: {{"action": "memory_forget", "category": "<contact|preference|shortcut>", "key": "<key>"}}
-- terminal_run: {{"action": "terminal_run", "command": "<command>"}}
-- click_element: {{"action": "click_element", "target": "<text_label_or_description_of_element>", "element_id": "<optional_id>", "x": <optional_x>, "y": <optional_y>}}
-- input_text: {{"action": "input_text", "text": "<text_to_type>", "target": "<textbox_label_or_description>", "element_id": "<optional_id>", "x": <optional_x>, "y": <optional_y>}}
-- screen_analyze: {{"action": "screen_analyze", "question": "<question>"}}
-- describe_screen: {{"action": "describe_screen", "question": "<question>"}}
-- screen_summary: {{"action": "screen_summary", "question": "<question>"}}
-- screen_error_analysis: {{"action": "screen_error_analysis", "question": "<question>"}}
-- unknown: {{"action": "unknown", "reason": "<reason>"}}
-
-User input:
-{text}
-
-Return format:
-[ {{ "action": "...", "target/query": "..." }} ]
-"""
-                res = ai.generate_chat(prompt=prompt, provider="openrouter", response_format="json")
-                cleaned = _clean_json_text(res["text"])
-                parsed_data = json.loads(cleaned)
-                return _normalize_llm_json(parsed_data, source="openrouter", fallback_count=0)
-            except Exception as exc:
-                logger.error(f"[llm_router] OpenRouter execution failed: {exc}")
-                return SAFE_FALLBACK_RESPONSE
-        else:
-            # 2. Try Ollama local Llama 3
-            try:
-                logger.info(f"[llm_router] Querying Ollama local Llama 3 for: '{text}'")
-                res = _ollama_llm(text, fallback_count=0)
-                logger.info("[LLM] Response received")
+                res = _gemini_fallback(text, fallback_count=2)
                 return res
-            except Exception as exc:
-                # Fallback to Gemini on Ollama JSON or connection/timeout exceptions
-                logger.warning(f"[llm_router] Ollama execution failed/JSON invalid ({exc}). Cascading to Gemini...")
-                try:
-                    res = _gemini_fallback(text, fallback_count=1)
-                    logger.info("[LLM] Response received")
-                    return res
-                except AIUnavailableException as ai_exc:
-                    logger.error(f"[llm_router] Gemini AI service unavailable: {ai_exc}")
-                    return IntentResult(
-                        action="ai_unavailable",
-                        parameters={"reason": str(ai_exc)},
-                        source="gemini",
-                        matched_by="gemini",
-                        fallback_count=1
-                    )
-                except Exception as gem_exc:
-                    logger.error(f"[llm_router] Gemini fallback failed: {gem_exc}. Returning safe response.")
-                    return SAFE_FALLBACK_RESPONSE
+            except AIUnavailableException as ai_exc:
+                logger.error(f"[llm_router] Gemini AI service unavailable: {ai_exc}")
+                return IntentResult(
+                    action="ai_unavailable",
+                    parameters={"reason": str(ai_exc)},
+                    source="gemini",
+                    matched_by="gemini",
+                    fallback_count=2
+                )
+            except Exception as gem_exc:
+                logger.error(f"[llm_router] Gemini fallback failed: {gem_exc}. Returning safe response.")
+                return SAFE_FALLBACK_RESPONSE
     finally:
         with last_llm_sec_lock:
             last_llm_sec = time.time() - start_time

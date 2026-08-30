@@ -46,18 +46,35 @@ class WindowController:
 
     @staticmethod
     def focus_window(hwnd: int) -> bool:
-        """Brings the window with matching handle to the foreground."""
+        """Brings the window with matching handle to the foreground using Win32 API thread input attachment."""
         if not HAS_WIN32:
             return False
         try:
-            # If window is minimized, restore it first
+            import win32api
+            # Restore window if iconic/minimized
             if win32gui.IsIconic(hwnd):
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-            win32gui.SetForegroundWindow(hwnd)
+            else:
+                win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+
+            fore_hwnd = win32gui.GetForegroundWindow()
+            if fore_hwnd and fore_hwnd != hwnd:
+                fore_thread, _ = win32process.GetWindowThreadProcessId(fore_hwnd)
+                app_thread = win32api.GetCurrentThreadId()
+                if fore_thread != app_thread:
+                    win32process.AttachThreadInput(fore_thread, app_thread, True)
+                    win32gui.SetForegroundWindow(hwnd)
+                    win32gui.BringWindowToTop(hwnd)
+                    win32process.AttachThreadInput(fore_thread, app_thread, False)
+                else:
+                    win32gui.SetForegroundWindow(hwnd)
+            else:
+                win32gui.SetForegroundWindow(hwnd)
             return True
         except Exception as e:
             logger.warning(f"[WindowController] Focus window hwnd={hwnd} failed: {e}")
             return False
+
 
     @staticmethod
     def maximize_window(hwnd: int) -> bool:

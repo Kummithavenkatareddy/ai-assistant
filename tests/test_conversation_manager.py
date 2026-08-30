@@ -57,14 +57,15 @@ def test_conversation_manager_action(mock_generate_chat):
     mgr = ConversationManager()
     mgr.messages = []
     
-    res = mgr.process_message("open VS Code")
+    res = mgr.process_message("organize my workspace files and create a summary report")
     
     assert res["classification"] == "ACTION"
     assert res["response"] == ""
     assert mgr.active_topic == "Workspace control"
     assert mgr.user_mood == "focused"
     assert len(mgr.messages) == 1  # Only user message is appended for actions
-    assert mgr.messages[0]["content"] == "open VS Code"
+    assert mgr.messages[0]["content"] == "organize my workspace files and create a summary report"
+
 
 
 @patch("ai.generate_chat")

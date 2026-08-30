@@ -37,3 +37,15 @@ class WhatsAppError(BuddyError):
 class SpeechError(BuddyError):
     """Raised when speech recognition, VAD, or TTS fails."""
     pass
+
+
+class LocalInferenceError(BuddyError):
+    """Raised when local model inference fails (OOM, load error, generation error).
+    The LLM router catches this to trigger cloud fallback."""
+    pass
+
+
+class ElementNotFoundError(BuddyError):
+    """Raised when a UI element is not found during Native/UIA control lookup."""
+    pass
+

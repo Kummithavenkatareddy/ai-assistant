@@ -172,7 +172,7 @@ class GeminiProvider(BaseProvider):
         if not self.client:
             raise RuntimeError("Gemini client is not initialized. Check GEMINI_API_KEY.")
 
-        model_name = model or os.getenv("EMBEDDING_MODEL") or "text-embedding-004"
+        model_name = model or os.getenv("EMBEDDING_MODEL") or "gemini-embedding-001"
         try:
             res = self.client.models.embed_content(
                 model=model_name,

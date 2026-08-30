@@ -54,7 +54,7 @@ _SEARCH_ENGINES: dict[str, str] = {
     "github":  "https://github.com/search?q={query}",
 }
 
-CDP_ENDPOINT = "http://localhost:9222"
+CDP_ENDPOINT = os.getenv("CHROME_CDP_URL", "http://localhost:9222")
 
 
 import queue
@@ -153,35 +153,23 @@ class BrowserController:
                 self._started = True
                 return True
 
-            # 2. Check if Chrome is already running on the system (non-CDP debug mode)
+            # 2. Check for existing Chrome windows/tabs before spawning new processes
+            try:
+                from services.automation.browser_controller import open_or_deduplicate_browser_target
+                dedup_result = open_or_deduplicate_browser_target("chrome")
+                if not dedup_result["new_process_spawned"]:
+                    logger.info(f"[Browser] Reused existing Chrome window/tab ({dedup_result['action_taken']}). No new process spawned.")
+                    self._started = True
+                    return True
+            except Exception as exc:
+                logger.warning(f"[Browser] Deduplication check warning: {exc}")
+
             try:
                 from actions.app_actions import find_pids_by_name
                 chrome_running = len(find_pids_by_name("chrome.exe")) > 0
             except Exception as e:
                 logger.warning(f"[Browser] Error checking running Chrome processes: {e}")
                 chrome_running = False
-
-            if chrome_running:
-                speech = self._get_speech_service()
-                if speech:
-                    import threading
-                    evt = threading.Event()
-                    speech.speak("Chrome is already running. Please close all Chrome windows so I can launch it with your profile. I am waiting.", evt)
-                    logger.warning("[Browser] Chrome is already running without debugging. Prompting user and waiting for speech to complete.")
-                    evt.wait(timeout=10.0)
-                else:
-                    logger.warning("[Browser] Chrome is already running without debugging.")
-                
-                # Wait for up to 10 seconds for user to close Chrome
-                import time
-                for _ in range(20):
-                    time.sleep(0.5)
-                    try:
-                        if len(find_pids_by_name("chrome.exe")) == 0:
-                            chrome_running = False
-                            break
-                    except Exception:
-                        break
 
             # 3. Locate Chrome executable
             chrome_path = self._find_chrome_exe()
@@ -267,6 +255,15 @@ class BrowserController:
             resolved = "https://" + resolved
 
         logger.info(f"[Browser] open_url => {resolved!r}")
+        try:
+            from services.automation.browser_controller import open_or_deduplicate_browser_target
+            dedup_res = open_or_deduplicate_browser_target(resolved)
+            if not dedup_res["new_process_spawned"]:
+                logger.info(f"[Browser] Deduplication success for '{resolved}': {dedup_res['action_taken']}")
+                return True
+        except Exception as exc:
+            logger.warning(f"[Browser] Deduplication check warning during open_url: {exc}")
+
         page = self._get_active_page()
         if page is None:
             return False
