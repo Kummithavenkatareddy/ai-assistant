@@ -239,11 +239,6 @@ class WakeWordDetector:
                             threshold = self._thresholds.get(cfg_key, 0.5)
                             # Record diagnostic data
                             get_diagnostics().record_neural_check(cfg_key or model_name, score, threshold)
-                            logger.debug(
-                                f"[WakeWord] Neural: model={cfg_key or model_name}, "
-                                f"score={score:.4f}, threshold={threshold}, "
-                                f"result={'PASS' if score >= threshold else 'BELOW'}"
-                            )
                             if score >= threshold:
                                 detected_name = cfg_key or model_name
                                 detection_latency = (time.time() - predict_start) * 1000

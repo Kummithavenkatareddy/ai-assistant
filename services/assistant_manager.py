@@ -45,13 +45,17 @@ class AssistantManager:
         from core.proactive_engine import ProactiveEngine
         self.proactive_engine = ProactiveEngine(self)
 
-        # Project Tracker attributes
-        from services.project_tracker import ProjectTracker
-        self.project_tracker = ProjectTracker()
-        
+        # Multi-dimensional telemetry states
+        self.audio_state = "WAKE_MONITORING"
+        self.reasoning_state = "IDLE"
+        self.execution_state = "IDLE"
+        self.tts_state = "IDLE"
+        self.consumer_thread = None
+
         # Event Bus subscription for WebSocket event compatibility
         from core.event_bus import get_event_bus
         get_event_bus().subscribe("*", self._on_event_bus_event)
+
 
     def _on_event_bus_event(self, event_type: str, data: Any) -> None:
         """Map Goal Scheduler event bus states to standard emit_event websocket payloads."""
@@ -187,16 +191,35 @@ class AssistantManager:
         except Exception as e:
             logger.error(f"Failed to start DesktopContextManager / subscribe EpisodicMemoryManager: {e}")
 
+        # Initialize single persistent local model Qwen2.5-VL-7B-int4
+        try:
+            from core.local_model_engine import get_local_model_engine
+            engine = get_local_model_engine()
+            engine.load_profile_async(engine.profile_name)
+        except Exception as e:
+            logger.warning(f"[AssistantManager] Failed to trigger local model background initialization: {e}")
+
         # Initialize and start wake word background thread or continuous listening loop
         if self._running or (self.supervisor and self.is_wakeword_running()):
             logger.warning("[AssistantManager] Assistant is already running.")
             return
 
         try:
+            self._running = True
+            
+            # Start consumer worker thread
+            if self.consumer_thread is None or not self.consumer_thread.is_alive():
+                self.consumer_thread = threading.Thread(
+                    target=self._consumer_loop,
+                    daemon=True,
+                    name="InputConsumerThread"
+                )
+                self.consumer_thread.start()
+                logger.info("[AssistantManager] InputConsumerThread started successfully.")
+
             import os
             continuous_listen = os.getenv("CONTINUOUS_LISTEN", "false").lower().strip() == "true"
             if continuous_listen:
-                self._running = True
                 self.conversation_mode = True
                 if self.supervisor is None:
                     self.supervisor = WakeWordSupervisor(self._run_loop)
@@ -206,7 +229,6 @@ class AssistantManager:
                     self.proactive_engine.start()
             else:
                 if self.wake_word.start():
-                    self._running = True
                     if self.supervisor is None:
                         self.supervisor = WakeWordSupervisor(self._run_loop)
                     self.supervisor.start()
@@ -257,245 +279,162 @@ class AssistantManager:
             self.proactive_engine.stop()
 
     def _run_loop(self) -> None:
-        """Background loop thread that waits for wake word, then triggers listening."""
-        logger.info("[AssistantManager] Thread lifecycle: Starting wake-word detection loop.")
+        """Background Producer Loop: Monitors Wake Word / VAD and enqueues UserInputEvents."""
+        logger.info("[AssistantManager] Thread lifecycle: Starting voice input producer loop.")
         import os
-        continuous_listen = os.getenv("CONTINUOUS_LISTEN", "false").lower().strip() == "true"
+        from speech.input_event import UserInputEvent, get_input_queue
+        from speech.speak import interrupt_speech
+
+        def stop_condition():
+            return not self._running
+
         while self._running:
             try:
-                if continuous_listen:
-                    self.conversation_mode = True
-                    logger.info("[ContinuousListen] Active. Listening for command...")
-                    self.listen_and_process()
-                elif self.conversation_mode:
-                    # Check inactivity timeout before listening
-                    elapsed = time.time() - self.last_interaction_time
+                if self.conversation_mode:
+                    elapsed = time.time() - (self.last_interaction_time or time.time())
                     timeout = self.get_conversation_timeout()
                     if elapsed >= timeout:
-                        if not getattr(self, "prompted_anything_else", False):
-                            logger.info(f"[ConversationMode] Timeout {elapsed:.1f}s. Asking 'Anything else?'")
-                            self.prompted_anything_else = True
-                            self.last_interaction_time = time.time() # Reset timer for response
-                            
-                            completed_event = threading.Event()
-                            self.speech.speak("Anything else?", completed_event)
-                            completed_event.wait()
-                            
-                            logger.info("[SESSION] Waiting for follow-up")
-                            self.listen_and_process()
-                        else:
-                            logger.info("[SESSION] Timeout")
-                            completed_event = threading.Event()
-                            self.speech.speak("Alright. I'll be here if you need me.", completed_event)
-                            completed_event.wait()
-                            
-                            self.stop_conversation_mode(reason="timeout")
-                            continue
+                        logger.info(f"[ConversationMode] Timeout ({elapsed:.1f}s >= {timeout:.1f}s). Exiting conversation mode silently.")
+                        self.stop_conversation_mode(reason="timeout")
+                        continue
+
+                    command_text = self.speech.listen_quick(timeout=3, phrase_time_limit=10)
+                    if command_text:
+                        logger.info(f"[Producer] Follow-up utterance captured: '{command_text}'")
+                        self.last_interaction_time = time.time()
+                        event = UserInputEvent(source="VOICE", text=command_text, activation="FOLLOW_UP")
+                        get_input_queue().put(event)
                     else:
-                        logger.info("[SESSION] Waiting for follow-up")
-                        self.listen_and_process()
+                        time.sleep(0.1)
                 else:
-                    logger.info("[WakeWord] Listening")
-                    
-                    # Stop condition: stops if manager is not running
-                    def stop_condition():
-                        return not self._running
-
-
+                    self.audio_state = "WAKE_MONITORING"
                     wake_word = self.wake_word.wait_for_wake_word(should_stop=stop_condition)
-                    
                     if not self._running:
                         break
 
                     if wake_word:
-                        self.wake_word.pause()
-                        import os
-                        if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
-                            print(f"\n\033[95m[WAKE]\033[0m\nDetected: {wake_word}\n")
-                        wake_received_time = time.time()
-                        propagation_delta = (wake_received_time - self.wake_word.last_detection_timestamp) * 1000
-                        logger.info("[Timing] Wake detected")
-                        logger.info(
-                            f"[WakeWord] Event received by AssistantManager: '{wake_word}' "
-                            f"| Propagation Latency: {propagation_delta:.2f}ms"
-                        )
-
+                        logger.info(f"[WakeWord] Detected: '{wake_word}'")
                         
-                        # Check if cooldown has expired for wake-up greeting
-                        cooldown = 1800.0
+                        # Barge-in: Interrupt active speech if Buddy is currently talking
                         try:
-                            settings = self.config.settings
-                            ww_cfg = settings.get("wake_words", {})
-                            cooldown = float(ww_cfg.get("greeting_cooldown", 1800.0))
+                            from services.tts_service import get_tts_service
+                            if get_tts_service().is_speaking_or_queued():
+                                logger.info("[BargeIn] Interrupting active TTS for new wake detection.")
+                                interrupt_speech()
                         except Exception:
                             pass
-                        
-                        now = time.time()
-                        if self.last_greeting_time is None or (now - self.last_greeting_time) >= cooldown:
-                            logger.info("[WakeWord] Cooldown expired. Running wake greeting workflow...")
-                            self.last_greeting_time = now
-                            emit_event("GREETING")
-                            
-                            from services.context_collector import SystemContextCollector
-                            collector = SystemContextCollector(assistant_start_time=self.start_time)
-                            context = collector.collect()
-                            
-                            emit_event("SESSION_ANALYZED", {"context": context})
-                            
-                            from services.greeting_engine import GreetingEngine
-                            engine = GreetingEngine()
-                            greeting, source, duration = engine.generate_greeting(context)
-                            
-                            completed_event = threading.Event()
-                            self.speech.speak(greeting, completed_event)
-                            completed_event.wait()
-                            
-                            self.start_conversation_mode()
-                            
-                            logger.info("[Assistant] Entering LISTENING (Conversation Mode after wake greeting)")
-                            self.listen_and_process()
-                        else:
-                            self.start_conversation_mode()
-                            
-                            settings = self.config.settings
-                            ww_cfg = settings.get("wake_words", {})
-                            response_enabled = ww_cfg.get("wake_response_enabled", True)
-                            response_text = ww_cfg.get("wake_response_text", "Yes?")
-                            
-                            if response_enabled and response_text:
-                                completed_event = threading.Event()
-                                self.speech.speak(response_text, completed_event)
-                                completed_event.wait()
 
-                            logger.info("[Assistant] Entering LISTENING (Conversation Mode)")
-                            # Call listen_and_process sequentially to coordinate PyAudio microphone access.
-                            self.listen_and_process()
+                        settings = self.config.settings
+                        ww_cfg = settings.get("wake_words", {})
+                        response_enabled = ww_cfg.get("wake_response_enabled", True)
+                        response_text = ww_cfg.get("wake_response_text", "Yes?")
+
+                        if response_enabled and response_text:
+                            completed_event = threading.Event()
+                            self.speech.speak(response_text, completed_event)
+                            completed_event.wait()
+
+                        self.audio_state = "CAPTURING"
+                        command_text = self.speech.listen()
+                        self.audio_state = "WAKE_MONITORING"
+
+                        if command_text:
+                            logger.info(f"[Producer] Wake utterance captured: '{command_text}'")
+                            self.start_conversation_mode()
+                            event = UserInputEvent(source="VOICE", text=command_text, activation="WAKE_WORD")
+                            get_input_queue().put(event)
+                        else:
+                            logger.info("[Producer] No speech heard after wake word (silence). Returning to wake monitoring.")
                     else:
-                        # Brief sleep if returned None (e.g., yielded because state is not IDLE)
-                        time.sleep(0.5)
+                        time.sleep(0.1)
+            except Exception as exc:
+                logger.error(f"[AssistantManager] Error in voice input producer loop: {exc}", exc_info=True)
+                time.sleep(0.5)
+
+        logger.info("[AssistantManager] Voice input producer loop stopped.")
+
+    def _consumer_loop(self) -> None:
+        """Background Consumer Loop: Consumes UserInputEvents from UserInputQueue."""
+        logger.info("[AssistantManager] Thread lifecycle: Starting input consumer loop.")
+        from speech.input_event import get_input_queue
+        from services.interrupt_router import InterruptRouter
+
+        while self._running:
+            try:
+                try:
+                    event = get_input_queue().get(timeout=0.5)
+                except Exception:
+                    continue
+
+                logger.info(f"[Consumer] Processing UserInputEvent id={event.input_id} | text='{event.text}'")
+
+                # 1. Fast-path interrupt check
+                if InterruptRouter.is_interrupt(event.text):
+                    logger.info(f"[Consumer] Event {event.input_id} classified as INTERRUPT.")
+                    InterruptRouter.handle_interrupt(event.text, event.source)
+                    continue
+
+                # 2. Check for pending goal awaiting user response
+                from core.executive_agent import get_executive_agent
+                agent = get_executive_agent()
+                active_goal = agent._get_active_goal()
+                if active_goal and active_goal.status in ("WAITING", "GoalStatus.WAITING"):
+                    if event.text.lower().strip() in ("cancel", "never mind", "stop", "abort"):
+                        agent.cancel_active_goal(reason="User cancelled waiting goal")
+                        continue
+                    if agent.answer_waiting_goal(event.text):
+                        logger.info(f"[Consumer] Event {event.input_id} answered pending goal {active_goal.goal_id}.")
+                        continue
+
+                # 3. Standard command pipeline execution
+                self.reasoning_state = "THINKING"
+                try:
+                    self.process_text_pipeline(event.text)
+                finally:
+                    self.reasoning_state = "IDLE"
 
             except Exception as exc:
-                logger.error(f"[AssistantManager] Error in wake-word detection loop: {exc}", exc_info=True)
-                time.sleep(1)
+                logger.error(f"[AssistantManager] Error in input consumer loop: {exc}", exc_info=True)
+                time.sleep(0.5)
 
-        logger.info("[AssistantManager] Thread lifecycle: Wake-word detection loop stopped.")
-
-    def listen_and_process(self) -> None:
-        """Triggers microphone VAD audio capture, transcribes, and routes the command."""
-        self.wake_word.pause()
-        try:
-            with request_scope():
-                self._listen_and_process_impl()
-        finally:
-            if not self.conversation_mode:
-                self.wake_word.resume()
+        logger.info("[AssistantManager] Input consumer loop stopped.")
 
     def _listen_and_process_impl(self) -> None:
         if not self.lifecycle.is_active:
             logger.warning("[AssistantManager] Attempted to listen, but lifecycle is not active.")
             return
-
-        try:
-            logger.info("[SESSION] Listening")
-            logger.info("[Timing] Listening started")
-            logger.info("[TRACE] VOICE_RECEIVED")
-            command_text = self.speech.listen()
-            if command_text:
-                logger.info("[SESSION] Whisper complete")
-                logger.info(f"[TRACE] TRANSCRIBED: {command_text}")
-            
-            if not command_text:
-                logger.info("[AssistantManager] No command text heard or empty transcription.")
-                if self.conversation_mode:
-                    self._print_timing_report(llm_sec=0.0)
-                    emit_event("CONVERSATION_SESSION")
-                else:
-                    completed_event = threading.Event()
-                    self.speech.speak("I'm not sure I heard that correctly. Could you repeat?", completed_event)
-                    completed_event.wait()
-                    self._print_timing_report(llm_sec=0.0)
-                    emit_event("PASSIVE_MODE")
-                return
-
+        command_text = self.speech.listen()
+        if command_text:
             if self.conversation_mode:
                 self.last_interaction_time = time.time()
                 self.prompted_anything_else = False
-                logger.info("[ConversationMode] Resetting rolling inactivity timer due to command interaction.")
+            self.process_text_pipeline(command_text)
 
-            # Run pipeline asynchronously in a background thread so VAD listening can resume immediately!
-            threading.Thread(
-                target=self.process_text_pipeline,
-                args=(command_text,),
-                daemon=True,
-                name="VoiceCommandPipelineThread"
-            ).start()
-            
-        except Exception as e:
-            logger.exception("[Assistant] Pipeline failure")
-            completed_event = threading.Event()
-            self.speech.speak("Something went wrong.", completed_event)
-            completed_event.wait()
-            self._print_timing_report(llm_sec=0.0)
-            
-            from core.executive_agent import get_executive_agent
-            is_goal_active = get_executive_agent().goal_status in ("PLANNING", "RUNNING")
-            if not is_goal_active:
-                if self.conversation_mode:
-                    emit_event("CONVERSATION_SESSION")
-                else:
-                    emit_event("PASSIVE_MODE")
+    def listen_and_process(self) -> None:
+        """Compatibility helper: performs single listen and enqueues event into UserInputQueue."""
+        self._listen_and_process_impl()
 
 
     def process_text(self, text: str) -> None:
-        """Wrapper for native UI text command processing."""
-        try:
-            from speech.speech_worker import get_speech_worker
-            get_speech_worker().interrupt()
-        except Exception:
-            pass
-        try:
-            from speech.listen import cancel_listening
-            cancel_listening()
-        except Exception:
-            pass
-
+        """Enqueues user text command into UserInputQueue."""
+        from speech.input_event import UserInputEvent, get_input_queue
         if not self.conversation_mode:
             self.start_conversation_mode()
-
-        threading.Thread(
-            target=self.process_text_pipeline,
-            args=(text,),
-            daemon=True,
-            name="UIProcessTextThread"
-        ).start()
+        event = UserInputEvent(source="TEXT", text=text, activation="UI")
+        get_input_queue().put(event)
 
     def process_voice(self) -> None:
         """Wrapper for native UI voice command processing."""
-        try:
-            from speech.speech_worker import get_speech_worker
-            get_speech_worker().interrupt()
-        except Exception:
-            pass
-        try:
-            from speech.listen import cancel_listening
-            cancel_listening()
-        except Exception:
-            pass
-
         if not self.conversation_mode:
             self.start_conversation_mode()
-
-        threading.Thread(
-            target=self.process_voice_action,
-            daemon=True,
-            name="UIProcessVoiceThread"
-        ).start()
+        self.listen_and_process()
 
     def process_voice_action(self) -> None:
         """Process voice action initiated via button press."""
         self.last_interaction_time = time.time()
         self.prompted_anything_else = False
         self.listen_and_process()
+
 
     def process_text_pipeline(self, text: str) -> None:
         """Core command pipeline with workflow support."""
@@ -565,6 +504,12 @@ class AssistantManager:
             response_text = conv_res["response"]
             logger.info(f"[AssistantManager] Handled as CHAT. Response: {response_text}")
             
+            try:
+                from core.event_bus import get_event_bus
+                get_event_bus().publish("assistant_response", {"role": "buddy", "content": response_text})
+            except Exception:
+                pass
+
             # Speak the response
             completed_event = threading.Event()
             self.speech.speak(response_text, completed_event)
@@ -584,6 +529,11 @@ class AssistantManager:
             logger.info("[SESSION] Executing goal")
             acknowledgment = conv_res.get("response", "")
             if acknowledgment:
+                try:
+                    from core.event_bus import get_event_bus
+                    get_event_bus().publish("assistant_response", {"role": "buddy", "content": acknowledgment})
+                except Exception:
+                    pass
                 completed_event = threading.Event()
                 self.speech.speak(acknowledgment, completed_event)
                 completed_event.wait()

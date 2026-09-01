@@ -7,7 +7,8 @@ from typing import Any
 from PySide6.QtCore import Qt, QObject, Signal, Slot, QTimer
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QTextEdit, QLineEdit, QPushButton, QLabel, QScrollArea, QSystemTrayIcon, QMenu
+    QTextEdit, QLineEdit, QPushButton, QLabel, QScrollArea, QSystemTrayIcon, QMenu,
+    QComboBox
 )
 from PySide6.QtGui import QFont, QIcon, QKeySequence, QShortcut
 
@@ -93,6 +94,21 @@ class BuddyTerminalWindow(QMainWindow):
             QLabel {
                 color: #888888;
             }
+            QComboBox {
+                background-color: #121212;
+                border: 1px solid #222222;
+                color: #00E5FF;
+                padding: 3px 8px;
+                font-weight: bold;
+            }
+            QComboBox:hover {
+                border: 1px solid #00FF66;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #121212;
+                color: #e0e0e0;
+                selection-background-color: #222222;
+            }
         """)
         
         # Central Widget Layout
@@ -102,13 +118,18 @@ class BuddyTerminalWindow(QMainWindow):
         main_v_layout.setContentsMargins(15, 15, 15, 15)
         main_v_layout.setSpacing(10)
         
-        # Top Header (Status Label + System Telemetry Bar)
+        # Top Header (Status Label + Model Selector + System Telemetry Bar)
         header_h_layout = QHBoxLayout()
         self.status_label = QLabel("> Status: Idle")
         self.status_label.setStyleSheet("color: #00FF66; font-weight: bold; font-size: 14px;")
         header_h_layout.addWidget(self.status_label)
 
-        self.telemetry_label = QLabel("[Profile: AUTO | CPU: 0% | RAM: 0/0GB | GPU: 0/0GB]")
+        self.model_combo = QComboBox()
+        self.model_combo.addItems(["Qwen2.5-VL-7B-int4", "CLOUD_ONLY"])
+        self.model_combo.currentTextChanged.connect(self.on_model_profile_changed)
+        header_h_layout.addWidget(self.model_combo)
+
+        self.telemetry_label = QLabel("[Model: AUTO (Ready) | CPU: 0% | RAM: 0/0GB | GPU: 0/0GB]")
         self.telemetry_label.setStyleSheet("color: #00E5FF; font-size: 12px; font-weight: bold;")
         self.telemetry_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         header_h_layout.addWidget(self.telemetry_label)
@@ -217,24 +238,56 @@ class BuddyTerminalWindow(QMainWindow):
         # Initialize goals sidebar content
         self.handle_goal_event("", {})
 
+    def on_model_profile_changed(self, profile_name: str):
+        try:
+            from core.local_model_engine import get_local_model_engine
+            engine = get_local_model_engine()
+            if profile_name == "CLOUD_ONLY":
+                engine.load_profile_async("CLOUD_ONLY")
+            else:
+                engine.load_profile_async(profile_name)
+            self.update_telemetry_bar()
+        except Exception as e:
+            pass
+
     def update_telemetry_bar(self):
-        """Polls real-time telemetry from core/hardware_inspector.py and updates UI label."""
+        """Polls real-time telemetry and model status, updating UI label."""
         try:
             from core.hardware_inspector import get_system_telemetry
+            from core.local_model_engine import get_local_model_engine
             telem = get_system_telemetry()
-            prof = telem.get("active_profile", "AUTO")
+            engine = get_local_model_engine()
+            selected_prof = self.model_combo.currentText()
+            eng_state = engine.state.value if hasattr(engine.state, "value") else str(engine.state)
+
+            if selected_prof == "CLOUD_ONLY":
+                model_tag = "Model: CLOUD_ONLY (Cloud Only)"
+            else:
+                if eng_state == "READY":
+                    state_display = "Ready"
+                elif eng_state == "LOADING":
+                    state_display = "Loading..."
+                elif eng_state == "FAILED":
+                    state_display = "Failed"
+                else:
+                    state_display = eng_state.capitalize()
+                model_tag = f"Model: {selected_prof} ({state_display})"
+
             cpu = telem.get("cpu_percent", 0.0)
             ram = telem.get("ram", {})
             ram_used = ram.get("used_gb", 0.0)
             ram_tot = ram.get("total_gb", 0.0)
             gpu = telem.get("gpu", {})
+            gpu_name = gpu.get("name", "Intel Arc")
+            if "Intel Arc" in gpu_name and "140V" not in gpu_name:
+                gpu_name = f"{gpu_name} 140V"
 
             if gpu.get("has_cuda"):
                 gpu_str = f"GPU: {gpu.get('used_vram_gb', 0.0)}/{gpu.get('total_vram_gb', 0.0)}GB"
             else:
-                gpu_str = "GPU: N/A"
+                gpu_str = f"GPU: {gpu_name}"
 
-            telemetry_text = f"[Profile: {prof} | CPU: {cpu:.1f}% | RAM: {ram_used}/{ram_tot}GB | {gpu_str}]"
+            telemetry_text = f"[{model_tag} | CPU: {cpu:.1f}% | RAM: {ram_used}/{ram_tot}GB | {gpu_str}]"
             self.telemetry_label.setText(telemetry_text)
         except Exception as e:
             pass
@@ -265,6 +318,12 @@ class BuddyTerminalWindow(QMainWindow):
     def handle_goal_event(self, event_type: str, data: dict):
         """Runs in GUI thread. Triggers progress widget updates and handles waiting state events."""
         try:
+            if event_type in ("assistant_response", "ASSISTANT_RESPONSE", "CHAT_RESPONSE"):
+                resp_text = data.get("content") or data.get("text") or data.get("response") or data.get("value")
+                if resp_text:
+                    self.append_chat_msg("Buddy", resp_text)
+                return
+
             if event_type == "goal_waiting_user_input":
                 question = data.get("pending_question") or "I couldn't locate the target element on screen. Could you bring it into view?"
                 self.active_waiting_goal_id = data.get("goal_id")
@@ -403,6 +462,7 @@ class BuddyTerminalWindow(QMainWindow):
         if not text:
             return
         self.input_field.clear()
+        self._last_user_input = text
         self.append_chat_msg("You", text)
 
         from core.executive_agent import get_executive_agent
@@ -443,7 +503,8 @@ class BuddyTerminalWindow(QMainWindow):
             self.chat_history.append("<span style='color:#888888; font-style:italic;'>Thinking...</span>")
             self.scroll_to_bottom()
             user_text = data.get("text") or data.get("command")
-            if user_text:
+            if user_text and user_text != getattr(self, "_last_user_input", None):
+                self._last_user_input = user_text
                 self.append_chat_msg("You", user_text)
         elif state == "SPEAKING":
             self.mic_btn.setText("Mic: Speaking 🔊")

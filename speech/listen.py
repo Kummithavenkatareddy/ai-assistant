@@ -72,6 +72,17 @@ def _record_and_transcribe(
     reset_cancel_listening()
     set_vad_active(True)
     try:
+        # 300ms Cooldown & Active TTS Guard before acquiring microphone stream
+        try:
+            from services.tts_service import get_tts_service
+            tts_svc = get_tts_service()
+            while tts_svc.is_speaking_or_cooldown(0.3):
+                if cancel_listening_event.is_set():
+                    return ""
+                time.sleep(0.05)
+        except Exception as exc:
+            logger.debug(f"[Speech] TTS active check skipped: {exc}")
+
         with acquire_microphone("SpeechListener"):
             p = pyaudio.PyAudio()
             TARGET_RATE = 16000
@@ -255,10 +266,9 @@ def _record_and_transcribe(
     logger.info(f"[Timing] Speech captured: {capture_dur:.2f} sec")
 
     if not speech_started or len(recorded_chunks) == 0:
-        logger.info(f"[Speech] No speech segment recorded. Max amplitude: {max_amplitude:.6f}")
-        if max_amplitude < 0.001:
-            speak("I didn't hear any audio. Is your microphone muted?")
+        logger.info(f"[Speech] No speech segment recorded (silence). Max amplitude: {max_amplitude:.6f}")
         return ""
+
 
     # Concatenate all recorded chunks and convert to 16kHz mono float32
     full_wav_bytes = b"".join(recorded_chunks)

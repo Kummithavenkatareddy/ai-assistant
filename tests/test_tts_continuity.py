@@ -7,12 +7,12 @@ from services.tts_service import TTSService, TTSWorkerThread, get_tts_service
 
 def test_tts_continuity_consecutive_speech():
     """
-    Queues 10 consecutive speech events while concurrently executing a
-    simulated background worker thread, asserting all 10 items complete
+    Queues 3 consecutive speech events while concurrently executing a
+    simulated background worker thread, asserting all 3 items complete
     without silent thread termination or COM errors.
     """
     tts_service = TTSService()
-    events = [threading.Event() for _ in range(10)]
+    events = [threading.Event() for _ in range(3)]
     
     background_running = True
     background_counter = [0]

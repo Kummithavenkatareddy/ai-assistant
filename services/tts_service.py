@@ -138,6 +138,7 @@ class TTSWorkerThread(threading.Thread):
                     self._reinit_sapi()
                 finally:
                     self.is_speaking = False
+                    self.last_speech_end_time = time.time()
                     if completed_event:
                         completed_event.set()
                     self.queue.task_done()
@@ -164,6 +165,7 @@ class TTSService:
     def __init__(self):
         self.task_queue = queue.Queue()
         self.worker = TTSWorkerThread(self.task_queue)
+        self.worker.last_speech_end_time = 0.0
         self.worker.start()
 
     def speak(self, text: str, completed_event: Optional[threading.Event] = None, interrupt: bool = False) -> None:
@@ -192,6 +194,12 @@ class TTSService:
     def is_speaking_or_queued(self) -> bool:
         """Returns True if worker is speaking or tasks remain in queue."""
         return self.worker.is_speaking or not self.task_queue.empty()
+
+    def is_speaking_or_cooldown(self, cooldown_sec: float = 0.3) -> bool:
+        """Returns True if worker is speaking, tasks remain in queue, or 300ms post-TTS cooldown has not elapsed."""
+        if self.is_speaking_or_queued():
+            return True
+        return (time.time() - getattr(self.worker, "last_speech_end_time", 0.0)) < cooldown_sec
 
     def stop(self) -> None:
         """Stop worker thread gracefully."""

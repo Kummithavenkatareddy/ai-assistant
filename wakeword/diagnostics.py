@@ -46,11 +46,6 @@ class WakeWordDiagnostics:
                 self.neural_detections += 1
             elif score >= 0.3:
                 self.neural_near_misses += 1
-        logger.debug(
-            f"[WakeWordDiag] Neural check: model={model_name}, "
-            f"score={score:.4f}, threshold={threshold}, "
-            f"result={'DETECT' if score >= threshold else ('NEAR_MISS' if score >= 0.3 else 'BELOW')}"
-        )
 
     def record_fallback_check(self, transcript: Optional[str], matched: Optional[str], error: Optional[str] = None) -> None:
         """Record a keyword fallback transcription attempt."""

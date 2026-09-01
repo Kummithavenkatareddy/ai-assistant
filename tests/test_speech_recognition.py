@@ -106,5 +106,6 @@ def test_listen_muted_mic_feedback(mock_emit, mock_vad, mock_speak, mock_pyaudio
     # Set timeout=0.1 to return quickly
     res = _record_and_transcribe(timeout=0.1, phrase_time_limit=1, min_silence_ms=100)
     assert res == ""
-    # Since amplitude is 0.0 < 0.001, it should say the microphone is muted
-    mock_speak.assert_called_once_with("I didn't hear any audio. Is your microphone muted?")
+    # Silence is handled silently without spoken feedback
+    mock_speak.assert_not_called()
+

@@ -56,6 +56,27 @@ def get_memory_budget() -> dict:
     }
 
 
+def get_gpu_stats() -> str:
+    try:
+        import openvino.runtime as ov
+        core = ov.Core()
+        devices = core.available_devices
+        if "GPU" in devices:
+            device_name = core.get_property("GPU", "FULL_DEVICE_NAME")
+            return f"{device_name[:14]}"
+    except Exception:
+        try:
+            import openvino as ov
+            core = ov.Core()
+            devices = core.available_devices
+            if "GPU" in devices:
+                device_name = core.get_property("GPU", "FULL_DEVICE_NAME")
+                return f"{device_name[:14]}"
+        except Exception:
+            pass
+    return "Intel Arc"
+
+
 def get_system_telemetry() -> dict:
     """
     Polls real-time system metrics for the UI Telemetry Bar:
@@ -82,7 +103,7 @@ def get_system_telemetry() -> dict:
             logger.debug(f"[HardwareInspector] Telemetry psutil failed: {exc}")
 
     has_cuda = False
-    gpu_name = "N/A"
+    gpu_name = get_gpu_stats()
     total_vram = 0.0
     free_vram = 0.0
     used_vram = 0.0
@@ -126,82 +147,15 @@ def get_system_telemetry() -> dict:
     }
 
 
-def _profile_fits(profile_name: str, profile_data: dict, budget: dict, headroom: float) -> bool:
-    """Determines if a profile fits within the current hardware memory budget minus headroom."""
-    eff_ram = max(0.0, budget["free_ram_gb"] - headroom)
-    
-    # If system has CUDA and profile lists VRAM requirement, try checking VRAM first.
-    if budget["has_cuda"]:
-        eff_vram = max(0.0, budget["free_vram_gb"] - headroom)
-        min_vram = profile_data.get("min_vram_gb", 0.0)
-        if eff_vram >= min_vram:
-            return True
-            
-    # Fallback/alternative: check if it fits in general system RAM (CPU loading)
-    min_ram = profile_data.get("min_ram_gb", 0.0)
-    if eff_ram >= min_ram:
-        return True
-        
-    return False
-
 def resolve_optimal_profile(config: dict) -> str:
     """
-    Resolves the active model profile name based on available RAM/VRAM constraints.
-    - If AUTO, resolves to the highest compatible profile.
-    - If explicit profile is chosen but lacks memory, automatically downgrades.
+    Returns the single persistent model profile name: Qwen2.5-VL-7B-int4.
     """
-    active_profile = config.get("active_profile", "AUTO")
-    headroom = config.get("memory_safety_headroom_gb", 2.0)
-    profiles = config.get("profiles", {})
     budget = get_memory_budget()
-
     logger.info(
         f"[HardwareInspector] Budget check: free_ram={budget['free_ram_gb']}GB, "
-        f"free_vram={budget['free_vram_gb']}GB, has_cuda={budget['has_cuda']}"
+        f"free_vram={budget['free_vram_gb']}GB, has_cuda={budget['has_cuda']}, "
+        f"has_ov_gpu={budget['has_ov_gpu']}"
     )
+    return "Qwen2.5-VL-7B-int4"
 
-    ranked_profiles = ["HEAVY_14B", "BALANCED_7B", "UNIFIED_7B_VL", "ECO_3B"]
-    # Filter to only keep profiles actually defined in config
-    ranked_profiles = [p for p in ranked_profiles if p in profiles]
-
-    if active_profile == "AUTO":
-        # Find the highest tier that fits
-        for p_name in ranked_profiles:
-            if _profile_fits(p_name, profiles[p_name], budget, headroom):
-                logger.info(f"[HardwareInspector] AUTO resolved to optimal profile: {p_name}")
-                return p_name
-        
-        default_p = ranked_profiles[-1] if ranked_profiles else "ECO_3B"
-        logger.warning(
-            f"[HardwareInspector] No profile fits memory criteria. Defaulting to lowest profile: {default_p}"
-        )
-        return default_p
-
-    else:
-        # A specific profile is configured explicitly
-        if active_profile not in profiles:
-            logger.error(f"[HardwareInspector] Configured profile '{active_profile}' is not in config profiles list.")
-            return active_profile
-
-        # Check if the configured profile fits
-        if _profile_fits(active_profile, profiles[active_profile], budget, headroom):
-            return active_profile
-
-        # Downgrade: search for the highest compatible profile
-        logger.warning(
-            f"[HardwareInspector] Configured profile '{active_profile}' exceeds available memory limit. "
-            f"Attempting automatic downgrade to prevent OOM..."
-        )
-        
-        for p_name in ranked_profiles:
-            if _profile_fits(p_name, profiles[p_name], budget, headroom):
-                logger.warning(
-                    f"[HardwareInspector] Downgraded active profile from '{active_profile}' to '{p_name}' due to memory limits."
-                )
-                return p_name
-                
-        default_p = ranked_profiles[-1] if ranked_profiles else "ECO_3B"
-        logger.warning(
-            f"[HardwareInspector] No compatible profile found for downgrade. Defaulting to lowest: {default_p}"
-        )
-        return default_p

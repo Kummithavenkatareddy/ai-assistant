@@ -16,16 +16,18 @@ def disable_provider(provider_name: str, reason: str = "") -> None:
 def _get_fallback_queue(requested_provider: Optional[str] = None) -> List[str]:
     """
     Constructs provider fallback queue according to required priority:
-    - Offline-first default: local -> openrouter -> gemini -> openai
-    - Cloud explicit override: primary cloud provider -> remaining cloud providers
+    1. Local Qwen2.5-VL-7B-int4
+    2. Gemini
+    3. OpenRouter
+    4. Structured failure
     """
     primary = (requested_provider or os.getenv("AI_PROVIDER", "local")).lower().strip()
     if primary in ("offline", "ollama"):
         primary = "local"
 
-    default_order = ["local", "openrouter", "gemini", "openai"]
+    default_order = ["local", "gemini", "openrouter"]
 
-    if primary in ("openrouter", "gemini", "openai", "local"):
+    if primary in ("gemini", "openrouter", "local"):
         if primary in default_order:
             default_order.remove(primary)
         default_order.insert(0, primary)
@@ -40,8 +42,6 @@ def _get_fallback_queue(requested_provider: Optional[str] = None) -> List[str]:
         if p == "openrouter" and not os.getenv("OPENROUTER_API_KEY"):
             continue
         if p == "gemini" and not os.getenv("GEMINI_API_KEY"):
-            continue
-        if p == "openai" and not os.getenv("OPENAI_API_KEY"):
             continue
         queue.append(p)
 
@@ -59,13 +59,13 @@ def generate_chat(
 ) -> Dict[str, Any]:
     """
     Entry point for all text generation/chat requests.
-    Falls back in order: local -> openrouter -> gemini -> openai.
+    Falls back in order: local -> gemini -> openrouter.
     """
     fallback_queue = _get_fallback_queue(provider)
     start_time = time.time()
     last_exc = None
 
-    for p_name in fallback_queue:
+    for i, p_name in enumerate(fallback_queue):
         try:
             active_provider = get_provider(p_name)
             res = active_provider.chat(
@@ -80,11 +80,7 @@ def generate_chat(
             resp_model = res.get("model", "unknown")
 
             logger.info(
-                f"[AI Gateway] chat request succeeded | "
-                f"Provider: {p_name} | "
-                f"Model: {resp_model} | "
-                f"Latency: {latency:.4f}s | "
-                f"Usage: {usage}"
+                f"[AI] Provider={p_name.upper()} | Model={resp_model} | Latency={latency:.4f}s"
             )
             res["provider"] = p_name
             res["latency"] = latency
@@ -94,10 +90,13 @@ def generate_chat(
             err_str = str(exc).lower()
             if "402" in err_str or "payment required" in err_str or "insufficient_credits" in err_str:
                 disable_provider(p_name, reason=str(exc))
-            logger.warning(
-                f"[AI Gateway] Chat request failed for provider '{p_name}'. "
-                f"Error: {exc}. Trying next fallback..."
-            )
+            
+            next_provider = fallback_queue[i + 1] if i + 1 < len(fallback_queue) else None
+            if next_provider:
+                logger.warning(f"[AI] {p_name.capitalize()} inference failed: {exc}")
+                logger.warning(f"[AI] Falling back to {next_provider.capitalize()}")
+            else:
+                logger.error(f"[AI] {p_name.capitalize()} inference failed: {exc}")
 
     latency = time.time() - start_time
     logger.error(
@@ -115,13 +114,13 @@ def generate_vision(
 ) -> Dict[str, Any]:
     """
     Entry point for all image/vision analysis requests.
-    Falls back in order: local -> openrouter -> gemini -> openai.
+    Falls back in order: local -> gemini -> openrouter.
     """
     fallback_queue = _get_fallback_queue(provider)
     start_time = time.time()
     last_exc = None
 
-    for p_name in fallback_queue:
+    for i, p_name in enumerate(fallback_queue):
         try:
             active_provider = get_provider(p_name)
             res = active_provider.vision(
@@ -135,11 +134,7 @@ def generate_vision(
             resp_model = res.get("model", "unknown")
 
             logger.info(
-                f"[AI Gateway] vision request succeeded | "
-                f"Provider: {p_name} | "
-                f"Model: {resp_model} | "
-                f"Latency: {latency:.4f}s | "
-                f"Usage: {usage}"
+                f"[AI] Provider={p_name.upper()} | Model={resp_model} | Latency={latency:.4f}s"
             )
             res["provider"] = p_name
             res["latency"] = latency
@@ -149,10 +144,13 @@ def generate_vision(
             err_str = str(exc).lower()
             if "402" in err_str or "payment required" in err_str or "insufficient_credits" in err_str:
                 disable_provider(p_name, reason=str(exc))
-            logger.warning(
-                f"[AI Gateway] Vision request failed for provider '{p_name}'. "
-                f"Error: {exc}. Trying next fallback..."
-            )
+
+            next_provider = fallback_queue[i + 1] if i + 1 < len(fallback_queue) else None
+            if next_provider:
+                logger.warning(f"[AI] {p_name.capitalize()} vision inference failed: {exc}")
+                logger.warning(f"[AI] Falling back to {next_provider.capitalize()}")
+            else:
+                logger.error(f"[AI] {p_name.capitalize()} vision inference failed: {exc}")
 
     latency = time.time() - start_time
     logger.error(

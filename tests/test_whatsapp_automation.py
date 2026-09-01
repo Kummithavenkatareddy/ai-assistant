@@ -1,112 +1,128 @@
 import pytest
-from services.automation.whatsapp_automation import (
-    WhatsAppAutomation,
-    MockUIControl,
-    _normalize_name,
-    _fuzzy_similarity
-)
+from unittest.mock import MagicMock, patch
+
+from services.automation.whatsapp_automation import WhatsAppAutomation, MockUIControl
+from automation.desktop_automation_router import ExecutionCoordinator, AutomationAction
+from automation.whatsapp_capability import WhatsAppCapability
+from services.automation.whatsapp_contact_resolver import ResolutionStatus
 
 
-def test_normalize_name():
-    """Verify name normalization strips emojis, special characters, and converts to lowercase."""
-    assert _normalize_name("Suhas Naik ❤️") == "suhas naik"
-    assert _normalize_name("Mom 🌟") == "mom"
-    assert _normalize_name("  Rahul  (Work)  ") == "rahul work"
-    assert _normalize_name("Dad 💼") == "dad"
-    assert _normalize_name("John_Doe-123!") == "john_doe123"
-
-
-def test_fuzzy_similarity():
-    """Verify fuzzy similarity scoring with emoji contact names."""
-    assert _fuzzy_similarity("Suhas Naik", "Suhas Naik ❤️") >= 0.75
-    assert _fuzzy_similarity("Mom", "Mom 🌟") >= 0.75
-    assert _fuzzy_similarity("Dad", "Dad 💼") >= 0.75
-    assert _fuzzy_similarity("Random Stranger", "Suhas Naik ❤️") < 0.75
-
-
-def test_whatsapp_automation_contact_with_emojis_resolution():
-    """
-    Mocks a UI tree containing contacts with emojis ('Suhas Naik ❤️', 'Mom 🌟')
-    and asserts exact contact resolution, header verification, and message delivery.
-    """
-    # 1. Construct Mock UI Tree
-    contact1 = MockUIControl(name="Suhas Naik ❤️", control_type="ListItemControl")
-    contact2 = MockUIControl(name="Mom 🌟", control_type="CustomControl")
-    contact3 = MockUIControl(name="Dad 💼", control_type="ListItemControl")
-
-    search_container = MockUIControl(
-        name="Search Results Container",
-        control_type="PaneControl",
-        children=[contact1, contact2, contact3]
-    )
-
-    search_box = MockUIControl(name="Search or start new chat", control_type="EditControl")
-    chat_header = MockUIControl(name="Suhas Naik ❤️", control_type="HeaderControl")
-    msg_box = MockUIControl(name="Type a message", control_type="EditControl")
+def test_whatsapp_capability_routing():
+    """Verify 'whatsapp_send' action is routed directly to WhatsAppCapability with priority 100."""
+    coord = ExecutionCoordinator()
+    action = AutomationAction(action_type="whatsapp_send", target="Rahul", text="Hello")
+    candidates = coord.router.select_capabilities(action, None)
     
-    sent_message_element = MockUIControl(name="Hello Suhas!", control_type="TextControl")
-    message_list = MockUIControl(name="Message List", control_type="ListControl", children=[sent_message_element])
+    assert len(candidates) > 0
+    top_cap = candidates[0]
+    assert isinstance(top_cap, WhatsAppCapability)
+    assert top_cap.priority == 100
 
+
+def test_whatsapp_automation_successful_send():
+    """Verify end-to-end mock flow for successful contact search, header verification, and send."""
+    # Construct mock UIA tree
+    search_box = MockUIControl(name="Search", control_type="EditControl")
+    candidate_node = MockUIControl(name="Rahul Kumar", control_type="ListItemControl")
+    header_node = MockUIControl(name="Rahul Kumar", control_type="HeaderControl")
+    msg_box = MockUIControl(name="Type a message", control_type="EditControl")
+
+    search_container = MockUIControl(name="search_list", control_type="ListControl", children=[candidate_node])
     root = MockUIControl(
-        name="WhatsApp Window",
-        control_type="WindowControl",
-        children=[search_box, search_container, chat_header, msg_box, message_list]
-    )
-
-    # 2. Instantiate Automation with mock root
-    automation = WhatsAppAutomation(root_control=root)
-
-    # 3. Execute send_message for "Suhas Naik" (without emojis in search target)
-    success, status_msg = automation.send_message("Suhas Naik", "Hello Suhas!")
-
-    # 4. Assertions
-    assert success is True
-    assert "successfully delivered to Suhas Naik" in status_msg or "Message sent to Suhas Naik" in status_msg
-    assert contact1.clicked is True
-    assert contact2.clicked is False
-    assert msg_box.typed_text == "Hello Suhas!{Enter}"
-
-
-def test_whatsapp_automation_mom_contact_resolution():
-    """Verify contact resolution and message delivery for 'Mom 🌟'."""
-    contact1 = MockUIControl(name="Suhas Naik ❤️", control_type="ListItemControl")
-    contact2 = MockUIControl(name="Mom 🌟", control_type="CustomControl")
-
-    search_container = MockUIControl(
-        name="Search Results",
+        name="WhatsApp Root",
         control_type="PaneControl",
-        children=[contact1, contact2]
+        children=[search_box, search_container, header_node, msg_box]
     )
 
-    search_box = MockUIControl(name="Search box", control_type="EditControl")
-    chat_header = MockUIControl(name="Mom 🌟", control_type="HeaderControl")
-    msg_box = MockUIControl(name="Message Input", control_type="EditControl")
-    sent_msg = MockUIControl(name="Love you Mom", control_type="TextControl")
-    msg_list = MockUIControl(name="Message list container", control_type="ListControl", children=[sent_msg])
+    automation = WhatsAppAutomation(root_control=root)
+    ok, status = automation.send_message("Rahul Kumar", "I'll reach home in 10 minutes.")
 
+    assert ok is True
+    assert "successfully" in status.lower() or "sent to" in status.lower()
+    assert search_box.typed_text == "Rahul Kumar"
+    assert candidate_node.clicked is True
+    assert msg_box.typed_text == "I'll reach home in 10 minutes.{Enter}"
+
+
+def test_whatsapp_automation_wrong_chat_rejection():
+    """Verify active chat header verification rejects mismatch and returns CHAT_NOT_VERIFIED."""
+    search_box = MockUIControl(name="Search", control_type="EditControl")
+    candidate_node = MockUIControl(name="Rahul Kumar", control_type="ListItemControl")
+    # Active chat header shows Rohit instead of Rahul Kumar
+    wrong_header_node = MockUIControl(name="Rohit Sharma", control_type="HeaderControl")
+    msg_box = MockUIControl(name="Type a message", control_type="EditControl")
+
+    search_container = MockUIControl(name="search_list", control_type="ListControl", children=[candidate_node])
     root = MockUIControl(
-        name="WhatsApp Window",
-        control_type="WindowControl",
-        children=[search_box, search_container, chat_header, msg_box, msg_list]
+        name="WhatsApp Root",
+        control_type="PaneControl",
+        children=[search_box, search_container, wrong_header_node, msg_box]
     )
 
     automation = WhatsAppAutomation(root_control=root)
-    success, status_msg = automation.send_message("Mom", "Love you Mom")
+    ok, status = automation.send_message("Rahul Kumar", "I'll reach home in 10 minutes.")
 
-    assert success is True
-    assert contact2.clicked is True
-    assert msg_box.typed_text == "Love you Mom{Enter}"
+    assert ok is False
+    assert "CHAT_NOT_VERIFIED" in status
+    # Message box should NOT have typed the message body due to wrong chat header rejection
+    assert msg_box.typed_text == ""
 
 
-def test_whatsapp_automation_unknown_contact_threshold_failure():
-    """Verify that contact lookup fails gracefully when score is below 0.75 threshold."""
-    contact1 = MockUIControl(name="Suhas Naik ❤️", control_type="ListItemControl")
-    search_container = MockUIControl(name="Search Results", control_type="PaneControl", children=[contact1])
-    root = MockUIControl(name="WhatsApp Window", control_type="WindowControl", children=[search_container])
+def test_whatsapp_automation_ambiguous_contact_rejection():
+    """Verify ambiguous search results return AMBIGUOUS_CONTACT without sending."""
+    search_box = MockUIControl(name="Search", control_type="EditControl")
+    cand1 = MockUIControl(name="Rahul Kumar", control_type="ListItemControl")
+    cand2 = MockUIControl(name="Rahul Sharma", control_type="ListItemControl")
+    msg_box = MockUIControl(name="Type a message", control_type="EditControl")
+
+    search_container = MockUIControl(name="search_list", control_type="ListControl", children=[cand1, cand2])
+    root = MockUIControl(
+        name="WhatsApp Root",
+        control_type="PaneControl",
+        children=[search_box, search_container, msg_box]
+    )
 
     automation = WhatsAppAutomation(root_control=root)
-    success, status_msg = automation.send_message("Unknown Stranger", "Hello")
+    ok, status = automation.send_message("Rahul", "Hello")
 
-    assert success is False
-    assert "not found" in status_msg
-    assert contact1.clicked is False
+    assert ok is False
+    assert "AMBIGUOUS_CONTACT" in status
+    assert cand1.clicked is False
+    assert cand2.clicked is False
+    assert msg_box.typed_text == ""
+
+
+def test_whatsapp_automation_not_found():
+    """Verify contact not found returns failure without sending."""
+    search_box = MockUIControl(name="Search", control_type="EditControl")
+    msg_box = MockUIControl(name="Type a message", control_type="EditControl")
+
+    search_container = MockUIControl(name="search_list", control_type="ListControl", children=[])
+    root = MockUIControl(
+        name="WhatsApp Root",
+        control_type="PaneControl",
+        children=[search_box, search_container, msg_box]
+    )
+
+    automation = WhatsAppAutomation(root_control=root)
+    ok, status = automation.send_message("NonexistentPerson", "Hello")
+
+    assert ok is False
+    assert "not found" in status.lower()
+    assert msg_box.typed_text == ""
+
+
+def test_fallback_hierarchy_no_vision_for_uia_success():
+    """Verify Vision is NOT invoked when UIA / Native automation succeeds."""
+    coord = ExecutionCoordinator()
+    action = AutomationAction(action_type="whatsapp_send", target="Rahul", text="Hello")
+
+    with patch("services.automation.whatsapp_automation.WhatsAppAutomation") as mock_wa_cls:
+        mock_wa_inst = MagicMock()
+        mock_wa_inst.send_message.return_value = (True, "Message sent to Rahul")
+        mock_wa_cls.return_value = mock_wa_inst
+
+        with patch("automation.vision_capability.VisionAutomationCapability.execute") as mock_vision_exec:
+            res = coord.execute_action(action)
+            assert res.status == "SUCCESS"
+            assert mock_vision_exec.called is False

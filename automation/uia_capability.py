@@ -60,20 +60,16 @@ class UIAutomationCapability(AutomationCapability):
             except Exception:
                 pass
                 
-            clsid = "{ff48dba4-ae3c-4f71-947b-965025990d76}" # CUIAutomation
-            self._uia = comtypes.client.CreateObject(clsid)
-            
-            # Generate types dynamically on import to enable strong interface casting
+            # Generate types dynamically before object creation
             try:
+                comtypes.client.GetModule("UIAutomationCore.dll")
                 import comtypes.gen.UIAutomationClient as UIA
                 self._UIA_Client = UIA
-            except ImportError:
-                try:
-                    comtypes.client.GetModule("UIAutomationCore.dll")
-                    import comtypes.gen.UIAutomationClient as UIA
-                    self._UIA_Client = UIA
-                except Exception as e:
-                    logger.debug(f"[UIA] Could not generate UIAutomation core typelib: {e}")
+                self._uia = comtypes.client.CreateObject(UIA.CUIAutomation)
+            except Exception as e:
+                logger.debug(f"[UIA] CUIAutomation creation via typelib failed: {e}. Trying CLSID fallback...")
+                clsid = "{ff48dba4-ae3c-4f71-947b-965025990d76}" # CUIAutomation
+                self._uia = comtypes.client.CreateObject(clsid)
                     
             self._health = "AVAILABLE"
             logger.info("[UIA] Capability successfully initialized and active.")

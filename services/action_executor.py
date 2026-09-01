@@ -95,13 +95,13 @@ class ActionExecutor:
         """
         _CONFIDENCE_THRESHOLD = 0.65
         try:
-            from core.local_model_engine import get_local_model_engine
-            from core.exceptions import LocalInferenceError
+            from core.local_model_engine import get_local_model_engine, parse_robust_json, LocalInferenceError
             engine = get_local_model_engine()
 
             result = engine.analyze_image(
                 image,
                 prompt=(
+                    "Output raw JSON only. Do not add markdown backticks, explanations, or preambles. "
                     "Identify all UI elements on this screen. "
                     "Return JSON with keys: application, screen_type, summary, "
                     "visible_elements (array of {type, label, confidence, bounding_box, text}), "
@@ -335,6 +335,7 @@ class ActionExecutor:
             contact_name = parameters.get("contact", "")
             message = parameters.get("message", "")
             ok, status_msg = wa_sender.send_message(contact_name, message)
+            parameters["_vision_result"] = status_msg
             return "success" if ok else "failure"
 
         elif action == "terminal_run":

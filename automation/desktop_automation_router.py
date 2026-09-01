@@ -168,6 +168,10 @@ class AutomationRegistry:
         except ImportError as e:
             logger.debug(f"[Registry] Dynamic import of uia_capability omitted: {e}")
         try:
+            import automation.whatsapp_capability
+        except ImportError as e:
+            logger.debug(f"[Registry] Dynamic import of whatsapp_capability omitted: {e}")
+        try:
             import automation.vision_capability
         except ImportError as e:
             logger.debug(f"[Registry] Dynamic import of vision_capability omitted: {e}")

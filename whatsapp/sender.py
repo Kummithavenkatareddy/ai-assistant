@@ -176,25 +176,22 @@ def _get_sender() -> WhatsAppSender:
 
 def send_message(contact_name: str, message: str) -> tuple[bool, str]:
     """
-    Look up a contact by name and send them a WhatsApp message.
+    Look up a contact by name and send them a WhatsApp message using identity-safe automation.
     """
     from services.automation.whatsapp_automation import WhatsAppAutomation
     automation = WhatsAppAutomation()
 
     db = get_db()
     contact = db.find(contact_name)
+    phone = contact.phone if contact else None
 
     if contact is not None:
         logger.info(
-            f"[WhatsApp] Matched '{contact_name}' => {contact.name} ({contact.phone})"
+            f"[WhatsApp] Matched DB contact '{contact_name}' => {contact.name} ({contact.phone})"
         )
-        sender = _get_sender()
-        success = sender.send(contact, message)
-        if success:
-            return True, f"Message sent to {contact.name}."
 
-    logger.info(f"[WhatsApp] Executing UI Automation send_message for '{contact_name}'...")
-    return automation.send_message(contact_name, message)
+    logger.info(f"[WhatsApp] Executing identity-safe WhatsApp automation for '{contact_name}'...")
+    return automation.send_message(contact_name, message, requested_phone=phone)
 
 
 def add_contact(name: str, phone: str, aliases: list[str] | None = None) -> bool:

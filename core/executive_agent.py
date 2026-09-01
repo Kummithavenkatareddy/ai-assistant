@@ -1145,6 +1145,13 @@ Respond ONLY with a valid JSON object:
             logger.info(f"[ExecutiveAgent] Cancelled goals: {cancelled_names}")
         return cancelled_names
 
+    def cancel_active_goal(self, reason: str = "user_interrupt") -> bool:
+        """Cancels any currently running/active goal and flushes queue."""
+        logger.info(f"[ExecutiveAgent] cancel_active_goal triggered (reason: {reason})")
+        cancelled = self.cancel_goal()
+        return len(cancelled) > 0
+
+
     def answer_waiting_goal(self, user_input: str, goal_id: Optional[str] = None) -> bool:
         """
         Resumes a goal waiting for user input, appending user clarification/answer

@@ -73,13 +73,16 @@ class Goal:
         parent_id: Optional[str] = None,
         priority: int = 0,
         dependencies: Optional[List[str]] = None,
-        required_resources: Optional[List[str]] = None
+        required_resources: Optional[List[str]] = None,
+        goal_id: Optional[str] = None,
+        status: Optional[str] = None
     ) -> None:
-        self.goal_id: str = str(uuid.uuid4())
+        self.goal_id: str = goal_id or str(uuid.uuid4())
         self.goal_text: str = goal_text
         self.parent_id: Optional[str] = parent_id
         self.priority: int = priority
-        self.status: str = GoalStatus.PENDING  # PENDING, PLANNING, RUNNING, WAITING, COMPLETED, CANCELLED, FAILED
+        self.status: str = status or GoalStatus.PENDING  # PENDING, PLANNING, RUNNING, WAITING, COMPLETED, CANCELLED, FAILED
+
 
         self.dependencies: List[str] = dependencies or []
         self.required_resources: List[str] = required_resources or []

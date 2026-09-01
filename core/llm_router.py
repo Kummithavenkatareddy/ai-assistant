@@ -260,6 +260,7 @@ last_llm_sec_lock = threading.Lock()
 
 _COMMAND_PARSER_SYSTEM_PROMPT = """You are an AI command parser for a desktop assistant.
 
+Output raw JSON only. Do not add markdown backticks, explanations, or preambles.
 Convert user input into STRICT JSON only.
 No explanation. No markdown. No extra text.
 
@@ -338,20 +339,18 @@ def _local_llm(text: str, fallback_count: int = 0) -> Any:
 
 def switch_profile(profile_name: str) -> None:
     """
-    Hot-swaps the active LocalModelEngine profile (e.g. BALANCED_7B → HEAVY_14B).
-    Unloads current models from VRAM and loads the new profile without restarting.
+    Active model is single persistent Qwen2.5-VL-7B-int4.
     """
     from core.local_model_engine import get_local_model_engine
     engine = get_local_model_engine()
-    logger.info(f"[llm_router] Profile switch requested → '{profile_name}'")
+    logger.info(f"[llm_router] Profile check → 'Qwen2.5-VL-7B-int4'")
     engine.switch_profile(profile_name)
-    logger.info(f"[llm_router] Profile switch complete → '{profile_name}'")
 
 
 def route_intent(text: str) -> Any:
     """
     Unified AI intent router.
-    Rule Engine → Local Model → Cloud Provider → Safe Response
+    Rule Engine → Local Model (Qwen2.5-VL-7B-int4) → Cloud Fallbacks (Gemini → OpenRouter) → Safe Response
     """
     import ai
     global last_llm_sec
@@ -371,12 +370,17 @@ def route_intent(text: str) -> Any:
             rule_result.fallback_count = 0
             return rule_result
 
-        # 2. Local Model (on-device Qwen 2.5 — primary AI tier)
+        # 2. Local Model (on-device Qwen2.5-VL-7B-int4 — primary AI tier)
         try:
-            logger.info(f"[llm_router] Attempting local model inference for: '{text}'")
-            res = _local_llm(text, fallback_count=0)
-            logger.info("[llm_router] ✓ Resolved via local model.")
-            return res
+            from core.local_model_engine import get_local_model_engine
+            engine = get_local_model_engine()
+            if engine.state not in ("LOADING", "FAILED"):
+                logger.info(f"[llm_router] Attempting local model (Qwen2.5-VL-7B-int4) inference for: '{text}'")
+                res = _local_llm(text, fallback_count=0)
+                logger.info("[llm_router] ✓ Resolved via local model.")
+                return res
+            else:
+                logger.info(f"[llm_router] Local model state is '{engine.state}' (LOADING/FAILED). Bypassing local inference.")
         except (LocalInferenceError, Exception) as local_exc:
             logger.warning(f"[llm_router] Local model engine failed/unavailable ({local_exc}). Cascading to AI Gateway...")
 

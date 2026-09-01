@@ -75,5 +75,6 @@ class LocalProvider(BaseProvider):
             return False
 
     def available_models(self) -> List[str]:
-        return ["Qwen2.5-14B-Instruct-int4", "Qwen2.5-7B-Instruct-int4", "Qwen2.5-VL-7B-int4", "Qwen2.5-VL-3B-Instruct-int4"]
+        return ["Qwen2.5-VL-7B-int4"]
+
 

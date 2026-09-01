@@ -113,6 +113,21 @@ def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
     import re
     clean = text.strip().lower()
 
+    # 0. WhatsApp send fast-path match: "send (a )?message to <contact> that/saying <msg>"
+    m = re.search(r"send (?:a )?message to (?P<contact>[^ ]+) (?:that|saying) (?P<msg>.+)", text, re.IGNORECASE)
+    if not m:
+        m = re.search(r"send (?:a )?(?:whatsapp\s+)?message to (?P<contact>.+?)\s+(?:that|saying|with|:)\s+(?P<msg>.+)", text, re.IGNORECASE)
+    if not m:
+        m = re.search(r"whatsapp\s+(?:message\s+)?to\s+(?P<contact>.+?)\s+(?:that|saying|with|:)\s+(?P<msg>.+)", text, re.IGNORECASE)
+    if m:
+        contact = m.group("contact").strip()
+        msg = m.group("msg").strip()
+        return {
+            "classification": "ACTION",
+            "response": f"Sending message to {contact}.",
+            "plan": [{"action": "whatsapp_send", "contact": contact, "message": msg}]
+        }
+
     # 1. open <website> in/on <browser>
     m = re.match(r"^(?:open|launch|start|show)\s+(.+?)\s+(?:in|on|using)\s+(chrome|browser|google chrome)$", clean)
     if m:
