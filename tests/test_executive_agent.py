@@ -114,6 +114,7 @@ def test_goal_controls_pause_resume_cancel(mock_assistant, mock_ask_ai):
          agent.cancel_goal()
          assert agent.goal_status == "CANCELLED"
          assert len(agent.task_queue) == 0
+         time.sleep(0.5)  # Allow background worker thread to finish cleanly
 
 @patch("services.proactive_suggestion_engine.ask_ai_general")
 @patch("ws.server.assistant")

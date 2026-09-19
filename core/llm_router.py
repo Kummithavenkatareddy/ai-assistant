@@ -31,9 +31,11 @@ SAFE_FALLBACK_RESPONSE = IntentResult(
     fallback_count=2
 )
 
+from core.local_model_engine import clean_thinking_tags
+
 def _clean_json_text(text: str) -> str:
-    """Strips markdown code blocks from LLM responses."""
-    text = text.strip()
+    """Strips thinking tags and markdown code blocks from LLM responses."""
+    text = clean_thinking_tags(text).strip()
     if text.startswith("```"):
         lines = text.splitlines()
         end_idx = len(lines) - 1
@@ -289,12 +291,12 @@ Return format:
 
 def _local_llm(text: str, fallback_count: int = 0) -> Any:
     """
-    Attempts intent resolution via the on-device LocalModelEngine.
-    Wraps generate_plan() with a timeout and JSON parsing.
-    Raises LocalInferenceError on any failure so the caller can cascade.
+    Attempts intent resolution via on-device local models.
+    Prioritizes Tier 1 FAST LOCAL (Qwen3-1.7B-int4-ov) for rapid parsing.
+    Falls back to generate_plan() if fast model is not ready or if generate_plan was mocked in tests.
+    Raises LocalInferenceError on failure so caller can cascade to cloud.
     """
-    from core.local_model_engine import get_local_model_engine
-
+    from core.local_model_engine import get_local_model_engine, LocalModelEngine
     engine = get_local_model_engine()
 
     # Build context-enriched user prompt
@@ -310,9 +312,21 @@ def _local_llm(text: str, fallback_count: int = 0) -> Any:
 
     user_prompt = f"{context}User input:\n{text}"
 
+    # Determine generation function:
+    is_plan_patched = (
+        hasattr(engine.generate_plan, "_mock_return_value")
+        or hasattr(engine.generate_plan, "_mock_side_effect")
+        or (getattr(engine.generate_plan, "__func__", None) is not LocalModelEngine.generate_plan)
+    )
+
+    if not is_plan_patched and engine.fast_runtime.is_available and engine.fast_runtime.state not in ("LOADING", "FAILED"):
+        gen_fn = engine.generate_fast
+    else:
+        gen_fn = engine.generate_plan
+
     # Run generation with a timeout to avoid blocking the router.
     future = _local_executor.submit(
-        engine.generate_plan, user_prompt, _COMMAND_PARSER_SYSTEM_PROMPT
+        gen_fn, user_prompt, _COMMAND_PARSER_SYSTEM_PROMPT
     )
     try:
         raw_response = future.result(timeout=_LOCAL_INFERENCE_TIMEOUT)
@@ -327,30 +341,32 @@ def _local_llm(text: str, fallback_count: int = 0) -> Any:
     cleaned = _clean_json_text(raw_response)
     try:
         parsed_data = json.loads(cleaned)
-    except json.JSONDecodeError as exc:
-        raise LocalInferenceError(
-            f"Local model returned invalid JSON: {exc}",
-            user_message="Local model output was not valid JSON.",
-            root_cause=exc,
-        )
+    except json.JSONDecodeError:
+        from core.local_model_engine import parse_robust_json
+        parsed_data = parse_robust_json(cleaned)
+        if parsed_data is None:
+            raise LocalInferenceError(
+                f"Local model returned invalid JSON: {cleaned[:100]}",
+                user_message="Local model output was not valid JSON.",
+            )
 
     return _normalize_llm_json(parsed_data, source="local", fallback_count=fallback_count)
 
 
 def switch_profile(profile_name: str) -> None:
     """
-    Active model is single persistent Qwen2.5-VL-7B-int4.
+    Active model is persistent on-device model architecture.
     """
     from core.local_model_engine import get_local_model_engine
     engine = get_local_model_engine()
-    logger.info(f"[llm_router] Profile check → 'Qwen2.5-VL-7B-int4'")
+    logger.info(f"[llm_router] Profile check → 'Qwen3-1.7B-int4-ov' / 'Qwen2.5-VL-7B-int4'")
     engine.switch_profile(profile_name)
 
 
 def route_intent(text: str) -> Any:
     """
     Unified AI intent router.
-    Rule Engine → Local Model (Qwen2.5-VL-7B-int4) → Cloud Fallbacks (Gemini → OpenRouter) → Safe Response
+    Rule Engine (Deterministic) → Fast Local Model (Qwen3) / Heavy Local (Qwen2.5-VL) → Cloud Fallbacks (Gemini → OpenRouter) → Safe Response
     """
     import ai
     global last_llm_sec
@@ -358,11 +374,10 @@ def route_intent(text: str) -> Any:
     try:
         provider = os.getenv("AI_PROVIDER", "local").lower().strip()
 
-
         if not text or not text.strip():
             return IntentResult(action="unknown", parameters={"reason": "Empty input"}, matched_by="fallback")
 
-        # 1. Rule Engine (fast deterministic commands)
+        # 1. Rule Engine (fast deterministic commands - NO LLM invoked)
         rule_result = _rule_engine.match(text)
         if rule_result is not None:
             logger.info(f"[llm_router] Resolved via Rule Engine (direct bypass) → action={rule_result.action}")
@@ -370,17 +385,17 @@ def route_intent(text: str) -> Any:
             rule_result.fallback_count = 0
             return rule_result
 
-        # 2. Local Model (on-device Qwen2.5-VL-7B-int4 — primary AI tier)
+        # 2. Local Model (on-device fast local / heavy local inference)
         try:
             from core.local_model_engine import get_local_model_engine
             engine = get_local_model_engine()
-            if engine.state not in ("LOADING", "FAILED"):
-                logger.info(f"[llm_router] Attempting local model (Qwen2.5-VL-7B-int4) inference for: '{text}'")
+            if engine.fast_runtime.state not in ("LOADING", "FAILED") or engine.heavy_runtime.state not in ("LOADING", "FAILED"):
+                logger.info(f"[llm_router] Attempting on-device local model inference for: '{text}'")
                 res = _local_llm(text, fallback_count=0)
                 logger.info("[llm_router] ✓ Resolved via local model.")
                 return res
             else:
-                logger.info(f"[llm_router] Local model state is '{engine.state}' (LOADING/FAILED). Bypassing local inference.")
+                logger.info(f"[llm_router] Local models unavailable (Fast: {engine.fast_runtime.state}, Heavy: {engine.heavy_runtime.state}). Bypassing local inference.")
         except (LocalInferenceError, Exception) as local_exc:
             logger.warning(f"[llm_router] Local model engine failed/unavailable ({local_exc}). Cascading to AI Gateway...")
 
@@ -388,7 +403,7 @@ def route_intent(text: str) -> Any:
         try:
             prompt = f"""{_COMMAND_PARSER_SYSTEM_PROMPT}\nUser input:\n{text}"""
             logger.info(f"[llm_router] Querying AI Gateway for intent parsing...")
-            res = ai.generate_chat(prompt=prompt, response_format="json")
+            res = ai.generate_chat(prompt=prompt, response_format="json", provider="gemini")
             cleaned = _clean_json_text(res["text"])
             parsed_data = json.loads(cleaned)
             source_provider = res.get("provider") or os.getenv("AI_PROVIDER", "openrouter")

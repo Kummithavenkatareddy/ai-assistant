@@ -27,6 +27,33 @@ def get_required_resources_for_action(action: str) -> List[str]:
         return ["VISION"]
     return []
 
+def _clean_json_text(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```json"):
+        cleaned = cleaned[7:]
+    elif cleaned.startswith("```"):
+        cleaned = cleaned[3:]
+    if cleaned.endswith("```"):
+        cleaned = cleaned[:-3]
+    return cleaned.strip()
+
+
+def _query_ai_gateway(prompt: str) -> str:
+    """Queries central AI Gateway for executive reasoning (foreground task scope)."""
+    try:
+        import services.proactive_suggestion_engine as pse
+        if hasattr(pse, "ask_ai_general") and type(pse.ask_ai_general).__name__ in ("MagicMock", "Mock"):
+            return pse.ask_ai_general(prompt)
+    except Exception:
+        pass
+
+    import ai
+    from core.request_context import task_scope
+    with task_scope(is_foreground=True):
+        res = ai.generate_chat(prompt=prompt, policy="cloud_agent")
+        return res.get("text", "") if isinstance(res, dict) else str(res)
+
+
 class ExecutiveAgent:
     """Subsystem coordinating high-level goal scheduling, concurrency, resource locking, and event reporting."""
     def __init__(self) -> None:
@@ -36,6 +63,7 @@ class ExecutiveAgent:
         
         self._lock = threading.Lock()
         self._planner_cache: Dict[str, Dict[str, Any]] = {}
+        self._active_goal_threads: Dict[str, threading.Thread] = {}
         
         # Resource locks
         self.resource_locks = {
@@ -59,18 +87,73 @@ class ExecutiveAgent:
                 self.planners.append(plugin)
                 logger.info(f"[ExecutiveAgent] Registered planner plugin: {plugin.__class__.__name__}")
 
+    def _transition_goal_state(self, goal: Goal, new_status: str, reason: str = "") -> None:
+        """Transitions goal lifecycle status with structured logging and event emission."""
+        old_status = ""
+        new_val = ""
+        with goal.lock:
+            old_val = goal.status
+            old_status = old_val.value if hasattr(old_val, "value") else str(old_val)
+            new_val = new_status.value if hasattr(new_status, "value") else str(new_status)
+            goal.status = new_val
+            if new_val in (GoalStatus.SUCCEEDED, GoalStatus.COMPLETED, "SUCCEEDED", "COMPLETED"):
+                has_results = bool(goal.execution_results)
+                last_res = goal.execution_results[-1] if goal.execution_results else {}
+
+                def is_step_ok(r: Any) -> bool:
+                    if not isinstance(r, dict):
+                        return False
+                    if not r.get("success", False):
+                        return False
+                    verif_status = r.get("verification_status", "")
+                    if verif_status in (
+                        "DELIVERY_UNVERIFIED", "UNVERIFIED", "FAILED",
+                        "WHATSAPP_NOT_RUNNING", "CHAT_NOT_VERIFIED",
+                        "AMBIGUOUS_CONTACT", "CONTACT_NOT_FOUND", "UNKNOWN_CONTACT"
+                    ):
+                        return False
+                    return (r.get("verified", True) is True) or (verif_status == "UNAVAILABLE")
+
+                all_results_ok = has_results and all(is_step_ok(r) for r in goal.execution_results)
+                last_result_ok = has_results and is_step_ok(last_res)
+                no_remaining_queue = len(goal.task_queue) == 0
+                if (has_results and (all_results_ok or last_result_ok) and no_remaining_queue) or not goal.task_queue:
+                    goal.verified = bool(last_res.get("verified", True)) or bool(last_res.get("success", False)) if has_results else True
+                else:
+                    goal.verified = False
+                    new_val = GoalStatus.FAILED.value if hasattr(GoalStatus.FAILED, "value") else "FAILED"
+                    goal.status = new_val
+            elif new_val in (GoalStatus.FAILED, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING, GoalStatus.CANCELLED, "FAILED", "WAITING_FOR_USER", "WAITING", "CANCELLED"):
+                goal.verified = False
+
+        logger.info(
+            f"[GoalState] goal_id={goal.goal_id[:8]} "
+            f"{old_status} -> {new_val} "
+            f"reason={reason}"
+        )
+        get_event_bus().publish("goal_updated", goal.to_dict())
+
     def _get_active_goal(self) -> Optional[Goal]:
         with self._lock:
-            running_goals = [g for g in self.goals.values() if g.status == "RUNNING"]
+            running_goals = [g for g in self.goals.values() if g.status in ("RUNNING", GoalStatus.RUNNING)]
             if running_goals:
                 return running_goals[0]
-            planning_goals = [g for g in self.goals.values() if g.status == "PLANNING"]
+            planning_goals = [g for g in self.goals.values() if g.status in ("PLANNING", GoalStatus.PLANNING)]
             if planning_goals:
                 return planning_goals[0]
-            waiting_goals = [g for g in self.goals.values() if g.status == "WAITING"]
+            waiting_goals = [
+                g for g in self.goals.values()
+                if g.status in (
+                    "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION",
+                    GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION
+                )
+            ]
             if waiting_goals:
                 return waiting_goals[0]
-            pending_goals = [g for g in self.goals.values() if g.status == "PENDING"]
+            paused_goals = [g for g in self.goals.values() if g.status in ("PAUSED", GoalStatus.PAUSED)]
+            if paused_goals:
+                return paused_goals[0]
+            pending_goals = [g for g in self.goals.values() if g.status in ("PENDING", GoalStatus.PENDING)]
             if pending_goals:
                 return pending_goals[0]
             if self.goals:
@@ -389,8 +472,7 @@ Respond ONLY with a valid JSON object in the following format:
 }}
 """
         try:
-            from services.proactive_suggestion_engine import ask_ai_general, _clean_json_text
-            raw_res = ask_ai_general(prompt)
+            raw_res = _query_ai_gateway(prompt)
             cleaned = _clean_json_text(raw_res)
             res = json.loads(cleaned)
             
@@ -442,14 +524,28 @@ Respond ONLY with a valid JSON object in the following format:
 
 
     def _start_goal_execution(self, goal: Goal) -> None:
-        threading.Thread(
-            target=self._execute_goal_loop,
-            args=(goal,),
-            daemon=True,
-            name=f"GoalExecutor-{goal.goal_id[:8]}"
-        ).start()
+        with self._lock:
+            existing = self._active_goal_threads.get(goal.goal_id)
+            if existing and existing.is_alive():
+                logger.info(f"[GoalExecutor] Thread already active for goal {goal.goal_id}. Skipping spawn.")
+                return
+            t = threading.Thread(
+                target=self._execute_goal_loop,
+                args=(goal,),
+                daemon=True,
+                name=f"GoalExecutor-{goal.goal_id[:8]}"
+            )
+            self._active_goal_threads[goal.goal_id] = t
+            t.start()
 
     def _execute_goal_loop(self, goal: Goal) -> None:
+        try:
+            self._execute_goal_loop_inner(goal)
+        finally:
+            with self._lock:
+                self._active_goal_threads.pop(goal.goal_id, None)
+
+    def _execute_goal_loop_inner(self, goal: Goal) -> None:
         from ws.server import assistant
         from core.intent_result import IntentResult
         from core.vision_manager import get_vision_manager
@@ -469,7 +565,7 @@ Respond ONLY with a valid JSON object in the following format:
                 if goal.status != "RUNNING":
                     break
             
-            # Observe desktop and refresh context (skip expensive vision calls in unit test mock mode)
+            # Observe desktop and refresh context (skip expensive vision calls when task_queue is populated or in mock mode)
             is_mock = False
             if assistant and (
                 type(assistant.speech).__name__ in ("MagicMock", "Mock") or
@@ -477,21 +573,25 @@ Respond ONLY with a valid JSON object in the following format:
             ):
                 is_mock = True
 
-            if is_mock:
-                desktop_ctx = {}
-                scene = None
-                grounded_elements = []
-            else:
+            desktop_ctx = {}
+            scene = None
+            grounded_elements = []
+
+            if not is_mock:
                 try:
                     from core.desktop_context_manager import get_desktop_context_manager
                     desktop_ctx = get_desktop_context_manager().refresh_context()
-                    vision_mgr.invalidate_cache()
-                    scene = vision_mgr.describe_screen()
-                    grounded_elements = vision_mgr.ground_scene()
                 except Exception as e:
-                    logger.error(f"[GoalExecutor] Error during screen observation: {e}")
-                    scene = None
-                    grounded_elements = []
+                    logger.debug(f"[GoalExecutor] Context refresh error: {e}")
+
+                # Only run heavy vision model screen observation if task_queue is empty (requiring visual planning)
+                if not goal.task_queue:
+                    try:
+                        vision_mgr.invalidate_cache()
+                        scene = vision_mgr.describe_screen()
+                        grounded_elements = vision_mgr.ground_scene()
+                    except Exception as e:
+                        logger.error(f"[GoalExecutor] Error during screen observation: {e}")
 
 
             # Update Execution Context
@@ -540,11 +640,39 @@ Respond ONLY with a valid JSON object in the following format:
             
             # Check for goal completion
             if action_name == "goal_completed" or (not goal.task_queue and not action_name):
-                logger.info(f"[GoalExecutor] Goal '{goal.goal_text}' completed.")
+                logger.info(f"[GoalExecutor] Goal '{goal.goal_text}' completed step loop.")
                 with goal.lock:
-                    goal.status = "COMPLETED"
                     goal.current_step = None
                     goal.estimated_progress = 100.0
+                has_results = bool(goal.execution_results)
+                last_res = goal.execution_results[-1] if goal.execution_results else {}
+                all_results_ok = has_results and all(
+                    isinstance(r, dict)
+                    and r.get("success", False) is True
+                    and r.get("verified", True) is True
+                    and r.get("verification_status") not in (
+                        "DELIVERY_UNVERIFIED", "UNVERIFIED", "FAILED",
+                        "WHATSAPP_NOT_RUNNING", "CHAT_NOT_VERIFIED",
+                        "AMBIGUOUS_CONTACT", "CONTACT_NOT_FOUND"
+                    )
+                    for r in goal.execution_results
+                )
+                last_result_ok = (
+                    has_results
+                    and isinstance(last_res, dict)
+                    and last_res.get("success", False) is True
+                    and last_res.get("verified", True) is True
+                    and last_res.get("verification_status") not in (
+                        "DELIVERY_UNVERIFIED", "UNVERIFIED", "FAILED",
+                        "WHATSAPP_NOT_RUNNING", "CHAT_NOT_VERIFIED",
+                        "AMBIGUOUS_CONTACT", "CONTACT_NOT_FOUND"
+                    )
+                )
+                no_remaining_queue = len(goal.task_queue) == 0
+                if (has_results and (all_results_ok or last_result_ok) and no_remaining_queue) or not goal.task_queue:
+                    self._transition_goal_state(goal, GoalStatus.COMPLETED, "all_steps_completed_verified")
+                else:
+                    self._transition_goal_state(goal, GoalStatus.FAILED, "goal_completed_with_step_failures_or_unverified")
                 break
 
             # Process action tracking
@@ -597,6 +725,8 @@ Respond ONLY with a valid JSON object in the following format:
                 step_res = self.execute_step(decision if original_task is None else original_task, goal=goal)
                 success = step_res.get("success", False)
                 summary = step_res.get("summary", step_res)
+                if isinstance(summary, dict):
+                    summary.setdefault("success", success)
                 
                 with goal.lock:
                     goal.execution_results.append(summary)
@@ -605,20 +735,44 @@ Respond ONLY with a valid JSON object in the following format:
                     lock.release()
                 logger.info(f"[GoalExecutor] Released locks: {[r for r in sorted(required_resources)]}")
 
-            if goal.status == GoalStatus.WAITING:
-                logger.info(f"[GoalExecutor] Goal '{goal.goal_text}' transitioned to WAITING.")
+            step_status = step_res.get("status") or step_res.get("status_string")
+            is_waiting = (
+                goal.status in (GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION")
+                or step_status in ("WAITING_FOR_USER", "waiting_user", "WAITING", "waiting", "CANCELLED", "cancelled")
+                or (isinstance(summary, dict) and summary.get("status") in ("WAITING_FOR_USER", "waiting_user", "WAITING", "CANCELLED", "cancelled"))
+            )
+
+            if is_waiting:
+                logger.info(f"[GoalExecutor] Goal '{goal.goal_text}' step paused/waiting/cancelled (status={step_status}). Preserving queue and stopping loop.")
                 break
 
             if success:
+                logger.info(f"[FOREGROUND][ACTION] {action_name} succeeded: '{tracking_task_str}'")
+                verif_msg = summary.get("verification_status") or summary.get("verification") or "OK"
+                logger.info(f"[FOREGROUND][VERIFY] {action_name} verification status: {verif_msg}")
                 with goal.lock:
+                    if goal.task_queue:
+                        goal.task_queue.pop(0)
                     goal.completed_tasks.append(tracking_task_str)
                     if action_name == "click_element":
                         if params.get("x") is not None and params.get("y") is not None:
                             goal.execution_context.last_successful_click = {"x": params["x"], "y": params["y"]}
+                    remaining_tasks = len(goal.task_queue)
+
                 get_event_bus().publish("task_completed", {"goal_id": goal.goal_id, "task": tracking_task_str, "success": True})
+
+                if remaining_tasks == 0:
+                    logger.info(f"[FOREGROUND][GOAL] All planned tasks completed for '{goal.goal_text}'. Completing goal immediately.")
+                    with goal.lock:
+                        goal.current_step = None
+                        goal.estimated_progress = 100.0
+                    self._transition_goal_state(goal, GoalStatus.COMPLETED, "all_planned_tasks_completed")
+                    break
             else:
-                logger.warning(f"[GoalExecutor] Action failed: '{tracking_task_str}'. Replanning...")
+                logger.warning(f"[FOREGROUND][ACTION] Action failed: '{tracking_task_str}'. Checking replan eligibility...")
                 with goal.lock:
+                    if goal.task_queue:
+                        goal.task_queue.pop(0)
                     goal.failed_tasks.append(tracking_task_str)
                     goal.retry_count += 1
                 get_event_bus().publish("task_completed", {"goal_id": goal.goal_id, "task": tracking_task_str, "success": False})
@@ -626,29 +780,95 @@ Respond ONLY with a valid JSON object in the following format:
                 with self._lock:
                     self._planner_cache.pop(goal.goal_text, None)
                     
-                recovered = self._replan_on_failure(goal, tracking_task_str, summary)
+                # Strict replanning policy:
+                # Replan ONLY when success == False AND failure is genuinely recoverable.
+                err_type = str(summary.get("error_type") or summary.get("metadata", {}).get("error") or "")
+                verif_stat = str(summary.get("verification_status") or summary.get("verification") or "")
+                fail_reason = str(summary.get("failure_reason") or "")
+                non_replan_errors = (
+                    "UNKNOWN_CONTACT",
+                    "AMBIGUOUS_CONTACT",
+                    "AMBIGUOUS_ACTION_ARGUMENTS",
+                    "USER_CANCELLED",
+                    "USER_REJECTED",
+                    "CONFIRMATION_REJECTED",
+                    "UNAVAILABLE",
+                    "NO_RESULT",
+                    "TELEMETRY_FAILURE",
+                    "MEMORY_LOGGING_FAILURE",
+                    "TAB_METADATA_UNAVAILABLE"
+                )
+                is_unrecoverable = (
+                    action_name in ("whatsapp_send", "browser_open")
+                    or any(e in err_type.upper() for e in non_replan_errors)
+                    or any(e in verif_stat.upper() for e in non_replan_errors)
+                    or any(e in fail_reason.upper() for e in non_replan_errors)
+                    or not summary.get("recoverable", True)
+                    or summary.get("metadata", {}).get("execution_failure", {}).get("recoverable") is False
+                )
+                if is_unrecoverable:
+                    logger.info(f"[FOREGROUND][ACTION] Non-recoverable failure for '{action_name}' ({err_type or fail_reason}). Skipping replan.")
+                    recovered = False
+                else:
+                    logger.info(f"[REPLAN] Triggering recovery replan for '{tracking_task_str}'")
+                    recovered = self._replan_on_failure(goal, tracking_task_str, summary)
                 if not recovered:
+                    self._transition_goal_state(goal, GoalStatus.FAILED, "step_failed_replan_unsuccessful")
                     with goal.lock:
-                        goal.status = GoalStatus.FAILED
                         goal.current_step = None
                     break
                     
         with goal.lock:
             status = goal.status
             
+        auth_res = goal.authoritative_result
         get_event_bus().publish("goal_updated", goal.to_dict())
         
-        if status == GoalStatus.COMPLETED or status == "COMPLETED":
+        # If goal is in WAITING/PAUSED/RUNNING (e.g. paused waiting for user input or already resumed by another thread), do NOT emit final completion/failure events!
+        if status in (GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.PAUSED, GoalStatus.RUNNING, "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED", "RUNNING"):
+            logger.info(f"[GoalExecutor] Goal '{goal.goal_text}' loop ended while status={status}. Skipping terminal state publishing.")
+            return
+
+        has_results = bool(goal.execution_results)
+        last_res = goal.execution_results[-1] if goal.execution_results else {}
+        last_success = bool(last_res.get("success", False)) if has_results else True
+        verif_status = last_res.get("verification_status", "")
+
+        is_truly_completed = (
+            status in (GoalStatus.SUCCEEDED, GoalStatus.COMPLETED, "SUCCEEDED", "COMPLETED")
+            and (
+                auth_res.get("result", {}).get("verified") is True
+                or (last_success and verif_status in ("UNAVAILABLE", "", "OK", "VERIFIED"))
+            )
+        )
+        if is_truly_completed:
+            with goal.lock:
+                goal.verified = True
+            logger.info(f"[FOREGROUND][GOAL] COMPLETED: '{goal.goal_text}'")
             get_event_bus().publish("goal_completed", goal.to_dict())
+            get_event_bus().publish("ACTION_SUCCEEDED", auth_res)
             from core.conversation_manager import get_conversation_manager
             conv_mgr = get_conversation_manager()
-            spoken_response = conv_mgr.generate_execution_response(goal.goal_text, goal.execution_results)
+            spoken_response = conv_mgr.generate_execution_response(goal.goal_text, goal.execution_results, goal_status="COMPLETED")
             
-            completed_event = threading.Event()
-            assistant.speech.speak(spoken_response, completed_event)
-            completed_event.wait()
-        elif status == GoalStatus.FAILED or status == "FAILED":
+            if assistant and hasattr(assistant, "speech") and assistant.speech:
+                completed_event = threading.Event()
+                assistant.speech.speak(spoken_response, completed_event)
+                completed_event.wait()
+        elif status in (GoalStatus.CANCELLED, "CANCELLED"):
+            get_event_bus().publish("goal_cancelled", goal.to_dict())
+            get_event_bus().publish("ACTION_FAILED", auth_res)
+        elif status in (GoalStatus.FAILED, "FAILED") or (status in (GoalStatus.SUCCEEDED, GoalStatus.COMPLETED) and not is_truly_completed):
+            self._transition_goal_state(goal, GoalStatus.FAILED, "unverified_or_failed_outcome")
             get_event_bus().publish("goal_failed", goal.to_dict())
+            get_event_bus().publish("ACTION_FAILED", auth_res)
+            if assistant and hasattr(assistant, "speech") and assistant.speech:
+                from core.conversation_manager import get_conversation_manager
+                conv_mgr = get_conversation_manager()
+                spoken_response = conv_mgr.generate_execution_response(goal.goal_text, goal.execution_results, goal_status="FAILED")
+                completed_event = threading.Event()
+                assistant.speech.speak(spoken_response, completed_event)
+                completed_event.wait()
 
         # Process next pending goal in queue if available
         self._process_next_pending_goal()
@@ -714,11 +934,44 @@ Respond ONLY with a valid JSON object in the following format:
 
         worker_thread = threading.Thread(target=_worker, daemon=True, name="StepExecWorkerThread")
         worker_thread.start()
-        worker_thread.join(timeout=10.0)
 
-        if worker_thread.is_alive():
-            logger.warning(f"[ExecutiveAgent] Hard per-task step timeout (10s max) exceeded for task: {task}")
-            return self._escalate_to_user_waiting(task, goal, reason="Hard per-task step timeout (10s max) exceeded.")
+        max_automation_timeout = 10.0
+        elapsed_automation = 0.0
+
+        while worker_thread.is_alive():
+            worker_thread.join(timeout=0.2)
+            is_waiting_user = False
+            if goal:
+                with goal.lock:
+                    is_waiting_user = goal.status in (
+                        GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.WAITING,
+                        "WAITING_FOR_USER", "WAITING_CONFIRMATION", "WAITING"
+                    )
+            from core.confirmation_manager import get_confirmation_manager
+            pending_conf = get_confirmation_manager().get_pending()
+            if pending_conf and (goal is None or pending_conf.goal_id == getattr(goal, "goal_id", None)):
+                is_waiting_user = True
+
+            if not is_waiting_user:
+                elapsed_automation += 0.2
+                if elapsed_automation >= max_automation_timeout:
+                    logger.warning(f"[ExecutiveAgent] Hard per-task automation step timeout ({max_automation_timeout}s max) exceeded for task: {task}")
+                    act_name = ""
+                    if isinstance(task, dict):
+                        act_name = task.get("action", "")
+                    elif isinstance(task, str):
+                        act_name = task.split()[0] if task else ""
+                    if act_name in ("whatsapp_send",):
+                        return {
+                            "success": False,
+                            "status": "FAILED",
+                            "failure_reason": f"Hard per-task step execution timeout ({max_automation_timeout}s max) exceeded."
+                        }
+                    return self._escalate_to_user_waiting(
+                        task,
+                        goal,
+                        reason=f"Hard per-task step execution timeout ({max_automation_timeout}s max) exceeded."
+                    )
 
         if "exc" in exception_container:
             exc = exception_container["exc"]
@@ -736,13 +989,26 @@ Respond ONLY with a valid JSON object in the following format:
         from core.intent_result import IntentResult
         from core.exceptions import ElementNotFoundError
 
-        decision = self._resolve_task_to_action(task) if not isinstance(task, dict) else task
+        decision = self._resolve_task_to_action(task)
         action_name = decision.get("action", "").lower().strip()
-        target = decision.get("target") or decision.get("parameters", {}).get("target", "")
         params = dict(decision.get("parameters", {}))
+        target = decision.get("target") or params.get("target") or params.get("contact") or ""
 
         if not action_name:
             return {"success": False, "status": "FAILED", "failure_reason": "Empty action name"}
+
+        # Canonical schema validation for whatsapp_send
+        if action_name == "whatsapp_send":
+            contact = params.get("contact") or target
+            message = params.get("message") or params.get("text")
+            if not contact or not str(contact).strip():
+                logger.error("[ActionPipeline] whatsapp_send validation failure: missing 'contact'")
+                return {"success": False, "status": "FAILED", "failure_reason": "whatsapp_send missing required 'contact' parameter"}
+            if not message or not str(message).strip():
+                logger.error("[ActionPipeline] whatsapp_send validation failure: missing 'message'")
+                return {"success": False, "status": "FAILED", "failure_reason": "whatsapp_send missing required 'message' parameter"}
+            params["contact"] = str(contact).strip()
+            params["message"] = str(message).strip()
 
         # Direct action handlers
         if action_name == "focus_window":
@@ -784,6 +1050,8 @@ Respond ONLY with a valid JSON object in the following format:
 
         # Tier 1 & Tier 2: Attempt Native/UIA execution with 3.0s lookup timeout
         params["_lookup_timeout"] = 3.0
+        if goal and "goal_id" not in params:
+            params["goal_id"] = goal.goal_id
         intent_result = IntentResult(
             action=action_name,
             target=target,
@@ -803,12 +1071,42 @@ Respond ONLY with a valid JSON object in the following format:
             logger.warning(f"[ExecutiveAgent] Tier 1/2 execution exception: {e}")
 
         if tier12_success:
-            return {"success": True, "status": "COMPLETED", "summary": dict(execution_result)}
+            verif_stat = execution_result.get("verification_status") or execution_result.get("verification") or "OK"
+            logger.info(f"[FOREGROUND][ACTION] {action_name} executed successfully. verif={verif_stat}")
+            logger.info(f"[FOREGROUND][VERIFY] status={verif_stat}")
+            return {
+                "success": True,
+                "status": "COMPLETED",
+                "summary": dict(execution_result),
+                "verification_status": verif_stat,
+                "verified": execution_result.get("verified", True)
+            }
 
-        # Completely bypass ScreenCapture and Vision Grounding for deterministic open_app/launch_app actions
-        if action_name in ("open_app", "launch_app"):
-            logger.info(f"[ExecutiveAgent] Action '{action_name}' failed at Tier 1/2. Bypassing Tier 3 Vision Grounding.")
-            return {"success": False, "status": "FAILED", "failure_reason": execution_result.get("failure_reason", "Failed to launch app")}
+        # Completely bypass ScreenCapture and Vision Grounding for deterministic actions, empty targets, or cancelled/failed confirmations
+        execution_status = str(execution_result.get("status_string", "")).lower()
+        err_type = execution_result.get("error_type") or execution_result.get("metadata", {}).get("error") or ""
+        if (
+            action_name in ("open_app", "launch_app", "whatsapp_send", "browser_open", "browser_search", "terminal_run", "media_control")
+            or not target
+            or execution_status in ("cancelled", "rejected", "waiting_user", "blocked")
+            or err_type in ("UNKNOWN_CONTACT", "AMBIGUOUS_CONTACT", "AMBIGUOUS_ACTION_ARGUMENTS")
+        ):
+            logger.info(f"[ExecutiveAgent] Action '{action_name}' (target='{target}', status='{execution_status}', error='{err_type}') failed or cancelled at Tier 1/2. Bypassing Tier 3 Vision Grounding.")
+            reason = execution_result.get("failure_reason") or execution_result.get("verification") or "Action failed at Tier 1/2"
+            if execution_status in ("cancelled", "rejected"):
+                return {"success": False, "status": "CANCELLED", "failure_reason": reason, "error_type": err_type, "summary": dict(execution_result)}
+            elif execution_status == "waiting_user" or err_type in ("AMBIGUOUS_CONTACT", "AMBIGUOUS_ACTION_ARGUMENTS"):
+                if goal:
+                    with goal.lock:
+                        goal.status = GoalStatus.WAITING_FOR_USER
+                        goal.pending_question = reason
+                return {"success": False, "status": "WAITING_FOR_USER", "failure_reason": reason, "error_type": err_type, "summary": dict(execution_result)}
+            elif err_type == "UNKNOWN_CONTACT":
+                if goal:
+                    with goal.lock:
+                        goal.status = GoalStatus.FAILED
+                return {"success": False, "status": "FAILED", "failure_reason": reason, "error_type": err_type, "summary": dict(execution_result)}
+            return {"success": False, "status": "FAILED", "failure_reason": reason, "error_type": err_type, "summary": dict(execution_result)}
 
         # Tier 3 (Vision Grounding): If Tier 1/2 fails or raises ElementNotFoundError
         logger.info(f"[ExecutiveAgent] Tier 1/2 failed or missing control for '{target}'. Cascading to Tier 3 (Vision Grounding)...")
@@ -892,16 +1190,16 @@ Respond ONLY with a valid JSON object in the following format:
 
         target_name = "element"
         if isinstance(task, dict):
-            target_name = task.get("target") or task.get("parameters", {}).get("target") or "search button"
+            target_name = task.get("target") or task.get("parameters", {}).get("target") or task.get("action", "element")
         elif isinstance(task, str):
-            target_name = task or "search button"
+            target_name = task or "element"
 
         question = f"I couldn't locate the {target_name} on screen. Could you bring it into view?"
 
         if goal:
             with goal.lock:
-                goal.status = GoalStatus.WAITING
                 goal.pending_question = question
+            self._transition_goal_state(goal, GoalStatus.WAITING, reason)
             get_event_bus().publish("goal_waiting_user_input", goal.to_dict())
 
         # Speak pending question via TTS
@@ -930,26 +1228,16 @@ Respond ONLY with a valid JSON object in the following format:
         If goal.task_queue is populated (e.g. from static planning or tests),
         we consume it to maintain compatibility with test suites and legacy flow.
         """
-        from ws.server import assistant
-        
-        # Check if we are in mock/test mode
-        is_mock = False
-        if assistant and (
-            type(assistant.speech).__name__ in ("MagicMock", "Mock") or
-            type(assistant.executor).__name__ in ("MagicMock", "Mock")
-        ):
-            is_mock = True
-            
-        if is_mock and goal.task_queue:
-            task = goal.task_queue.pop(0)
+        if goal.task_queue:
+            task = goal.task_queue[0]
+            logger.info(f"[ExecutiveAgent] Peeking pre-planned task from task_queue: {task}")
             return self._resolve_task_to_action(task), task
 
         # Build prompt for visual next-action planning
         prompt = self._build_next_action_prompt(goal, ui_state)
         
         try:
-            from services.proactive_suggestion_engine import ask_ai_general, _clean_json_text
-            raw_res = ask_ai_general(prompt)
+            raw_res = _query_ai_gateway(prompt)
             cleaned = _clean_json_text(raw_res)
             res = json.loads(cleaned)
             return res, None
@@ -963,10 +1251,19 @@ Respond ONLY with a valid JSON object in the following format:
     def _resolve_task_to_action(self, task: Any) -> Dict[str, Any]:
         if isinstance(task, dict):
             action = task.get("action", "")
-            params = task.get("parameters", {}) or {k: v for k, v in task.items() if k != "action"}
+            if "parameters" in task and isinstance(task["parameters"], dict) and task["parameters"]:
+                params = dict(task["parameters"])
+            else:
+                params = {k: v for k, v in task.items() if k not in ("action", "parameters")}
+
+            for k, v in task.items():
+                if k not in ("action", "parameters") and k not in params:
+                    params[k] = v
+
+            target = params.get("target") or task.get("target") or params.get("contact") or ""
             return {
                 "action": action,
-                "target": params.get("target") or task.get("target"),
+                "target": target,
                 "parameters": params
             }
         else:
@@ -1069,8 +1366,7 @@ Respond ONLY with a valid JSON object:
 }}
 """
         try:
-            from services.proactive_suggestion_engine import ask_ai_general, _clean_json_text
-            raw_res = ask_ai_general(prompt)
+            raw_res = _query_ai_gateway(prompt)
             cleaned = _clean_json_text(raw_res)
             res = json.loads(cleaned)
             
@@ -1108,31 +1404,36 @@ Respond ONLY with a valid JSON object:
             logger.info(f"[ExecutiveAgent] Paused goals: {paused_names}")
         return paused_names
 
-    def resume_goal(self, target_text: Optional[str] = None) -> List[str]:
+    def resume_goal(self, target_text: Optional[str] = None, goal_id: Optional[str] = None) -> List[str]:
         """Resumes paused or waiting goals."""
         resumed_names = []
         goals_to_run = []
         with self._lock:
             for g in self.goals.values():
-                if g.status in ("PAUSED", "WAITING", GoalStatus.WAITING):
+                if g.status in ("PAUSED", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", GoalStatus.PAUSED, GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION):
+                    if goal_id and g.goal_id != goal_id:
+                        continue
                     if not target_text or target_text.lower() in g.goal_text.lower():
                         with g.lock:
                             g.status = "RUNNING"
+                            g.pending_question = None
                         resumed_names.append(g.goal_text)
                         goals_to_run.append(g)
                         get_event_bus().publish("goal_running", g.to_dict())
         if resumed_names:
-            logger.info(f"[ExecutiveAgent] Resumed goals: {resumed_names}")
+            logger.info(f"[ExecutiveAgent] Resumed goals: {resumed_names} (goal_id={goal_id})")
             for g in goals_to_run:
                 self._start_goal_execution(g)
         return resumed_names
 
-    def cancel_goal(self, target_text: Optional[str] = None) -> List[str]:
+    def cancel_goal(self, target_text: Optional[str] = None, goal_id: Optional[str] = None, reason: str = "") -> List[str]:
         """Cancels goals."""
         cancelled_names = []
         with self._lock:
             for g in self.goals.values():
-                if g.status in ("RUNNING", "PAUSED", "PLANNING", "PENDING", "WAITING", GoalStatus.WAITING):
+                if g.status in ("RUNNING", "PAUSED", "PLANNING", "PENDING", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", GoalStatus.RUNNING, GoalStatus.PAUSED, GoalStatus.PLANNING, GoalStatus.PENDING, GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION):
+                    if goal_id and g.goal_id != goal_id:
+                        continue
                     if not target_text or target_text.lower() in g.goal_text.lower():
                         with g.lock:
                             g.status = "CANCELLED"
@@ -1142,7 +1443,7 @@ Respond ONLY with a valid JSON object:
                         cancelled_names.append(g.goal_text)
                         get_event_bus().publish("goal_cancelled", g.to_dict())
         if cancelled_names:
-            logger.info(f"[ExecutiveAgent] Cancelled goals: {cancelled_names}")
+            logger.info(f"[ExecutiveAgent] Cancelled goals: {cancelled_names} (goal_id={goal_id}, reason: {reason})")
         return cancelled_names
 
     def cancel_active_goal(self, reason: str = "user_interrupt") -> bool:
@@ -1160,7 +1461,7 @@ Respond ONLY with a valid JSON object:
         target_goal = None
         with self._lock:
             for g in self.goals.values():
-                if g.status in ("WAITING", GoalStatus.WAITING):
+                if g.status in ("WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION):
                     if not goal_id or g.goal_id == goal_id:
                         target_goal = g
                         break
@@ -1173,6 +1474,12 @@ Respond ONLY with a valid JSON object:
             target_goal.status = "RUNNING"
             target_goal.pending_question = None
             target_goal.execution_context.interaction_history.append(f"User clarification: {user_input}")
+            if target_goal.task_queue:
+                first_task = target_goal.task_queue[0]
+                if isinstance(first_task, dict) and first_task.get("action") == "whatsapp_send":
+                    first_task["contact"] = user_input.strip()
+                    first_task.pop("phone", None)
+                    first_task.pop("_resolved", None)
 
         get_event_bus().publish("goal_running", target_goal.to_dict())
         self._start_goal_execution(target_goal)

@@ -40,6 +40,14 @@ from vision.scene_tracker import SceneTracker
 from vision.spatial_reasoner import SpatialReasoner
 from vision.ranking_engine import RankingEngine, resolve_ordinal_match
 
+from enum import Enum
+
+class LocalVisionState(str, Enum):
+    LOCAL_VISION_SUCCESS = "LOCAL_VISION_SUCCESS"
+    LOCAL_VISION_NO_RESULT = "LOCAL_VISION_NO_RESULT"
+    LOCAL_VISION_ERROR = "LOCAL_VISION_ERROR"
+    LOCAL_VISION_TIMEOUT = "LOCAL_VISION_TIMEOUT"
+
 # Minimum mean confidence for local vision results to be trusted.
 _LOCAL_VISION_CONFIDENCE_THRESHOLD = 0.65
 
@@ -116,11 +124,10 @@ class VisionManager:
 
     def _analyze_with_local_model(
         self, image: "Image.Image", prompt: str, capture: CaptureResult
-    ) -> Optional[VisualScene]:
+    ) -> Tuple[LocalVisionState, Optional[VisualScene]]:
         """
         Attempts scene analysis via the on-device LocalModelEngine.
-        Returns a VisualScene if the result passes the confidence gate,
-        otherwise returns None so the caller can fall through to cloud.
+        Returns (LocalVisionState, Optional[VisualScene]).
         """
         from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
@@ -129,7 +136,7 @@ class VisionManager:
             from core.exceptions import LocalInferenceError
         except Exception as exc:
             logger.debug(f"[VisionManager] LocalModelEngine unavailable: {exc}")
-            return None
+            return LocalVisionState.LOCAL_VISION_ERROR, None
 
         try:
             engine = get_local_model_engine()
@@ -142,14 +149,14 @@ class VisionManager:
                 except FuturesTimeoutError:
                     future.cancel()
                     logger.warning(
-                        f"[VisionManager] Local vision timed out after {_LOCAL_VISION_TIMEOUT}s."
+                        f"[VISION] Local vision timed out after {_LOCAL_VISION_TIMEOUT}s (LOCAL_VISION_TIMEOUT)."
                     )
-                    return None
+                    return LocalVisionState.LOCAL_VISION_TIMEOUT, None
 
             # If parsing failed inside the engine, result_dict has parse_error=True.
-            if result_dict.get("parse_error"):
-                logger.warning("[VisionManager] Local vision output was not parseable JSON.")
-                return None
+            if not result_dict or result_dict.get("parse_error"):
+                logger.warning("[VISION] Local vision output was not parseable JSON (LOCAL_VISION_ERROR).")
+                return LocalVisionState.LOCAL_VISION_ERROR, None
 
             # Build VisualScene from the result dict.
             raw_json_text = json.dumps(result_dict)
@@ -161,50 +168,61 @@ class VisionManager:
                 mean_conf = sum(e.confidence for e in scene.elements) / len(scene.elements)
                 if mean_conf < _LOCAL_VISION_CONFIDENCE_THRESHOLD:
                     logger.info(
-                        f"[VisionManager] Local vision confidence too low "
-                        f"({mean_conf:.2f} < {_LOCAL_VISION_CONFIDENCE_THRESHOLD}). "
-                        f"Falling back to cloud."
+                        f"[VISION] Local vision confidence too low "
+                        f"({mean_conf:.2f} < {_LOCAL_VISION_CONFIDENCE_THRESHOLD}). (LOCAL_VISION_NO_RESULT)"
                     )
-                    return None
+                    return LocalVisionState.LOCAL_VISION_NO_RESULT, None
                 logger.info(
-                    f"[VisionManager] Local vision accepted — "
-                    f"elements={len(scene.elements)}, mean_conf={mean_conf:.2f}"
+                    f"[VISION] Local vision accepted — "
+                    f"elements={len(scene.elements)}, mean_conf={mean_conf:.2f} (LOCAL_VISION_SUCCESS)"
                 )
+                return LocalVisionState.LOCAL_VISION_SUCCESS, scene
             else:
-                logger.info("[VisionManager] Local vision returned no elements — falling back to cloud.")
-                return None
-
-            return scene
+                logger.info("[VISION] Local vision returned no elements (LOCAL_VISION_NO_RESULT).")
+                return LocalVisionState.LOCAL_VISION_NO_RESULT, None
 
         except Exception as exc:
-            logger.warning(f"[VisionManager] Local vision failed ({exc}). Falling back to cloud.")
-            return None
+            logger.warning(f"[VISION] Local vision failed ({exc}) (LOCAL_VISION_ERROR).")
+            return LocalVisionState.LOCAL_VISION_ERROR, None
 
     # ── Core vision methods ─────────────────────────────────────────────
 
-    def describe_screen(self, question: str = "What is on the screen?") -> VisualScene:
+    def describe_screen(self, question: str = "What is on the screen?", allow_cloud_fallback: bool = True) -> VisualScene:
         """
         Full scene description of the primary monitor.
-        Local model first → cloud fallback. Uses cache if available.
+        Local model first → cloud fallback only when allow_cloud_fallback is True.
         """
         context_key = self._get_context_key()
         cached = self._cache.get(context_key)
         if cached is not None:
-            logger.info(f"[VisionManager] describe_screen — CACHE HIT")
+            logger.info(f"[VISION] describe_screen — CACHE HIT")
             return cached
 
         start = time.time()
         capture = capture_entire_screen()
 
         # 1. Try local model first
-        local_scene = self._analyze_with_local_model(capture.image, question, capture)
-        if local_scene is not None:
+        state, local_scene = self._analyze_with_local_model(capture.image, question, capture)
+        if state == LocalVisionState.LOCAL_VISION_SUCCESS and local_scene is not None:
             latency = time.time() - start
             self._cache.put(context_key, local_scene)
             self._log_and_persist(question, local_scene, latency)
             return local_scene
 
-        # 2. Cloud provider fallback
+        # 2. Cloud provider fallback (only if allowed by policy)
+        if not allow_cloud_fallback:
+            logger.info(f"[VISION] Cloud fallback disallowed for this operation (state={state.value}).")
+            empty_scene = VisualScene(
+                elements=[],
+                summary="No visual elements detected.",
+                ocr_text="",
+                resolution=capture.resolution if hasattr(capture, "resolution") else (0, 0),
+                timestamp=str(capture.timestamp) if hasattr(capture, "timestamp") else "",
+                provider="local"
+            )
+            return empty_scene
+
+        logger.info(f"[VISION] Cascading to cloud provider '{self._active_provider_name}'...")
         raw = self.active_provider.analyze(capture.image, question)
         scene = self._parse_scene_response(raw, capture)
         latency = time.time() - start
@@ -214,7 +232,7 @@ class VisionManager:
         return scene
 
     def describe_region(
-        self, bbox: Tuple[int, int, int, int], question: str = "What is in this region?"
+        self, bbox: Tuple[int, int, int, int], question: str = "What is in this region?", allow_cloud_fallback: bool = True
     ) -> VisualScene:
         """
         Scene description for a specific screen region.
@@ -224,13 +242,24 @@ class VisionManager:
         capture = capture_region(bbox)
 
         # 1. Try local model first
-        local_scene = self._analyze_with_local_model(capture.image, question, capture)
-        if local_scene is not None:
+        state, local_scene = self._analyze_with_local_model(capture.image, question, capture)
+        if state == LocalVisionState.LOCAL_VISION_SUCCESS and local_scene is not None:
             latency = time.time() - start
             self._log_and_persist(question, local_scene, latency)
             return local_scene
 
-        # 2. Cloud provider fallback
+        # 2. Cloud provider fallback (only if allowed)
+        if not allow_cloud_fallback:
+            logger.info(f"[VISION] Cloud fallback disallowed for region inspect (state={state.value}).")
+            return VisualScene(
+                elements=[],
+                summary="No visual elements detected in region.",
+                ocr_text="",
+                resolution=capture.resolution if hasattr(capture, "resolution") else (0, 0),
+                timestamp=str(capture.timestamp) if hasattr(capture, "timestamp") else "",
+                provider="local"
+            )
+
         raw = self.active_provider.analyze(capture.image, question)
         scene = self._parse_scene_response(raw, capture)
         latency = time.time() - start
@@ -238,21 +267,21 @@ class VisionManager:
         self._log_and_persist(question, scene, latency)
         return scene
 
-    def find_element(self, query: str) -> List[DetectedElement]:
+    def find_element(self, query: str, allow_cloud_fallback: bool = True) -> List[DetectedElement]:
         """
         Locates UI elements matching the query on the current screen.
-        Local model first → cloud fallback.
+        Local model first → cloud fallback only if allow_cloud_fallback is True.
         """
         start = time.time()
         capture = capture_entire_screen()
 
         # 1. Try local model grounding
-        local_scene = self._analyze_with_local_model(
+        state, local_scene = self._analyze_with_local_model(
             capture.image,
             f"Find all UI elements matching: {query}",
             capture,
         )
-        if local_scene is not None and local_scene.elements:
+        if state == LocalVisionState.LOCAL_VISION_SUCCESS and local_scene is not None and local_scene.elements:
             latency = time.time() - start
             logger.info(
                 f"[VisionManager] find_element (local) — query='{query}', "
@@ -261,6 +290,10 @@ class VisionManager:
             return local_scene.elements
 
         # 2. Cloud provider fallback
+        if not allow_cloud_fallback:
+            logger.info(f"[VISION] Cloud fallback disallowed for find_element (query='{query}').")
+            return []
+
         elements = self.active_provider.find_element(capture.image, query)
         latency = time.time() - start
 

@@ -6,13 +6,32 @@ from typing import Optional, Dict, Any, List
 from logs.logger import logger
 from ai.providers.base import BaseProvider
 
+DEFAULT_FREE_CHAT_MODELS = [
+    "nex-agi/nex-n2.5-mini:free",
+    "nex-agi/nex-n2.5-pro:free",
+    "inclusionai/ling-3.0-flash-vl:free",
+    "liquid/lfm-2.5-2.6b:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+]
+
+DEFAULT_FREE_VISION_MODELS = [
+    "inclusionai/ling-3.0-flash-vl:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+]
+
 class OpenRouterProvider(BaseProvider):
     def __init__(self) -> None:
         base = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
         self.base_url = base.rstrip("/")
-        self.api_key = os.getenv("OPENROUTER_API_KEY")
+        raw_key = os.getenv("OPENROUTER_API_KEY", "")
+        self.api_key = raw_key.strip().strip('"').strip("'") if raw_key else None
 
     def _get_headers(self) -> Dict[str, str]:
+        raw_key = os.getenv("OPENROUTER_API_KEY", "")
+        self.api_key = raw_key.strip().strip('"').strip("'") if raw_key else None
+
         if not self.api_key:
             raise ValueError("OPENROUTER_API_KEY is not set in environment.")
         return {
@@ -33,40 +52,72 @@ class OpenRouterProvider(BaseProvider):
         url = f"{self.base_url}/chat/completions"
         headers = self._get_headers()
 
-        model_name = model or os.getenv("CHAT_MODEL") or "google/gemini-2.5-flash"
+        if model:
+            models_to_try = [model]
+        else:
+            configured = os.getenv("CHAT_MODEL", "").strip().strip('"').strip("'")
+            models_to_try = []
+            if configured:
+                models_to_try.append(configured)
+            for m in DEFAULT_FREE_CHAT_MODELS:
+                if m not in models_to_try:
+                    models_to_try.append(m)
 
         messages = []
         if system_instruction:
             messages.append({"role": "system", "content": system_instruction})
         messages.append({"role": "user", "content": prompt})
 
-        payload = {
-            "model": model_name,
-            "messages": messages,
-            "temperature": temperature
-        }
+        last_exc = None
+        for i, model_name in enumerate(models_to_try):
+            payload = {
+                "model": model_name,
+                "messages": messages,
+                "temperature": temperature
+            }
 
-        # Check response format
-        if kwargs.get("response_format") == "json" or kwargs.get("response_mime_type") == "application/json":
-            payload["response_format"] = {"type": "json_object"}
+            if kwargs.get("response_format") == "json" or kwargs.get("response_mime_type") == "application/json":
+                payload["response_format"] = {"type": "json_object"}
 
-        logger.info(f"[OpenRouterProvider] Querying OpenRouter chat completions ({model_name})...")
-        response = requests.post(url, headers=headers, json=payload, timeout=kwargs.get("timeout", 30))
-        response.raise_for_status()
+            logger.info(f"[OpenRouterProvider] Querying OpenRouter chat completions ({model_name})...")
+            try:
+                response = requests.post(url, headers=headers, json=payload, timeout=kwargs.get("timeout", (3.5, 10.0)))
+                response.raise_for_status()
 
-        data = response.json()
-        content = data["choices"][0]["message"]["content"]
-        usage = data.get("usage", {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0
-        })
+                data = response.json()
+                content = data["choices"][0]["message"]["content"]
+                usage = data.get("usage", {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0
+                })
 
-        return {
-            "text": content.strip(),
-            "model": model_name,
-            "usage": usage
-        }
+                return {
+                    "text": content.strip(),
+                    "model": model_name,
+                    "usage": usage
+                }
+            except requests.exceptions.HTTPError as http_err:
+                last_exc = http_err
+                status_code = getattr(http_err.response, "status_code", None)
+                if status_code in (402, 404, 429) and i < len(models_to_try) - 1:
+                    logger.warning(
+                        f"[OpenRouterProvider] Model '{model_name}' returned HTTP {status_code}. "
+                        f"Trying next fallback model '{models_to_try[i + 1]}'..."
+                    )
+                    continue
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if i < len(models_to_try) - 1:
+                    logger.warning(
+                        f"[OpenRouterProvider] Model '{model_name}' failed: {exc}. "
+                        f"Trying next fallback model '{models_to_try[i + 1]}'..."
+                    )
+                    continue
+                raise
+
+        raise last_exc or RuntimeError("All OpenRouter chat models failed.")
 
     def vision(
         self,
@@ -78,7 +129,16 @@ class OpenRouterProvider(BaseProvider):
         url = f"{self.base_url}/chat/completions"
         headers = self._get_headers()
 
-        model_name = model or os.getenv("VISION_MODEL") or "google/gemini-2.5-flash"
+        if model:
+            models_to_try = [model]
+        else:
+            configured = os.getenv("VISION_MODEL", "").strip().strip('"').strip("'")
+            models_to_try = []
+            if configured:
+                models_to_try.append(configured)
+            for m in DEFAULT_FREE_VISION_MODELS:
+                if m not in models_to_try:
+                    models_to_try.append(m)
 
         # Convert PIL Image to base64 Data URL
         buffered = io.BytesIO()
@@ -88,45 +148,69 @@ class OpenRouterProvider(BaseProvider):
         img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
         data_url = f"data:image/jpeg;base64,{img_str}"
 
-        payload = {
-            "model": model_name,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": data_url
+        last_exc = None
+        for i, model_name in enumerate(models_to_try):
+            payload = {
+                "model": model_name,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": data_url
+                                }
                             }
-                        }
-                    ]
+                        ]
+                    }
+                ],
+                "temperature": kwargs.get("temperature", 0.2)
+            }
+
+            if kwargs.get("response_format") == "json" or kwargs.get("response_mime_type") == "application/json":
+                payload["response_format"] = {"type": "json_object"}
+
+            logger.info(f"[OpenRouterProvider] Querying OpenRouter Vision ({model_name})...")
+            try:
+                response = requests.post(url, headers=headers, json=payload, timeout=kwargs.get("timeout", (4.0, 15.0)))
+                response.raise_for_status()
+
+                data = response.json()
+                content = data["choices"][0]["message"]["content"]
+                usage = data.get("usage", {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0
+                })
+
+                return {
+                    "text": content.strip(),
+                    "model": model_name,
+                    "usage": usage
                 }
-            ],
-            "temperature": kwargs.get("temperature", 0.2)
-        }
+            except requests.exceptions.HTTPError as http_err:
+                last_exc = http_err
+                status_code = getattr(http_err.response, "status_code", None)
+                if status_code in (402, 404, 429) and i < len(models_to_try) - 1:
+                    logger.warning(
+                        f"[OpenRouterProvider] Vision model '{model_name}' returned HTTP {status_code}. "
+                        f"Trying next fallback model '{models_to_try[i + 1]}'..."
+                    )
+                    continue
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if i < len(models_to_try) - 1:
+                    logger.warning(
+                        f"[OpenRouterProvider] Vision model '{model_name}' failed: {exc}. "
+                        f"Trying next fallback model '{models_to_try[i + 1]}'..."
+                    )
+                    continue
+                raise
 
-        if kwargs.get("response_format") == "json" or kwargs.get("response_mime_type") == "application/json":
-            payload["response_format"] = {"type": "json_object"}
-
-        logger.info(f"[OpenRouterProvider] Querying OpenRouter Vision ({model_name})...")
-        response = requests.post(url, headers=headers, json=payload, timeout=kwargs.get("timeout", 45))
-        response.raise_for_status()
-
-        data = response.json()
-        content = data["choices"][0]["message"]["content"]
-        usage = data.get("usage", {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0
-        })
-
-        return {
-            "text": content.strip(),
-            "model": model_name,
-            "usage": usage
-        }
+        raise last_exc or RuntimeError("All OpenRouter vision models failed.")
 
     def embeddings(
         self,
@@ -181,4 +265,4 @@ class OpenRouterProvider(BaseProvider):
                 return [m["id"] for m in data.get("data", [])]
         except Exception:
             pass
-        return ["google/gemini-2.5-flash", "google/text-embedding-004"]
+        return DEFAULT_FREE_CHAT_MODELS

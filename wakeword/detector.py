@@ -171,6 +171,12 @@ class WakeWordDetector:
             logger.error("PyAudio is not installed. Wake word detection is unavailable.")
             raise RuntimeError("PyAudio is not installed. Wake word detection is unavailable.")
 
+        # If currently paused, wait until resumed without holding or fighting for the audio device lock
+        while not self._pause_event.is_set():
+            if should_stop and should_stop():
+                return None
+            time.sleep(0.1)
+
         with acquire_microphone("WakeWordDetector"):
             pa = pyaudio.PyAudio()
             try:

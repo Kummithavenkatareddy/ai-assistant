@@ -77,25 +77,56 @@ def run_health_checks_background() -> None:
         services["whisper"] = f"error: {exc}"
         errors.append(f"Whisper model check failed: {exc}")
         
-    # 4. Ollama check
+    # 4. Local Models Check (FAST_LOCAL & HEAVY_LOCAL)
     try:
-        resp = requests.get("http://localhost:11434", timeout=2)
-        if resp.status_code == 200:
-            services["ollama"] = "ok"
-        else:
-            services["ollama"] = f"status {resp.status_code}"
-            warnings.append(f"Ollama returned status {resp.status_code}")
-    except Exception as exc:
-        services["ollama"] = "offline"
-        warnings.append("Ollama is offline (local Llama 3 unavailable).")
+        from core.local_model_engine import get_local_model_engine
+        engine = get_local_model_engine()
+        fast_st = engine.get_fast_status()
+        heavy_st = engine.get_heavy_status()
 
-    # 5. Gemini check
-    api_key = os.getenv("GEMINI_API_KEY")
-    if api_key:
-        services["gemini"] = "ok"
+        if fast_st.get("loaded") and fast_st.get("state") == "READY":
+            services["fast_local"] = "READY"
+        elif fast_st.get("available") and fast_st.get("state") in ("LOADING", "IDLE"):
+            services["fast_local"] = "DEGRADED"
+        else:
+            services["fast_local"] = "UNAVAILABLE"
+            warnings.append(f"FAST_LOCAL (Qwen3-1.7B) is unavailable: state={fast_st.get('state')}")
+
+        if heavy_st.get("loaded") and heavy_st.get("state") == "READY":
+            services["heavy_local"] = "READY"
+        elif heavy_st.get("available") and heavy_st.get("state") in ("LOADING", "IDLE"):
+            services["heavy_local"] = "DEGRADED"
+        else:
+            services["heavy_local"] = "UNAVAILABLE"
+            warnings.append(f"HEAVY_LOCAL (Qwen2.5-VL) is unavailable: state={heavy_st.get('state')}")
+
+    except Exception as exc:
+        services["fast_local"] = "UNAVAILABLE"
+        services["heavy_local"] = "UNAVAILABLE"
+        warnings.append(f"Local models check error: {exc}")
+
+    # 5. OpenRouter Check
+    from ai.gateway import is_provider_available
+    or_key = os.getenv("OPENROUTER_API_KEY", "").strip("\"' \t\r\n")
+    if not or_key:
+        services["openrouter"] = "UNAVAILABLE"
+        warnings.append("OPENROUTER_API_KEY is not configured.")
+    elif not is_provider_available("openrouter"):
+        services["openrouter"] = "COOLDOWN"
+        warnings.append("OpenRouter is currently in cooldown.")
     else:
-        services["gemini"] = "missing_key"
-        warnings.append("GEMINI_API_KEY is not set in .env.")
+        services["openrouter"] = "READY"
+
+    # 6. Gemini Check
+    gem_key = os.getenv("GEMINI_API_KEY", "").strip("\"' \t\r\n")
+    if not gem_key:
+        services["gemini"] = "UNAVAILABLE"
+        warnings.append("GEMINI_API_KEY is not configured.")
+    elif not is_provider_available("gemini"):
+        services["gemini"] = "COOLDOWN"
+        warnings.append("Gemini is currently in cooldown.")
+    else:
+        services["gemini"] = "READY"
 
     # Determine state
     if errors:

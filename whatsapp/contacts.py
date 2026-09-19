@@ -23,7 +23,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, NamedTuple, List
 
 from logs.logger import logger
 
@@ -44,13 +44,26 @@ class Contact:
         return [self.name.lower()] + [a.lower() for a in self.aliases if a]
 
 
+class ContactResolutionResult(NamedTuple):
+    status: str
+    contact: Optional[Contact]
+    matches: List[Contact]
+
+    @property
+    def candidates(self) -> List[Contact]:
+        return self.matches
+
+
 class ContactDB:
     """Thread-safe SQLite-backed contact store."""
 
     def __init__(self, db_path: str = _DB_PATH) -> None:
-        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        dir_name = os.path.dirname(db_path)
+        if dir_name:
+            os.makedirs(dir_name, exist_ok=True)
         self._db_path = db_path
         self._init_db()
+        _seed_demo_contacts(self)
         logger.info(f"[Contacts] Database ready: {db_path}")
 
     # ------------------------------------------------------------------
@@ -69,6 +82,11 @@ class ContactDB:
             """)
 
     def _conn(self) -> sqlite3.Connection:
+        if self._db_path == ":memory:":
+            if not hasattr(self, "_mem_conn") or self._mem_conn is None:
+                self._mem_conn = sqlite3.connect(":memory:", check_same_thread=False)
+                self._mem_conn.row_factory = sqlite3.Row
+            return self._mem_conn
         conn = sqlite3.connect(self._db_path)
         conn.row_factory = sqlite3.Row
         return conn
@@ -121,41 +139,80 @@ class ContactDB:
     # Read operations
     # ------------------------------------------------------------------
 
-    def find(self, query: str) -> Optional[Contact]:
+    def find_candidates(self, query: str) -> list[Contact]:
         """
-        Find a contact by name or alias (case-insensitive, partial match).
-
-        Precedence: exact match > starts-with match > any substring match.
-
-        Args:
-            query: Name to search for (e.g. "rahul", "Rahul Bhai").
-
-        Returns:
-            The best-matching Contact, or None if not found.
+        Find candidate contacts matching query (case-insensitive, whitespace-normalized).
+        Returns all contacts that match:
+        - Exact match on name or alias
+        - Starts-with match on name or alias
+        - Substring match on name or alias
         """
-        q = query.strip().lower()
+        import re
+        q = re.sub(r"\s+", " ", query.strip()).lower()
+        if not q:
+            return []
         all_contacts = self.all()
 
         # 1. Exact match on any name/alias
-        for contact in all_contacts:
-            if q in contact.all_names():
-                logger.info(f"[Contacts] Exact match: '{query}' => {contact.name}")
-                return contact
+        exact = [c for c in all_contacts if q in c.all_names()]
+        if len(exact) == 1:
+            return exact
+        elif len(exact) > 1:
+            return exact
 
-        # 2. Starts-with match
-        for contact in all_contacts:
-            if any(n.startswith(q) for n in contact.all_names()):
-                logger.info(f"[Contacts] Starts-with match: '{query}' => {contact.name}")
-                return contact
+        # 2. Starts-with match (e.g. query "Rahul" matching "Rahul Kumar" and "Rahul K")
+        starts = [c for c in all_contacts if any(n.startswith(q) for n in c.all_names())]
+        if starts:
+            return starts
 
         # 3. Substring match
-        for contact in all_contacts:
-            if any(q in n for n in contact.all_names()):
-                logger.info(f"[Contacts] Substring match: '{query}' => {contact.name}")
-                return contact
+        subs = [c for c in all_contacts if any(q in n for n in c.all_names())]
+        return subs
 
-        logger.warning(f"[Contacts] No contact found for: '{query}'")
-        return None
+    def resolve_contact(self, query: str) -> tuple[str, Optional[Contact], list[Contact]]:
+        """
+        Resolves a contact query deterministically.
+        Returns:
+            (status, resolved_contact, candidate_list)
+        Status values:
+            - "RESOLVED": Exactly one contact resolved
+            - "AMBIGUOUS_CONTACT": Multiple candidate contacts found
+            - "UNKNOWN_CONTACT": No candidate contacts found
+        """
+        import re
+        q = re.sub(r"\s+", " ", query.strip())
+        if not q:
+            return ContactResolutionResult("UNKNOWN_CONTACT", None, [])
+
+        # If query is already an explicit phone number (starts with '+' or 10-15 digits)
+        is_phone = (q.startswith("+") and q[1:].isdigit()) or (q.isdigit() and len(q) >= 10)
+        if is_phone:
+            formatted_phone = q if q.startswith("+") else ("+" + q if len(q) > 10 else "+91" + q)
+            all_contacts = self.all()
+            for c in all_contacts:
+                if c.phone == q or c.phone == formatted_phone or "".join(filter(str.isdigit, c.phone)) == "".join(filter(str.isdigit, q)):
+                    return ContactResolutionResult("RESOLVED", c, [c])
+            synthetic = Contact(name=q, phone=formatted_phone, aliases=[])
+            return ContactResolutionResult("RESOLVED", synthetic, [synthetic])
+
+        candidates = self.find_candidates(q)
+        if len(candidates) == 1:
+            logger.info(f"[Contacts] Deterministically resolved '{query}' => {candidates[0].name} ({candidates[0].phone})")
+            return ContactResolutionResult("RESOLVED", candidates[0], candidates)
+        elif len(candidates) > 1:
+            logger.warning(f"[Contacts] Ambiguous contact query '{query}' matched {len(candidates)} candidates: {[c.name for c in candidates]}")
+            return ContactResolutionResult("AMBIGUOUS_CONTACT", None, candidates)
+        else:
+            logger.warning(f"[Contacts] Unknown contact query '{query}' matched 0 contacts.")
+            return ContactResolutionResult("UNKNOWN_CONTACT", None, [])
+
+    def find(self, query: str) -> Optional[Contact]:
+        """
+        Find a contact by name or alias (case-insensitive).
+        Returns Contact if uniquely resolved, or None if ambiguous / not found.
+        """
+        status, contact, _ = self.resolve_contact(query)
+        return contact
 
     def all(self) -> list[Contact]:
         """Return all stored contacts."""
@@ -194,15 +251,17 @@ def get_db() -> ContactDB:
 
 
 def _seed_demo_contacts(db: ContactDB) -> None:
-    """Populate a few demo contacts if the database is brand-new."""
-    if db.count() > 0:
-        return
+    """Populate demo contacts if the database is brand-new or missing defaults."""
     demo = [
-        ("Rahul",  "+919876543210", ["Rahul Bhai"]),
-        ("Mom",    "+919000000001", ["Mummy", "Mother"]),
-        ("Dad",    "+919000000002", ["Papa", "Father"]),
-        ("Office", "+919000000003", []),
+        ("Rahul",    "+919876543210", ["Rahul Bhai"]),
+        ("Mom",      "+911234500001", ["Mummy", "Mother"]),
+        ("Dad",      "+911234500002", ["Papa", "Father"]),
+        ("Office",   "+911234500003", []),
+        ("Rishi",    "+911234500010", ["rishi"]),
     ]
     for name, phone, aliases in demo:
-        db.add(name, phone, aliases)
-    logger.info("[Contacts] Demo contacts seeded.")
+        # If not present by name or phone, add
+        existing = [c for c in db.all() if c.name.lower() == name.lower() or c.phone == phone]
+        if not existing:
+            db.add(name, phone, aliases)
+    logger.info("[Contacts] Demo contacts seeded/verified.")

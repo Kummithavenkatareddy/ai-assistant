@@ -37,12 +37,17 @@ class PermissionManager:
     def __init__(self) -> None:
         pass
 
-    def evaluate(self, result: IntentResult) -> PermissionResult:
+    def evaluate(self, result: Any) -> PermissionResult:
         """
-        Evaluate an IntentResult, sets its risk_level, and return its PermissionResult.
+        Evaluate an IntentResult or dict, sets its risk_level, and return its PermissionResult.
         """
-        perm_res = self._evaluate_risk(result.action, result.parameters)
-        result.risk_level = perm_res.risk.name
+        action = result.action if hasattr(result, "action") else result.get("action", "")
+        parameters = result.parameters if hasattr(result, "parameters") else result.get("parameters", {})
+        perm_res = self._evaluate_risk(action, parameters)
+        if hasattr(result, "risk_level"):
+            result.risk_level = perm_res.risk.name
+        elif isinstance(result, dict):
+            result["risk_level"] = perm_res.risk.name
         return perm_res
 
     def _evaluate_risk(self, action: str, params: dict) -> PermissionResult:
@@ -77,11 +82,79 @@ class PermissionManager:
                 reason="Screen analysis and description are read-only."
             )
 
-        if action == "whatsapp_send":
+        # Destructive WhatsApp actions
+        if action in ("whatsapp_delete_chat", "whatsapp_clear_chat", "whatsapp_delete_message"):
             return PermissionResult(
                 is_allowed=True,
                 risk=RiskLevel.CONFIRMATION_REQUIRED,
-                reason="Sending messages requires confirmation to prevent accidental/malicious texts."
+                reason="Destructive WhatsApp action requires user confirmation."
+            )
+
+        if action == "whatsapp_send":
+            contact = params.get("contact") or params.get("target") or ""
+            message = params.get("message") or params.get("text", "")
+            recipients = params.get("recipients")
+
+            # 1. Bulk / broadcast check
+            is_bulk = (
+                bool(params.get("is_bulk"))
+                or bool(params.get("bulk"))
+                or (isinstance(recipients, list) and len(recipients) > 1)
+                or (isinstance(contact, list) and len(contact) > 1)
+                or (isinstance(contact, str) and contact.strip().lower() in (
+                    "all", "all contacts", "all my contacts", "everyone", "broadcast"
+                ))
+            )
+            if is_bulk:
+                return PermissionResult(
+                    is_allowed=True,
+                    risk=RiskLevel.CONFIRMATION_REQUIRED,
+                    reason="Bulk or broadcast WhatsApp messaging requires user confirmation."
+                )
+
+            # 2. Destructive WhatsApp operations flag
+            if params.get("destructive") or params.get("is_destructive"):
+                return PermissionResult(
+                    is_allowed=True,
+                    risk=RiskLevel.CONFIRMATION_REQUIRED,
+                    reason="Destructive WhatsApp operation requires user confirmation."
+                )
+
+            # 3. Sensitive / high-impact operations
+            sensitive_keywords = ("otp", "password", "pin", "credit card", "bank account", "transfer money")
+            msg_lower = message.lower() if isinstance(message, str) else ""
+            is_sensitive = (
+                bool(params.get("sensitive"))
+                or bool(params.get("high_impact"))
+                or any(kw in msg_lower for kw in sensitive_keywords)
+            )
+            if is_sensitive:
+                return PermissionResult(
+                    is_allowed=True,
+                    risk=RiskLevel.CONFIRMATION_REQUIRED,
+                    reason="Sensitive or high-impact WhatsApp message requires user confirmation."
+                )
+
+            # 4. Unknown / untrusted recipient check
+            if params.get("unknown_recipient") or params.get("is_untrusted") or params.get("untrusted"):
+                return PermissionResult(
+                    is_allowed=True,
+                    risk=RiskLevel.CONFIRMATION_REQUIRED,
+                    reason="Sending WhatsApp message to an unknown or untrusted recipient requires user confirmation."
+                )
+
+            if params.get("contact_status") == "UNKNOWN_CONTACT":
+                return PermissionResult(
+                    is_allowed=True,
+                    risk=RiskLevel.CONFIRMATION_REQUIRED,
+                    reason=f"Recipient '{contact}' is unknown or not found in WhatsApp. Requires clarification."
+                )
+
+            # 5. Default: Normal explicit WhatsApp message (No routine confirmation required)
+            return PermissionResult(
+                is_allowed=True,
+                risk=RiskLevel.SAFE,
+                reason="Normal explicit WhatsApp message."
             )
 
         if action == "terminal_run":

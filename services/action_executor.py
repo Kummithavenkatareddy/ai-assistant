@@ -1,41 +1,20 @@
 import time
+import threading
+from typing import Any, Dict, Optional, List
 from logs.logger import logger
 from security.permission_manager import get_permission_manager, RiskLevel
 from services.speech_service import SpeechService
-from typing import Any
 from core.intent_result import IntentResult
-
-
 
 from actions import app_actions, terminal_actions, vision_actions
 from browser import browser_controller
 from whatsapp import sender as wa_sender
 from memory.memory_manager import get_memory
 
-class ActionExecutionResult(dict):
-    """
-    Subclass of dict to represent a structured action execution result.
-    Includes backward-compatible string comparison fallback for tests.
-    """
-    def __init__(self, success: bool, action: str, execution_time: float = 0.0, verification: str = "", failure_reason: str = "", status_string: str = "", metadata: dict = None):
-        super().__init__(
-            success=success,
-            action=action,
-            execution_time=execution_time,
-            verification=verification,
-            failure_reason=failure_reason,
-            status_string=status_string or ("success" if success else "failure"),
-            metadata=metadata or {}
-        )
+from core.models import ActionResult
 
-    def __eq__(self, other):
-        if isinstance(other, str):
-            if other == "success":
-                return self["success"]
-            elif other == "failure":
-                return not self["success"]
-            return other == self.get("status_string") or other == self.get("failure_reason") or other == self.get("verification")
-        return super().__eq__(other)
+# Alias for backward-compatibility with ActionExecutor callers
+ActionExecutionResult = ActionResult
 
 class ActionExecutor:
     """Executes validated intents after passing them through the Permission Engine."""
@@ -201,27 +180,79 @@ class ActionExecutor:
         if hasattr(result, "action") and result.action.startswith("open_") and result.action != "open_app":
             result.action = "open_app"
 
-        # 1. Evaluate Risk
+        action = result.get("action", "") if isinstance(result, dict) else getattr(result, "action", "")
+        target = result.get("target", "") if isinstance(result, dict) else getattr(result, "target", "")
+        if isinstance(result, dict):
+            parameters = dict(result.get("parameters", {})) or {k: v for k, v in result.items() if k not in ("action", "parameters")}
+            for k, v in result.items():
+                if k not in ("action", "parameters") and k not in parameters:
+                    parameters[k] = v
+        else:
+            parameters = dict(getattr(result, "parameters", {}))
+
+        # 0. Pre-execution contact resolution and ambiguity handling for whatsapp_send
+        if action == "whatsapp_send":
+            contact_name = parameters.get("contact") or target or ""
+            message = parameters.get("message") or parameters.get("text", "")
+
+            # Strict parameter check
+            if not contact_name or not message:
+                logger.error(f"[ActionPipeline] whatsapp_send confirmation error: missing contact='{contact_name}' or message='{message}'")
+                duration = round(time.time() - start_time, 3)
+                return ActionExecutionResult(
+                    success=False,
+                    action=action,
+                    execution_time=duration,
+                    failure_reason="Missing required contact or message parameter",
+                    status_string="failed",
+                    error_type="AMBIGUOUS_ACTION_ARGUMENTS"
+                )
+
+            from whatsapp.whatsapp_intent_parser import normalize_whatsapp_contact
+            contact_name = normalize_whatsapp_contact(contact_name)
+            parameters["contact"] = contact_name
+
+            logger.info(f"[ActionPipeline] Input task: action={action} contact={contact_name} message={message}")
+
+            # Check for bulk/broadcast messaging first
+            is_bulk = (
+                parameters.get("is_bulk", False)
+                or str(contact_name).lower().strip() in ("all", "all contacts", "all my contacts", "everyone", "broadcast")
+                or (isinstance(parameters.get("recipients"), list) and len(parameters.get("recipients", [])) > 1)
+            )
+            if is_bulk:
+                parameters["is_bulk"] = True
+                if isinstance(result, dict):
+                    result["is_bulk"] = True
+
+            is_phone = (str(contact_name).startswith("+") and str(contact_name)[1:].isdigit()) or (str(contact_name).isdigit() and len(str(contact_name)) >= 10)
+            if is_phone:
+                parameters["phone"] = contact_name
+                parameters["recipient_type"] = "PHONE_NUMBER"
+            else:
+                parameters["recipient_type"] = parameters.get("recipient_type") or "NAME"
+
+        # 1. Evaluate Risk via Centralized Permission Engine
         perm_result = self.permissions.evaluate(result)
-        
+
         if not perm_result.is_allowed:
             duration = round(time.time() - start_time, 3)
-            if result.action == "ai_unavailable":
+            if action == "ai_unavailable":
                 logger.error(f"[ActionExecutor] AI service is unavailable: {perm_result.reason}")
                 self._speak("I couldn't process that, please try again.")
                 return ActionExecutionResult(
                     success=False,
-                    action=result.action,
+                    action=action,
                     execution_time=duration,
                     failure_reason="AI service unavailable",
                     status_string="ai_unavailable"
                 )
-            elif result.action == "unknown":
+            elif action == "unknown":
                 logger.warning(f"[ActionExecutor] Unknown command: {perm_result.reason}")
                 self._speak("I couldn't understand that request.")
                 return ActionExecutionResult(
                     success=False,
-                    action=result.action,
+                    action=action,
                     execution_time=duration,
                     failure_reason="Unknown command",
                     status_string="unknown"
@@ -231,45 +262,131 @@ class ActionExecutor:
                 self._speak("That action is restricted.")
                 return ActionExecutionResult(
                     success=False,
-                    action=result.action,
+                    action=action,
                     execution_time=duration,
                     failure_reason="Restricted action blocked",
                     status_string="blocked"
                 )
 
-        action = result.action
-        parameters = result.parameters
-
         # 2. Handle Confirmation
-        if perm_result.risk == RiskLevel.CONFIRMATION_REQUIRED:
+        from core.executive_agent import get_executive_agent
+        from core.confirmation_manager import get_confirmation_manager
+        agent = get_executive_agent()
+        active_goal = agent._get_active_goal()
+        goal_id = parameters.get("goal_id") or (active_goal.goal_id if active_goal else "system")
+        conf_mgr = get_confirmation_manager()
+
+        already_confirmed = (
+            parameters.get("_confirmed", False) or
+            conf_mgr.is_action_confirmed(goal_id, action)
+        )
+        if already_confirmed:
+            conf_mgr.consume_confirmed(goal_id, action)
+
+        if perm_result.risk in (RiskLevel.CONFIRMATION_REQUIRED, RiskLevel.DANGEROUS) and not already_confirmed:
             if action == "whatsapp_send":
-                contact_name = parameters.get("contact", "")
-                message = parameters.get("message", "")
-                self.speech.speak(f"I am about to send: {message} to {contact_name}. Say yes to confirm.")
+                contact_name = parameters.get("contact") or result.target or ""
+                message = parameters.get("message") or parameters.get("text", "")
+                
+                # Strict parameter check before speaking confirmation
+                if not contact_name or not message:
+                    logger.error(f"[ActionPipeline] whatsapp_send confirmation error: missing contact='{contact_name}' or message='{message}'")
+                    duration = round(time.time() - start_time, 3)
+                    return ActionExecutionResult(
+                        success=False,
+                        action=action,
+                        execution_time=duration,
+                        failure_reason="Missing required contact or message parameter",
+                        status_string="failed"
+                    )
+
+                logger.info(f"[ActionPipeline] Confirmation payload: contact={contact_name} message={message}")
+                prompt_str = f"I am about to send '{message}' to {contact_name}. Say yes to confirm."
             elif action == "terminal_run":
                 command = parameters.get("command", "")
-                self.speech.speak(f"I am about to execute: {command}. Proceed?")
+                prompt_str = f"I am about to execute: {command}. Proceed?"
             else:
-                self.speech.speak("This action requires confirmation. Proceed?")
+                prompt_str = "This action requires confirmation. Proceed?"
 
-            # Pause wake-word detection to release the microphone for confirmation listening
-            self._pause_wake_word()
+            from core.goal import GoalStatus
+            from core.execution_failure import ExecutionFailure
+
+            pending = conf_mgr.register_confirmation(
+                goal_id=goal_id,
+                action_name=action,
+                prompt_text=prompt_str,
+                parameters=parameters,
+                timeout=30.0
+            )
+
+            if active_goal:
+                agent._transition_goal_state(active_goal, GoalStatus.WAITING_FOR_USER, reason="Confirmation required")
+
+            # Speak prompt
             try:
-                import time as _time
-                _time.sleep(0.3)  # Brief delay to allow wake-word loop to exit and release mic
-                answer = self.speech.listen_quick()
-            finally:
-                self._resume_wake_word()
+                self.speech.speak(prompt_str)
+            except Exception as se:
+                logger.debug(f"[ActionExecutor] Speak failed: {se}")
 
-            if "yes" not in answer.lower():
-                logger.info(f"[ActionExecutor] User cancelled execution (heard: {answer!r}).")
+            # Check if text confirmation resolved it while TTS was speaking
+            if not pending.event.is_set():
+                # Pause wake-word detection to release the microphone for voice confirmation listening
+                self._pause_wake_word()
+                try:
+                    time.sleep(0.05)
+                    if not pending.event.is_set():
+                        voice_ans = self.speech.listen_quick(timeout=5, phrase_time_limit=5)
+                        if voice_ans:
+                            conf_mgr.resolve_with_answer(voice_ans)
+                finally:
+                    self._resume_wake_word()
+
+            outcome = pending.result or ("TIMEOUT" if pending.is_expired else "NO_SPEECH")
+
+            if outcome == "CONFIRMED":
+                logger.info(f"[ActionPipeline] Confirmation result: CONFIRMED for {action}")
+                if active_goal:
+                    agent._transition_goal_state(active_goal, GoalStatus.RUNNING, reason="User confirmed action")
+            elif outcome == "REJECTED":
+                logger.info(f"[ActionPipeline] Confirmation result: REJECTED for {action}")
+                if active_goal:
+                    agent._transition_goal_state(active_goal, GoalStatus.CANCELLED, reason="User rejected confirmation")
                 duration = round(time.time() - start_time, 3)
+                fail = ExecutionFailure(
+                    failure_type="CONFIRMATION_REJECTED",
+                    stage="CONFIRMATION",
+                    reason="Confirmation rejected by user",
+                    recoverable=False
+                )
                 return ActionExecutionResult(
                     success=False,
                     action=action,
                     execution_time=duration,
-                    verification="User cancelled execution.",
-                    status_string="cancelled"
+                    verification="User rejected action execution.",
+                    failure_reason="Confirmation rejected by user",
+                    status_string="cancelled",
+                    metadata={"execution_failure": fail.to_dict()}
+                )
+            else:
+                logger.info(f"[ActionPipeline] Confirmation result: {outcome} for {action}")
+                if active_goal:
+                    agent._transition_goal_state(active_goal, GoalStatus.WAITING_FOR_USER, reason=f"Confirmation {outcome}")
+                duration = round(time.time() - start_time, 3)
+                fail_reason = "Confirmation NO_SPEECH" if outcome in ("TIMEOUT", "NO_SPEECH") else f"Confirmation {outcome}"
+                fail = ExecutionFailure(
+                    failure_type="CONFIRMATION_TIMEOUT" if outcome in ("TIMEOUT", "NO_SPEECH") else "CONFIRMATION_REJECTED",
+                    stage="CONFIRMATION",
+                    reason=fail_reason,
+                    recoverable=False
+                )
+                return ActionExecutionResult(
+                    success=False,
+                    action=action,
+                    execution_time=duration,
+                    verification=f"Confirmation outcome: {outcome}",
+                    failure_reason=fail_reason,
+                    status_string="waiting_user" if outcome in ("TIMEOUT", "NO_SPEECH") else "cancelled",
+                    metadata={"execution_failure": fail.to_dict()}
                 )
 
         # 3. Route to specific handlers
@@ -288,7 +405,11 @@ class ActionExecutor:
                 action=action,
                 execution_time=duration,
                 verification=verif,
-                status_string=status_str
+                status_string=status_str,
+                verified=parameters.get("_verified", ok),
+                verification_status=parameters.get("_verification_status", "OK" if ok else ""),
+                error_type=parameters.get("_error_type", None if ok else "EXECUTION_FAILED"),
+                metadata=parameters.get("_execution_metadata", {})
             )
         except Exception as exc:
             logger.error(f"[ActionExecutor] Error executing {action}: {exc}")
@@ -298,7 +419,10 @@ class ActionExecutor:
                 action=action,
                 execution_time=duration,
                 failure_reason=str(exc),
-                status_string="error"
+                status_string="error",
+                error_type="EXCEPTION",
+                verified=False,
+                verification_status="EXCEPTION"
             )
 
     def _route_action(self, action: str, parameters: dict) -> str:
@@ -322,7 +446,33 @@ class ActionExecutor:
 
         elif action == "browser_open":
             url = parameters.get("url", "")
+            from browser.url_normalizer import normalize_url
+            url = normalize_url(url)
+            parameters["url"] = url
+            logger.info(f"[FOREGROUND][ACTION] browser_open requested: url={url!r}")
             ok = browser_controller.open_url(url)
+            if ok:
+                logger.info(f"[FOREGROUND][ACTION] browser_open opened url={url!r}")
+            verif_res = browser_controller.verify_url_opened(url)
+
+            # Defensive extraction: supports dict, BrowserVerificationResult, 2-tuple, or object
+            if isinstance(verif_res, dict):
+                verif_ok = bool(verif_res.get("verified", False))
+                verif_stat = str(verif_res.get("verification_status", "UNAVAILABLE"))
+            elif isinstance(verif_res, (tuple, list)):
+                verif_ok = bool(verif_res[0])
+                verif_stat = str(verif_res[1]) if len(verif_res) > 1 else ("OK" if verif_ok else "UNAVAILABLE")
+            else:
+                verif_ok = bool(getattr(verif_res, "verified", False))
+                verif_stat = str(getattr(verif_res, "verification_status", "UNAVAILABLE"))
+
+            parameters["_verified"] = verif_ok
+            parameters["_verification_status"] = verif_stat
+            parameters["_vision_result"] = f"Browser opened {url} (verification: {verif_stat})"
+            logger.info(f"[FOREGROUND][VERIFY] browser_open verified={str(verif_ok).lower()} status={verif_stat}")
+            logger.info(f"[FOREGROUND][ACTION] browser_open result={'SUCCESS' if ok else 'FAILED'}")
+            if not ok:
+                parameters["_error_type"] = "OPEN_FAILED"
             return "success" if ok else "failure"
 
         elif action == "browser_search":
@@ -332,11 +482,39 @@ class ActionExecutor:
             return "success" if ok else "failure"
 
         elif action == "whatsapp_send":
-            contact_name = parameters.get("contact", "")
-            message = parameters.get("message", "")
-            ok, status_msg = wa_sender.send_message(contact_name, message)
-            parameters["_vision_result"] = status_msg
-            return "success" if ok else "failure"
+            contact_name = parameters.get("contact", "") or parameters.get("target", "")
+            message = parameters.get("message", "") or parameters.get("text", "")
+            from whatsapp.whatsapp_intent_parser import normalize_whatsapp_contact
+            contact_name = normalize_whatsapp_contact(contact_name)
+            parameters["contact"] = contact_name
+            is_bulk = parameters.get("is_bulk", False) or str(contact_name).lower().strip() in ("all", "all contacts", "all my contacts", "everyone", "broadcast")
+            if not is_bulk and not parameters.get("phone") and contact_name:
+                is_phone = (contact_name.startswith("+") and contact_name[1:].isdigit()) or (contact_name.isdigit() and len(contact_name) >= 10)
+                if is_phone:
+                    parameters["phone"] = contact_name
+                    parameters["recipient_type"] = "PHONE_NUMBER"
+                else:
+                    parameters["recipient_type"] = parameters.get("recipient_type") or "NAME"
+
+            logger.info(f"[ActionPipeline] WhatsApp execution payload: contact={contact_name} recipient_type={parameters.get('recipient_type')} message={message} phone={parameters.get('phone')}")
+            from automation.desktop_automation_router import ExecutionCoordinator, AutomationAction
+            coordinator = ExecutionCoordinator()
+            act = AutomationAction(
+                action_type="whatsapp_send",
+                target=contact_name,
+                text=message,
+                metadata=parameters
+            )
+            res = coordinator.execute_action(act)
+            verif_msg = getattr(res, "verification_status", "") or getattr(res, "failure_reason", "")
+            parameters["_vision_result"] = verif_msg
+            parameters["_verified"] = getattr(res, "verified", res.status == "SUCCESS")
+            parameters["_verification_status"] = getattr(res, "verification_status", "")
+            if res.status != "SUCCESS":
+                parameters["_error_type"] = getattr(res, "error_type", None) or (res.metadata.get("error") if res.metadata else "WHATSAPP_FAILED")
+            if res.metadata:
+                parameters["_execution_metadata"] = res.metadata
+            return "success" if res.status == "SUCCESS" else "failure"
 
         elif action == "terminal_run":
             command = parameters.get("command", "")

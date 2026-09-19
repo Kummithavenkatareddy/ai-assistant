@@ -45,6 +45,9 @@ class AssistantManager:
         from core.proactive_engine import ProactiveEngine
         self.proactive_engine = ProactiveEngine(self)
 
+        from services.project_tracker import ProjectTracker
+        self.project_tracker = ProjectTracker()
+
         # Multi-dimensional telemetry states
         self.audio_state = "WAKE_MONITORING"
         self.reasoning_state = "IDLE"
@@ -191,13 +194,13 @@ class AssistantManager:
         except Exception as e:
             logger.error(f"Failed to start DesktopContextManager / subscribe EpisodicMemoryManager: {e}")
 
-        # Initialize single persistent local model Qwen2.5-VL-7B-int4
+        # Initialize persistent local models (Qwen3-1.7B Fast + Qwen2.5-VL Heavy) asynchronously in background
         try:
             from core.local_model_engine import get_local_model_engine
             engine = get_local_model_engine()
             engine.load_profile_async(engine.profile_name)
         except Exception as e:
-            logger.warning(f"[AssistantManager] Failed to trigger local model background initialization: {e}")
+            logger.warning(f"[AssistantManager] Failed to trigger local models background initialization: {e}")
 
         # Initialize and start wake word background thread or continuous listening loop
         if self._running or (self.supervisor and self.is_wakeword_running()):
@@ -374,15 +377,49 @@ class AssistantManager:
                     InterruptRouter.handle_interrupt(event.text, event.source)
                     continue
 
-                # 2. Check for pending goal awaiting user response
+                # 2. Check for pending confirmation or waiting goal awaiting user response
+                from core.confirmation_manager import get_confirmation_manager
+                from core.goal import GoalStatus
                 from core.executive_agent import get_executive_agent
+
+                conf_mgr = get_confirmation_manager()
                 agent = get_executive_agent()
                 active_goal = agent._get_active_goal()
-                if active_goal and active_goal.status in ("WAITING", "GoalStatus.WAITING"):
-                    if event.text.lower().strip() in ("cancel", "never mind", "stop", "abort"):
-                        agent.cancel_active_goal(reason="User cancelled waiting goal")
+
+                if conf_mgr.has_pending():
+                    pending = conf_mgr.get_pending()
+                    target_goal_id = pending.goal_id if pending else (active_goal.goal_id if active_goal else None)
+                    outcome = conf_mgr.resolve_with_answer(event.text)
+                    if outcome:
+                        logger.info(f"[Consumer] Event {event.input_id} ({event.source}) resolved pending confirmation as {outcome} (text: '{event.text}') for goal_id={target_goal_id}.")
+                        if outcome == "CONFIRMED":
+                            agent.resume_goal(goal_id=target_goal_id)
+                        elif outcome == "REJECTED":
+                            agent.cancel_goal(goal_id=target_goal_id, reason="User rejected confirmation")
                         continue
-                    if agent.answer_waiting_goal(event.text):
+
+                if active_goal and active_goal.status in (
+                    "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED",
+                    GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.PAUSED
+                ):
+                    lower_input = event.text.lower().strip()
+                    conf_outcome = conf_mgr.is_confirmation_phrase(lower_input)
+                    if conf_outcome == "REJECTED" or lower_input in ("cancel", "never mind", "stop", "abort", "no"):
+                        logger.info(f"[Consumer] Cancelling waiting goal '{active_goal.goal_text}' due to user response: '{event.text}'")
+                        agent.cancel_goal(goal_id=active_goal.goal_id, reason="User cancelled waiting goal")
+                        continue
+                    elif conf_outcome == "CONFIRMED" or lower_input in ("yes", "yeah", "sure", "proceed", "confirm", "ok", "okay"):
+                        if active_goal.pending_question:
+                            logger.info(f"[Consumer] Waiting goal has pending question '{active_goal.pending_question}'. Confirmation phrase '{event.text}' does not resolve ambiguity.")
+                            try:
+                                self.speech.speak(f"Please specify which contact you mean. {active_goal.pending_question}")
+                            except Exception:
+                                pass
+                            continue
+                        logger.info(f"[Consumer] Resuming waiting goal '{active_goal.goal_text}' due to positive user confirmation: '{event.text}'")
+                        agent.resume_goal(goal_id=active_goal.goal_id)
+                        continue
+                    elif agent.answer_waiting_goal(event.text, goal_id=active_goal.goal_id):
                         logger.info(f"[Consumer] Event {event.input_id} answered pending goal {active_goal.goal_id}.")
                         continue
 
@@ -490,6 +527,45 @@ class AssistantManager:
             completed_event.wait()
             self.stop_conversation_mode(reason="explicit_exit")
             return
+
+        # Intercept pending confirmation or waiting goal before ConversationManager / LLM
+        from core.confirmation_manager import get_confirmation_manager
+        from core.executive_agent import get_executive_agent
+        from core.goal import GoalStatus
+
+        conf_mgr = get_confirmation_manager()
+        agent = get_executive_agent()
+        active_goal = agent._get_active_goal()
+
+        if conf_mgr.has_pending():
+            pending = conf_mgr.get_pending()
+            target_goal_id = pending.goal_id if pending else (active_goal.goal_id if active_goal else None)
+            outcome = conf_mgr.resolve_with_answer(text)
+            if outcome:
+                logger.info(f"[AssistantManager] Text input resolved pending confirmation as {outcome} (text: '{text}') for goal_id={target_goal_id}.")
+                if outcome == "CONFIRMED":
+                    agent.resume_goal(goal_id=target_goal_id)
+                elif outcome == "REJECTED":
+                    agent.cancel_goal(goal_id=target_goal_id, reason="User rejected confirmation")
+                return
+
+        if active_goal and active_goal.status in (
+            "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED",
+            GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.PAUSED
+        ):
+            lower_input = text.lower().strip()
+            conf_outcome = conf_mgr.is_confirmation_phrase(lower_input)
+            if conf_outcome == "REJECTED" or lower_input in ("cancel", "never mind", "stop", "abort", "no"):
+                logger.info(f"[AssistantManager] Cancelling waiting goal '{active_goal.goal_text}' due to user response: '{text}'")
+                agent.cancel_goal(goal_id=active_goal.goal_id, reason="User cancelled waiting goal")
+                return
+            elif conf_outcome == "CONFIRMED" or lower_input in ("yes", "yeah", "sure", "proceed", "confirm", "ok", "okay"):
+                logger.info(f"[AssistantManager] Resuming waiting goal '{active_goal.goal_text}' due to positive user confirmation: '{text}'")
+                agent.resume_goal(goal_id=active_goal.goal_id)
+                return
+            elif agent.answer_waiting_goal(text, goal_id=active_goal.goal_id):
+                logger.info(f"[AssistantManager] Text input answered pending goal {active_goal.goal_id}.")
+                return
 
         logger.info("[SESSION] Thinking")
         # Speech Recognized: Emit THINKING state

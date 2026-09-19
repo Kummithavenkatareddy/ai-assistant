@@ -158,15 +158,15 @@ def _clean_json_text(text: str) -> str:
 
 def ask_ai_general(prompt: str) -> str:
     """
-    Queries active provider via AI Gateway (forced to openrouter).
+    Queries active cloud provider via AI Gateway.
+    Uses centralized gateway routing policy.
     """
     import ai
     try:
-        logger.info("[ProactiveEngine] Querying OpenRouter...")
-        res = ai.generate_chat(prompt=prompt, provider="openrouter")
+        res = ai.generate_chat(prompt=prompt, policy="cloud_agent")
         return res["text"]
     except Exception as exc:
-        logger.error(f"[ProactiveEngine] OpenRouter query failed: {exc}")
+        logger.error(f"[AI Gateway] Cloud query failed: {exc}")
         raise exc
 
 

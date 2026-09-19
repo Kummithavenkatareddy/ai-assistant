@@ -111,30 +111,38 @@ def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
     Bypasses LLM planning & vision grounding for <100ms Tier 1 execution.
     """
     import re
+    from whatsapp.whatsapp_intent_parser import parse_whatsapp_intent
+    from browser.url_normalizer import normalize_url
+
     clean = text.strip().lower()
 
-    # 0. WhatsApp send fast-path match: "send (a )?message to <contact> that/saying <msg>"
-    m = re.search(r"send (?:a )?message to (?P<contact>[^ ]+) (?:that|saying) (?P<msg>.+)", text, re.IGNORECASE)
-    if not m:
-        m = re.search(r"send (?:a )?(?:whatsapp\s+)?message to (?P<contact>.+?)\s+(?:that|saying|with|:)\s+(?P<msg>.+)", text, re.IGNORECASE)
-    if not m:
-        m = re.search(r"whatsapp\s+(?:message\s+)?to\s+(?P<contact>.+?)\s+(?:that|saying|with|:)\s+(?P<msg>.+)", text, re.IGNORECASE)
-    if m:
-        contact = m.group("contact").strip()
-        msg = m.group("msg").strip()
+    # 0. WhatsApp send fast-path matching via deterministic WhatsAppIntentParser
+    wa_parsed = parse_whatsapp_intent(text)
+    if wa_parsed:
+        if wa_parsed.get("error"):
+            logger.warning(f"[FastPath] WhatsApp intent error: {wa_parsed.get('error')}")
+            return {
+                "classification": "ACTION",
+                "response": "Could not determine contact or message.",
+                "plan": [{"action": "whatsapp_send", "error_type": wa_parsed.get("error")}]
+            }
+        contact_val = wa_parsed.get("contact", "")
+        message_val = wa_parsed.get("message", "")
+        is_bulk = contact_val.lower() in ("all", "all contacts", "all my contacts", "everyone", "broadcast")
+        plan_item = {"action": "whatsapp_send", "contact": contact_val, "message": message_val}
+        if is_bulk:
+            plan_item["is_bulk"] = True
         return {
             "classification": "ACTION",
-            "response": f"Sending message to {contact}.",
-            "plan": [{"action": "whatsapp_send", "contact": contact, "message": msg}]
+            "response": f"Sending message to {contact_val}.",
+            "plan": [plan_item]
         }
 
     # 1. open <website> in/on <browser>
     m = re.match(r"^(?:open|launch|start|show)\s+(.+?)\s+(?:in|on|using)\s+(chrome|browser|google chrome)$", clean)
     if m:
         target_site = m.group(1).strip()
-        url = target_site if target_site.startswith(("http://", "https://")) else (
-            f"https://www.{target_site}" if not target_site.startswith("www.") else f"https://{target_site}"
-        )
+        url = normalize_url(target_site)
         return {
             "classification": "ACTION",
             "response": f"Opening {target_site}.",
@@ -177,8 +185,8 @@ def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
                 "response": f"Opening {target}.",
                 "plan": [{"action": "open_app", "target": app_target}]
             }
-        elif any(ext in target for ext in [".com", ".org", ".net", ".io", "www.", "http://", "https://"]):
-            url = target if target.startswith(("http://", "https://")) else f"https://{target}"
+        url = normalize_url(target)
+        if url.startswith(("http://", "https://")):
             return {
                 "classification": "ACTION",
                 "response": f"Opening {target}.",
@@ -478,14 +486,18 @@ class ConversationManager:
                     "response": response
                 }
         
-        if exec_agent.goal_status == "PAUSED" and exec_agent.pending_question:
-            positive_keywords = ["yes", "yeah", "sure", "ok", "okay", "please", "go ahead", "continue"]
-            negative_keywords = ["no", "nope", "cancel", "stop", "don't", "dont", "skip"]
-            
-            if any(kw in lower_text for kw in positive_keywords):
+        from core.confirmation_manager import get_confirmation_manager
+        conf_mgr = get_confirmation_manager()
+        conf_decision = conf_mgr.is_confirmation_phrase(lower_text)
+
+        if conf_decision == "CONFIRMED":
+            has_waiting = any(g.status in ("PAUSED", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION") for g in exec_agent.goals.values())
+            if conf_mgr.has_pending() or has_waiting:
+                if conf_mgr.has_pending():
+                    conf_mgr.resolve_with_answer(text)
                 exec_agent.pending_question = None
                 exec_agent.resume_goal()
-                response = "Okay, let's continue."
+                response = "Okay, proceeding."
                 self.messages.append({"role": "user", "content": text})
                 self.messages.append({"role": "assistant", "content": response})
                 self.last_user_message = text
@@ -495,10 +507,14 @@ class ConversationManager:
                     "classification": "CHAT",
                     "response": response
                 }
-            elif any(kw in lower_text for kw in negative_keywords):
+        elif conf_decision == "REJECTED":
+            has_active = any(g.status in ("PAUSED", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "RUNNING") for g in exec_agent.goals.values())
+            if conf_mgr.has_pending() or has_active:
+                if conf_mgr.has_pending():
+                    conf_mgr.resolve_with_answer(text)
                 exec_agent.pending_question = None
-                exec_agent.cancel_goal()
-                response = "Okay, goal cancelled."
+                exec_agent.cancel_active_goal(reason="User rejected in conversation")
+                response = "Okay, cancelled."
                 self.messages.append({"role": "user", "content": text})
                 self.messages.append({"role": "assistant", "content": response})
                 self.last_user_message = text
@@ -668,18 +684,20 @@ class ConversationManager:
         prompt = f"{context}\n\n{history_str}User: {text}"
 
         # 4. Query AI Gateway
-        logger.info("[TRACE] OPENROUTER_REQUEST")
+        logger.info("[TRACE] AI_CONVERSATION_REQUEST")
         import os
         if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
-            print("\033[94m[OPENROUTER]\033[0m\nPlanning...\n")
+            print("\033[94m[AI]\033[0m\nPlanning...\n")
         try:
             res = ai.generate_chat(
                 prompt=prompt,
                 system_instruction=SYSTEM_PROMPT,
                 temperature=0.3,
-                response_format="json"
+                response_format="json",
+                policy="cloud_agent"
             )
-            logger.info("[TRACE] OPENROUTER_RESPONSE")
+            provider_used = (res.get("provider") or "ai").upper()
+            logger.info(f"[TRACE] AI_CONVERSATION_RESPONSE ({provider_used})")
             raw = res["text"]
             cleaned = _clean_json_text(raw)
             data = json.loads(cleaned)
@@ -690,6 +708,14 @@ class ConversationManager:
             plan = data.get("plan", [])
             
             if classification == "ACTION":
+                from browser.url_normalizer import normalize_url
+                from whatsapp.whatsapp_intent_parser import normalize_whatsapp_contact
+                for item in plan:
+                    if isinstance(item, dict):
+                        if item.get("action") == "browser_open" and "url" in item:
+                            item["url"] = normalize_url(item["url"])
+                        elif item.get("action") == "whatsapp_send" and "contact" in item:
+                            item["contact"] = normalize_whatsapp_contact(item["contact"])
                 logger.info(f"[TRACE] PLAN_CREATED: {json.dumps(plan)}")
                 if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
                     actions = [item.get("action") for item in plan if isinstance(item, dict)]
@@ -774,24 +800,73 @@ class ConversationManager:
                     "plan": [{"action": "terminal_run", "parameters": {"command": text}}]
                 }
 
-    def generate_execution_response(self, original_command: str, execution_results: List[Dict[str, Any]]) -> str:
+    def generate_execution_response(
+        self,
+        original_command: str,
+        execution_results: List[Dict[str, Any]],
+        goal_status: Optional[str] = None
+    ) -> str:
         """
-        Queries OpenRouter to synthesize a natural spoken response based on execution results.
+        Synthesizes a state-aware natural spoken response based on verified execution results.
+        Enforces invariant: ONLY returns success response if goal_status is COMPLETED and execution_results are fully verified.
         """
-        logger.info("[TRACE] OPENROUTER_REQUEST")
+        if goal_status in ("WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION"):
+            return "Waiting for your input to continue."
+        if goal_status == "PAUSED":
+            return "The action is currently paused."
+        if goal_status == "CANCELLED":
+            return "The action was cancelled."
+
+        has_results = bool(execution_results)
+        all_success = has_results and all(
+            isinstance(r, dict)
+            and r.get("success", False) is True
+            and r.get("verified", True) is True
+            and r.get("verification_status") not in (
+                "DELIVERY_UNVERIFIED", "UNVERIFIED", "FAILED",
+                "WHATSAPP_NOT_RUNNING", "CHAT_NOT_VERIFIED",
+                "AMBIGUOUS_CONTACT", "CONTACT_NOT_FOUND"
+            )
+            for r in execution_results
+        )
+
+        valid_completed_status = (
+            goal_status in ("COMPLETED", "SUCCEEDED")
+            or goal_status is None
+        )
+
+        if not all_success or not valid_completed_status:
+            last_err = ""
+            for r in reversed(execution_results):
+                if isinstance(r, dict) and not (r.get("success", False) and r.get("verified", True)):
+                    last_err = (
+                        r.get("failure_reason")
+                        or r.get("verification_reason")
+                        or r.get("verification")
+                        or r.get("error")
+                        or ""
+                    )
+                    if last_err:
+                        break
+            if last_err:
+                return f"Sorry, the action failed: {last_err}"
+            return "Sorry, I couldn't complete that action."
+
+        logger.info("[TRACE] AI_OUTCOME_REQUEST")
         prompt = f"""You are Buddy, the intelligent personal desktop AI assistant.
 Reddy gave the command: "{original_command}"
 
-We executed the planned actions. Here are the structured execution results:
+We executed the planned actions. Here are the structured verified execution results:
 {json.dumps(execution_results, indent=2)}
 
 Generate an extremely short, natural, conversational spoken response directly to Reddy explaining the outcome (under 8 words).
 Speak directly as Buddy. Never sound robotic. Do NOT quote, explain details, or print markdown.
-Example GOOD: "Done.", "I've opened VS Code.", "I've sent the message.", "I couldn't find that contact."
+Example GOOD: "Done.", "I've opened VS Code.", "I've sent the message."
 """
         try:
-            res = ai.generate_chat(prompt=prompt, provider="openrouter", temperature=0.3)
-            logger.info("[TRACE] OPENROUTER_RESPONSE")
+            res = ai.generate_chat(prompt=prompt, provider="openrouter", policy="cloud_agent", temperature=0.3)
+            provider_used = (res.get("provider") or "ai").upper()
+            logger.info(f"[TRACE] AI_OUTCOME_RESPONSE ({provider_used})")
             resp_text = res["text"].strip(' ".\'')
             logger.info(f"[TRACE] RESPONSE_GENERATED: {resp_text}")
             return resp_text

@@ -19,7 +19,7 @@ import json
 import subprocess
 import urllib.parse
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Any, Dict, Tuple
 
 from playwright.sync_api import (
     Browser,
@@ -30,6 +30,7 @@ from playwright.sync_api import (
 )
 
 from logs.logger import logger
+from browser.url_normalizer import normalize_url
 
 # ---------------------------------------------------------------------------
 # URL registry — maps named shortcuts to full URLs
@@ -55,6 +56,44 @@ _SEARCH_ENGINES: dict[str, str] = {
 }
 
 CDP_ENDPOINT = os.getenv("CHROME_CDP_URL", "http://localhost:9222")
+
+
+class BrowserVerificationResult(dict):
+    """
+    Authoritative verification result for browser operations.
+    Supports:
+    - Dict access: res["verified"], res["verification_status"]
+    - Attribute access: res.verified, res.verification_status
+    - 2-tuple unpacking: verif_ok, verif_stat = verify_url_opened(...)
+    """
+    def __init__(self, verified: bool, verification_status: str, browser_running: bool = False, **kwargs):
+        super().__init__(
+            verified=verified,
+            verification_status=verification_status,
+            browser_running=browser_running,
+            **kwargs
+        )
+
+    def __iter__(self):
+        return iter((self["verified"], self["verification_status"]))
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(f"'BrowserVerificationResult' object has no attribute '{name}'")
+
+    @property
+    def verified(self) -> bool:
+        return self.get("verified", False)
+
+    @property
+    def verification_status(self) -> str:
+        return self.get("verification_status", "")
+
+    @property
+    def browser_running(self) -> bool:
+        return self.get("browser_running", False)
 
 
 import queue
@@ -247,33 +286,81 @@ class BrowserController:
         Returns:
             True on success, False otherwise.
         """
-        return self.run_on_thread(self._open_url_impl, url)
+        normalized = normalize_url(url)
+        return self.run_on_thread(self._open_url_impl, normalized)
 
     def _open_url_impl(self, url: str) -> bool:
-        resolved = _NAMED_URLS.get(url.lower(), url)
-        if not resolved.startswith(("http://", "https://")):
-            resolved = "https://" + resolved
-
-        logger.info(f"[Browser] open_url => {resolved!r}")
+        resolved = normalize_url(url)
+        logger.info(f"[FOREGROUND][ACTION] browser_open requested url={resolved!r}")
         try:
             from services.automation.browser_controller import open_or_deduplicate_browser_target
             dedup_res = open_or_deduplicate_browser_target(resolved)
             if not dedup_res["new_process_spawned"]:
-                logger.info(f"[Browser] Deduplication success for '{resolved}': {dedup_res['action_taken']}")
+                logger.info(f"[FOREGROUND][ACTION] browser_open opened url={resolved!r} via deduplication: {dedup_res['action_taken']}")
                 return True
         except Exception as exc:
             logger.warning(f"[Browser] Deduplication check warning during open_url: {exc}")
 
         page = self._get_active_page()
         if page is None:
-            return False
+            # Fallback to direct OS browser launch if Playwright is unavailable
+            try:
+                os.startfile(resolved)
+                logger.info(f"[FOREGROUND][ACTION] browser_open opened url={resolved!r} via OS launch")
+                return True
+            except Exception as exc:
+                logger.error(f"[Browser] open_url failed for {resolved!r}: {exc}")
+                return False
         try:
             page.goto(resolved, wait_until="domcontentloaded", timeout=15_000)
-            logger.info(f"[Browser] Navigated to {resolved!r} OK")
+            logger.info(f"[FOREGROUND][ACTION] browser_open opened url={resolved!r} OK")
             return True
         except Exception as exc:
             logger.error(f"[Browser] open_url failed for {resolved!r}: {exc}")
             return False
+
+    def verify_url_opened(self, url: str) -> BrowserVerificationResult:
+        """
+        Minimal deterministic verification:
+        - browser process/window exists
+        - target URL was issued successfully
+        - if possible, CDP/browser state confirms target tab/url
+        - otherwise retain successful OS-level result with verification status
+        """
+        norm_url = normalize_url(url)
+        has_process = False
+        try:
+            from actions.app_actions import find_pids_by_name
+            pids = find_pids_by_name("chrome.exe")
+            has_process = len(pids) > 0
+        except Exception:
+            has_process = True
+
+        cdp_confirmed = False
+        try:
+            req = urllib.request.Request(f"{CDP_ENDPOINT}/json", headers={"User-Agent": "Buddy-Assistant"})
+            with urllib.request.urlopen(req, timeout=0.5) as resp:
+                if resp.status == 200:
+                    cdp_tabs = json.loads(resp.read().decode("utf-8"))
+                    domain = norm_url.split("://")[-1].split("/")[0].replace("www.", "").lower()
+                    for tab in cdp_tabs:
+                        if tab.get("type") == "page":
+                            tab_url = tab.get("url", "").lower()
+                            if domain and domain in tab_url:
+                                cdp_confirmed = True
+                                break
+        except Exception:
+            pass
+
+        if cdp_confirmed:
+            logger.info(f"[FOREGROUND][VERIFY] browser_open verified=true status=OK (CDP confirmed: {norm_url})")
+            return BrowserVerificationResult(verified=True, verification_status="OK", browser_running=has_process)
+        elif has_process:
+            logger.info(f"[FOREGROUND][VERIFY] browser_open verified=false status=UNAVAILABLE (Browser process active: {has_process})")
+            return BrowserVerificationResult(verified=False, verification_status="UNAVAILABLE", browser_running=True)
+        else:
+            logger.info(f"[FOREGROUND][VERIFY] browser_open verified=false status=UNAVAILABLE")
+            return BrowserVerificationResult(verified=False, verification_status="UNAVAILABLE", browser_running=False)
 
     def search(self, engine: str, query: str) -> bool:
         """
@@ -602,6 +689,12 @@ def search(engine: str, query: str) -> bool:
     ok = controller.search(engine, query)
     _log_action("search", {"engine": engine, "query": query}, ok)
     return ok
+
+
+def verify_url_opened(url: str) -> BrowserVerificationResult:
+    """Deterministically verify whether a URL was opened."""
+    controller = BrowserController.get()
+    return controller.verify_url_opened(url)
 
 
 def stop_browser() -> None:

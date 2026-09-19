@@ -17,9 +17,12 @@ from core.local_model_engine import LocalModelEngine, get_local_model_engine
 @pytest.fixture(autouse=True)
 def mock_imports():
     """Mock imports of torch, transformers, openvino, and hardware memory to decouple tests."""
+    mock_ov_genai = MagicMock()
+    mock_ov = MagicMock()
     with patch("core.local_model_engine._import_torch") as mock_torch_import, \
          patch("core.local_model_engine._import_transformers") as mock_trans_import, \
-         patch("core.local_model_engine._import_openvino_genai", return_value=(None, None)), \
+         patch("core.local_model_engine._import_openvino_genai", return_value=(mock_ov_genai, mock_ov)), \
+         patch("os.path.exists", return_value=True), \
          patch("core.hardware_inspector.get_memory_budget", return_value={"free_ram_gb": 16.0, "free_vram_gb": 0.0, "has_cuda": False}):
          
          # Setup mock torch

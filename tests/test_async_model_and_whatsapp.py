@@ -116,17 +116,10 @@ def test_whatsapp_fast_path_routing():
 
 
 def test_send_whatsapp_message_sequence():
-    with patch("win32gui.FindWindow", return_value=12345):
-        with patch("win32gui.ShowWindow") as mock_show:
-            with patch("win32gui.SetForegroundWindow") as mock_set_fg:
-                with patch("pyautogui.hotkey") as mock_hotkey:
-                    with patch("pyautogui.write") as mock_write:
-                        with patch("pyautogui.press") as mock_press:
-                            ok = send_whatsapp_message("suhas", "hello buddy")
-                            assert ok is True
-                            mock_show.assert_called_once()
-                            mock_set_fg.assert_called_once_with(12345)
-                            mock_hotkey.assert_called_with("ctrl", "f")
-                            mock_write.assert_any_call("suhas", interval=0.01)
-                            mock_write.assert_any_call("hello buddy", interval=0.01)
-                            assert mock_press.call_count >= 2
+    with patch("os.startfile") as mock_start, \
+         patch("services.automation.whatsapp_automation.WhatsAppAutomation.focus_whatsapp_window", return_value=(True, 12345)), \
+         patch("pyautogui.press") as mock_press:
+        ok = send_whatsapp_message("+919999999999", "hello buddy")
+        assert ok is True
+        assert mock_start.call_count >= 1
+        assert mock_press.call_count >= 1

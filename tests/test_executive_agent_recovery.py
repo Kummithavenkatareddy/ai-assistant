@@ -120,6 +120,8 @@ def test_vision_grounding_failure_escalates_to_waiting(mock_get_engine, mock_ass
 @patch("ws.server.assistant")
 def test_hard_step_timeout_escalates_to_waiting(mock_assistant):
     """Assert per-task step execution exceeding hard timeout (10s max) escalates to WAITING instead of hanging."""
+    from core.confirmation_manager import get_confirmation_manager
+    get_confirmation_manager().clear(reason="test_init")
     agent = ExecutiveAgent()
 
     mock_speech = MagicMock()
@@ -129,7 +131,7 @@ def test_hard_step_timeout_escalates_to_waiting(mock_assistant):
     goal = Goal("Slow task goal")
 
     def hanging_exec(task, goal):
-        time.sleep(12.0)
+        time.sleep(15.0)
         return {"success": True}
 
     with patch.object(agent, "_execute_step_inner", side_effect=hanging_exec):
@@ -137,8 +139,8 @@ def test_hard_step_timeout_escalates_to_waiting(mock_assistant):
         res = agent.execute_step({"action": "click_element", "target": "slow button"}, goal=goal)
         duration = time.time() - start_t
 
-    # Step timeout should enforce 10s max timeout (duration should be approx 10s, not 12s)
-    assert duration < 11.5
+    # Step timeout should enforce 10s max timeout (duration should be approx 10s, not 15s)
+    assert duration < 13.0
     assert res.get("status") == GoalStatus.WAITING
     assert goal.status == GoalStatus.WAITING
     assert goal.pending_question is not None

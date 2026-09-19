@@ -41,33 +41,7 @@ class AutomationAction:
         self.metadata = metadata or {}
 
 
-class ActionResult:
-    """Structured result returned by automation capabilities and execution coordinator."""
-    def __init__(
-        self,
-        status: str,  # "SUCCESS", "FAILED", "RETRYABLE", "NOT_SUPPORTED"
-        execution_time: float = 0.0,
-        verification_status: str = "",
-        failure_reason: str = "",
-        metadata: Optional[Dict[str, Any]] = None
-    ):
-        self.status = status
-        self.execution_time = execution_time
-        self.verification_status = verification_status
-        self.failure_reason = failure_reason
-        self.metadata = metadata or {}
-
-    def get(self, key: str, default: Any = None) -> Any:
-        # Compatibility helper so ActionResult behaves like dict if needed by tests
-        if key == "success":
-            return self.status == "SUCCESS"
-        elif key == "verification":
-            return self.verification_status
-        elif key == "failure_reason":
-            return self.failure_reason
-        elif key == "execution_time":
-            return self.execution_time
-        return self.metadata.get(key, default)
+from core.models import ActionResult
 
 
 class AutomationContext:
@@ -145,7 +119,7 @@ class AutomationRegistry:
             if c.__class__ == capability.__class__:
                 return
         cls._capabilities.append(capability)
-        logger.info(f"[Registry] Registered capability: {capability.__class__.__name__}")
+        logger.info(f"[AutomationRegistry] Registered: {capability.__class__.__name__} | Priority: {capability.priority}")
 
     @classmethod
     def get_all_capabilities(cls) -> List[AutomationCapability]:
@@ -192,6 +166,15 @@ class DesktopAutomationRouter:
         
         # Order by priority (descending), then by confidence (descending)
         candidates.sort(key=lambda c: (-c.priority, -c.confidence(action, context)))
+
+        cand_log_lines = []
+        for idx, cap in enumerate(candidates, 1):
+            conf = cap.confidence(action, context)
+            cand_log_lines.append(f"{idx}. {cap.__class__.__name__} | priority={cap.priority} | confidence={conf:.1f}")
+        
+        logger.info(f"[DesktopAutomationRouter] Action={action.action_type}\nCandidate capabilities:\n" + "\n".join(cand_log_lines))
+        if candidates:
+            logger.info(f"[DesktopAutomationRouter] Selected: {candidates[0].__class__.__name__}")
         return candidates
 
 
@@ -220,10 +203,10 @@ class ExecutionCoordinator:
         candidate_names = [c.__class__.__name__ for c in candidates]
         logger.info(f"[Coordinator][{action.action_id}] Eligible capabilities: {candidate_names}")
 
+        last_failure_res = None
         for cap in candidates:
             cap_name = cap.__class__.__name__
-            logger.info(f"[Coordinator][{action.action_id}] Attempting strategy: {cap_name} (Priority={cap.priority})")
-            
+            logger.info(f"[Coordinator][{action.action_id}] Executing strategy: {cap_name}")
             cap_start = time.time()
             try:
                 res = cap.execute(action, context)
@@ -238,10 +221,16 @@ class ExecutionCoordinator:
                     res.execution_time = round(time.time() - start_time, 3)
                     return res
                 else:
+                    last_failure_res = res
                     logger.warning(
                         f"[Coordinator][{action.action_id}] Strategy {cap_name} failed: {res.failure_reason}. "
                         f"Falling back..."
                     )
+                    # Fail fast for unrecoverable errors that must never fallback or replan
+                    err = res.error_type or res.metadata.get("status") or res.metadata.get("error")
+                    if err in ("UNKNOWN_CONTACT", "AMBIGUOUS_CONTACT", "AMBIGUOUS_ACTION_ARGUMENTS"):
+                        res.execution_time = round(time.time() - start_time, 3)
+                        return res
             except Exception as e:
                 cap_duration = round(time.time() - cap_start, 3)
                 logger.error(
@@ -251,4 +240,7 @@ class ExecutionCoordinator:
                 
         duration = round(time.time() - start_time, 3)
         logger.error(f"[Coordinator][{action.action_id}] All candidate strategies failed.")
+        if last_failure_res is not None:
+            last_failure_res.execution_time = duration
+            return last_failure_res
         return ActionResult("FAILED", duration, failure_reason="All capability strategies failed or verification failed.")

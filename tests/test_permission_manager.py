@@ -17,10 +17,31 @@ def test_safe_intents(manager):
         assert res.is_allowed is True
         assert res.risk == RiskLevel.SAFE
 
-def test_confirmation_required_intents(manager):
+def test_whatsapp_send_safe_for_resolved_contact(manager):
     res = manager.evaluate(IntentResult(action="whatsapp_send", parameters={"contact": "Rahul", "message": "Hi"}))
     assert res.is_allowed is True
-    assert res.risk == RiskLevel.CONFIRMATION_REQUIRED
+    assert res.risk == RiskLevel.SAFE
+
+def test_confirmation_required_intents(manager):
+    # Bulk / broadcast
+    res_bulk = manager.evaluate(IntentResult(action="whatsapp_send", parameters={"contact": "all", "message": "Hi"}))
+    assert res_bulk.is_allowed is True
+    assert res_bulk.risk == RiskLevel.CONFIRMATION_REQUIRED
+
+    # Unknown / untrusted recipient
+    res_unknown = manager.evaluate(IntentResult(action="whatsapp_send", parameters={"contact": "non_existent_contact_xyz", "message": "Hi", "unknown_recipient": True}))
+    assert res_unknown.is_allowed is True
+    assert res_unknown.risk == RiskLevel.CONFIRMATION_REQUIRED
+
+    # Destructive operation
+    res_destruct = manager.evaluate(IntentResult(action="whatsapp_delete_chat", parameters={"contact": "Rahul"}))
+    assert res_destruct.is_allowed is True
+    assert res_destruct.risk == RiskLevel.CONFIRMATION_REQUIRED
+
+    # Sensitive message
+    res_sensitive = manager.evaluate(IntentResult(action="whatsapp_send", parameters={"contact": "Rahul", "message": "Here is your bank account password"}))
+    assert res_sensitive.is_allowed is True
+    assert res_sensitive.risk == RiskLevel.CONFIRMATION_REQUIRED
 
 def test_unknown_intent(manager):
     res = manager.evaluate(IntentResult(action="unknown", parameters={}))

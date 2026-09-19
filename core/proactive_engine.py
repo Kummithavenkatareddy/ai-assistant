@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Optional, Dict, Any
 from logs.logger import logger
 from ws.events import emit_event
+from core.goal import GoalStatus
 
 class ProactiveEngine:
     """Buddy's Attention System. Continuously monitors system context and decides if/when to speak proactively."""
@@ -64,10 +65,16 @@ class ProactiveEngine:
     def can_interrupt_urgent(self) -> bool:
         """Determines if Buddy is allowed to interrupt the user for an urgent system alert (bypasses global cooldown)."""
         from ws.events import get_system_state, get_vad_active
-        
+        from core.request_context import is_foreground_active
+
+        # 0. Foreground user request/action is currently running
+        if is_foreground_active():
+            logger.debug("[BACKGROUND][PROACTIVE] cannot interrupt: Foreground user action is active.")
+            return False
+
         # 1. TTS is speaking
         if self.assistant and self.assistant.speech.is_speaking_or_queued():
-            logger.debug("[ProactiveEngine] cannot interrupt: TTS speaking or queued.")
+            logger.debug("[BACKGROUND][PROACTIVE] cannot interrupt: TTS speaking or queued.")
             return False
             
         # 2. Whisper is recording or VAD is active
@@ -81,12 +88,33 @@ class ProactiveEngine:
             logger.debug(f"[ProactiveEngine] cannot interrupt: state={get_system_state()}")
             return False
             
-        # 4. ExecutiveAgent is planning or executing a goal
+        # 4. ExecutiveAgent is planning, executing, or waiting for user/confirmation
         try:
             from core.executive_agent import get_executive_agent
-            exec_status = str(get_executive_agent().goal_status).upper()
-            if exec_status in ("PLANNING", "RUNNING", "EXECUTING"):
+            agent = get_executive_agent()
+            exec_status = str(getattr(agent, "goal_status", "")).upper()
+            if exec_status in ("PLANNING", "RUNNING", "EXECUTING", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED"):
                 logger.debug(f"[ProactiveEngine] cannot interrupt: ExecutiveAgent status='{exec_status}'.")
+                return False
+            if hasattr(agent, "_lock") and hasattr(agent, "goals") and isinstance(agent.goals, dict):
+                with agent._lock:
+                    for g in agent.goals.values():
+                        g_status = getattr(g, "status", "")
+                        g_status_str = g_status.value if hasattr(g_status, "value") else str(g_status)
+                        if g_status_str.upper() in (
+                            "PLANNING", "RUNNING", "EXECUTING", "WAITING",
+                            "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED"
+                        ):
+                            logger.debug(f"[ProactiveEngine] cannot interrupt: active/waiting goal {getattr(g, 'goal_id', '')[:8]} with status '{g_status_str}'.")
+                            return False
+        except Exception:
+            pass
+
+        # 4b. ConfirmationManager has pending confirmation
+        try:
+            from core.confirmation_manager import get_confirmation_manager
+            if get_confirmation_manager().has_pending():
+                logger.debug("[ProactiveEngine] cannot interrupt: Confirmation is pending.")
                 return False
         except Exception:
             pass
@@ -228,13 +256,11 @@ class ProactiveEngine:
                 self._run_llm_proactivity_check(context, battery_str, network_status)
 
     def _run_llm_proactivity_check(self, context: dict, battery_str: str, network_status: str) -> None:
-        active_goal = "None"
-        try:
-            from core.executive_agent import get_executive_agent
-            active_goal = get_executive_agent().active_goal or "None"
-        except Exception:
-            pass
-            
+        from core.request_context import is_foreground_active, task_scope
+        if is_foreground_active() or not self.can_interrupt():
+            logger.debug("[BACKGROUND][PROACTIVE] Yielding immediately: foreground is active.")
+            return
+
         history_str = ""
         try:
             from core.conversation_manager import get_conversation_manager
@@ -265,7 +291,6 @@ Current Context:
 - RAM Usage: {context.get('ram')}%
 - Network status: {network_status}
 - Current Time: {time_now}
-- Active Goal: {active_goal}
 - Recent Conversation History:
 {history_str or 'None'}
 
@@ -275,13 +300,13 @@ Supported Initiative Types:
 - Reminder
 - Research suggestion
 - Break reminder
-- Achievement recognition
-- Goal progress
 - Context question
 - Conversation starter
 - Humorous observation
 - Positive encouragement
 - Productivity suggestion
+
+CRITICAL DIRECTIVE: Do NOT report, guess, or announce that any external action or user goal (e.g. sending a message, running code, opening apps) succeeded or made progress. Action completions and execution progress are handled strictly by authoritative goal execution event handlers.
 
 Respond ONLY with a JSON object in the following format:
 {{
@@ -294,8 +319,11 @@ Respond ONLY with a JSON object in the following format:
 }}
 """
         try:
-            from services.proactive_suggestion_engine import ask_ai_general, _clean_json_text
-            raw_res = ask_ai_general(prompt)
+            import ai
+            from services.proactive_suggestion_engine import _clean_json_text
+            with task_scope(is_foreground=False) as bg_scope:
+                chat_res = ai.generate_chat(prompt=prompt, policy="cloud_agent", request_id=bg_scope["request_id"])
+                raw_res = chat_res.get("text", "")
             cleaned = _clean_json_text(raw_res)
             res = json.loads(cleaned)
             
@@ -305,14 +333,28 @@ Respond ONLY with a JSON object in the following format:
                 importance = float(res.get("importance", 0.5))
                 confidence = float(res.get("confidence", 0.5))
                 
+                # HARD INVARIANT: ProactiveEngine must NEVER announce goal/action progress or completion
+                if sig.lower() in ("goal progress", "action completion", "achievement recognition") or "goal" in sig.lower():
+                    logger.warning(f"[ProactiveEngine] Suppressed disallowed initiative type from LLM: {sig}")
+                    return
+
+                lower_text = text.lower()
+                completion_keywords = [
+                    "sent that", "sent the", "i've sent", "i have sent",
+                    "completed the", "finished the", "opened the", "message sent",
+                    "sent a message", "sent your message", "delivered the message",
+                    "i sent", "i've executed", "i executed"
+                ]
+                if any(kw in lower_text for kw in completion_keywords):
+                    logger.warning(f"[ProactiveEngine] Suppressed hallucinated action completion speech: '{text}'")
+                    return
+
                 cooldown_durations = {
                     "Greeting": 86400.0,
                     "Workspace continuation": 3600.0,
                     "Coding suggestion": 1800.0,
                     "Research suggestion": 1800.0,
                     "Break reminder": 2700.0,
-                    "Achievement recognition": 3600.0,
-                    "Goal progress": 900.0,
                     "Context question": 1200.0,
                     "Conversation starter": 1800.0,
                     "Humorous observation": 1800.0,
@@ -337,6 +379,22 @@ Respond ONLY with a JSON object in the following format:
         return elapsed >= duration
 
     def _speak_initiative(self, initiative_type: str, text: str) -> None:
+        # HARD INVARIANT: ProactiveEngine must NEVER announce goal/action progress or completion
+        if initiative_type.lower() in ("goal progress", "action completion", "achievement recognition") or "goal" in initiative_type.lower():
+            logger.warning(f"[ProactiveEngine] Blocked speaking disallowed initiative type: {initiative_type}")
+            return
+
+        lower_text = text.lower()
+        completion_keywords = [
+            "sent that", "sent the", "i've sent", "i have sent",
+            "completed the", "finished the", "opened the", "message sent",
+            "sent a message", "sent your message", "delivered the message",
+            "i sent", "i've executed", "i executed"
+        ]
+        if any(kw in lower_text for kw in completion_keywords):
+            logger.warning(f"[ProactiveEngine] Blocked speaking hallucinated action completion: '{text}'")
+            return
+
         logger.info(f"[ProactiveEngine] Speaking initiative '{initiative_type}': '{text}'")
         
         # 1. Update status and cooldown trackers

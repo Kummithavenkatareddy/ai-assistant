@@ -466,15 +466,37 @@ class BuddyTerminalWindow(QMainWindow):
         self.append_chat_msg("You", text)
 
         from core.executive_agent import get_executive_agent
+        from core.confirmation_manager import get_confirmation_manager
+        from core.goal import GoalStatus
         agent = get_executive_agent()
+        conf_mgr = get_confirmation_manager()
+
+        if conf_mgr.has_pending():
+            pending = conf_mgr.get_pending()
+            target_goal_id = pending.goal_id if pending else None
+            outcome = conf_mgr.resolve_with_answer(text)
+            if outcome:
+                if outcome == "CONFIRMED":
+                    agent.resume_goal(goal_id=target_goal_id)
+                elif outcome == "REJECTED":
+                    agent.cancel_goal(goal_id=target_goal_id, reason="User rejected via UI")
+                self.input_field.setPlaceholderText("Type a command (Shift+Enter for newline, Enter to send)...")
+                self.status_label.setText("> Status: Running...")
+                self.status_label.setStyleSheet("color: #00FF66; font-weight: bold; font-size: 14px;")
+                return
+
         waiting_goal = None
         for g in agent.goals.values():
-            if str(g.status) in ("WAITING", "GoalStatus.WAITING"):
+            if g.status in ("WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED", GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.PAUSED):
                 waiting_goal = g
                 break
 
         if waiting_goal or getattr(self, "active_waiting_goal_id", None):
-            resumed = agent.answer_waiting_goal(text, getattr(self, "active_waiting_goal_id", None))
+            target_id = getattr(self, "active_waiting_goal_id", None) or (waiting_goal.goal_id if waiting_goal else None)
+            resumed = agent.answer_waiting_goal(text, target_id)
+            if not resumed and waiting_goal:
+                agent.resume_goal(goal_id=waiting_goal.goal_id)
+                resumed = True
             if resumed:
                 self.active_waiting_goal_id = None
                 self.input_field.setPlaceholderText("Type a command (Shift+Enter for newline, Enter to send)...")

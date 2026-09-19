@@ -1,4 +1,20 @@
 {
+  "fast_local": {
+    "provider": "local",
+    "runtime": "openvino",
+    "model": "Qwen3-1.7B-int4-ov",
+    "path": "./models/qwen3-1.7b-int4-ov",
+    "device": "AUTO",
+    "max_new_tokens": 512
+  },
+  "heavy_local": {
+    "provider": "local",
+    "runtime": "openvino",
+    "model": "Qwen2.5-VL-7B-int4",
+    "path": "./models/Qwen2.5-VL-7B-int4",
+    "device": "GPU",
+    "max_new_tokens": 1024
+  },
   "active_model": "Qwen2.5-VL-7B-int4",
   "model_path": "./models/Qwen2.5-VL-7B-int4",
   "device": "GPU",
