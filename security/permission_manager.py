@@ -61,11 +61,27 @@ class PermissionManager:
         if action.startswith("open_") and action != "open_app":
             normalized_action = "open_app"
 
-        if normalized_action in ("open_app", "close_app", "browser_open", "browser_search", "click_element", "input_text"):
+        if normalized_action in (
+            "open_app", "close_app", "browser_open", "browser_search",
+            "browser_navigate_section", "browser_switch_tab", "browser_new_tab",
+            "github_repo_search", "click_element", "input_text",
+            "website_search", "movie_search", "bus_search", "browser_play",
+            "play_video", "browser_intent"
+        ):
             return PermissionResult(
                 is_allowed=True,
                 risk=RiskLevel.SAFE,
                 reason="Safe application, browser, or visual desktop interaction."
+            )
+
+        if action in (
+            "prime_video_transaction", "hotstar_subscription", "bookmyshow_booking",
+            "abhibus_booking", "redbus_booking", "browser_payment", "browser_purchase"
+        ):
+            return PermissionResult(
+                is_allowed=True,
+                risk=RiskLevel.CONFIRMATION_REQUIRED,
+                reason="Financial transactions, ticket bookings, or subscription purchases require user confirmation."
             )
 
         if action in ("memory_store", "memory_recall", "memory_forget"):

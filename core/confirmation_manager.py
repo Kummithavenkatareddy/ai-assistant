@@ -193,9 +193,11 @@ class ConfirmationManager:
             except Exception:
                 pass
 
+            goal_id = self._pending.goal_id
+            action_name = self._pending.action_name
+            conf_id = self._pending.confirmation_id
+
             if outcome == "CONFIRMED":
-                goal_id = self._pending.goal_id
-                action_name = self._pending.action_name
                 if goal_id and goal_id != "system":
                     if goal_id not in self._confirmed_actions:
                         self._confirmed_actions[goal_id] = set()
@@ -203,11 +205,23 @@ class ConfirmationManager:
                     logger.info(f"[ConfirmationManager] Action '{action_name}' marked as CONFIRMED for goal_id={goal_id}")
 
             logger.info(
-                f"[ConfirmationManager] Pending confirmation id={self._pending.confirmation_id} "
+                f"[ConfirmationManager] Pending confirmation id={conf_id} "
                 f"resolved as {outcome} (input: {raw_input!r})"
             )
             resolved_outcome = outcome
             self._pending = None
+
+            try:
+                from core.event_bus import get_event_bus
+                get_event_bus().publish("confirmation_resolved", {
+                    "confirmation_id": conf_id,
+                    "goal_id": goal_id,
+                    "action": action_name,
+                    "outcome": resolved_outcome
+                })
+            except Exception:
+                pass
+
             return resolved_outcome
 
     def resolve_explicit(self, outcome: str, reason: str = "") -> Optional[str]:
@@ -224,9 +238,11 @@ class ConfirmationManager:
             except Exception:
                 pass
 
+            goal_id = self._pending.goal_id
+            action_name = self._pending.action_name
+            conf_id = self._pending.confirmation_id
+
             if outcome == "CONFIRMED":
-                goal_id = self._pending.goal_id
-                action_name = self._pending.action_name
                 if goal_id and goal_id != "system":
                     if goal_id not in self._confirmed_actions:
                         self._confirmed_actions[goal_id] = set()
@@ -234,10 +250,23 @@ class ConfirmationManager:
                     logger.info(f"[ConfirmationManager] Action '{action_name}' marked as CONFIRMED for goal_id={goal_id}")
 
             logger.info(
-                f"[ConfirmationManager] Pending confirmation id={self._pending.confirmation_id} "
+                f"[ConfirmationManager] Pending confirmation id={conf_id} "
                 f"explicitly resolved as {outcome}. Reason: {reason}"
             )
             self._pending = None
+
+            try:
+                from core.event_bus import get_event_bus
+                get_event_bus().publish("confirmation_resolved", {
+                    "confirmation_id": conf_id,
+                    "goal_id": goal_id,
+                    "action": action_name,
+                    "outcome": outcome,
+                    "reason": reason
+                })
+            except Exception:
+                pass
+
             return outcome
 
     def clear(self, reason: str = "") -> None:

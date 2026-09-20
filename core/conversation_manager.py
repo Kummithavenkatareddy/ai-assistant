@@ -168,13 +168,18 @@ def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
         }
 
     # 2. search <query> on/in <engine>
-    m = re.match(r"^(?:search|look up|find)\s+(.+?)\s+(?:on|in|using)\s+(google|youtube|bing|github)$", clean)
+    m = re.match(r"^(?:search|look up|find)\s+(.+?)\s+(?:on|in|using)\s+(google|youtube|bing|github|hotstar|prime|prime\s+video|bookmyshow|bms|abhibus|redbus)$", clean)
     if m:
         query, engine = m.groups()
+        eng_clean = engine.lower().replace(" ", "")
+        if eng_clean == "primevideo":
+            eng_clean = "prime"
+        elif eng_clean == "bms":
+            eng_clean = "bookmyshow"
         return {
             "classification": "ACTION",
             "response": f"Searching {query} on {engine}.",
-            "plan": [{"action": "browser_search", "engine": engine.lower(), "query": query.strip()}]
+            "plan": [{"action": "browser_search", "engine": eng_clean, "query": query.strip()}]
         }
 
     # 3. Media control commands
@@ -191,6 +196,59 @@ def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
             "response": "Controlling media playback.",
             "plan": [{"action": "media_control", "command": cmd}]
         }
+
+    # 3b. Structured Browser Intents (YouTube play, BookMyShow movie, Bus booking)
+    try:
+        from services.browser.browser_intent import parse_browser_intent, BrowserAction
+        b_intent = parse_browser_intent(clean)
+        if b_intent:
+            if b_intent.action == BrowserAction.PLAY.value:
+                return {
+                    "classification": "ACTION",
+                    "response": f"Playing {b_intent.query} on YouTube.",
+                    "plan": [{"action": "browser_play", "site": "youtube", "query": b_intent.query, "channel": b_intent.channel}]
+                }
+            elif b_intent.action == BrowserAction.SEARCH_MOVIE.value:
+                return {
+                    "classification": "ACTION",
+                    "response": f"Finding {b_intent.query} on BookMyShow.",
+                    "plan": [{"action": "movie_search", "site": "bookmyshow", "query": b_intent.query, "city": b_intent.city}]
+                }
+            elif b_intent.action == BrowserAction.SEARCH_BUS.value:
+                return {
+                    "classification": "ACTION",
+                    "response": f"Searching buses from {b_intent.origin} to {b_intent.destination}.",
+                    "plan": [{
+                        "action": "bus_search",
+                        "site": b_intent.site,
+                        "origin": b_intent.origin,
+                        "destination": b_intent.destination,
+                        "travel_date": b_intent.travel_date
+                    }]
+                }
+            elif b_intent.action == BrowserAction.SEARCH_REPO.value:
+                return {
+                    "classification": "ACTION",
+                    "response": f"Searching for {b_intent.query} repository on GitHub.",
+                    "plan": [{
+                        "action": "github_repo_search",
+                        "site": "github",
+                        "query": b_intent.query
+                    }]
+                }
+            elif b_intent.action == BrowserAction.NAVIGATE_SECTION.value:
+                sec = b_intent.parameters.get("section", "")
+                return {
+                    "classification": "ACTION",
+                    "response": f"Navigating to {sec} on {b_intent.site}.",
+                    "plan": [{
+                        "action": "browser_navigate_section",
+                        "site": b_intent.site,
+                        "section": sec
+                    }]
+                }
+    except Exception:
+        pass
 
     # 4. open/launch/start <app_or_url>
     m = re.match(r"^(?:open|launch|start|run)\s+(.+)$", clean)
@@ -639,6 +697,34 @@ class ConversationManager:
                 "response": response
             }
 
+        elif lower_text in ("try again", "retry", "retry task", "retry action"):
+            try:
+                from browser.browser_automation_manager import BrowserAutomationManager
+                bam = BrowserAutomationManager.get()
+                handled, retry_msg, retry_res = bam.retry_last_task()
+                if handled:
+                    response = retry_msg
+                    self.messages.append({"role": "user", "content": text})
+                    self.messages.append({"role": "assistant", "content": response})
+                    self.last_user_message = text
+                    self.last_assistant_message = response
+                    self.save_state()
+                    return {"classification": "CHAT", "response": response}
+            except Exception as bexc:
+                logger.debug(f"[ConversationManager] Browser retry check failed: {bexc}")
+
+            exec_agent.repeat_last_task()
+            response = "Retrying the last task."
+            self.messages.append({"role": "user", "content": text})
+            self.messages.append({"role": "assistant", "content": response})
+            self.last_user_message = text
+            self.last_assistant_message = response
+            self.save_state()
+            return {
+                "classification": "CHAT",
+                "response": response
+            }
+
         # Check if the user input matches a deterministic fast-path action schema
         fast_path = _match_fast_path_action(text)
         if fast_path:
@@ -842,17 +928,19 @@ class ConversationManager:
             return "The action was cancelled."
 
         has_results = bool(execution_results)
-        all_success = has_results and all(
-            isinstance(r, dict)
-            and r.get("success", False) is True
-            and r.get("verified", True) is True
-            and r.get("verification_status") not in (
+        def _is_res_ok(r: Any) -> bool:
+            if not isinstance(r, dict) or not r.get("success", False):
+                return False
+            v_stat = r.get("verification_status", "")
+            if v_stat in (
                 "DELIVERY_UNVERIFIED", "UNVERIFIED", "FAILED",
                 "WHATSAPP_NOT_RUNNING", "CHAT_NOT_VERIFIED",
-                "AMBIGUOUS_CONTACT", "CONTACT_NOT_FOUND"
-            )
-            for r in execution_results
-        )
+                "AMBIGUOUS_CONTACT", "CONTACT_NOT_FOUND", "UNKNOWN_CONTACT"
+            ):
+                return False
+            return (r.get("verified", True) is True) or (v_stat == "UNAVAILABLE")
+
+        all_success = has_results and all(_is_res_ok(r) for r in execution_results)
 
         valid_completed_status = (
             goal_status in ("COMPLETED", "SUCCEEDED")
@@ -862,15 +950,16 @@ class ConversationManager:
         if not all_success or not valid_completed_status:
             last_err = ""
             for r in reversed(execution_results):
-                if isinstance(r, dict) and not (r.get("success", False) and r.get("verified", True)):
-                    last_err = (
+                if isinstance(r, dict) and not _is_res_ok(r):
+                    err_candidate = (
                         r.get("failure_reason")
                         or r.get("verification_reason")
-                        or r.get("verification")
                         or r.get("error")
+                        or (r.get("verification") if r.get("verification") != "UNAVAILABLE" and "UNAVAILABLE" not in str(r.get("verification")) else "")
                         or ""
                     )
-                    if last_err:
+                    if err_candidate:
+                        last_err = err_candidate
                         break
             if last_err:
                 return f"Sorry, the action failed: {last_err}"
@@ -888,7 +977,7 @@ Speak directly as Buddy. Never sound robotic. Do NOT quote, explain details, or 
 Example GOOD: "Done.", "I've opened VS Code.", "I've sent the message."
 """
         try:
-            res = ai.generate_chat(prompt=prompt, provider="openrouter", policy="cloud_agent", temperature=0.3)
+            res = ai.generate_chat(prompt=prompt, policy="cloud_agent", temperature=0.3)
             provider_used = (res.get("provider") or "ai").upper()
             logger.info(f"[TRACE] AI_OUTCOME_RESPONSE ({provider_used})")
             resp_text = res["text"].strip(' ".\'')

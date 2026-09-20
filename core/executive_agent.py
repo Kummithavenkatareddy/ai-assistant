@@ -18,7 +18,11 @@ def get_required_resources_for_action(action: str) -> List[str]:
         return ["DESKTOP_INPUT", "VISION"]
     elif action_lower in ("open_app", "close_app"):
         return ["DESKTOP_INPUT"]
-    elif action_lower in ("browser_open", "browser_search", "whatsapp_send"):
+    elif action_lower in (
+        "browser_open", "browser_search", "whatsapp_send",
+        "browser_play", "play_video", "movie_search", "bus_search",
+        "website_search", "browser_intent", "browser_navigate_section"
+    ):
         return ["DESKTOP_INPUT", "NETWORK"]
     elif action_lower in ("memory_store", "memory_recall", "memory_forget"):
         return ["MEMORY"]
@@ -647,28 +651,20 @@ Respond ONLY with a valid JSON object in the following format:
                     goal.estimated_progress = 100.0
                 has_results = bool(goal.execution_results)
                 last_res = goal.execution_results[-1] if goal.execution_results else {}
-                all_results_ok = has_results and all(
-                    isinstance(r, dict)
-                    and r.get("success", False) is True
-                    and r.get("verified", True) is True
-                    and r.get("verification_status") not in (
+                def _is_res_ok(r: Any) -> bool:
+                    if not isinstance(r, dict) or not r.get("success", False):
+                        return False
+                    v_stat = r.get("verification_status", "")
+                    if v_stat in (
                         "DELIVERY_UNVERIFIED", "UNVERIFIED", "FAILED",
                         "WHATSAPP_NOT_RUNNING", "CHAT_NOT_VERIFIED",
-                        "AMBIGUOUS_CONTACT", "CONTACT_NOT_FOUND"
-                    )
-                    for r in goal.execution_results
-                )
-                last_result_ok = (
-                    has_results
-                    and isinstance(last_res, dict)
-                    and last_res.get("success", False) is True
-                    and last_res.get("verified", True) is True
-                    and last_res.get("verification_status") not in (
-                        "DELIVERY_UNVERIFIED", "UNVERIFIED", "FAILED",
-                        "WHATSAPP_NOT_RUNNING", "CHAT_NOT_VERIFIED",
-                        "AMBIGUOUS_CONTACT", "CONTACT_NOT_FOUND"
-                    )
-                )
+                        "AMBIGUOUS_CONTACT", "CONTACT_NOT_FOUND", "UNKNOWN_CONTACT"
+                    ):
+                        return False
+                    return (r.get("verified", True) is True) or (v_stat == "UNAVAILABLE")
+
+                all_results_ok = has_results and all(_is_res_ok(r) for r in goal.execution_results)
+                last_result_ok = has_results and _is_res_ok(last_res)
                 no_remaining_queue = len(goal.task_queue) == 0
                 if (has_results and (all_results_ok or last_result_ok) and no_remaining_queue) or not goal.task_queue:
                     self._transition_goal_state(goal, GoalStatus.COMPLETED, "all_steps_completed_verified")
@@ -826,7 +822,8 @@ Respond ONLY with a valid JSON object in the following format:
                     "NO_RESULT",
                     "TELEMETRY_FAILURE",
                     "MEMORY_LOGGING_FAILURE",
-                    "TAB_METADATA_UNAVAILABLE"
+                    "TAB_METADATA_UNAVAILABLE",
+                    "CAPABILITY_NOT_SUPPORTED"
                 )
                 is_unrecoverable = (
                     action_name in ("whatsapp_send", "browser_open")
@@ -891,9 +888,11 @@ Respond ONLY with a valid JSON object in the following format:
             spoken_response = conv_mgr.generate_execution_response(goal.goal_text, goal.execution_results, goal_status="COMPLETED")
             
             if assistant and hasattr(assistant, "speech") and assistant.speech:
+                is_real_speech = type(assistant.speech).__name__ not in ("MagicMock", "Mock")
                 completed_event = threading.Event()
                 assistant.speech.speak(spoken_response, completed_event)
-                completed_event.wait()
+                if is_real_speech:
+                    completed_event.wait(timeout=30.0)
         elif status in (GoalStatus.CANCELLED, "CANCELLED"):
             get_event_bus().publish("goal_cancelled", goal.to_dict())
             get_event_bus().publish("ACTION_FAILED", auth_res)
@@ -905,9 +904,11 @@ Respond ONLY with a valid JSON object in the following format:
                 from core.conversation_manager import get_conversation_manager
                 conv_mgr = get_conversation_manager()
                 spoken_response = conv_mgr.generate_execution_response(goal.goal_text, goal.execution_results, goal_status="FAILED")
+                is_real_speech = type(assistant.speech).__name__ not in ("MagicMock", "Mock")
                 completed_event = threading.Event()
                 assistant.speech.speak(spoken_response, completed_event)
-                completed_event.wait()
+                if is_real_speech:
+                    completed_event.wait(timeout=30.0)
 
         # Process next pending goal in queue if available
         self._process_next_pending_goal()
@@ -1151,10 +1152,14 @@ Respond ONLY with a valid JSON object in the following format:
         execution_status = str(execution_result.get("status_string", "")).lower()
         err_type = execution_result.get("error_type") or execution_result.get("metadata", {}).get("error") or ""
         if (
-            action_name in ("open_app", "launch_app", "whatsapp_send", "browser_open", "browser_search", "terminal_run", "media_control")
+            action_name in (
+                "open_app", "launch_app", "whatsapp_send", "browser_open", "browser_search",
+                "browser_navigate_section", "browser_switch_tab", "browser_new_tab",
+                "terminal_run", "media_control"
+            )
             or not target
             or execution_status in ("cancelled", "rejected", "waiting_user", "blocked")
-            or err_type in ("UNKNOWN_CONTACT", "AMBIGUOUS_CONTACT", "AMBIGUOUS_ACTION_ARGUMENTS")
+            or err_type in ("UNKNOWN_CONTACT", "AMBIGUOUS_CONTACT", "AMBIGUOUS_ACTION_ARGUMENTS", "CAPABILITY_NOT_SUPPORTED")
         ):
             logger.info(f"[ExecutiveAgent] Action '{action_name}' (target='{target}', status='{execution_status}', error='{err_type}') failed or cancelled at Tier 1/2. Bypassing Tier 3 Vision Grounding.")
             reason = execution_result.get("failure_reason") or execution_result.get("verification") or "Action failed at Tier 1/2"

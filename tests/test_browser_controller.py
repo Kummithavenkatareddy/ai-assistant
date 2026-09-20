@@ -23,7 +23,14 @@ def test_find_existing_browser_target_cdp():
     mock_cm = MagicMock()
     mock_cm.__enter__.return_value = mock_cdp_response
 
-    with patch("urllib.request.urlopen", return_value=mock_cm):
+    # Mock EnumWindows to return no chrome windows so the Win32 fallback
+    # doesn't overwrite the CDP-discovered tab_url with a real window title.
+    def fake_enum_no_windows(callback, extra):
+        pass  # Don't invoke callback — simulate no windows found
+
+    with patch("urllib.request.urlopen", return_value=mock_cm), \
+         patch("win32gui.EnumWindows", side_effect=fake_enum_no_windows), \
+         patch("ctypes.windll.user32.EnumWindows", side_effect=fake_enum_no_windows):
         target = find_existing_browser_target("youtube")
 
         assert target["found"] is True

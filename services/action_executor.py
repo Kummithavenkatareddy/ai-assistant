@@ -322,72 +322,27 @@ class ActionExecutor:
             if active_goal:
                 agent._transition_goal_state(active_goal, GoalStatus.WAITING_FOR_USER, reason="Confirmation required")
 
-            # Speak prompt
+            # Speak prompt asynchronously without blocking
             try:
                 self.speech.speak(prompt_str)
             except Exception as se:
                 logger.debug(f"[ActionExecutor] Speak failed: {se}")
 
-            # Check if text confirmation resolved it while TTS was speaking
-            if not pending.event.is_set():
-                # Pause wake-word detection to release the microphone for voice confirmation listening
-                self._pause_wake_word()
-                try:
-                    time.sleep(0.05)
-                    if not pending.event.is_set():
-                        voice_ans = self.speech.listen_quick(timeout=5, phrase_time_limit=5)
-                        if voice_ans:
-                            conf_mgr.resolve_with_answer(voice_ans)
-                finally:
-                    self._resume_wake_word()
-
-            outcome = pending.result or ("TIMEOUT" if pending.is_expired else "NO_SPEECH")
-
-            if outcome == "CONFIRMED":
-                logger.info(f"[ActionPipeline] Confirmation result: CONFIRMED for {action}")
-                if active_goal:
-                    agent._transition_goal_state(active_goal, GoalStatus.RUNNING, reason="User confirmed action")
-            elif outcome == "REJECTED":
-                logger.info(f"[ActionPipeline] Confirmation result: REJECTED for {action}")
-                if active_goal:
-                    agent._transition_goal_state(active_goal, GoalStatus.CANCELLED, reason="User rejected confirmation")
-                duration = round(time.time() - start_time, 3)
-                fail = ExecutionFailure(
-                    failure_type="CONFIRMATION_REJECTED",
-                    stage="CONFIRMATION",
-                    reason="Confirmation rejected by user",
-                    recoverable=False
-                )
-                return ActionExecutionResult(
-                    success=False,
-                    action=action,
-                    execution_time=duration,
-                    verification="User rejected action execution.",
-                    failure_reason="Confirmation rejected by user",
-                    status_string="cancelled",
-                    metadata={"execution_failure": fail.to_dict()}
-                )
-            else:
-                logger.info(f"[ActionPipeline] Confirmation result: {outcome} for {action}")
-                if active_goal:
-                    agent._transition_goal_state(active_goal, GoalStatus.WAITING_FOR_USER, reason=f"Confirmation {outcome}")
-                duration = round(time.time() - start_time, 3)
-                fail_reason = "Confirmation NO_SPEECH" if outcome in ("TIMEOUT", "NO_SPEECH") else f"Confirmation {outcome}"
-                fail = ExecutionFailure(
-                    failure_type="CONFIRMATION_TIMEOUT" if outcome in ("TIMEOUT", "NO_SPEECH") else "CONFIRMATION_REJECTED",
-                    stage="CONFIRMATION",
-                    reason=fail_reason,
-                    recoverable=False
-                )
-                return ActionExecutionResult(
-                    success=False,
-                    action=action,
-                    execution_time=duration,
-                    verification=f"Confirmation outcome: {outcome}",
-                    failure_reason=fail_reason,
-                    status_string="waiting_user" if outcome in ("TIMEOUT", "NO_SPEECH") else "cancelled",
-                    metadata={"execution_failure": fail.to_dict()}
-                )
+            # Non-blocking return: goal enters WAITING_FOR_USER, releasing all execution/resource locks immediately.
+            # Once confirmed (via voice or UI), the goal is resumed asynchronously on a background worker thread.
+            duration = round(time.time() - start_time, 3)
+            return ActionExecutionResult(
+                success=False,
+                action=action,
+                execution_time=duration,
+                verification=prompt_str,
+                failure_reason="Confirmation required",
+                status_string="waiting_user",
+                verified=False,
+                verification_status="WAITING_FOR_USER",
+                error_type="CONFIRMATION_REQUIRED",
+                metadata={"confirmation_id": pending.confirmation_id, "prompt": prompt_str}
+            )
 
         # 3. Route to specific handlers
         try:
@@ -478,7 +433,67 @@ class ActionExecutor:
         elif action == "browser_search":
             engine = parameters.get("engine", "google")
             query = parameters.get("query", "")
-            ok = browser_controller.search(engine, query)
+            from services.browser.website_resolver import resolve_website
+            site_key, conf = resolve_website(engine)
+            if conf >= 0.8 and site_key in ("youtube", "prime", "hotstar", "bookmyshow", "abhibus", "redbus"):
+                from services.browser.browser_intent import BrowserIntent
+                intent = BrowserIntent(
+                    action="SEARCH",
+                    site=site_key,
+                    query=query,
+                    parameters=parameters,
+                    raw_text=f"search {engine} for {query}"
+                )
+                res = browser_controller.execute_intent(intent)
+                ok = res.success if hasattr(res, "success") else (res == "success")
+                parameters["_verified"] = getattr(res, "verified", ok)
+                parameters["_verification_status"] = getattr(res, "verification_status", "OK" if ok else "FAILED")
+                parameters["_vision_result"] = getattr(res, "message", f"Searched {engine} for {query}")
+                if not ok:
+                    parameters["_error_type"] = getattr(res, "error_type", "SEARCH_FAILED")
+                return "success" if ok else "failure"
+            else:
+                ok = browser_controller.search(engine, query)
+                parameters["_verified"] = ok
+                parameters["_verification_status"] = "OK" if ok else "FAILED"
+                return "success" if ok else "failure"
+
+        elif action in ("browser_intent", "website_search", "movie_search", "bus_search", "browser_play", "play_video", "github_repo_search", "browser_navigate_section"):
+            from services.browser.browser_intent import BrowserIntent
+            site = parameters.get("site") or parameters.get("engine", "generic")
+            if action == "movie_search":
+                intent_action = "SEARCH_MOVIE"
+            elif action == "bus_search":
+                intent_action = "SEARCH_BUS"
+            elif action in ("browser_play", "play_video"):
+                intent_action = "PLAY"
+            elif action == "github_repo_search":
+                intent_action = "SEARCH_REPO"
+                site = "github"
+            elif action == "browser_navigate_section":
+                intent_action = "NAVIGATE_SECTION"
+            else:
+                intent_action = "SEARCH"
+
+            intent = BrowserIntent(
+                action=intent_action,
+                site=site,
+                query=parameters.get("query") or parameters.get("target"),
+                origin=parameters.get("origin") or parameters.get("from"),
+                destination=parameters.get("destination") or parameters.get("to"),
+                travel_date=parameters.get("travel_date") or parameters.get("date"),
+                city=parameters.get("city"),
+                channel=parameters.get("channel"),
+                parameters=parameters,
+                raw_text=parameters.get("raw_text", "")
+            )
+            res = browser_controller.execute_intent(intent)
+            ok = res.success if hasattr(res, "success") else (res == "success")
+            parameters["_verified"] = getattr(res, "verified", ok)
+            parameters["_verification_status"] = getattr(res, "verification_status", "OK" if ok else "FAILED")
+            parameters["_vision_result"] = getattr(res, "message", f"{action} completed")
+            if not ok:
+                parameters["_error_type"] = getattr(res, "error_type", "EXECUTION_FAILED")
             return "success" if ok else "failure"
 
         elif action == "whatsapp_send":
@@ -756,7 +771,10 @@ class ActionExecutor:
 
         else:
             logger.warning(f"No executor for action: '{action}'")
-            return "unhandled"
+            parameters["_error_type"] = "CAPABILITY_NOT_SUPPORTED"
+            parameters["_verification_status"] = "CAPABILITY_NOT_SUPPORTED"
+            parameters["_vision_result"] = f"Action '{action}' is not supported."
+            return "failure"
 
     def _execute_system_action(self, action: str) -> str:
         import pyautogui

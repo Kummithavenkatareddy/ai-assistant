@@ -293,17 +293,17 @@ class BrowserController:
         resolved = normalize_url(url)
         logger.info(f"[FOREGROUND][ACTION] browser_open requested url={resolved!r}")
         try:
-            from services.automation.browser_controller import open_or_deduplicate_browser_target
-            dedup_res = open_or_deduplicate_browser_target(resolved)
-            if not dedup_res["new_process_spawned"]:
-                logger.info(f"[FOREGROUND][ACTION] browser_open opened url={resolved!r} via deduplication: {dedup_res['action_taken']}")
+            from services.browser.browser_automation_controller import BrowserAutomationController
+            auto_res = BrowserAutomationController.get().open_url(resolved)
+            if auto_res.success:
+                logger.info(f"[FOREGROUND][ACTION] browser_open opened url={resolved!r} OK")
                 return True
         except Exception as exc:
-            logger.warning(f"[Browser] Deduplication check warning during open_url: {exc}")
+            logger.debug(f"[Browser] BrowserAutomationController open_url exception: {exc}")
 
+        # Fallback to direct OS browser launch if needed
         page = self._get_active_page()
         if page is None:
-            # Fallback to direct OS browser launch if Playwright is unavailable
             try:
                 os.startfile(resolved)
                 logger.info(f"[FOREGROUND][ACTION] browser_open opened url={resolved!r} via OS launch")
@@ -328,6 +328,22 @@ class BrowserController:
         - otherwise retain successful OS-level result with verification status
         """
         norm_url = normalize_url(url)
+        try:
+            from services.browser.chrome.chrome_controller import ChromeController
+            chrome = ChromeController.get()
+            has_process = chrome.process_manager.is_chrome_running()
+            verif_ok, verif_stat = chrome.verify_url_opened(norm_url)
+            if verif_ok:
+                logger.info(f"[FOREGROUND][VERIFY] browser_open verified=true status=OK (Confirmed: {norm_url})")
+                return BrowserVerificationResult(verified=True, verification_status="OK", browser_running=has_process)
+            elif has_process:
+                logger.info(f"[FOREGROUND][VERIFY] browser_open verified=false status=UNAVAILABLE (Browser process active: {has_process})")
+                return BrowserVerificationResult(verified=False, verification_status="UNAVAILABLE", browser_running=True)
+            else:
+                return BrowserVerificationResult(verified=False, verification_status="UNAVAILABLE", browser_running=False)
+        except Exception as exc:
+            logger.debug(f"[Browser] verify_url_opened exception: {exc}")
+
         has_process = False
         try:
             from actions.app_actions import find_pids_by_name
@@ -359,23 +375,24 @@ class BrowserController:
             logger.info(f"[FOREGROUND][VERIFY] browser_open verified=false status=UNAVAILABLE (Browser process active: {has_process})")
             return BrowserVerificationResult(verified=False, verification_status="UNAVAILABLE", browser_running=True)
         else:
-            logger.info(f"[FOREGROUND][VERIFY] browser_open verified=false status=UNAVAILABLE")
+            logger.info("[FOREGROUND][VERIFY] browser_open verified=false status=UNAVAILABLE (No browser process)")
             return BrowserVerificationResult(verified=False, verification_status="UNAVAILABLE", browser_running=False)
 
     def search(self, engine: str, query: str) -> bool:
         """
-        Run a search query on the specified engine.
-
-        Args:
-            engine: Search engine key (e.g. 'google', 'youtube', 'bing').
-            query:  The search query string.
-
-        Returns:
-            True on success, False if engine is unsupported.
+        Search for a query on the given search engine.
         """
         return self.run_on_thread(self._search_impl, engine, query)
 
     def _search_impl(self, engine: str, query: str) -> bool:
+        try:
+            from services.browser.browser_automation_controller import BrowserAutomationController
+            res = BrowserAutomationController.get().search(site=engine, query=query)
+            if res.success:
+                return True
+        except Exception as exc:
+            logger.debug(f"[Browser] Search via BrowserAutomationController fallback: {exc}")
+
         template = _SEARCH_ENGINES.get(engine.lower())
         if template is None:
             logger.warning(f"[Browser] Unsupported search engine: {engine!r}")
@@ -670,6 +687,56 @@ class BrowserController:
             logger.error(f"[Browser] Failed to open new tab: {e}")
             return False
 
+    def execute_intent(self, intent: Any) -> Any:
+        """Executes a structured BrowserIntent via BrowserAutomationManager or BrowserCapabilityRegistry."""
+        from services.browser.browser_session import BrowserSession
+        from services.browser.browser_capability_registry import BrowserCapabilityRegistry
+        from services.browser.browser_intent import BrowserIntent, parse_browser_intent
+        if isinstance(intent, dict):
+            intent = BrowserIntent.from_dict(intent)
+        elif isinstance(intent, str):
+            parsed = parse_browser_intent(intent)
+            if parsed:
+                intent = parsed
+            else:
+                intent = BrowserIntent(action="OPEN_WEBSITE", site="generic", url=intent, raw_text=intent)
+
+        # High-priority delegation to Phase 2 BrowserAutomationManager
+        try:
+            from browser.browser_automation_manager import BrowserAutomationManager
+            bam = BrowserAutomationManager.get()
+            if intent.action == "SEARCH_REPO":
+                adapter = bam.adapter_registry.get_adapter("github")
+                if adapter and hasattr(adapter, "search_repository"):
+                    return adapter.search_repository(intent.query or intent.parameters.get("repository", ""))
+            elif intent.action == "NAVIGATE_SECTION":
+                adapter = bam.adapter_registry.get_adapter(intent.site)
+                if adapter:
+                    sec = intent.parameters.get("section", "") or intent.query or intent.parameters.get("query", "") or intent.parameters.get("target", "") or ""
+                    return adapter.navigate_section(sec)
+            elif intent.action == "SEARCH_BUS":
+                adapter = bam.adapter_registry.get_adapter(intent.site)
+                if adapter:
+                    return adapter.search(
+                        origin=intent.origin or intent.parameters.get("origin", ""),
+                        destination=intent.destination or intent.parameters.get("destination", ""),
+                        travel_date=intent.travel_date or intent.parameters.get("travel_date", "today")
+                    )
+            elif intent.action in ("SEARCH", "OPEN_WEBSITE") and intent.site in ("youtube", "github", "abhibus"):
+                adapter = bam.adapter_registry.get_adapter(intent.site)
+                if adapter:
+                    if intent.action == "SEARCH":
+                        return adapter.search(intent.query or "")
+                    else:
+                        return adapter.open_site()
+        except Exception as exc:
+            logger.debug(f"[BrowserController] BrowserAutomationManager delegation fallback: {exc}")
+
+        session = BrowserSession.get_instance()
+        registry = BrowserCapabilityRegistry.get_instance()
+        capability = registry.resolve_capability(intent)
+        return capability.execute(intent, session)
+
 
 # ---------------------------------------------------------------------------
 # Module-level convenience functions (used by main.py dispatcher)
@@ -697,6 +764,20 @@ def verify_url_opened(url: str) -> BrowserVerificationResult:
     return controller.verify_url_opened(url)
 
 
+def execute_intent(intent: Any) -> Any:
+    """Execute a structured BrowserIntent via BrowserController."""
+    return BrowserController.get().execute_intent(intent)
+
+
+def execute_browser_command(text: str) -> Any:
+    """Parses and executes a natural language browser command."""
+    from services.browser.browser_intent import parse_browser_intent, BrowserIntent
+    intent = parse_browser_intent(text)
+    if not intent:
+        intent = BrowserIntent(action="OPEN_WEBSITE", site="generic", url=text, raw_text=text)
+    return BrowserController.get().execute_intent(intent)
+
+
 def stop_browser() -> None:
     """Gracefully close the browser session."""
     BrowserController.get().stop()
@@ -707,3 +788,4 @@ def _log_action(action: str, params: dict, success: bool) -> None:
     ts = datetime.now().strftime("%H:%M:%S")
     status = "OK" if success else "FAIL"
     logger.info(f"[Browser][{ts}] {action} {params} => {status}")
+

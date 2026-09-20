@@ -1,0 +1,1 @@
+"""Browser website capabilities package."""

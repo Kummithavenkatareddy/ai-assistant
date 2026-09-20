@@ -14,7 +14,10 @@ _APPS_JSON_PATH = os.path.join(
     "config", "apps.json"
 )
 
-_NAMED_URLS = {"youtube", "github", "google", "gmail", "maps", "reddit", "twitter", "linkedin"}
+_NAMED_URLS = {
+    "youtube", "github", "google", "gmail", "maps", "reddit", "twitter", "linkedin",
+    "prime", "prime video", "hotstar", "bookmyshow", "bms", "abhibus", "redbus"
+}
 _TLDS = {".com", ".org", ".net", ".io", ".in", ".co", ".edu", ".gov", ".xyz", ".me"}
 _IGNORED_CONTACTS = {"me", "us", "him", "her", "them", "it", "a", "an", "the", "some", "any", "my", "your", "his", "their", "our"}
 
@@ -190,23 +193,63 @@ class RuleEngine:
             if app_key:
                 return IntentResult(action="close_app", parameters={"target": app_key}, source="rule_engine", confidence=1.0)
 
-        # 3. Browser Search
-        # Pattern: search <engine> for <query>
-        m = re.match(r'^search\s+(google|youtube|bing|github)\s+for\s+(.+)$', clean_text, re.IGNORECASE)
+        # 3. Browser Search & Capabilities
+        # Pattern: play <query> [by <channel>] on youtube
+        m = re.match(r'^play\s+(.+?)(?:\s+by\s+(.+?))?\s+(?:on|in)\s+(?:youtube|yt)$', clean_text, re.IGNORECASE)
         if m:
             return IntentResult(
+                action="browser_play",
+                parameters={"query": m.group(1).strip(), "channel": m.group(2).strip() if m.group(2) else None, "site": "youtube"},
+                source="rule_engine",
+                confidence=1.0
+            )
+
+        # Pattern: find/show movies or tickets on BookMyShow
+        m = re.match(r'^(?:find|show|search)\s+(?:for\s+)?(.+?)\s+(?:tickets\s+)?(?:on\s+bookmyshow|on\s+bms)(?:\s+in\s+(.+))?$', clean_text, re.IGNORECASE)
+        if m:
+            return IntentResult(
+                action="movie_search",
+                parameters={"query": m.group(1).strip(), "city": m.group(2).strip() if m.group(2) else "", "site": "bookmyshow"},
+                source="rule_engine",
+                confidence=1.0
+            )
+
+        # Pattern: find/show buses from <origin> to <destination> [date]
+        m = re.match(r'^(?:find|show|search)\s+buses\s+from\s+(.+?)\s+to\s+(.+?)(?:\s+(tomorrow|today|tonight|day after tomorrow|this \w+|next \w+))?$', clean_text, re.IGNORECASE)
+        if m:
+            return IntentResult(
+                action="bus_search",
+                parameters={"origin": m.group(1).strip(), "destination": m.group(2).strip(), "travel_date": m.group(3).strip() if m.group(3) else "today", "site": "abhibus"},
+                source="rule_engine",
+                confidence=1.0
+            )
+
+        # Pattern: search <engine> for <query>
+        m = re.match(r'^search\s+(google|youtube|bing|github|hotstar|prime|prime\s+video|bookmyshow|bms|abhibus|redbus)\s+for\s+(.+)$', clean_text, re.IGNORECASE)
+        if m:
+            site_alias = m.group(1).lower().replace(" ", "")
+            if site_alias == "primevideo":
+                site_alias = "prime"
+            elif site_alias == "bms":
+                site_alias = "bookmyshow"
+            return IntentResult(
                 action="browser_search",
-                parameters={"engine": m.group(1).lower(), "query": m.group(2).strip()},
+                parameters={"engine": site_alias, "query": m.group(2).strip()},
                 source="rule_engine",
                 confidence=1.0
             )
             
         # Pattern: search for <query> on <engine>
-        m = re.match(r'^search\s+for\s+(.+?)\s+on\s+(google|youtube|bing|github)$', clean_text, re.IGNORECASE)
+        m = re.match(r'^search\s+for\s+(.+?)\s+on\s+(google|youtube|bing|github|hotstar|prime|prime\s+video|bookmyshow|bms|abhibus|redbus)$', clean_text, re.IGNORECASE)
         if m:
+            site_alias = m.group(2).lower().replace(" ", "")
+            if site_alias == "primevideo":
+                site_alias = "prime"
+            elif site_alias == "bms":
+                site_alias = "bookmyshow"
             return IntentResult(
                 action="browser_search",
-                parameters={"engine": m.group(2).lower(), "query": m.group(1).strip()},
+                parameters={"engine": site_alias, "query": m.group(1).strip()},
                 source="rule_engine",
                 confidence=1.0
             )

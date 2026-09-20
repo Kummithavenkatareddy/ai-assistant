@@ -13,14 +13,25 @@ from typing import Optional
 
 # Registry of named shortcuts
 _NAMED_URLS: dict[str, str] = {
-    "youtube":  "https://www.youtube.com",
-    "github":   "https://www.github.com",
-    "google":   "https://www.google.com",
-    "gmail":    "https://mail.google.com",
-    "maps":     "https://maps.google.com",
-    "reddit":   "https://www.reddit.com",
-    "twitter":  "https://www.twitter.com",
-    "linkedin": "https://www.linkedin.com",
+    "youtube":     "https://www.youtube.com",
+    "github":      "https://www.github.com",
+    "google":      "https://www.google.com",
+    "gmail":       "https://mail.google.com",
+    "maps":        "https://maps.google.com",
+    "reddit":      "https://www.reddit.com",
+    "twitter":     "https://www.twitter.com",
+    "linkedin":    "https://www.linkedin.com",
+    "prime":       "https://www.primevideo.com",
+    "prime video": "https://www.primevideo.com",
+    "primevideo":  "https://www.primevideo.com",
+    "hotstar":     "https://www.hotstar.com",
+    "jio hotstar": "https://www.hotstar.com",
+    "jiohotstar":  "https://www.hotstar.com",
+    "bookmyshow":  "https://in.bookmyshow.com",
+    "bms":         "https://in.bookmyshow.com",
+    "abhibus":     "https://www.abhibus.com",
+    "redbus":      "https://www.redbus.in",
+    "irctc":       "https://www.irctc.co.in",
 }
 
 
