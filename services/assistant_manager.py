@@ -211,14 +211,16 @@ class AssistantManager:
             self._running = True
             
             # Start consumer worker thread
-            if self.consumer_thread is None or not self.consumer_thread.is_alive():
+            if self.consumer_thread is not None and self.consumer_thread.is_alive():
+                logger.warning("[InputConsumer] Duplicate start attempted. Existing thread is already running.")
+            else:
                 self.consumer_thread = threading.Thread(
                     target=self._consumer_loop,
                     daemon=True,
                     name="InputConsumerThread"
                 )
                 self.consumer_thread.start()
-                logger.info("[AssistantManager] InputConsumerThread started successfully.")
+                logger.info(f"[AssistantManager] InputConsumerThread started successfully (thread={self.consumer_thread.name}).")
 
             import os
             continuous_listen = os.getenv("CONTINUOUS_LISTEN", "false").lower().strip() == "true"
@@ -276,6 +278,8 @@ class AssistantManager:
             
         self.lifecycle.stop()
         self._running = False
+        if self.consumer_thread and self.consumer_thread.is_alive():
+            self.consumer_thread.join(timeout=1.5)
         if self.supervisor:
             self.supervisor.stop()
         if self.proactive_engine:
@@ -305,7 +309,8 @@ class AssistantManager:
                     if command_text:
                         logger.info(f"[Producer] Follow-up utterance captured: '{command_text}'")
                         self.last_interaction_time = time.time()
-                        event = UserInputEvent(source="VOICE", text=command_text, activation="FOLLOW_UP")
+                        stt_conf = getattr(self.speech, "get_last_stt_confidence", lambda: "HIGH")()
+                        event = UserInputEvent(source="VOICE", text=command_text, activation="FOLLOW_UP", confidence=stt_conf)
                         get_input_queue().put(event)
                     else:
                         time.sleep(0.1)
@@ -344,7 +349,8 @@ class AssistantManager:
                         if command_text:
                             logger.info(f"[Producer] Wake utterance captured: '{command_text}'")
                             self.start_conversation_mode()
-                            event = UserInputEvent(source="VOICE", text=command_text, activation="WAKE_WORD")
+                            stt_conf = getattr(self.speech, "get_last_stt_confidence", lambda: "HIGH")()
+                            event = UserInputEvent(source="VOICE", text=command_text, activation="WAKE_WORD", confidence=stt_conf)
                             get_input_queue().put(event)
                         else:
                             logger.info("[Producer] No speech heard after wake word (silence). Returning to wake monitoring.")
@@ -357,84 +363,111 @@ class AssistantManager:
         logger.info("[AssistantManager] Voice input producer loop stopped.")
 
     def _consumer_loop(self) -> None:
+        """Authoritative background consumer loop consuming from UserInputQueue."""
+        self._input_consumer_loop()
+
+    def _input_consumer_loop(self) -> None:
         """Background Consumer Loop: Consumes UserInputEvents from UserInputQueue."""
-        logger.info("[AssistantManager] Thread lifecycle: Starting input consumer loop.")
+        thread_name = threading.current_thread().name
+        logger.info(f"[InputConsumer] Started thread={thread_name}")
         from speech.input_event import get_input_queue
         from services.interrupt_router import InterruptRouter
+        from core.request_context import request_scope
 
-        while self._running:
-            try:
+        try:
+            while self._running:
                 try:
-                    event = get_input_queue().get(timeout=0.5)
-                except Exception:
-                    continue
-
-                logger.info(f"[Consumer] Processing UserInputEvent id={event.input_id} | text='{event.text}'")
-
-                # 1. Fast-path interrupt check
-                if InterruptRouter.is_interrupt(event.text):
-                    logger.info(f"[Consumer] Event {event.input_id} classified as INTERRUPT.")
-                    InterruptRouter.handle_interrupt(event.text, event.source)
-                    continue
-
-                # 2. Check for pending confirmation or waiting goal awaiting user response
-                from core.confirmation_manager import get_confirmation_manager
-                from core.goal import GoalStatus
-                from core.executive_agent import get_executive_agent
-
-                conf_mgr = get_confirmation_manager()
-                agent = get_executive_agent()
-                active_goal = agent._get_active_goal()
-
-                if conf_mgr.has_pending():
-                    pending = conf_mgr.get_pending()
-                    target_goal_id = pending.goal_id if pending else (active_goal.goal_id if active_goal else None)
-                    outcome = conf_mgr.resolve_with_answer(event.text)
-                    if outcome:
-                        logger.info(f"[Consumer] Event {event.input_id} ({event.source}) resolved pending confirmation as {outcome} (text: '{event.text}') for goal_id={target_goal_id}.")
-                        if outcome == "CONFIRMED":
-                            agent.resume_goal(goal_id=target_goal_id)
-                        elif outcome == "REJECTED":
-                            agent.cancel_goal(goal_id=target_goal_id, reason="User rejected confirmation")
+                    try:
+                        event = get_input_queue().get(timeout=0.5)
+                    except Exception:
                         continue
 
-                if active_goal and active_goal.status in (
-                    "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED",
-                    GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.PAUSED
-                ):
-                    lower_input = event.text.lower().strip()
-                    conf_outcome = conf_mgr.is_confirmation_phrase(lower_input)
-                    if conf_outcome == "REJECTED" or lower_input in ("cancel", "never mind", "stop", "abort", "no"):
-                        logger.info(f"[Consumer] Cancelling waiting goal '{active_goal.goal_text}' due to user response: '{event.text}'")
-                        agent.cancel_goal(goal_id=active_goal.goal_id, reason="User cancelled waiting goal")
-                        continue
-                    elif conf_outcome == "CONFIRMED" or lower_input in ("yes", "yeah", "sure", "proceed", "confirm", "ok", "okay"):
-                        if active_goal.pending_question:
-                            logger.info(f"[Consumer] Waiting goal has pending question '{active_goal.pending_question}'. Confirmation phrase '{event.text}' does not resolve ambiguity.")
-                            try:
-                                self.speech.speak(f"Please specify which contact you mean. {active_goal.pending_question}")
-                            except Exception:
-                                pass
+                    req_id = getattr(event, "request_id", None) or f"req_{event.input_id}"
+                    with request_scope(req_id):
+                        logger.info(f"[Consumer] Processing UserInputEvent id={event.input_id} request_id={req_id} | text='{event.text}'")
+                        logger.info(f"[AssistantManager] Processing request_id={req_id} text='{event.text}'")
+
+                        # 1. Fast-path interrupt check
+                        if InterruptRouter.is_interrupt(event.text):
+                            logger.info(f"[Consumer] Event {event.input_id} classified as INTERRUPT.")
+                            InterruptRouter.handle_interrupt(event.text, event.source)
                             continue
-                        logger.info(f"[Consumer] Resuming waiting goal '{active_goal.goal_text}' due to positive user confirmation: '{event.text}'")
-                        agent.resume_goal(goal_id=active_goal.goal_id)
-                        continue
-                    elif agent.answer_waiting_goal(event.text, goal_id=active_goal.goal_id):
-                        logger.info(f"[Consumer] Event {event.input_id} answered pending goal {active_goal.goal_id}.")
-                        continue
 
-                # 3. Standard command pipeline execution
-                self.reasoning_state = "THINKING"
-                try:
-                    self.process_text_pipeline(event.text)
-                finally:
-                    self.reasoning_state = "IDLE"
+                        # 2. Check for pending confirmation or waiting goal awaiting user response
+                        from core.confirmation_manager import get_confirmation_manager
+                        from core.goal import GoalStatus
+                        from core.executive_agent import get_executive_agent
 
-            except Exception as exc:
-                logger.error(f"[AssistantManager] Error in input consumer loop: {exc}", exc_info=True)
-                time.sleep(0.5)
+                        conf_mgr = get_confirmation_manager()
+                        agent = get_executive_agent()
+                        active_goal = agent._get_active_goal()
 
-        logger.info("[AssistantManager] Input consumer loop stopped.")
+                        if conf_mgr.has_pending():
+                            pending = conf_mgr.get_pending()
+                            target_goal_id = pending.goal_id if pending else (active_goal.goal_id if active_goal else None)
+                            outcome = conf_mgr.resolve_with_answer(event.text)
+                            if outcome:
+                                logger.info(f"[Consumer] Event {event.input_id} ({event.source}) resolved pending confirmation as {outcome} (text: '{event.text}') for goal_id={target_goal_id}.")
+                                if outcome == "CONFIRMED":
+                                    agent.resume_goal(goal_id=target_goal_id)
+                                elif outcome == "REJECTED":
+                                    agent.cancel_goal(goal_id=target_goal_id, reason="User rejected confirmation")
+                                continue
+
+                        if active_goal and active_goal.status in (
+                            "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED",
+                            GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.PAUSED
+                        ):
+                            lower_input = event.text.lower().strip()
+                            conf_outcome = conf_mgr.is_confirmation_phrase(lower_input)
+                            if conf_outcome == "REJECTED" or lower_input in ("cancel", "never mind", "stop", "abort", "no"):
+                                logger.info(f"[Consumer] Cancelling waiting goal '{active_goal.goal_text}' due to user response: '{event.text}'")
+                                agent.cancel_goal(goal_id=active_goal.goal_id, reason="User cancelled waiting goal")
+                                continue
+                            elif conf_outcome == "CONFIRMED" or lower_input in ("yes", "yeah", "sure", "proceed", "confirm", "ok", "okay"):
+                                if active_goal.pending_question:
+                                    logger.info(f"[Consumer] Waiting goal has pending question '{active_goal.pending_question}'. Confirmation phrase '{event.text}' does not resolve ambiguity.")
+                                    try:
+                                        self.speech.speak(f"Please specify which contact you mean. {active_goal.pending_question}")
+                                    except Exception:
+                                        pass
+                                    continue
+                                logger.info(f"[Consumer] Resuming waiting goal '{active_goal.goal_text}' due to positive user confirmation: '{event.text}'")
+                                agent.resume_goal(goal_id=active_goal.goal_id)
+                                continue
+                            elif agent.answer_waiting_goal(event.text, goal_id=active_goal.goal_id):
+                                logger.info(f"[Consumer] Event {event.input_id} answered pending goal {active_goal.goal_id}.")
+                                continue
+
+                        # 2.5 Transcript Quality Gate & Foreground execution protection
+                        from speech.transcript_quality_gate import TranscriptQualityGate
+                        conf_val = str(event.confidence).upper() if event.confidence else "HIGH"
+                        is_valid, qg_reason = TranscriptQualityGate.evaluate(event.text, confidence=conf_val)
+                        if not is_valid:
+                            logger.info(f"[Consumer] Rejected transcript via Quality Gate: '{event.text}' ({qg_reason})")
+                            continue
+
+                        clean_text = event.text.lower().strip().rstrip(".")
+                        is_noise = clean_text in ("you", "i'm gonna leave", "go ahead", "uh", "um", "ah")
+
+                        from core.request_context import is_foreground_active
+                        is_fg = is_foreground_active() or (active_goal and active_goal.status in ("PLANNING", "RUNNING"))
+                        if is_fg and (conf_val == "LOW" or is_noise):
+                            logger.info(f"[Consumer] Foreground action executing: routed uncertain fragment '{event.text}' to BACKGROUND/UNCONFIRMED INPUT.")
+                            continue
+
+                        # 3. Standard command pipeline execution
+                        self.reasoning_state = "THINKING"
+                        try:
+                            self.process_text_pipeline(event.text)
+                        finally:
+                            self.reasoning_state = "IDLE"
+
+                except Exception as exc:
+                    logger.error(f"[AssistantManager] Error in input consumer loop: {exc}", exc_info=True)
+                    time.sleep(0.5)
+        finally:
+            logger.info("[InputConsumer] Stopped")
 
     def _listen_and_process_impl(self) -> None:
         if not self.lifecycle.is_active:

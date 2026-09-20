@@ -118,6 +118,15 @@ def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
 
     # 0. WhatsApp send fast-path matching via deterministic WhatsAppIntentParser
     wa_parsed = parse_whatsapp_intent(text)
+    if not wa_parsed:
+        lower_t = text.lower()
+        if any(kw in lower_t for kw in ("send", "message", "whatsapp", "tell")):
+            try:
+                from whatsapp.whatsapp_semantic_normalizer import normalize_whatsapp_utterance_semantic
+                wa_parsed = normalize_whatsapp_utterance_semantic(text)
+            except Exception as exc:
+                logger.debug(f"[ConversationManager] Semantic normalization skipped: {exc}")
+
     if wa_parsed:
         if wa_parsed.get("error"):
             logger.warning(f"[FastPath] WhatsApp intent error: {wa_parsed.get('error')}")
@@ -128,8 +137,17 @@ def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
             }
         contact_val = wa_parsed.get("contact", "")
         message_val = wa_parsed.get("message", "")
+        logger.info(
+            f"[WHATSAPP_MESSAGE]\n"
+            f"normalized_message='{message_val}'"
+        )
         is_bulk = contact_val.lower() in ("all", "all contacts", "all my contacts", "everyone", "broadcast")
-        plan_item = {"action": "whatsapp_send", "contact": contact_val, "message": message_val}
+        plan_item = {
+            "action": "whatsapp_send",
+            "contact": contact_val,
+            "message": message_val,
+            "recipient_type": wa_parsed.get("recipient_type", "NAME")
+        }
         if is_bulk:
             plan_item["is_bulk"] = True
         return {
@@ -772,15 +790,21 @@ class ConversationManager:
             fallback_response = ""
             
             # Simple keyword heuristic
-            chat_keywords = ["hello", "hi", "good morning", "good evening", "how are you", "tired", "joke", "who is", "what was i doing"]
+            chat_keywords = [
+                "hello", "hi", "hey", "good morning", "good evening", "how are you",
+                "tired", "joke", "who is", "what was i doing", "you", "i'm gonna leave",
+                "go ahead", "thanks", "thank you", "cool", "yeah", "ok", "okay"
+            ]
             for kw in chat_keywords:
-                if kw in lower_text:
+                if kw == lower_text or kw in lower_text:
                     is_chat = True
                     break
             
             if is_chat:
                 if "tired" in lower_text:
                     fallback_response = "I hear you, Reddy. Take a deep breath. Would you like me to summarize what we were doing, or should we take a quick break?"
+                elif lower_text in ("you", "i'm gonna leave", "go ahead"):
+                    fallback_response = "I'm here. How can I help you?"
                 else:
                     fallback_response = "Hey Reddy, Buddy here. How can I help with your coding workspace today?"
                 

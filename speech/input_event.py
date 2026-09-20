@@ -13,6 +13,7 @@ class UserInputEvent:
     Immutable structured input event representing a single accepted user utterance or text command.
     """
     input_id: str = field(default_factory=lambda: f"in_{uuid.uuid4().hex[:8]}")
+    request_id: str = field(default_factory=lambda: f"req_{uuid.uuid4().hex[:8]}")
     source: str = "VOICE"  # VOICE | TEXT
     text: str = ""
     timestamp: float = field(default_factory=time.time)
@@ -40,7 +41,7 @@ class UserInputQueue:
 
     def put(self, event: UserInputEvent, block: bool = True, timeout: Optional[float] = None) -> None:
         """Enqueues a user input event."""
-        logger.info(f"[InputQueue] Enqueued input_id={event.input_id} | source={event.source} | text='{event.text}' | interrupt={event.is_interrupt}")
+        logger.info(f"[InputQueue] Enqueued input_id={event.input_id} request_id={event.request_id} | source={event.source} | text='{event.text}' | interrupt={event.is_interrupt}")
         self._queue.put(event, block=block, timeout=timeout)
 
     def put_interrupt(self, event: UserInputEvent) -> None:

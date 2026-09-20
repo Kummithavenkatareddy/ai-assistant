@@ -13,12 +13,16 @@ class GoalStatus(str, Enum):
     PLANNING = "PLANNING"
     RUNNING = "RUNNING"
     WAITING_FOR_USER = "WAITING_FOR_USER"
+    WAITING_FOR_CONTACT_SELECTION = "WAITING_FOR_CONTACT_SELECTION"
     WAITING = "WAITING"
     PAUSED = "PAUSED"
     SUCCEEDED = "SUCCEEDED"
     COMPLETED = "COMPLETED"
     CANCELLED = "CANCELLED"
     FAILED = "FAILED"
+    # Transient sentinel: worker thread is still alive after supervisor timeout.
+    # Goal must NOT be published as FAILED while in this state.
+    ACTION_IN_PROGRESS = "ACTION_IN_PROGRESS"
 
 class ExecutionContext:
     """Snapshot of environment context at the time of Goal execution."""
@@ -100,9 +104,16 @@ class Goal:
         self.estimated_progress: float = 0.0
         self.reasoning_summary: str = ""
         self.pending_question: Optional[str] = None
+        self.waiting_for: Optional[str] = None
+        self.waiting_candidates: List[str] = []
         self.execution_results: List[Dict[str, Any]] = []
         self.verified: bool = False
-        
+
+        # Tail-callback support: track the live worker thread and its shared result
+        # container when execute_step hands off to a detached TailCallback thread.
+        self._active_worker_thread: Optional[threading.Thread] = None
+        self._active_worker_result: Dict[str, Any] = {}
+
         self.execution_context: ExecutionContext = ExecutionContext()
         self.lock: threading.Lock = threading.Lock()
 
@@ -150,7 +161,7 @@ class Goal:
         normalized_status = self.status
         if is_completed_status:
             normalized_status = "SUCCEEDED" if is_verified else "FAILED"
-        elif self.status in (GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION"):
+        elif self.status in (GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.WAITING_FOR_CONTACT_SELECTION, "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "WAITING_FOR_CONTACT_SELECTION"):
             normalized_status = "WAITING_FOR_USER"
         elif self.status in (GoalStatus.PENDING, GoalStatus.QUEUED, "PENDING", "QUEUED"):
             normalized_status = "QUEUED"
@@ -187,6 +198,8 @@ class Goal:
             "estimated_progress": self.estimated_progress,
             "reasoning_summary": self.reasoning_summary,
             "pending_question": self.pending_question,
+            "waiting_for": self.waiting_for,
+            "waiting_candidates": list(self.waiting_candidates),
             "verified": self.verified,
             "authoritative_result": self.authoritative_result,
             "execution_context": self.execution_context.to_dict()

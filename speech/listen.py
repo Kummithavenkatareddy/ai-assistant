@@ -356,10 +356,24 @@ def _record_and_transcribe(
 
         whisper_dur = time.time() - whisper_start
         last_metrics["whisper_sec"] = whisper_dur
+        last_metrics["confidence"] = confidence.upper()
+        last_metrics["transcript"] = transcribed_text
         logger.info(f"[Timing] Whisper completed: {whisper_dur:.2f} sec")
+        logger.info(
+            f"[STT]\n"
+            f"transcript='{transcribed_text}'\n"
+            f"confidence={confidence.upper()}"
+        )
 
-        if not transcribed_text or confidence == "low":
-            logger.info("[Speech] Empty or low-confidence transcription.")
+        from speech.transcript_quality_gate import TranscriptQualityGate
+        is_valid, reason = TranscriptQualityGate.evaluate(
+            transcribed_text,
+            confidence=confidence,
+            no_speech_prob=no_speech_prob,
+            avg_logprob=avg_logprob
+        )
+        if not is_valid:
+            logger.info(f"[Speech] Discarded transcript via Quality Gate: {reason}")
             return ""
 
         # Post-process for quick confirmations
@@ -393,3 +407,7 @@ def listen_quick(timeout: int = 4, phrase_time_limit: int = 4) -> str:
         beam_size=1,         # Faster search
         is_quick=True
     )
+
+def get_last_stt_confidence() -> str:
+    """Retrieve the STT confidence rating ('HIGH', 'MEDIUM', 'LOW')."""
+    return last_metrics.get("confidence", "HIGH")

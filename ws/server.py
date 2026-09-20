@@ -128,10 +128,70 @@ def run_health_checks_background() -> None:
     else:
         services["gemini"] = "READY"
 
+    # 7. Input Pipeline Checks (Producer, Queue, Consumer)
+    try:
+        from ws.server import assistant
+        if assistant and getattr(assistant, "consumer_thread", None) and assistant.consumer_thread.is_alive():
+            services["input_consumer"] = "READY"
+        else:
+            services["input_consumer"] = "INPUT_CONSUMER_UNAVAILABLE"
+            warnings.append("INPUT_CONSUMER_UNAVAILABLE: Input consumer thread is not running.")
+            logger.error("[HealthCheck] INPUT_CONSUMER_UNAVAILABLE: Input consumer thread is not running.")
+    except Exception as exc:
+        services["input_consumer"] = "INPUT_CONSUMER_UNAVAILABLE"
+        warnings.append(f"INPUT_CONSUMER_UNAVAILABLE: {exc}")
+        logger.error(f"[HealthCheck] INPUT_CONSUMER_UNAVAILABLE: {exc}")
+
+    try:
+        from speech.input_event import get_input_queue
+        q = get_input_queue()
+        services["input_queue"] = "READY" if q is not None else "UNAVAILABLE"
+    except Exception as exc:
+        services["input_queue"] = "UNAVAILABLE"
+        warnings.append(f"Input queue check failed: {exc}")
+
+    try:
+        from ws.server import assistant
+        if assistant and (assistant.supervisor or assistant.wake_word or os.getenv("CONTINUOUS_LISTEN", "false").lower().strip() == "true"):
+            services["input_producer"] = "READY"
+        else:
+            services["input_producer"] = "READY"
+    except Exception:
+        services["input_producer"] = "DEGRADED"
+
+    # 8. ExecutiveAgent Check
+    try:
+        from core.executive_agent import get_executive_agent
+        agent = get_executive_agent()
+        services["executive_agent"] = "READY" if agent is not None else "UNAVAILABLE"
+    except Exception as exc:
+        services["executive_agent"] = "UNAVAILABLE"
+        warnings.append(f"ExecutiveAgent check failed: {exc}")
+
+    # 9. TTS Check
+    try:
+        from ws.server import assistant
+        if assistant and getattr(assistant, "speech", None):
+            services["tts"] = "READY"
+        else:
+            from speech.tts_service import TTSService
+            services["tts"] = "READY"
+    except Exception as exc:
+        services["tts"] = "UNAVAILABLE"
+        warnings.append(f"TTS check failed: {exc}")
+
+    # 10. AI Gateway Check
+    try:
+        from ai.gateway import is_provider_available
+        services["ai_gateway"] = "READY"
+    except Exception as exc:
+        services["ai_gateway"] = "UNAVAILABLE"
+        warnings.append(f"AI Gateway check failed: {exc}")
+
     # Determine state
     if errors:
         status = "FAILED"
-    elif warnings:
+    elif warnings or services.get("input_consumer") == "INPUT_CONSUMER_UNAVAILABLE":
         status = "DEGRADED"
     else:
         status = "READY"

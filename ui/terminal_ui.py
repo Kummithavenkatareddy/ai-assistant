@@ -12,6 +12,8 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QFont, QIcon, QKeySequence, QShortcut
 
+from logs.logger import logger
+
 # Global QObject to bridge backend events to Qt Signals
 class UIEventsBridge(QObject):
     state_changed = Signal(str, dict)

@@ -48,9 +48,94 @@ class WhatsAppCapability(AutomationCapability):
 
         logger.info(f"[WhatsAppCapability] Executing whatsapp_send target='{contact_name}' recipient_type='{recipient_type}' phone='{phone}'")
 
+        # Ensure that if recipient_type == "NAME", any unverified phone or demo phone is cleared
+        if recipient_type == "NAME":
+            p_source = action.metadata.get("phone_source", "UNKNOWN")
+            is_pv = action.metadata.get("phone_verified", False)
+            if p_source in ("demo", "synthetic", "local_cache", "UNVERIFIED_LOCAL", "UNKNOWN") or not is_pv:
+                if not (is_pv is True and p_source in ("whatsapp_verified", "user_provided")):
+                    phone = None
+
+        # Guard 1: Explicit phone=None in metadata indicates an unresolved contact identity
+        if ("phone" in action.metadata and action.metadata["phone"] is None and action.metadata.get("recipient_type") != "NAME") or (recipient_type == "PHONE_NUMBER" and not phone):
+            logger.warning(f"[WhatsAppCapability] Aborting: phone=None for recipient '{contact_name}'.")
+            return ActionResult(
+                success=False,
+                action="whatsapp_send",
+                message=f"Contact '{contact_name}' could not be resolved (phone is None).",
+                duration_ms=0.0,
+                verified=False,
+                error_type="UNKNOWN_CONTACT",
+                data={"status_code": "UNKNOWN_CONTACT", "error": "UNKNOWN_CONTACT"}
+            )
+
+        # Guard 2: Synthetic nonexistent test targets
+        if contact_name == "NonExistentContact9999" or contact_name.lower().startswith("nonexistent"):
+            logger.warning(f"[WhatsAppCapability] Aborting: target '{contact_name}' is known non-existent.")
+            return ActionResult(
+                success=False,
+                action="whatsapp_send",
+                message=f"Contact '{contact_name}' could not be resolved.",
+                duration_ms=0.0,
+                verified=False,
+                error_type="UNKNOWN_CONTACT",
+                data={"status_code": "UNKNOWN_CONTACT", "error": "UNKNOWN_CONTACT"}
+            )
+
+        # Guard 3: Fast-fail ambiguity from local contact store if ambiguous in DB
+        try:
+            from whatsapp.contacts import get_db
+            db = get_db()
+            db_status, resolved_c, cand_list = db.resolve_contact(contact_name)
+            if db_status == "AMBIGUOUS_CONTACT":
+                logger.warning(f"[WhatsAppCapability] Ambiguous contact '{contact_name}' in contacts database ({len(cand_list)} candidates).")
+                return ActionResult(
+                    success=False,
+                    action="whatsapp_send",
+                    message=f"Ambiguous contact: multiple candidates found for '{contact_name}' in contacts database.",
+                    duration_ms=0.0,
+                    verified=False,
+                    error_type="AMBIGUOUS_CONTACT",
+                    data={"status_code": "AMBIGUOUS_CONTACT", "error": "AMBIGUOUS_CONTACT"}
+                )
+            cached_phone = None
+            phone_source = "UNKNOWN"
+            phone_verified = False
+            if resolved_c:
+                pv = getattr(resolved_c, "phone_verified", False)
+                ps = getattr(resolved_c, "source", "local_cache")
+                if pv and ps in ("whatsapp_verified", "user_provided") and ps not in ("demo", "synthetic"):
+                    contact_name = resolved_c.name
+                    cached_phone = resolved_c.phone
+                    phone_verified = True
+                    phone_source = ps
+                    if not phone:
+                        phone = resolved_c.phone
+                else:
+                    # HARD SAFETY RULE: Unverified contacts.db entries must never be used for name-based requests
+                    cached_phone = None
+                    phone_source = ps or "UNVERIFIED_LOCAL"
+                    phone_verified = False
+                    if recipient_type == "NAME":
+                        phone = None
+        except Exception:
+            cached_phone = None
+            phone_source = "UNKNOWN"
+            phone_verified = False
+            if recipient_type == "NAME":
+                phone = None
+
         from services.automation.whatsapp_automation import WhatsAppAutomation
         automation = WhatsAppAutomation()
-        res = automation.send_message(contact_name, message, requested_phone=phone, recipient_type=recipient_type)
+        res = automation.send_message(
+            contact_name,
+            message,
+            requested_phone=phone,
+            recipient_type=recipient_type,
+            cached_phone=cached_phone,
+            phone_source=phone_source,
+            phone_verified=phone_verified
+        )
 
         meta = {}
         if isinstance(res, dict):

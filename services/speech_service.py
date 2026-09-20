@@ -26,3 +26,7 @@ class SpeechService:
     def get_last_metrics(self) -> dict:
         """Retrieve the VAD speech capture and Whisper transcription durations."""
         return last_metrics
+
+    def get_last_stt_confidence(self) -> str:
+        """Retrieve the STT confidence rating ('HIGH', 'MEDIUM', 'LOW')."""
+        return last_metrics.get("confidence", "HIGH")

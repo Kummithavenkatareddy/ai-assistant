@@ -19,11 +19,8 @@ def normalize_whatsapp_contact(
 ) -> str:
     """
     Normalizes contact names by safely stripping trailing grammatical filler ('to', 'for', 'about')
-    only when the parser or database determines the word is grammatical filler and NOT part
+    only when the parser determines the word is grammatical filler and NOT part
     of a legitimate contact name (such as 'Rishi To').
-
-    Returns:
-        normalized_contact: str
     """
     norm, _ = validate_whatsapp_contact(contact, raw_text=raw_text, message=message)
     return norm
@@ -48,10 +45,23 @@ def validate_whatsapp_contact(
         logger.warning(f"[WhatsAppIntentParser] Ambiguous contact arguments detected: '{clean_contact}'")
         return clean_contact, "AMBIGUOUS_ACTION_ARGUMENTS"
 
+    # Strip trailing " a message", " this message", " message" if matched greedily
+    clean_contact = re.sub(r'\s+(?:a\s+|this\s+|the\s+)?(?:whatsapp\s+)?message(?:\s*:)?$', '', clean_contact, flags=re.IGNORECASE).strip()
+
     # Check if contact ends with trailing preposition "to"
     lower_c = clean_contact.lower()
     if lower_c.endswith(" to") and len(lower_c) > 3:
         potential_name = clean_contact[:-3].strip()
+
+        # Legitimate contact name check in ContactDB
+        try:
+            from whatsapp.contacts import get_db
+            db = get_db()
+            db_contacts = db.find_candidates(clean_contact)
+            if any(c.name.lower() == lower_c for c in db_contacts):
+                return clean_contact, None
+        except Exception:
+            pass
 
         # If raw_text contains "to that" or filler after the name
         if raw_text and re.search(r'\b' + re.escape(potential_name) + r'\s+to\s+(?:that|saying|to say|with|:)', raw_text, re.IGNORECASE):
@@ -64,24 +74,72 @@ def validate_whatsapp_contact(
     return clean_contact, None
 
 
+def normalize_message_text(msg: str) -> str:
+    """
+    Deterministic message text cleanup:
+    - trim and collapse repeated whitespace
+    - capitalize pronoun 'I' / sentence start where obvious
+    - normalize obvious spoken numbers for common units of time/duration
+    - preserve contractions ('I'll', 'I'm', 'can't')
+    - preserve user wording and meaning without paraphrasing
+    """
+    if not msg:
+        return ""
+
+    # Strip any leading grammatical separators that might have leaked
+    text = re.sub(
+        r'^(?:(?:to\s+)?that|saying|to say|with|message\s+saying|this\s+message\s*:?|message\s*:?|:)\s+',
+        '',
+        msg.strip(),
+        flags=re.IGNORECASE
+    ).strip()
+
+    # Collapse multiple spaces
+    text = re.sub(r'\s+', ' ', text)
+
+    # Normalize obvious spoken numbers for common units of time/count
+    num_words = {
+        "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+        "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+        "eleven": "11", "twelve": "12", "fifteen": "15", "twenty": "20",
+        "thirty": "30", "forty": "40", "fifty": "50"
+    }
+
+    def replace_spoken_num(m: re.Match) -> str:
+        w = m.group(1).lower()
+        unit = m.group(2)
+        digit = num_words.get(w, w)
+        return f"{digit} {unit}"
+
+    num_pattern = r'\b(' + '|'.join(num_words.keys()) + r')\s+(minutes?|hours?|days?|weeks?|months?|years?|mins?|secs?|seconds?|pm|am)\b'
+    text = re.sub(num_pattern, replace_spoken_num, text, flags=re.IGNORECASE)
+
+    # Capitalize spoken pronoun "i" or contractions like "i'll", "i'm"
+    if text.startswith("i'") or text.startswith("i "):
+        text = "I" + text[1:]
+    text = re.sub(r'\bi\b', 'I', text)
+    text = re.sub(r"\bi'([a-z]+)\b", r"I'\1", text)
+
+    return text
+
+
 def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
     """
     Deterministically parses a WhatsApp send utterance into structured action arguments.
 
     Supports:
+    - "send Lingesaa a message saying I'll reach home in ten minutes"
+    - "send a message to Lingesaa that I'll reach home in ten minutes"
+    - "message Lingesaa saying I'll reach home in ten minutes"
+    - "tell Lingesaa I'll reach home in ten minutes"
+    - "send Lingesaa this message: I'll reach home in ten minutes"
     - "send message to rishi that this is test message"
     - "send message to rishi to that this is test message"
-    - "send rishi a message saying this is test message"
-    - "send rishi a message this is test message"
-    - "send rishi a message hello"
-    - "message rishi saying this is test message"
-    - "send a WhatsApp message to rishi saying this is test message"
-    - "send a WhatsApp message to rishi that this is test message"
-    - "tell rishi this is test message"
-    - "tell rishi that this is test message"
+    - "send a WhatsApp message to rishi saying hello"
+    - "whatsapp message to rishi: hello"
 
     Returns:
-        dict: {"action": "whatsapp_send", "contact": str, "message": str}
+        dict: {"action": "whatsapp_send", "contact": str, "message": str, "recipient_type": str}
         or {"action": "whatsapp_send", "error": "AMBIGUOUS_ACTION_ARGUMENTS", "status": "AMBIGUOUS_ACTION_ARGUMENTS"}
         or None if text is not a WhatsApp send command.
     """
@@ -91,7 +149,7 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
     clean = text.strip().rstrip(".")
     lower = clean.lower()
 
-    # Quick filter: must contain send/message/tell/whatsapp
+    # Quick filter: must contain send/message/tell/whatsapp/reply
     send_keywords = ("send", "message", "tell", "whatsapp", "reply")
     if not any(kw in lower for kw in send_keywords):
         return None
@@ -103,10 +161,10 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
         r"^send\s+(?P<msg>(?:this\s+|a\s+)?(?:whatsapp\s+)?message)\s+to\s+(?P<contact>all(?:\s+my)?\s+contacts|everyone|broadcast)$",
         # 2. "send (a) (whatsapp) message to <contact> <msg>" (no separator word)
         r"^send\s+(?:a\s+)?(?:whatsapp\s+)?message\s+to\s+(?P<contact>[a-zA-Z0-9_+]+)\s+(?P<msg>.+)$",
-        # 3. "send <contact> (a) (whatsapp) message saying/that/: <msg>"
-        r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+(?:a\s+)?(?:whatsapp\s+)?message\s+(?:(?:to\s+)?that|saying|with|:)\s+(?P<msg>.+)$",
-        # 4. "send <contact> (a) (whatsapp) message <msg>"
-        r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+(?:a\s+)?(?:whatsapp\s+)?message\s+(?P<msg>.+)$",
+        # 3. "send <contact> (a|this) (whatsapp) message (saying|that|with|:) <msg>"
+        r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+(?:a\s+|this\s+|the\s+)?(?:whatsapp\s+)?message\s*(?:(?:to\s+)?that|saying|with|:)\s*(?P<msg>.+)$",
+        # 4. "send <contact> (a|this) (whatsapp) message <msg>"
+        r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+(?:a\s+|this\s+|the\s+)?(?:whatsapp\s+)?message\s+(?P<msg>.+)$",
         # 5. "send (a) whatsapp to <contact> (to) (that|saying|with|:) <msg>"
         r"^send\s+(?:a\s+)?whatsapp\s+(?:message\s+)?to\s+(?P<contact>.+?)\s+(?:(?:to\s+)?that|saying|with|:)\s+(?P<msg>.+)$",
         # 6. "send whatsapp to <contact> <msg>"
@@ -131,18 +189,26 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
         m = re.match(pat, clean, re.IGNORECASE)
         if m:
             contact = m.group("contact").strip()
-            msg = m.group("msg").strip()
+            raw_msg = m.group("msg").strip()
 
             # Normalization check
-            norm_contact, err = validate_whatsapp_contact(contact, raw_text=clean, message=msg)
+            norm_contact, err = validate_whatsapp_contact(contact, raw_text=clean, message=raw_msg)
             if err == "AMBIGUOUS_ACTION_ARGUMENTS":
                 return {
                     "action": "whatsapp_send",
                     "error": "AMBIGUOUS_ACTION_ARGUMENTS",
                     "status": "AMBIGUOUS_ACTION_ARGUMENTS",
                     "contact": contact,
-                    "message": msg
+                    "message": raw_msg
                 }
+
+            clean_msg = normalize_message_text(raw_msg)
+
+            logger.info(
+                f"[WHATSAPP_PARSE]\n"
+                f"recipient='{norm_contact}'\n"
+                f"message='{clean_msg}'"
+            )
 
             is_bulk = norm_contact.lower() in ("all", "all contacts", "all my contacts", "everyone", "broadcast")
             is_phone = (norm_contact.startswith("+") and norm_contact[1:].isdigit()) or (norm_contact.isdigit() and len(norm_contact) >= 10)
@@ -150,7 +216,7 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
             plan_item = {
                 "action": "whatsapp_send",
                 "contact": norm_contact,
-                "message": msg,
+                "message": clean_msg,
                 "recipient_type": recipient_type,
             }
             if is_phone:
@@ -158,7 +224,6 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
             if is_bulk:
                 plan_item["is_bulk"] = True
 
-            logger.info(f"[WhatsAppIntentParser] Extracted whatsapp_send: contact='{norm_contact}', recipient_type='{recipient_type}', msg='{msg}' (from: '{clean}')")
             return plan_item
 
     return None

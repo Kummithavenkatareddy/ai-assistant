@@ -205,80 +205,81 @@ def test_scenario_c_ambiguous_contact_resolution():
     consumer_thread = threading.Thread(target=assistant._consumer_loop, daemon=True)
     consumer_thread.start()
 
-    def mock_send_impl(contact, msg, **kwargs):
-        if contact == "Rahul":
-            return (False, "I found multiple contacts for Rahul: Rahul Kumar, Rahul K. Which one would you like to message?", {
-                "error": "AMBIGUOUS_CONTACT",
-                "verification_status": "AMBIGUOUS",
-                "candidates": ["Rahul Kumar", "Rahul K"]
-            })
-        else:
-            return (True, f"Delivered message to {contact}", {
-                "verified": True,
-                "verification_status": "MESSAGE_SEND_VERIFIED"
-            })
+    try:
+        def mock_send_impl(contact, msg, **kwargs):
+            if contact == "Rahul":
+                return (False, "I found multiple contacts for Rahul: Rahul Kumar, Rahul K. Which one would you like to message?", {
+                    "error": "AMBIGUOUS_CONTACT",
+                    "verification_status": "AMBIGUOUS",
+                    "candidates": ["Rahul Kumar", "Rahul K"]
+                })
+            else:
+                return (True, f"Delivered message to {contact}", {
+                    "verified": True,
+                    "verification_status": "MESSAGE_SEND_VERIFIED"
+                })
 
-    with patch("services.automation.whatsapp_automation.WhatsAppAutomation.send_message", side_effect=mock_send_impl) as mock_send, \
-         patch("actions.app_actions.get_display_name", return_value="WhatsApp"):
+        with patch("services.automation.whatsapp_automation.WhatsAppAutomation.send_message", side_effect=mock_send_impl) as mock_send, \
+             patch("actions.app_actions.get_display_name", return_value="WhatsApp"):
 
-        # 1. User says "Message Rahul saying I'm coming"
-        cmd = "Message Rahul saying I'm coming"
-        event1 = UserInputEvent(source="TEXT", text=cmd, activation="UI")
-        get_input_queue().put(event1)
+            # 1. User says "Message Rahul saying I'm coming"
+            cmd = "Message Rahul saying I'm coming"
+            event1 = UserInputEvent(source="TEXT", text=cmd, activation="UI")
+            get_input_queue().put(event1)
 
-        # Wait for ambiguous contact detection
-        start = time.time()
-        goal = None
-        while time.time() - start < 10.0:
-            if agent.goals:
-                goal = list(agent.goals.values())[0]
+            # Wait for ambiguous contact detection
+            start = time.time()
+            goal = None
+            while time.time() - start < 10.0:
+                if agent.goals:
+                    goal = list(agent.goals.values())[0]
+                    with goal.lock:
+                        if goal.status in (GoalStatus.WAITING_FOR_USER, "WAITING_FOR_USER") and goal.pending_question:
+                            break
+                time.sleep(0.1)
+
+            assert goal is not None
+            assert goal.status in (GoalStatus.WAITING_FOR_USER, "WAITING_FOR_USER")
+            assert goal.pending_question is not None
+            assert "multiple contacts for Rahul" in goal.pending_question
+            assert "Rahul Kumar" in goal.pending_question
+            assert "Rahul K" in goal.pending_question
+
+            # ConfirmationManager must NOT have a pending confirmation registered
+            assert conf_mgr.has_pending() is False
+            # mock_send was called once to search contacts in WhatsApp UI, returning AMBIGUOUS_CONTACT
+            assert mock_send.call_count == 1
+
+            # 2. User says "yes" — must NOT resolve ambiguity or send message
+            event_yes = UserInputEvent(source="TEXT", text="yes", activation="UI")
+            get_input_queue().put(event_yes)
+            time.sleep(1.0)
+
+            assert goal.status in (GoalStatus.WAITING_FOR_USER, "WAITING_FOR_USER")
+            assert mock_send.call_count == 1, "Saying 'yes' must NOT send to a random contact!"
+
+            # 3. User says "Rahul Kumar" — resolves ambiguity
+            event_answer = UserInputEvent(source="TEXT", text="Rahul Kumar", activation="UI")
+            get_input_queue().put(event_answer)
+
+            # Wait for resumption and send
+            start = time.time()
+            while time.time() - start < 10.0:
                 with goal.lock:
-                    if goal.status in (GoalStatus.WAITING_FOR_USER, "WAITING_FOR_USER") and goal.pending_question:
+                    if goal.status in (GoalStatus.COMPLETED, GoalStatus.SUCCEEDED, "COMPLETED", "SUCCEEDED"):
                         break
-            time.sleep(0.1)
+                time.sleep(0.1)
 
-        assert goal is not None
-        assert goal.status in (GoalStatus.WAITING_FOR_USER, "WAITING_FOR_USER")
-        assert goal.pending_question is not None
-        assert "multiple contacts for Rahul" in goal.pending_question
-        assert "Rahul Kumar" in goal.pending_question
-        assert "Rahul K" in goal.pending_question
-
-        # ConfirmationManager must NOT have a pending confirmation registered
-        assert conf_mgr.has_pending() is False
-        # mock_send was called once to search contacts in WhatsApp UI, returning AMBIGUOUS_CONTACT
-        assert mock_send.call_count == 1
-
-        # 2. User says "yes" — must NOT resolve ambiguity or send message
-        event_yes = UserInputEvent(source="TEXT", text="yes", activation="UI")
-        get_input_queue().put(event_yes)
-        time.sleep(1.0)
-
-        assert goal.status in (GoalStatus.WAITING_FOR_USER, "WAITING_FOR_USER")
-        assert mock_send.call_count == 1, "Saying 'yes' must NOT send to a random contact!"
-
-        # 3. User says "Rahul Kumar" — resolves ambiguity
-        event_answer = UserInputEvent(source="TEXT", text="Rahul Kumar", activation="UI")
-        get_input_queue().put(event_answer)
-
-        # Wait for resumption and send
-        start = time.time()
-        while time.time() - start < 10.0:
             with goal.lock:
-                if goal.status in (GoalStatus.COMPLETED, GoalStatus.SUCCEEDED, "COMPLETED", "SUCCEEDED"):
-                    break
-            time.sleep(0.1)
-
-        with goal.lock:
-            assert goal.status in (GoalStatus.COMPLETED, GoalStatus.SUCCEEDED, "COMPLETED", "SUCCEEDED")
-            assert goal.verified is True
-        assert mock_send.called, "After resolving contact, message must be sent"
-
-    # Restore default Rahul for other tests
-    db.delete("+919876543211")
-    db.delete("+919876543212")
-    db.add("Rahul", "+919876543210", ["Rahul Bhai"])
-    assistant._running = False
+                assert goal.status in (GoalStatus.COMPLETED, GoalStatus.SUCCEEDED, "COMPLETED", "SUCCEEDED")
+                assert goal.verified is True
+                assert mock_send.called, "After resolving contact, message must be sent"
+    finally:
+        # Restore default Rahul for other tests
+        db.delete("+919876543211")
+        db.delete("+919876543212")
+        db.add("Rahul", "+919876543210", ["Rahul Bhai"])
+        assistant._running = False
 
 
 def test_scenario_d_bulk_send_requires_confirmation():

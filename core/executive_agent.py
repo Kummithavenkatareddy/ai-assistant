@@ -1,4 +1,5 @@
 import json
+import re
 import time
 import uuid
 import threading
@@ -123,7 +124,7 @@ class ExecutiveAgent:
                     goal.verified = False
                     new_val = GoalStatus.FAILED.value if hasattr(GoalStatus.FAILED, "value") else "FAILED"
                     goal.status = new_val
-            elif new_val in (GoalStatus.FAILED, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING, GoalStatus.CANCELLED, "FAILED", "WAITING_FOR_USER", "WAITING", "CANCELLED"):
+            elif new_val in (GoalStatus.FAILED, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_FOR_CONTACT_SELECTION, GoalStatus.WAITING, GoalStatus.CANCELLED, "FAILED", "WAITING_FOR_USER", "WAITING_FOR_CONTACT_SELECTION", "WAITING", "CANCELLED"):
                 goal.verified = False
 
         logger.info(
@@ -144,8 +145,8 @@ class ExecutiveAgent:
             waiting_goals = [
                 g for g in self.goals.values()
                 if g.status in (
-                    "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION",
-                    GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION
+                    "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "WAITING_FOR_CONTACT_SELECTION",
+                    GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.WAITING_FOR_CONTACT_SELECTION
                 )
             ]
             if waiting_goals:
@@ -711,35 +712,64 @@ Respond ONLY with a valid JSON object in the following format:
             # Resource Locking Strategy
             required_resources = get_required_resources_for_action(action_name)
             logger.info(f"[GoalExecutor] Action '{action_name}' requires resources {required_resources}. Acquiring locks...")
-            
+
             acquired_locks = []
             for res_name in sorted(required_resources):
                 lock = self.resource_locks[res_name]
                 lock.acquire()
                 acquired_locks.append(lock)
-                
+
             success = False
             summary = {}
+            step_res = {}
             try:
                 logger.info(f"[GoalExecutor] Locks acquired. Executing task step via execute_step: {tracking_task_str}")
                 step_res = self.execute_step(decision if original_task is None else original_task, goal=goal)
+
+                # ── Tail-Callback Path ─────────────────────────────────────────────
+                # When execute_step returns ACTION_IN_PROGRESS it means the supervisor
+                # timeout fired while a long-running automation worker (e.g. whatsapp_send)
+                # is still alive.  We must NOT release the resource locks here — instead
+                # we transfer lock ownership to a TailCallback thread that waits for the
+                # real result and applies it to the goal.
+                if step_res.get("status") == "ACTION_IN_PROGRESS":
+                    tail_worker = step_res["worker_thread"]
+                    tail_result_container = step_res["result_container"]
+                    logger.info(
+                        f"[GoalExecutor] ACTION_IN_PROGRESS detected for '{action_name}'. "
+                        f"Transferring lock ownership to TailCallback thread. "
+                        f"Locks will NOT be released here."
+                    )
+                    tail_thread = threading.Thread(
+                        target=self._run_tail_callback,
+                        args=(goal, tail_worker, tail_result_container, list(acquired_locks), tracking_task_str, action_name, params),
+                        daemon=True,
+                        name=f"TailCallback-{goal.goal_id[:8]}"
+                    )
+                    tail_thread.start()
+                    # Prevent the finally-block from releasing locks — the tail owns them.
+                    acquired_locks = []
+                    break  # Exit the goal loop; tail thread owns continuation.
+                # ── End Tail-Callback Path ─────────────────────────────────────────
+
                 success = step_res.get("success", False)
                 summary = step_res.get("summary", step_res)
                 if isinstance(summary, dict):
                     summary.setdefault("success", success)
-                
+
                 with goal.lock:
                     goal.execution_results.append(summary)
             finally:
                 for lock in reversed(acquired_locks):
                     lock.release()
-                logger.info(f"[GoalExecutor] Released locks: {[r for r in sorted(required_resources)]}")
+                if acquired_locks:
+                    logger.info(f"[GoalExecutor] Released locks: {[r for r in sorted(required_resources)]}")
 
             step_status = step_res.get("status") or step_res.get("status_string")
             is_waiting = (
-                goal.status in (GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION")
-                or step_status in ("WAITING_FOR_USER", "waiting_user", "WAITING", "waiting", "CANCELLED", "cancelled")
-                or (isinstance(summary, dict) and summary.get("status") in ("WAITING_FOR_USER", "waiting_user", "WAITING", "CANCELLED", "cancelled"))
+                goal.status in (GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.WAITING_FOR_CONTACT_SELECTION, "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "WAITING_FOR_CONTACT_SELECTION")
+                or step_status in ("WAITING_FOR_USER", "waiting_user", "WAITING_FOR_CONTACT_SELECTION", "waiting_for_contact_selection", "WAITING", "waiting", "CANCELLED", "cancelled")
+                or (isinstance(summary, dict) and summary.get("status") in ("WAITING_FOR_USER", "waiting_user", "WAITING_FOR_CONTACT_SELECTION", "waiting_for_contact_selection", "WAITING", "CANCELLED", "cancelled"))
             )
 
             if is_waiting:
@@ -776,10 +806,10 @@ Respond ONLY with a valid JSON object in the following format:
                     goal.failed_tasks.append(tracking_task_str)
                     goal.retry_count += 1
                 get_event_bus().publish("task_completed", {"goal_id": goal.goal_id, "task": tracking_task_str, "success": False})
-                
+
                 with self._lock:
                     self._planner_cache.pop(goal.goal_text, None)
-                    
+
                 # Strict replanning policy:
                 # Replan ONLY when success == False AND failure is genuinely recoverable.
                 err_type = str(summary.get("error_type") or summary.get("metadata", {}).get("error") or "")
@@ -820,12 +850,21 @@ Respond ONLY with a valid JSON object in the following format:
                     
         with goal.lock:
             status = goal.status
-            
+
         auth_res = goal.authoritative_result
         get_event_bus().publish("goal_updated", goal.to_dict())
-        
+
+        # If the loop exited because a TailCallback thread took over, do NOT emit
+        # any terminal events — the tail thread is responsible for the final state.
+        if status in (GoalStatus.ACTION_IN_PROGRESS, "ACTION_IN_PROGRESS"):
+            logger.info(
+                f"[GoalExecutor] Goal '{goal.goal_text}' loop exited with ACTION_IN_PROGRESS. "
+                f"TailCallback thread owns continuation. Skipping terminal state publishing."
+            )
+            return
+
         # If goal is in WAITING/PAUSED/RUNNING (e.g. paused waiting for user input or already resumed by another thread), do NOT emit final completion/failure events!
-        if status in (GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.PAUSED, GoalStatus.RUNNING, "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED", "RUNNING"):
+        if status in (GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.WAITING_FOR_CONTACT_SELECTION, GoalStatus.PAUSED, GoalStatus.RUNNING, "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "WAITING_FOR_CONTACT_SELECTION", "PAUSED", "RUNNING"):
             logger.info(f"[GoalExecutor] Goal '{goal.goal_text}' loop ended while status={status}. Skipping terminal state publishing.")
             return
 
@@ -922,18 +961,26 @@ Respond ONLY with a valid JSON object in the following format:
         if goal is None:
             goal = self._get_active_goal()
 
-        result_container = {}
-        exception_container = {}
+        # Shared state between the supervisor loop and any TailCallback thread.
+        # Both "res" (success result) and "exc" (exception) are stored here so
+        # the tail-callback has a single source of truth.
+        result_container: Dict[str, Any] = {}
+        exception_container: Dict[str, Any] = result_container  # unified — same dict
 
         def _worker():
             try:
                 res = self._execute_step_inner(task, goal)
                 result_container["res"] = res
             except Exception as e:
-                exception_container["exc"] = e
+                result_container["exc"] = e
 
         worker_thread = threading.Thread(target=_worker, daemon=True, name="StepExecWorkerThread")
         worker_thread.start()
+
+        # Actions that may legitimately take longer than the 10s supervisor timeout.
+        # For these, instead of returning FAILED, we hand off to a TailCallback thread
+        # that waits for the real result.
+        LONG_RUNNING_ACTIONS = {"whatsapp_send"}
 
         max_automation_timeout = 10.0
         elapsed_automation = 0.0
@@ -944,8 +991,8 @@ Respond ONLY with a valid JSON object in the following format:
             if goal:
                 with goal.lock:
                     is_waiting_user = goal.status in (
-                        GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.WAITING,
-                        "WAITING_FOR_USER", "WAITING_CONFIRMATION", "WAITING"
+                        GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_FOR_CONTACT_SELECTION, GoalStatus.WAITING_CONFIRMATION, GoalStatus.WAITING,
+                        "WAITING_FOR_USER", "WAITING_FOR_CONTACT_SELECTION", "WAITING_CONFIRMATION", "WAITING"
                     )
             from core.confirmation_manager import get_confirmation_manager
             pending_conf = get_confirmation_manager().get_pending()
@@ -955,26 +1002,44 @@ Respond ONLY with a valid JSON object in the following format:
             if not is_waiting_user:
                 elapsed_automation += 0.2
                 if elapsed_automation >= max_automation_timeout:
-                    logger.warning(f"[ExecutiveAgent] Hard per-task automation step timeout ({max_automation_timeout}s max) exceeded for task: {task}")
+                    logger.warning(
+                        f"[ExecutiveAgent] Hard per-task automation step timeout ({max_automation_timeout}s max) "
+                        f"exceeded for task: {task}"
+                    )
                     act_name = ""
                     if isinstance(task, dict):
                         act_name = task.get("action", "")
                     elif isinstance(task, str):
                         act_name = task.split()[0] if task else ""
-                    if act_name in ("whatsapp_send",):
+
+                    if act_name in LONG_RUNNING_ACTIONS:
+                        # Worker is still alive — do NOT mark as FAILED yet.
+                        # Record it on the goal so callers can inspect if needed,
+                        # then return the sentinel that triggers TailCallback handoff.
+                        logger.info(
+                            f"[ExecutiveAgent] Long-running action '{act_name}' still in-flight after "
+                            f"{max_automation_timeout}s. Switching to detached TailCallback mode."
+                        )
+                        if goal:
+                            with goal.lock:
+                                goal._active_worker_thread = worker_thread
+                                goal._active_worker_result = result_container
                         return {
-                            "success": False,
-                            "status": "FAILED",
-                            "failure_reason": f"Hard per-task step execution timeout ({max_automation_timeout}s max) exceeded."
+                            "success": None,
+                            "status": "ACTION_IN_PROGRESS",
+                            "worker_thread": worker_thread,
+                            "result_container": result_container,
                         }
+
+                    # Non-long-running action: escalate to WAITING_FOR_USER as before.
                     return self._escalate_to_user_waiting(
                         task,
                         goal,
                         reason=f"Hard per-task step execution timeout ({max_automation_timeout}s max) exceeded."
                     )
 
-        if "exc" in exception_container:
-            exc = exception_container["exc"]
+        if "exc" in result_container:
+            exc = result_container["exc"]
             if isinstance(exc, ElementNotFoundError):
                 logger.warning(f"[ExecutiveAgent] ElementNotFoundError caught: {exc}")
                 return self._escalate_to_user_waiting(task, goal, reason=str(exc))
@@ -1098,9 +1163,28 @@ Respond ONLY with a valid JSON object in the following format:
             elif execution_status == "waiting_user" or err_type in ("AMBIGUOUS_CONTACT", "AMBIGUOUS_ACTION_ARGUMENTS"):
                 if goal:
                     with goal.lock:
-                        goal.status = GoalStatus.WAITING_FOR_USER
+                        if err_type == "AMBIGUOUS_CONTACT":
+                            goal.status = GoalStatus.WAITING_FOR_CONTACT_SELECTION
+                            goal.waiting_for = "CONTACT_SELECTION"
+                            cand_list = (
+                                execution_result.get("data", {}).get("candidates")
+                                or execution_result.get("metadata", {}).get("candidates")
+                                or execution_result.get("candidates")
+                                or []
+                            )
+                            goal.waiting_candidates = cand_list
+                        else:
+                            goal.status = GoalStatus.WAITING_FOR_USER
+                            goal.waiting_for = None
+                            goal.waiting_candidates = []
                         goal.pending_question = reason
-                return {"success": False, "status": "WAITING_FOR_USER", "failure_reason": reason, "error_type": err_type, "summary": dict(execution_result)}
+                return {
+                    "success": False,
+                    "status": getattr(goal, "status", GoalStatus.WAITING_FOR_USER) if goal else "WAITING_FOR_USER",
+                    "failure_reason": reason,
+                    "error_type": err_type,
+                    "summary": dict(execution_result)
+                }
             elif err_type == "UNKNOWN_CONTACT":
                 if goal:
                     with goal.lock:
@@ -1220,6 +1304,177 @@ Respond ONLY with a valid JSON object in the following format:
             "pending_question": question,
             "failure_reason": reason
         }
+
+
+    def _run_tail_callback(
+        self,
+        goal: "Goal",
+        worker_thread: threading.Thread,
+        result_container: Dict[str, Any],
+        acquired_locks: List,
+        tracking_task_str: str,
+        action_name: str,
+        params: Dict[str, Any],
+    ) -> None:
+        """
+        Detached tail-callback thread that waits for a long-running automation
+        worker (e.g. whatsapp_send) to finish AFTER the supervisor timeout has
+        fired.
+
+        Responsibilities:
+          - Hold all resource locks (DESKTOP_INPUT / NETWORK) until the worker
+            terminates so that no other goal or step can stomp on the automation.
+          - Read the real ActionResult from result_container once the worker is done.
+          - Apply the result to the goal (COMPLETED or FAILED) and emit events / TTS.
+          - Release locks unconditionally in the finally-block.
+          - Trigger next pending goal processing.
+        """
+        from core.goal import GoalStatus
+        from core.event_bus import get_event_bus
+
+        try:
+            logger.info(
+                f"[TailCallback] Waiting for automation worker to finish "
+                f"for goal '{goal.goal_text}' (action={action_name})..."
+            )
+            worker_thread.join()  # Wait indefinitely — no timeout
+            logger.info(f"[TailCallback] Worker finished for goal '{goal.goal_text}'.")
+
+            step_res = result_container.get("res") or {}
+            exc = result_container.get("exc")
+
+            if exc:
+                logger.error(f"[TailCallback] Worker raised exception: {exc}")
+                step_res = {
+                    "success": False,
+                    "status": "FAILED",
+                    "failure_reason": str(exc),
+                    "verified": False,
+                    "verification_status": "EXCEPTION",
+                }
+
+            success = bool(step_res.get("success", False))
+            summary = step_res.get("summary", step_res)
+            if isinstance(summary, dict):
+                summary.setdefault("success", success)
+            else:
+                summary = step_res
+
+            with goal.lock:
+                goal.execution_results.append(summary)
+                goal._active_worker_thread = None
+                goal._active_worker_result = {}
+
+            if success:
+                logger.info(
+                    f"[TailCallback][ACTION] Late SUCCESS for '{tracking_task_str}' "
+                    f"(action={action_name})"
+                )
+                verif_msg = (
+                    summary.get("verification_status")
+                    or summary.get("verification")
+                    or "OK"
+                )
+                logger.info(f"[TailCallback][VERIFY] verification_status={verif_msg}")
+
+                with goal.lock:
+                    if goal.task_queue:
+                        goal.task_queue.pop(0)
+                    goal.completed_tasks.append(tracking_task_str)
+                    goal.current_step = None
+                    goal.estimated_progress = 100.0
+
+                get_event_bus().publish(
+                    "task_completed",
+                    {"goal_id": goal.goal_id, "task": tracking_task_str, "success": True},
+                )
+                self._transition_goal_state(
+                    goal, GoalStatus.COMPLETED, "tail_callback_late_success"
+                )
+
+                # Emit TTS success
+                try:
+                    from ws.server import assistant
+                    if assistant and hasattr(assistant, "speech") and assistant.speech:
+                        from core.conversation_manager import get_conversation_manager
+                        conv_mgr = get_conversation_manager()
+                        spoken = conv_mgr.generate_execution_response(
+                            goal.goal_text, goal.execution_results, goal_status="COMPLETED"
+                        )
+                        completed_evt = threading.Event()
+                        try:
+                            assistant.speech.speak(spoken, completed_evt)
+                            completed_evt.wait()
+                        except TypeError:
+                            assistant.speech.speak(spoken)
+                except Exception as te:
+                    logger.debug(f"[TailCallback] TTS success speak failed: {te}")
+
+                get_event_bus().publish("goal_completed", goal.to_dict())
+                get_event_bus().publish("ACTION_SUCCEEDED", goal.authoritative_result)
+
+            else:
+                logger.warning(
+                    f"[TailCallback][ACTION] Late FAILURE for '{tracking_task_str}' "
+                    f"(action={action_name}): {step_res.get('failure_reason', '')}"
+                )
+                with goal.lock:
+                    if goal.task_queue:
+                        goal.task_queue.pop(0)
+                    goal.failed_tasks.append(tracking_task_str)
+                    goal.retry_count += 1
+                    goal.current_step = None
+
+                get_event_bus().publish(
+                    "task_completed",
+                    {"goal_id": goal.goal_id, "task": tracking_task_str, "success": False},
+                )
+                self._transition_goal_state(
+                    goal, GoalStatus.FAILED, "tail_callback_late_failure"
+                )
+
+                # Emit TTS failure
+                try:
+                    from ws.server import assistant
+                    if assistant and hasattr(assistant, "speech") and assistant.speech:
+                        from core.conversation_manager import get_conversation_manager
+                        conv_mgr = get_conversation_manager()
+                        spoken = conv_mgr.generate_execution_response(
+                            goal.goal_text, goal.execution_results, goal_status="FAILED"
+                        )
+                        completed_evt = threading.Event()
+                        try:
+                            assistant.speech.speak(spoken, completed_evt)
+                            completed_evt.wait()
+                        except TypeError:
+                            assistant.speech.speak(spoken)
+                except Exception as te:
+                    logger.debug(f"[TailCallback] TTS failure speak failed: {te}")
+
+                get_event_bus().publish("goal_failed", goal.to_dict())
+                get_event_bus().publish("ACTION_FAILED", goal.authoritative_result)
+
+        except Exception as cb_exc:
+            logger.error(f"[TailCallback] Unhandled exception in tail callback: {cb_exc}")
+            try:
+                self._transition_goal_state(
+                    goal, GoalStatus.FAILED, f"tail_callback_exception: {cb_exc}"
+                )
+            except Exception:
+                pass
+
+        finally:
+            # Always release locks — this is the ONLY place they are released in
+            # the tail-callback path.
+            for lock in reversed(acquired_locks):
+                try:
+                    lock.release()
+                except RuntimeError:
+                    pass  # already released
+            if acquired_locks:
+                logger.info(f"[TailCallback] Released locks for goal '{goal.goal_text}'.")
+            # Check if there's a next pending goal to schedule
+            self._process_next_pending_goal()
 
 
     def _get_next_action(self, goal: Goal, ui_state: Dict[str, Any]) -> Tuple[Dict[str, Any], Any]:
@@ -1410,7 +1665,7 @@ Respond ONLY with a valid JSON object:
         goals_to_run = []
         with self._lock:
             for g in self.goals.values():
-                if g.status in ("PAUSED", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", GoalStatus.PAUSED, GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION):
+                if g.status in ("PAUSED", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "WAITING_FOR_CONTACT_SELECTION", GoalStatus.PAUSED, GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.WAITING_FOR_CONTACT_SELECTION):
                     if goal_id and g.goal_id != goal_id:
                         continue
                     if not target_text or target_text.lower() in g.goal_text.lower():
@@ -1431,7 +1686,7 @@ Respond ONLY with a valid JSON object:
         cancelled_names = []
         with self._lock:
             for g in self.goals.values():
-                if g.status in ("RUNNING", "PAUSED", "PLANNING", "PENDING", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", GoalStatus.RUNNING, GoalStatus.PAUSED, GoalStatus.PLANNING, GoalStatus.PENDING, GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION):
+                if g.status in ("RUNNING", "PAUSED", "PLANNING", "PENDING", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "WAITING_FOR_CONTACT_SELECTION", GoalStatus.RUNNING, GoalStatus.PAUSED, GoalStatus.PLANNING, GoalStatus.PENDING, GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.WAITING_FOR_CONTACT_SELECTION):
                     if goal_id and g.goal_id != goal_id:
                         continue
                     if not target_text or target_text.lower() in g.goal_text.lower():
@@ -1457,11 +1712,16 @@ Respond ONLY with a valid JSON object:
         """
         Resumes a goal waiting for user input, appending user clarification/answer
         to the goal execution context and clearing the pending question.
+        Guarantees waiting goal integrity: validates contact candidate inputs and
+        never corrupts messages or assigns unrelated speech.
         """
         target_goal = None
         with self._lock:
             for g in self.goals.values():
-                if g.status in ("WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION):
+                if g.status in (
+                    "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "WAITING_FOR_CONTACT_SELECTION",
+                    GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.WAITING_FOR_CONTACT_SELECTION
+                ):
                     if not goal_id or g.goal_id == goal_id:
                         target_goal = g
                         break
@@ -1470,16 +1730,80 @@ Respond ONLY with a valid JSON object:
             return False
 
         logger.info(f"[ExecutiveAgent] User provided answer for waiting goal '{target_goal.goal_text}': '{user_input}'")
-        with target_goal.lock:
-            target_goal.status = "RUNNING"
-            target_goal.pending_question = None
-            target_goal.execution_context.interaction_history.append(f"User clarification: {user_input}")
-            if target_goal.task_queue:
-                first_task = target_goal.task_queue[0]
-                if isinstance(first_task, dict) and first_task.get("action") == "whatsapp_send":
-                    first_task["contact"] = user_input.strip()
-                    first_task.pop("phone", None)
-                    first_task.pop("_resolved", None)
+
+        is_contact_selection = (
+            getattr(target_goal, "waiting_for", None) == "CONTACT_SELECTION"
+            or target_goal.status in (GoalStatus.WAITING_FOR_CONTACT_SELECTION, "WAITING_FOR_CONTACT_SELECTION")
+        )
+
+        clean_input = user_input.strip()
+        norm_input = clean_input.lower()
+        candidates = list(getattr(target_goal, "waiting_candidates", []))
+
+        if is_contact_selection:
+            matched_candidate = None
+            ordinal_map = {
+                "1": 0, "1st": 0, "first": 0, "one": 0, "the first one": 0, "first one": 0,
+                "2": 1, "2nd": 1, "second": 1, "two": 1, "the second one": 1, "second one": 1,
+                "3": 2, "3rd": 2, "third": 2, "three": 2, "the third one": 2, "third one": 2,
+                "4": 3, "4th": 3, "fourth": 3, "four": 3, "the fourth one": 3, "fourth one": 3,
+                "5": 4, "5th": 4, "fifth": 4, "five": 4, "the fifth one": 4, "fifth one": 4,
+            }
+            if norm_input in ordinal_map and ordinal_map[norm_input] < len(candidates):
+                matched_candidate = candidates[ordinal_map[norm_input]]
+            elif candidates:
+                # Check exact or token candidate match
+                matching_cands = []
+                for cand in candidates:
+                    cand_norm = cand.lower()
+                    if norm_input == cand_norm:
+                        matching_cands = [cand]
+                        break
+                    # Token match
+                    input_tokens = [t for t in re.split(r'[\s\-_]+', norm_input) if t]
+                    cand_tokens = [t for t in re.split(r'[\s\-_]+', cand_norm) if t]
+                    if input_tokens and all(any(it == ct or ct.startswith(it) for ct in cand_tokens) for it in input_tokens):
+                        matching_cands.append(cand)
+                    elif norm_input in cand_norm:
+                        matching_cands.append(cand)
+
+                if len(matching_cands) == 1:
+                    matched_candidate = matching_cands[0]
+                elif len(matching_cands) > 1:
+                    logger.warning(f"[ExecutiveAgent] Contact clarification '{clean_input}' is ambiguous between {matching_cands}")
+                    return False
+            else:
+                # No candidates recorded; check if input is a plausible contact name (< 40 chars, not filler sentence)
+                filler_phrases = ("and now", "i'm going to say", "we're going to", "tell them", "send message", "hey assistant")
+                if len(clean_input) < 40 and not any(fp in norm_input for fp in filler_phrases):
+                    matched_candidate = clean_input
+
+            if not matched_candidate:
+                logger.warning(
+                    f"[ExecutiveAgent] Unrelated speech or invalid contact clarification: '{clean_input}'. "
+                    f"Candidates: {candidates}. Preserving waiting goal state without mutation."
+                )
+                return False
+
+            with target_goal.lock:
+                target_goal.status = "RUNNING"
+                target_goal.pending_question = None
+                target_goal.waiting_for = None
+                target_goal.waiting_candidates = []
+                target_goal.execution_context.interaction_history.append(f"User contact clarification: {matched_candidate}")
+                if target_goal.task_queue:
+                    first_task = target_goal.task_queue[0]
+                    if isinstance(first_task, dict) and first_task.get("action") == "whatsapp_send":
+                        first_task["contact"] = matched_candidate
+                        first_task.pop("phone", None)
+                        first_task.pop("_resolved", None)
+                        # NOTE: first_task["message"] is strictly preserved!
+        else:
+            with target_goal.lock:
+                target_goal.status = "RUNNING"
+                target_goal.pending_question = None
+                target_goal.waiting_for = None
+                target_goal.execution_context.interaction_history.append(f"User clarification: {clean_input}")
 
         get_event_bus().publish("goal_running", target_goal.to_dict())
         self._start_goal_execution(target_goal)
