@@ -1,46 +1,37 @@
 """
-TTS Service for Sam.
-Provides persistent worker queue, female Kokoro TTS synthesis,
-and instant barge-in interruption.
+TTS Service Adapter for Sam.
+
+Provides thread-safe access to TTSRuntime and AudioRuntime for all backend callers.
+Retains backward-compatible methods so ExecutiveAgent, TaskScheduler, and speak.py
+route cleanly through the single production TTS runtime.
 """
 
 import threading
-import time
 from typing import Optional
 from logs.logger import logger
-from speech.tts_engine import get_tts_engine, TextToSpeechEngine, KokoroTTS
+from voice_runtime.tts_runtime import get_tts_runtime, TTSRuntime
+from voice_runtime.runtime_state import TTSState
 
-# Compatibility class alias for tests/callers
+# Compatibility alias for legacy tests
 TTSWorkerThread = threading.Thread
 
 
 class TTSService:
     """
-    Singleton TTS Service maintaining a persistent KokoroTTS worker
-    and providing thread-safe speech execution and interruption APIs.
+    Adapter facade delegating to the single production TTSRuntime.
     """
 
     def __init__(self):
-        self.engine = get_tts_engine()
-        self.engine.start()
+        self._runtime = get_tts_runtime()
+        self._barge_in_enabled: bool = True
 
     @property
-    def worker(self):
-        return getattr(self.engine, "_worker_thread", None)
-
-    @worker.setter
-    def worker(self, val):
-        pass
+    def runtime(self) -> TTSRuntime:
+        return self._runtime
 
     def speak(self, text: str, completed_event: Optional[threading.Event] = None, interrupt: bool = False) -> None:
-        """Enqueue a speech task."""
-        if interrupt:
-            self.interrupt()
-        self.engine.start()
-        self.engine.speak(text, completed_event)
-
-
-    _barge_in_enabled: bool = True
+        """Enqueue speech task through TTSRuntime."""
+        self._runtime.speak(text=text, completed_event=completed_event, interrupt=interrupt)
 
     def set_barge_in_enabled(self, enabled: bool) -> None:
         self._barge_in_enabled = enabled
@@ -50,10 +41,8 @@ class TTSService:
         return self._barge_in_enabled
 
     def is_playback_active(self) -> bool:
-        """Returns True strictly when hardware PortAudio stream is actively outputting speech."""
-        if hasattr(self.engine, "is_playback_active"):
-            return self.engine.is_playback_active()
-        return False
+        """Returns True strictly when hardware is actively outputting speech."""
+        return self._runtime.get_state() in (TTSState.PLAYING, TTSState.DRAINING)
 
     def interrupt(self, source: str = "direct") -> None:
         """Interrupt active speech immediately and flush remaining queue."""
@@ -65,24 +54,22 @@ class TTSService:
         caller_stack = traceback.extract_stack(limit=4)
         caller_info = f"{caller_stack[-2].filename}:{caller_stack[-2].lineno}:{caller_stack[-2].name}" if len(caller_stack) >= 2 else "unknown"
         logger.info(f"[TTSService] Interruption requested. caller_thread={threading.current_thread().name} source={source} caller={caller_info}")
-        self.engine.cancel()
+        self._runtime.stop()
 
     def cancel(self) -> None:
         self.interrupt(source="cancel")
 
     def is_speaking_or_queued(self) -> bool:
         """Returns True if worker is speaking or tasks remain in queue."""
-        return self.engine.is_speaking()
+        return self._runtime.is_speaking_or_queued()
 
     def is_speaking_or_cooldown(self, cooldown_sec: float = 0.3) -> bool:
         """Returns True if worker is speaking, tasks remain in queue, or cooldown has not elapsed."""
-        if hasattr(self.engine, "is_speaking_or_cooldown"):
-            return self.engine.is_speaking_or_cooldown(cooldown_sec)
-        return self.is_speaking_or_queued()
+        return self._runtime.is_speaking_or_cooldown(cooldown_sec)
 
     def stop(self) -> None:
         """Stop worker thread gracefully."""
-        self.engine.stop()
+        self._runtime.shutdown()
 
 
 _tts_service_instance: Optional[TTSService] = None
@@ -96,5 +83,6 @@ def get_tts_service() -> TTSService:
             if _tts_service_instance is None:
                 _tts_service_instance = TTSService()
     return _tts_service_instance
+
 
 __all__ = ["TTSService", "TTSWorkerThread", "get_tts_service"]

@@ -85,7 +85,7 @@ def main() -> None:
             logger.info("[MAIN] LAUNCHING_DESKTOP_GUI")
             from PySide6.QtWidgets import QApplication
             from PySide6.QtCore import QTimer
-            from ui.sam_control_center import SamMainWindow
+            from ui.window import SamMainWindow
 
             app = QApplication.instance() or QApplication(sys.argv)
             app.setApplicationName("Sam AI Assistant")

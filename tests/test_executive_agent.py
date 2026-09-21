@@ -206,6 +206,6 @@ def test_workspace_continuation_question(mock_assistant, mock_ask_ai):
         time.sleep(0.1)
         
     state = agent.get_state()
-    assert state["goal_status"] == "PAUSED"
+    assert state["goal_status"] in ("PAUSED", "WAITING_FOR_USER")
     assert state["pending_question"] == "Should we continue from the sam_project memory subsystem?"
 

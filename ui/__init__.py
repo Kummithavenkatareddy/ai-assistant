@@ -2,17 +2,24 @@
 UI Package for Sam AI Assistant.
 """
 
-from ui.sam_control_center import SamMainWindow, start_gui
-from ui.visualizer import SamVisualizerWidget
-from ui.event_bridge import UIEventBridge
-from ui.audio_bridge import PushToTalkController
-from ui.terminal_ui import samTerminalWindow
+from ui.window import SamMainWindow
+from ui.app import start_app
+from ui.widgets.sam_visualizer import SamVisualizerWidget
+from ui.controllers.ui_controller import UIController
+from ui.controllers.command_controller import CommandController
+from ui.controllers.audio_controller import AudioController
+from ui.events.event_bus import get_ui_event_bus
+
+# Compatibility aliases
+start_gui = start_app
 
 __all__ = [
     "SamMainWindow",
-    "SamVisualizerWidget",
-    "UIEventBridge",
-    "PushToTalkController",
+    "start_app",
     "start_gui",
-    "samTerminalWindow",
+    "SamVisualizerWidget",
+    "UIController",
+    "CommandController",
+    "AudioController",
+    "get_ui_event_bus",
 ]

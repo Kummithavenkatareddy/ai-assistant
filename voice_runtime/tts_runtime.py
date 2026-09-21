@@ -1,0 +1,319 @@
+"""
+TTS Runtime implementation for Sam.
+
+Coordinates Kokoro speech synthesis, manages the TTS state machine,
+emits lifecycle events through EventBus, and routes PCM playback strictly
+through AudioRuntime.
+"""
+
+import os
+import time
+import queue
+import threading
+from typing import Optional, Tuple, List, Dict, Any
+import numpy as np
+from logs.logger import logger
+from voice_runtime.runtime_state import TTSState
+from voice_runtime.audio_runtime import get_audio_runtime
+
+_tts_req_counter = 0
+_tts_req_lock = threading.Lock()
+
+
+def _generate_tts_id() -> str:
+    global _tts_req_counter
+    with _tts_req_lock:
+        _tts_req_counter += 1
+        return f"TTS-{_tts_req_counter:06d}"
+
+
+class TTSRuntime:
+    """
+    Dedicated Text-to-Speech runtime owning synthesis and worker scheduling.
+    Delegates hardware output exclusively to AudioRuntime.
+    """
+
+    def __init__(
+        self,
+        model_path: str = "models/kokoro/kokoro-v1.0.onnx",
+        voices_path: str = "models/kokoro/voices-v1.0.bin",
+        voice: str = "af_heart",
+        speed: float = 1.05,
+        lang: str = "en-us",
+    ):
+        self.model_path = model_path
+        self.voices_path = voices_path
+        self.voice = voice
+        self.speed = speed
+        self.lang = lang
+
+        self._kokoro = None
+        self._available_voices: List[str] = []
+        self._kokoro_lock = threading.RLock()
+
+        self._task_queue = queue.Queue()
+        self._state = TTSState.IDLE
+        self._state_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._running = True
+        self._active_request_id: Optional[str] = None
+        self._last_speech_time = 0.0
+
+        self._audio_runtime = get_audio_runtime()
+        self._event_bus = None
+
+        # Start persistent TTS worker thread
+        self._worker_thread = threading.Thread(
+            target=self._worker_loop,
+            daemon=True,
+            name="TTSRuntimeWorkerThread",
+        )
+        self._worker_thread.start()
+
+    def _get_bus(self):
+        if self._event_bus is None:
+            try:
+                from ui.events.event_bus import get_ui_event_bus
+                self._event_bus = get_ui_event_bus()
+            except Exception:
+                pass
+        return self._event_bus
+
+    def _set_state(self, new_state: TTSState, request_id: str, extra_data: Optional[Dict[str, Any]] = None) -> None:
+        """Transitions state and emits EventBus lifecycle events."""
+        with self._state_lock:
+            prev_state = self._state
+            self._state = new_state
+
+        event_map = {
+            TTSState.QUEUED: "TTS_QUEUED",
+            TTSState.SYNTHESIZING: "TTS_STARTED",
+            TTSState.PLAYBACK_STARTING: "TTS_STARTED",
+            TTSState.PLAYING: "TTS_PLAYING",
+            TTSState.DRAINING: "TTS_DRAINING",
+            TTSState.COMPLETED: "TTS_COMPLETED",
+            TTSState.INTERRUPTED: "TTS_INTERRUPTED",
+            TTSState.FAILED: "TTS_FAILED",
+        }
+
+        payload = {
+            "request_id": request_id,
+            "state": new_state.value,
+            "previous_state": prev_state.value,
+        }
+        if extra_data:
+            payload.update(extra_data)
+
+        bus = self._get_bus()
+        if bus is not None:
+            mapped_event = event_map.get(new_state)
+            if mapped_event:
+                bus.publish(mapped_event, payload)
+            bus.publish("TTS_STATE_CHANGED", payload)
+
+    def get_state(self) -> TTSState:
+        with self._state_lock:
+            return self._state
+
+    def is_speaking(self) -> bool:
+        with self._state_lock:
+            return self._state not in (TTSState.IDLE, TTSState.COMPLETED, TTSState.INTERRUPTED, TTSState.FAILED)
+
+    def is_speaking_or_queued(self) -> bool:
+        return self.is_speaking() or not self._task_queue.empty()
+
+    def is_speaking_or_cooldown(self, cooldown_sec: float = 0.3) -> bool:
+        if self.is_speaking_or_queued():
+            return True
+        return (time.time() - self._last_speech_time) < cooldown_sec
+
+    def _ensure_kokoro(self) -> bool:
+        with self._kokoro_lock:
+            if self._kokoro is not None:
+                return True
+            if not os.path.exists(self.model_path) or not os.path.exists(self.voices_path):
+                logger.error(f"[TTS] Kokoro model missing at '{self.model_path}' or '{self.voices_path}'")
+                return False
+            try:
+                logger.info(f"[TTS] Initializing Kokoro model from '{self.model_path}'...")
+                t0 = time.time()
+                from kokoro_onnx import Kokoro
+                self._kokoro = Kokoro(self.model_path, self.voices_path)
+                self._available_voices = self._kokoro.get_voices()
+                logger.info(f"[TTS] Kokoro initialized in {time.time() - t0:.2f}s with voice '{self.voice}'")
+                return True
+            except Exception as e:
+                logger.error(f"[TTS] Failed to initialize Kokoro: {e}", exc_info=True)
+                return False
+
+    def synthesize(self, text: str) -> Tuple[np.ndarray, int]:
+        """
+        Synthesizes text to PCM using Kokoro.
+        Returns (samples: np.ndarray, sample_rate: int).
+        """
+        if not self._ensure_kokoro():
+            raise RuntimeError("Kokoro model not initialized.")
+        samples, sample_rate = self._kokoro.create(
+            text,
+            voice=self.voice,
+            speed=self.speed,
+            lang=self.lang,
+        )
+        return samples, sample_rate
+
+    def speak(
+        self,
+        text: str,
+        request_id: Optional[str] = None,
+        completed_event: Optional[threading.Event] = None,
+        interrupt: bool = False,
+    ) -> str:
+        """Enqueues text for speech synthesis and playback."""
+        if not text or not text.strip():
+            if completed_event:
+                completed_event.set()
+            return ""
+
+        if interrupt:
+            self.stop()
+
+        req_id = request_id or _generate_tts_id()
+        logger.info(f"[TTS][{req_id}][QUEUED] text=\"{text[:60]}\"")
+        self._set_state(TTSState.QUEUED, req_id, {"text": text})
+        self._task_queue.put((req_id, text, completed_event))
+        return req_id
+
+    def stop(self) -> None:
+        """Interrupts ongoing synthesis and playback immediately."""
+        self._stop_event.set()
+        req_id = self._active_request_id or "STOP"
+        logger.info(f"[TTS][{req_id}][INTERRUPTED]")
+        # Clear queued tasks
+        while not self._task_queue.empty():
+            try:
+                queued_item = self._task_queue.get_nowait()
+                if queued_item and len(queued_item) >= 3 and queued_item[2]:
+                    queued_item[2].set()
+                self._task_queue.task_done()
+            except Exception:
+                break
+
+        # Stop physical speaker
+        self._audio_runtime.stop_playback(req_id)
+        self._set_state(TTSState.INTERRUPTED, req_id)
+
+    def _worker_loop(self) -> None:
+        """Main worker loop processing speech tasks sequentially."""
+        while self._running:
+            try:
+                item = self._task_queue.get(timeout=0.2)
+            except queue.Empty:
+                with self._state_lock:
+                    if self._state in (TTSState.COMPLETED, TTSState.INTERRUPTED, TTSState.FAILED):
+                        self._state = TTSState.IDLE
+                continue
+
+            req_id, text, completed_evt = item
+            self._active_request_id = req_id
+            self._stop_event.clear()
+
+            try:
+                # 1. Synthesizing
+                self._set_state(TTSState.SYNTHESIZING, req_id, {"text": text})
+                logger.info(f"[TTS][{req_id}][SYNTH_START] text=\"{text[:60]}\"")
+                t_synth_start = time.time()
+
+                if not self._ensure_kokoro():
+                    raise RuntimeError("Kokoro TTS engine could not be loaded.")
+
+                if self._stop_event.is_set():
+                    logger.info(f"[TTS][{req_id}][INTERRUPTED] before synthesis completed.")
+                    self._set_state(TTSState.INTERRUPTED, req_id)
+                    continue
+
+                samples, sample_rate = self.synthesize(text)
+                synth_duration = (time.time() - t_synth_start) * 1000
+                logger.info(f"[TTS][{req_id}][SYNTH_COMPLETE] synth_ms={synth_duration:.1f} samples={len(samples)} sr={sample_rate}")
+
+                if self._stop_event.is_set():
+                    logger.info(f"[TTS][{req_id}][INTERRUPTED] before playback start.")
+                    self._set_state(TTSState.INTERRUPTED, req_id)
+                    continue
+
+                # 2. Playback starting
+                self._set_state(TTSState.PLAYBACK_STARTING, req_id)
+                logger.info(f"[TTS][{req_id}][PLAYBACK_START]")
+
+                # 3. Playing
+                self._set_state(TTSState.PLAYING, req_id)
+                logger.info(f"[TTS][{req_id}][PLAYING]")
+
+                # Delegate to AudioRuntime (blocking so worker waits for full drain)
+                success = self._audio_runtime.play(
+                    pcm=samples,
+                    sample_rate=sample_rate,
+                    channels=2,
+                    request_id=req_id,
+                    blocking=True,
+                )
+
+                if self._stop_event.is_set():
+                    self._set_state(TTSState.INTERRUPTED, req_id)
+                    logger.info(f"[TTS][{req_id}][INTERRUPTED]")
+                elif success:
+                    # 4. Draining
+                    self._set_state(TTSState.DRAINING, req_id)
+                    logger.info(f"[TTS][{req_id}][DRAINING]")
+                    time.sleep(0.05)
+                    # 5. Completed
+                    self._set_state(TTSState.COMPLETED, req_id)
+                    logger.info(f"[TTS][{req_id}][COMPLETED]")
+                else:
+                    self._set_state(TTSState.FAILED, req_id, {"error": "AudioRuntime playback returned False"})
+                    logger.error(f"[TTS][{req_id}][FAILED]")
+
+            except Exception as e:
+                logger.error(f"[TTS][{req_id}][FAILED] error={e}", exc_info=True)
+                self._set_state(TTSState.FAILED, req_id, {"error": str(e)})
+            finally:
+                self._last_speech_time = time.time()
+                if completed_evt:
+                    completed_evt.set()
+                self._task_queue.task_done()
+                self._active_request_id = None
+
+    def test_voice(self, text: str = "Hello. This is Sam.") -> bool:
+        """
+        Diagnostic voice test speaking a known sentence and blocking until complete.
+        Flow: TTSRuntime -> Kokoro -> fresh PCM -> AudioRuntime -> Realtek speaker.
+        """
+        logger.info(f"[TTS] TEST_VOICE initiated with text='{text}'...")
+        completed_evt = threading.Event()
+        req_id = self.speak(text, request_id="DIAG-VOICE-TEST", completed_event=completed_evt)
+        completed_evt.wait(timeout=15.0)
+        success = (self.get_state() == TTSState.COMPLETED)
+        logger.info(f"[TTS] TEST_VOICE finished (result={success}, state={self.get_state()}).")
+        return success
+
+    def shutdown(self) -> None:
+        """Cleanly stops the TTS worker thread."""
+        logger.info("[TTS] Shutting down TTSRuntime...")
+        self._running = False
+        self.stop()
+        if self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=1.0)
+        logger.info("[TTS] TTSRuntime shut down cleanly.")
+
+
+_global_tts_runtime: Optional[TTSRuntime] = None
+_tts_init_lock = threading.Lock()
+
+
+def get_tts_runtime() -> TTSRuntime:
+    """Returns the singleton TTSRuntime instance."""
+    global _global_tts_runtime
+    if _global_tts_runtime is None:
+        with _tts_init_lock:
+            if _global_tts_runtime is None:
+                _global_tts_runtime = TTSRuntime()
+    return _global_tts_runtime
