@@ -1,5 +1,5 @@
 """
-Browser Interaction Manager for Buddy Phase 2.
+Browser Interaction Manager for sam Phase 2.
 Provides deterministic element interaction primitives (focus, type, press key, click, wait)
 using Windows UI Automation and keystroke emulation, with vision as fallback.
 Prohibits arbitrary coordinate clicking as the primary mechanism.

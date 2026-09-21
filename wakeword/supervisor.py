@@ -72,6 +72,7 @@ class WakeWordSupervisor:
             name=self._name
         )
         self._thread.start()
+        logger.info(f"[SUPERVISOR] Worker started: name='{self._name}'")
         logger.info(f"[Supervisor] Managed thread '{self._name}' started.")
 
     def _target_wrapper(self) -> None:
@@ -79,10 +80,19 @@ class WakeWordSupervisor:
         try:
             self._target()
         except Exception as e:
+            logger.error(
+                f"[WORKER_FATAL]\n"
+                f"name=\"{self._name}\"\n"
+                f"exception=\"{e}\"\n"
+                f"restartable=true"
+            )
+            logger.error(f"[SUPERVISOR] Worker crashed: name='{self._name}' error={e}", exc_info=True)
             logger.error(f"[Supervisor] Managed thread '{self._name}' crashed: {e}", exc_info=True)
             with self._lock:
                 self.last_crash_reason = str(e)
             raise
+        finally:
+            logger.info(f"[SUPERVISOR] Worker stopped: name='{self._name}'")
 
     def _monitor_loop(self) -> None:
         """Heartbeat monitor loop."""
@@ -134,6 +144,7 @@ class WakeWordSupervisor:
                     backoff *= 2.0
                     
                     logger.info("[Supervisor] Restarting managed thread...")
+                    logger.info(f"[SUPERVISOR] Worker restarted: name='{self._name}'")
                     try:
                         self._start_thread()
                         self.status = "RUNNING"

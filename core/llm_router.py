@@ -133,7 +133,7 @@ def _get_working_memory_context(text: str) -> str:
     Retrieves and formats relevant working memories for prompt injection.
     """
     try:
-        from ws.server import assistant
+        from services.assistant_manager import assistant
         active_project = "global"
         if assistant and getattr(assistant, "project_tracker", None):
             active_project = assistant.project_tracker.active_project_name
@@ -163,7 +163,7 @@ def _ollama_llm(text: str, fallback_count: int = 0) -> Any:
     """
     context = ""
     try:
-        from ws.server import assistant
+        from services.assistant_manager import assistant
         if assistant and getattr(assistant, "conversation_mode", False):
             context = _get_conversation_context()
     except Exception as e:
@@ -302,7 +302,7 @@ def _local_llm(text: str, fallback_count: int = 0) -> Any:
     # Build context-enriched user prompt
     context = ""
     try:
-        from ws.server import assistant
+        from services.assistant_manager import assistant
         if assistant and getattr(assistant, "conversation_mode", False):
             context = _get_conversation_context()
     except Exception:

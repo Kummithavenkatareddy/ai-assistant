@@ -1,5 +1,5 @@
 """
-Browser controller for Buddy.
+Browser controller for sam.
 
 Uses Playwright's sync API to control a Chromium/Chrome browser.
 
@@ -9,7 +9,7 @@ Session strategy (tried in order):
   2. Launch a new persistent Chromium instance managed by Playwright.
 
 The controller is a singleton — one browser session is shared across all
-browser commands in a single Buddy session.
+browser commands in a single sam session.
 """
 
 from __future__ import annotations
@@ -354,7 +354,7 @@ class BrowserController:
 
         cdp_confirmed = False
         try:
-            req = urllib.request.Request(f"{CDP_ENDPOINT}/json", headers={"User-Agent": "Buddy-Assistant"})
+            req = urllib.request.Request(f"{CDP_ENDPOINT}/json", headers={"User-Agent": "sam-Assistant"})
             with urllib.request.urlopen(req, timeout=0.5) as resp:
                 if resp.status == 200:
                     cdp_tabs = json.loads(resp.read().decode("utf-8"))
@@ -456,7 +456,7 @@ class BrowserController:
 
     def _get_speech_service(self):
         try:
-            from ws.server import assistant
+            from services.assistant_manager import assistant
             return assistant.speech
         except Exception:
             try:

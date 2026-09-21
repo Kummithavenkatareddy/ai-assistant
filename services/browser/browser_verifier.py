@@ -1,5 +1,5 @@
 """
-Browser Verifier and State-Based Polling for Buddy P1.0.
+Browser Verifier and State-Based Polling for sam P1.0.
 
 Provides deterministic verification of browser actions without arbitrary sleep delays.
 Uses bounded polling on DOM state, URL changes, and result containers.

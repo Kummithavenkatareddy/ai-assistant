@@ -1,8 +1,8 @@
-# BUDDY — System Architecture
+# sam — System Architecture
 
 ## 1. Architecture Purpose
 
-BUDDY is designed as a **general-purpose Windows AI agent**, not as a collection of independent automation scripts.
+sam is designed as a **general-purpose Windows AI agent**, not as a collection of independent automation scripts.
 
 The architecture separates:
 
@@ -18,7 +18,7 @@ The central architectural principle is:
 
 > **The AI decides WHAT should happen. The automation platform decides HOW it should happen.**
 
-This separation allows BUDDY to support many Windows applications without embedding application-specific implementation details into the AI agent.
+This separation allows sam to support many Windows applications without embedding application-specific implementation details into the AI agent.
 
 ---
 
@@ -122,7 +122,7 @@ This separation allows BUDDY to support many Windows applications without embedd
 
 # 3. Architectural Layers
 
-BUDDY is divided into logical layers.
+sam is divided into logical layers.
 
 ```text
 Layer 1   User Interface / Input
@@ -160,7 +160,7 @@ Example:
 
 ```text
 User:
-"Open VS Code and open my Buddy project."
+"Open VS Code and open my sam project."
 ```
 
 The input layer forwards the request to the Executive Agent.
@@ -223,7 +223,7 @@ OpenRouter
 
 The local model should be loaded once and remain resident during normal operation.
 
-The AI Gateway provides a consistent interface to the rest of BUDDY.
+The AI Gateway provides a consistent interface to the rest of sam.
 
 The gateway may support:
 
@@ -454,7 +454,7 @@ The router can determine that VSCodeCapability provides a more specialized imple
 
 # 14. Automation Mechanisms
 
-BUDDY should support multiple execution mechanisms.
+sam should support multiple execution mechanisms.
 
 ## Priority order
 
@@ -513,7 +513,7 @@ assumed interface
 
 Windows UI Automation is the primary general-purpose structured desktop automation mechanism.
 
-It should allow BUDDY to inspect applications through accessibility information.
+It should allow sam to inspect applications through accessibility information.
 
 Potential information:
 
@@ -1093,7 +1093,7 @@ Specialized capabilities should reuse generic automation primitives whenever pos
 User:
 
 ```text
-"Open my Buddy project in VS Code."
+"Open my sam project in VS Code."
 ```
 
 Executive Agent:
@@ -1171,7 +1171,7 @@ The user does not need to know which mechanism was used.
 User:
 
 ```text
-"Run the tests in my Buddy project."
+"Run the tests in my sam project."
 ```
 
 Possible flow:
@@ -1258,7 +1258,7 @@ TaskContext
 └── recovery_history
 ```
 
-This allows BUDDY to reason about what has already happened.
+This allows sam to reason about what has already happened.
 
 ---
 
@@ -1292,7 +1292,7 @@ The exact state model can evolve.
 
 # 39. Concurrency Model
 
-BUDDY should separate:
+sam should separate:
 
 ```text
 Input
@@ -1348,7 +1348,7 @@ Executive Agent
 
 The listening subsystem should remain separate from execution.
 
-BUDDY should not require the voice listener to restart whenever an action is being executed.
+sam should not require the voice listener to restart whenever an action is being executed.
 
 ---
 
@@ -1432,7 +1432,7 @@ Logs should include enough context to diagnose failures without exposing unneces
 
 # 44. Observability
 
-BUDDY should eventually expose internal execution state for debugging.
+sam should eventually expose internal execution state for debugging.
 
 Useful information:
 
@@ -1674,7 +1674,7 @@ The final system should conceptually look like:
                    EXECUTIVE AGENT
 ```
 
-This architecture is the foundation for BUDDY becoming a genuine Windows computer-use agent rather than a collection of application-specific automation scripts.
+This architecture is the foundation for sam becoming a genuine Windows computer-use agent rather than a collection of application-specific automation scripts.
 
 ```
 ```

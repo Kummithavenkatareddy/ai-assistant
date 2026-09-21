@@ -36,6 +36,7 @@ class InterruptRouter:
         
         # 1. Stop active TTS playback immediately
         try:
+            logger.info(f"[TTS][INTERRUPT_REQUESTED] source=interrupt_router reason=user_interrupt_{text.lower().strip()} caller_thread={threading.current_thread().name}")
             interrupt_speech()
             logger.info("[InterruptRouter] Active speech interrupted.")
         except Exception as e:
@@ -54,7 +55,7 @@ class InterruptRouter:
 
         # 3. Emit IDLE state to UI
         try:
-            from ws.events import emit_event
+            from core.events import emit_event
             emit_event("IDLE")
         except Exception as e:
             logger.warning(f"[InterruptRouter] Failed to emit IDLE event: {e}")

@@ -177,7 +177,7 @@ def test_g_browser_open_is_terminal():
          patch("browser.browser_controller.BrowserController.switch_to_tab") as mock_switch, \
          patch("core.vision_manager.VisionManager.describe_screen") as mock_vision, \
          patch.object(agent, "_replan_on_failure") as mock_replan, \
-         patch("ws.server.assistant") as mock_assistant:
+         patch("services.assistant_manager.assistant") as mock_assistant:
 
         mock_speech = MagicMock()
         mock_speech.speak.side_effect = lambda t, e=None: e.set() if e else None

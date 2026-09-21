@@ -7,7 +7,7 @@ from logs.logger import logger
 from core.vision_interfaces import ContextInjector
 import ai
 
-SYSTEM_PROMPT = """You are the Conversation Manager and Brain for Buddy, an intelligent, personal desktop AI assistant.
+SYSTEM_PROMPT = """You are the Conversation Manager and Brain for Sam, an intelligent, personal desktop AI assistant.
 Your job is to analyze the user's input in the context of the conversation history, developer activities, and system memories, update the conversation state, and determine if the input is a conversational 'CHAT' or a desktop 'ACTION'.
 
 CLASSIFICATION RULES:
@@ -353,7 +353,7 @@ class ConversationManager:
         
         active_project = "global"
         try:
-            from ws.server import assistant
+            from services.assistant_manager import assistant
             if assistant and getattr(assistant, "project_tracker", None):
                 active_project = assistant.project_tracker.active_project_name
         except Exception:
@@ -647,7 +647,7 @@ class ConversationManager:
                 self.save_state()
                 return {"classification": "CHAT", "response": response}
 
-        if lower_text in ("pause goal", "pause execution", "pause buddy", "pause"):
+        if lower_text in ("pause goal", "pause execution", "pause sam", "pause"):
             paused_names = exec_agent.pause_goal()
             response = "I have paused the current goal." if paused_names else "No active goal to pause."
             self.messages.append({"role": "user", "content": text})
@@ -659,7 +659,7 @@ class ConversationManager:
                 "classification": "CHAT",
                 "response": response
             }
-        elif lower_text in ("resume goal", "resume execution", "resume buddy", "resume"):
+        elif lower_text in ("resume goal", "resume execution", "resume sam", "resume"):
             resumed_names = exec_agent.resume_goal()
             response = "Resuming goal execution." if resumed_names else "No paused goal to resume."
             self.messages.append({"role": "user", "content": text})
@@ -671,7 +671,7 @@ class ConversationManager:
                 "classification": "CHAT",
                 "response": response
             }
-        elif lower_text in ("cancel goal", "cancel execution", "cancel buddy", "cancel", "stop goal", "stop"):
+        elif lower_text in ("cancel goal", "cancel execution", "cancel sam", "cancel sam", "cancel", "stop goal", "stop"):
             cancelled_names = exec_agent.cancel_goal()
             response = "I have cancelled the active goal." if cancelled_names else "No active goal to cancel."
             self.messages.append({"role": "user", "content": text})
@@ -892,7 +892,7 @@ class ConversationManager:
                 elif lower_text in ("you", "i'm gonna leave", "go ahead"):
                     fallback_response = "I'm here. How can I help you?"
                 else:
-                    fallback_response = "Hey Reddy, Buddy here. How can I help with your coding workspace today?"
+                    fallback_response = "Hey Reddy, Sam here. How can I help with your workspace today?"
                 
                 self.messages.append({"role": "assistant", "content": fallback_response})
                 self.last_assistant_message = fallback_response
@@ -966,14 +966,14 @@ class ConversationManager:
             return "Sorry, I couldn't complete that action."
 
         logger.info("[TRACE] AI_OUTCOME_REQUEST")
-        prompt = f"""You are Buddy, the intelligent personal desktop AI assistant.
+        prompt = f"""You are Sam, the intelligent personal desktop AI assistant.
 Reddy gave the command: "{original_command}"
 
 We executed the planned actions. Here are the structured verified execution results:
 {json.dumps(execution_results, indent=2)}
 
 Generate an extremely short, natural, conversational spoken response directly to Reddy explaining the outcome (under 8 words).
-Speak directly as Buddy. Never sound robotic. Do NOT quote, explain details, or print markdown.
+Speak directly as Sam. Never sound robotic. Do NOT quote, explain details, or print markdown.
 Example GOOD: "Done.", "I've opened VS Code.", "I've sent the message."
 """
         try:

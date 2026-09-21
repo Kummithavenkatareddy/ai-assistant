@@ -1,6 +1,6 @@
-# Buddy AI Assistant
+# sam AI Assistant
 
-Buddy is an advanced, modular AI Assistant designed to run locally on your machine. It features a service-oriented architecture providing voice interaction, wake-word detection, system automation, vision capabilities, and browser automation.
+sam is an advanced, modular AI Assistant designed to run locally on your machine. It features a service-oriented architecture providing voice interaction, wake-word detection, system automation, vision capabilities, and browser automation.
 
 ## Features
 
@@ -16,7 +16,7 @@ Buddy is an advanced, modular AI Assistant designed to run locally on your machi
 
 ## Project Structure
 
-- `main.py`: The entry point for the production version of Buddy.
+- `main.py`: The entry point for the production version of sam.
 - `services/`: Core service managers (Assistant Manager, Tray Service, Speech Service, Wake Word Service).
 - `actions/`: Specialized modules for executing system, app, vision, and terminal actions.
 - `speech/` & `wakeword/`: Audio processing and listening loops.

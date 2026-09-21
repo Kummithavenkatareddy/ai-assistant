@@ -42,7 +42,7 @@ class SessionSummaryEngine:
         for t in tasks:
             tasks_str += f"- Task: '{t.get('task_text')}', Status: '{t.get('status')}'\n"
             
-        prompt = f"""You are the session summary engine for the Buddy Assistant.
+        prompt = f"""You are the session summary engine for the sam Assistant.
 Analyze the user's commands and system actions from today's work session and generate a structured summary.
 
 Work Session logs:

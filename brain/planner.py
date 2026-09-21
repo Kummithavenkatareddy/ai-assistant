@@ -1,5 +1,5 @@
 """
-Intent planner for Buddy.
+Intent planner for sam.
 
 Uses Gemini to convert natural-language voice commands into a structured
 IntentResult. Falls back gracefully if Gemini is unavailable.

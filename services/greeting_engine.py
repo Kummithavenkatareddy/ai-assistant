@@ -1,15 +1,27 @@
 from typing import Dict, Any, Tuple
 from logs.logger import logger
-from brain.gemini_client import ask_gemini
-from core.llm_providers.ollama_client import OllamaClient
 import time
+import os
 
 class GreetingEngine:
+    SYSTEM_INSTRUCTION = """You are Sam, a highly intelligent, personal desktop AI assistant.
+Your goal is to greet Reddy dynamically and energetically based on the current context summary provided.
+
+Rules:
+1. Speak directly to Reddy.
+2. Be friendly, energetic, and natural. Keep it short (under 12 words).
+3. Self-refer as Sam. Example: "Hey! Sam is online and ready. What are we working on?"
+"""
+
     def __init__(self) -> None:
-        self.ollama_client = OllamaClient()
+        try:
+            from core.llm_providers.ollama_client import OllamaClient
+            self.ollama_client = OllamaClient()
+        except Exception:
+            self.ollama_client = None
 
     def generate_greeting(self, context: Dict[str, Any]) -> Tuple[str, str, float]:
-        """Generates a dynamic greeting using Ollama with fallback to Gemini."""
+        """Generates dynamic greeting using AI Gateway / Provider with fast fallback to Sam greeting."""
         prompt = f"""Generate a personalized greeting for the user based on this context:
 - Time of Day: {context.get('time_of_day')}
 - Day of Week: {context.get('day_of_week')}
@@ -19,65 +31,51 @@ class GreetingEngine:
 - Current Project: {context.get('current_project')}
 - Recent Interactions: {context.get('recent_interactions')}
 """
-        if context.get("session_summary"):
-            sum_data = context["session_summary"]
-            prompt += f"""
-Previous Work Session Summary:
-- Summary: {sum_data.get('summary_text')}
-- Achievements: {sum_data.get('achievements')}
-- Next Suggested Task: {sum_data.get('next_suggested_task')}
-"""
-        if context.get("yesterday_summary"):
-            prompt += f"""
-Yesterday's Memory Summary:
-{context.get('yesterday_summary')}
-"""
-        logger.info("[GreetingEngine] Generating greeting...")
         start_time = time.time()
         greeting = ""
         source = "unknown"
 
-        # 1. Try active provider first
-        import os
-        import ai
-        active_provider = os.getenv("AI_PROVIDER", "gemini").lower().strip()
-        try:
-            logger.info(f"[GreetingEngine] Querying Gateway active provider: {active_provider}...")
-            res = ai.generate_chat(
-                prompt=prompt,
-                system_instruction=GreetingEngine.SYSTEM_INSTRUCTION,
-                temperature=0.7,
-                provider=active_provider
-            )
-            greeting = res["text"]
-            source = active_provider
-        except Exception as e:
-            logger.warning(f"[GreetingEngine] Active provider {active_provider} query failed: {e}. Falling back to Gemini.")
+        active_provider = os.getenv("AI_PROVIDER", "").lower().strip()
+        if active_provider:
+            try:
+                import ai
+                logger.info(f"[GreetingEngine] Querying Gateway provider: {active_provider}...")
+                res = ai.generate_chat(
+                    prompt=prompt,
+                    system_instruction=GreetingEngine.SYSTEM_INSTRUCTION,
+                    temperature=0.7,
+                    provider=active_provider
+                )
+                if isinstance(res, dict) and res.get("text"):
+                    greeting = res["text"]
+                    source = active_provider
+            except Exception as e:
+                logger.debug(f"[GreetingEngine] AI greeting query skipped/failed: {e}")
 
-        # 2. Fallback to Gemini
+        # Fallback to Gemini if active provider was not Gemini and failed
         if not greeting and active_provider != "gemini":
             try:
-                logger.info("[GreetingEngine] Querying Gemini fallback via Gateway...")
+                import ai
+                logger.info("[GreetingEngine] Querying fallback provider: gemini...")
                 res = ai.generate_chat(
                     prompt=prompt,
                     system_instruction=GreetingEngine.SYSTEM_INSTRUCTION,
                     temperature=0.7,
                     provider="gemini"
                 )
-                greeting = res["text"]
-                source = "gemini"
+                if isinstance(res, dict) and res.get("text"):
+                    greeting = res["text"]
+                    source = "gemini"
             except Exception as e:
-                logger.error(f"[GreetingEngine] Gemini fallback failed: {e}")
+                logger.debug(f"[GreetingEngine] Gemini fallback failed: {e}")
 
-        # 3. Hardcoded Fallback (if both LLMs fail)
         if not greeting:
-            source = "hardcoded_fallback"
-            time_of_day = context.get('time_of_day', 'day')
-            project = context.get('current_project', '')
-            if project:
-                greeting = f"Good {time_of_day} Reddy. I see we're in the {project} project directory. What's the mission?"
+            project = context.get('current_project', '') or context.get('active_project', '')
+            if project and project != 'global':
+                greeting = f"Hey! Sam is online and ready for {project}. What are we working on?"
             else:
-                greeting = f"Good {time_of_day} Reddy. Buddy is online and ready. What are we building today?"
+                greeting = "Hey! Sam is online and ready. What are we working on?"
+            source = "canonical_sam"
 
         duration = time.time() - start_time
         # Clean formatting
@@ -86,21 +84,5 @@ Yesterday's Memory Summary:
         elif greeting.startswith("'") and greeting.endswith("'"):
             greeting = greeting[1:-1]
 
-        logger.info(
-            f"[GreetingEngine] Greeting Generated | Source: {source} | Duration: {duration:.2f}s | "
-            f"Greeting: '{greeting}'"
-        )
+        logger.info(f"[GreetingEngine] Greeting Selected: '{greeting}' (source: {source}, dur: {duration:.2f}s)")
         return greeting, source, duration
-
-GreetingEngine.SYSTEM_INSTRUCTION = """You are Buddy, a highly intelligent, personal desktop AI assistant.
-Your goal is to greet the user dynamically based on the current context summary provided.
-
-Rules:
-1. Speak directly to the user, Reddy.
-2. Be friendly, curious, and professional. Avoid robotic or standard assistant phrases.
-3. NEVER say "Hello sir", "How can I help you", or similar generic templates.
-4. Mention details from the context summary (like open apps, time of day, active project, or day of week) naturally to show session awareness.
-5. If a 'Previous Work Session Summary' or 'Yesterday's Memory Summary' is provided, you MUST greet Reddy by recalling what was achieved last time/yesterday and asking if he wants to continue with the next suggested task or reference the previous work naturally.
-6. Keep your response brief, natural, and conversational (1-3 sentences maximum).
-7. Return ONLY the plain text of your greeting. No markdown, no JSON, no quotes.
-"""

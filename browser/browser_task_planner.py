@@ -1,5 +1,5 @@
 """
-Browser Task Planner for Buddy Phase 2.
+Browser Task Planner for sam Phase 2.
 Translates user natural language into structured BrowserTask objects
 without invoking LLMs for standard, deterministic browser commands.
 """

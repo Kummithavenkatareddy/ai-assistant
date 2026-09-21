@@ -126,7 +126,7 @@ def test_concurrency_inference_lock(clean_engine, mock_imports):
 def test_text_reasoning_local_success(clean_engine, mock_imports):
     """Verify text reasoning query resolves locally and is parsed as a valid IntentResult."""
     engine = clean_engine
-    mock_json = '[{"action": "whatsapp_send", "contact": "Suhas", "message": "hello from Buddy"}]'
+    mock_json = '[{"action": "whatsapp_send", "contact": "Suhas", "message": "hello from sam"}]'
     
     with patch.object(engine, "generate_plan", return_value=mock_json):
         prompt = "Send a WhatsApp message to Suhas"

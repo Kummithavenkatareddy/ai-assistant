@@ -1,7 +1,7 @@
 from logs.logger import logger
 
 class LifecycleManager:
-    """Manages the active lifecycle session state of the Buddy AI Assistant."""
+    """Manages the active lifecycle session state of the sam AI Assistant."""
 
     def __init__(self) -> None:
         self.is_active = False

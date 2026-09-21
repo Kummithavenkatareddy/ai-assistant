@@ -1,5 +1,5 @@
 """
-Browser Capability Registry for Buddy Phase 2.
+Browser Capability Registry for sam Phase 2.
 Declares supported browser actions, constraints, and safety policies.
 """
 

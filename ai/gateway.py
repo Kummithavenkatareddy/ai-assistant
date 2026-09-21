@@ -190,7 +190,8 @@ def generate_chat(
             if err_type == "billing_402":
                 set_provider_cooldown(p_name, 60.0, reason=f"402 Payment Required: {sanitized_err}")
             elif err_type == "rate_limit_429":
-                set_provider_cooldown(p_name, 30.0, reason=f"429 Rate Limit: {sanitized_err}")
+                set_provider_cooldown(p_name, 60.0, reason=f"429 Rate Limit: {sanitized_err}")
+                logger.warning(f"[{p_name.upper()}_COOLDOWN] Entered 60.0s cooldown due to HTTP 429. Skipping {p_name.upper()}.")
             elif err_type == "timeout":
                 set_provider_cooldown(p_name, 15.0, reason="Timeout")
 
@@ -254,7 +255,8 @@ def generate_vision(
             if err_type == "billing_402":
                 set_provider_cooldown(p_name, 60.0, reason=f"402 Payment Required: {sanitized_err}")
             elif err_type == "rate_limit_429":
-                set_provider_cooldown(p_name, 30.0, reason=f"429 Rate Limit: {sanitized_err}")
+                set_provider_cooldown(p_name, 60.0, reason=f"429 Rate Limit: {sanitized_err}")
+                logger.warning(f"[{p_name.upper()}_COOLDOWN] Entered 60.0s cooldown due to HTTP 429. Skipping {p_name.upper()}.")
             elif err_type == "timeout":
                 set_provider_cooldown(p_name, 15.0, reason="Timeout")
 

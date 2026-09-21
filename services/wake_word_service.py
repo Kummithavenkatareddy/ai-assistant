@@ -20,15 +20,24 @@ class WakeWordService:
         if self.detector and hasattr(self.detector, "last_detection_timestamp"):
             self.detector.last_detection_timestamp = value
 
-    def start(self) -> bool:
+    def start(self, audio_device=None) -> bool:
         try:
-            self.detector = WakeWordDetector()
+            from speech.audio_utils import AudioDeviceManager
+            if audio_device is None:
+                audio_device = AudioDeviceManager.get_input_device(caller="WakeWordService.start", purpose="wake_detection")
+            self.detector = WakeWordDetector(audio_device=audio_device)
+            self.detector.start()
             logger.info("[WakeWordService] Started successfully.")
             return True
         except Exception as exc:
             logger.error(f"[WakeWordService] Failed to start: {exc}")
             self.detector = None
             return False
+
+    def stop(self) -> None:
+        """Stop wake word detector."""
+        if self.detector is not None and hasattr(self.detector, "stop"):
+            self.detector.stop()
 
     def pause(self) -> None:
         """Pause wake word detection to release the microphone for another component."""

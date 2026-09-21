@@ -1,5 +1,5 @@
 """
-AbhiBus Capability for Buddy P1.0.
+AbhiBus Capability for sam P1.0.
 
 Provides deterministic bus search on AbhiBus with city/date normalization
 and strict safeguards preventing automated booking or payments.

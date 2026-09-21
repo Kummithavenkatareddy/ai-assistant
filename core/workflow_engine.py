@@ -15,7 +15,7 @@ from core.workflow_context import (
     FAILED,
     SKIPPED,
 )
-from ws.events import emit_event, emit_chain_event
+from core.events import emit_event, emit_chain_event
 from core.request_context import get_request_id
 
 _APP_LAUNCH_DELAY_SEC = 2.0
@@ -178,9 +178,9 @@ def execute_workflow(
     emit_chain_event("WORKFLOW_COMPLETE", {"summary": summary})
     logger.info(f"[WorkflowEngine] Workflow complete: {summary}")
 
-    # Write Execution Metrics to logs/buddy_metrics.json (thread-safe and atomic)
-    metrics_path = "logs/buddy_metrics.json"
-    temp_path = "logs/buddy_metrics.json.tmp"
+    # Write Execution Metrics to logs/sam_metrics.json (thread-safe and atomic)
+    metrics_path = "logs/sam_metrics.json"
+    temp_path = "logs/sam_metrics.json.tmp"
     try:
         with _metrics_lock:
             os.makedirs(os.path.dirname(metrics_path), exist_ok=True)

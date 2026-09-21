@@ -1,12 +1,12 @@
 """
-Persistent memory manager for Buddy.
+Persistent memory manager for sam.
 
 All data lives in database/memory.db with four tables:
 
-  contacts     — facts Buddy knows about people
+  contacts     — facts sam knows about people
   preferences  — user settings / key-value pairs
   shortcuts    — named file paths, URLs, or commands
-  history      — log of every command Buddy processed
+  history      — log of every command sam processed
 
 Public API (module-level helpers):
     remember(category, key, value)  → bool
@@ -410,7 +410,7 @@ class ShortcutsTable:
 # ===========================================================================
 
 class HistoryTable:
-    """Append-only log of every command Buddy processed."""
+    """Append-only log of every command sam processed."""
 
     def __init__(self, db: _DB) -> None:
         self._db = db
@@ -460,7 +460,7 @@ class HistoryTable:
 
 class MemoryManager:
     """
-    Unified interface for Buddy's persistent memory.
+    Unified interface for sam's persistent memory.
 
     Usage:
         mem = MemoryManager()

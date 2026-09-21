@@ -59,7 +59,7 @@ def test_interrupt_router_classification_and_execution():
     assert InterruptRouter.is_interrupt("open spotify") is False
 
     with patch("services.interrupt_router.interrupt_speech") as mock_interrupt_speech, \
-         patch("ws.events.emit_event") as mock_emit:
+         patch("core.events.emit_event") as mock_emit:
         
         handled = InterruptRouter.handle_interrupt("cancel that", source="VOICE")
         assert handled is True

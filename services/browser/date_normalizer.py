@@ -1,5 +1,5 @@
 """
-Deterministic Date and City Normalization for Buddy P1.0.
+Deterministic Date and City Normalization for sam P1.0.
 
 Provides reliable calendar arithmetic and entity normalization in the
 user's local timezone without relying on LLM hallucination for dates.

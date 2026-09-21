@@ -189,13 +189,13 @@ class EpisodicMemoryManager:
             
         active_project = "global"
         try:
-            from ws.server import assistant
+            from services.assistant_manager import assistant
             if assistant and getattr(assistant, "project_tracker", None):
                 active_project = assistant.project_tracker.active_project_name
         except Exception:
             pass
             
-        prompt = f"""You are the Episodic Memory Manager for Buddy, a desktop AI assistant.
+        prompt = f"""You are the Episodic Memory Manager for sam, a desktop AI assistant.
 Analyze the following user activities from a recent episode of interaction to determine if it's a meaningful experience to store, and summarize it:
 
 Reason for ending episode: {reason}
@@ -213,7 +213,7 @@ Conversation messages:
 Your task is to:
 1. Determine if this episode represents a meaningful experience/event in the user's day (e.g. coding a feature, researching a topic, listening to music while working, discussing an architectural design, etc.).
    If it is just noise (e.g. brief accidental window switching, idle time, or no real task or interaction took place), set "meaningful" to false.
-2. If it is meaningful, summarize it into a natural, human-like episodic memory (e.g. "Worked on Buddy AI Assistant", "Watched YouTube tutorials about AI agents", "Played Spotify while coding").
+2. If it is meaningful, summarize it into a natural, human-like episodic memory (e.g. "Worked on sam AI Assistant", "Watched YouTube tutorials about AI agents", "Played Spotify while coding").
 3. Determine the importance of this event (1 to 10 scale).
 4. Estimate Reddy's emotion (e.g., focused, happy, frustrated, neutral).
 5. Identify any follow-up tasks or next steps discussed or implied.
@@ -221,10 +221,10 @@ Your task is to:
 Respond ONLY with a valid JSON object in the following format:
 {{
   "meaningful": true,
-  "summary": "Worked on Buddy AI Assistant memory module",
+  "summary": "Worked on sam AI Assistant memory module",
   "people": ["Reddy"],
   "applications": ["VS Code", "Chrome"],
-  "project": "Buddy AI Assistant",
+  "project": "sam AI Assistant",
   "websites": ["github.com"],
   "topic": "Episodic Memory",
   "importance": 7,
@@ -285,13 +285,13 @@ Respond ONLY with a valid JSON object in the following format:
             
         active_project = "global"
         try:
-            from ws.server import assistant
+            from services.assistant_manager import assistant
             if assistant and getattr(assistant, "project_tracker", None):
                 active_project = assistant.project_tracker.active_project_name
         except Exception:
             pass
             
-        prompt = f"""You are the Episodic Memory Manager for Buddy.
+        prompt = f"""You are the Episodic Memory Manager for sam.
 The user explicitly asked to remember something. Analyze the user text and conversation context to extract the precise fact/memory:
 
 User instruction: {text}
@@ -307,7 +307,7 @@ Respond ONLY with a valid JSON object in the following format:
   "summary": "Reddy prefers working on the visual module on Sundays",
   "people": ["Reddy"],
   "applications": [],
-  "project": "Buddy AI Assistant",
+  "project": "sam AI Assistant",
   "websites": [],
   "topic": "Preferences",
   "importance": 9,
@@ -452,7 +452,7 @@ Respond ONLY with a valid JSON object in the following format:
         except Exception:
             date_display = date_str
             
-        prompt = f"""You are the Episodic Memory Manager for Buddy.
+        prompt = f"""You are the Episodic Memory Manager for sam.
 Generate a cohesive daily summary for Reddy of the activities done on {date_display} based on the following list of episodic memories recorded throughout the day:
 
 Episodic Memories:

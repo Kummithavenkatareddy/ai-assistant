@@ -209,9 +209,9 @@ class VisionManager:
             self._log_and_persist(question, local_scene, latency)
             return local_scene
 
-        # 2. Cloud provider fallback (only if allowed by policy)
-        if not allow_cloud_fallback:
-            logger.info(f"[VISION] Cloud fallback disallowed for this operation (state={state.value}).")
+        # 2. Cloud provider fallback (only if allowed by policy and on explicit error/fallback)
+        if not allow_cloud_fallback or state == LocalVisionState.LOCAL_VISION_NO_RESULT:
+            logger.info(f"[VISION] Cloud fallback skipped (state={state.value}, allow_cloud_fallback={allow_cloud_fallback}).")
             empty_scene = VisualScene(
                 elements=[],
                 summary="No visual elements detected.",
@@ -450,7 +450,7 @@ class VisionManager:
         Legacy compatibility method — matches the old VisionManager.capture_and_analyze() signature.
         Returns the same dict format as before so ActionExecutor doesn't break.
         """
-        from ws.events import emit_chain_event
+        from core.events import emit_chain_event
 
         if capture_type == "region" and bbox:
             scene = self.describe_region(bbox, question)

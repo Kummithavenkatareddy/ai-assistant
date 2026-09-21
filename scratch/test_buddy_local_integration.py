@@ -10,7 +10,7 @@ from PIL import Image
 
 def main():
     print("=" * 60)
-    print("BUDDY LOCAL-MODEL SUBSYSTEM INTEGRATION VERIFICATION")
+    print("sam LOCAL-MODEL SUBSYSTEM INTEGRATION VERIFICATION")
     print("=" * 60)
 
     states = {
@@ -18,7 +18,7 @@ def main():
         "MODEL_INITIALIZED": False,
         "MODEL_TEXT_INFERENCE_WORKING": False,
         "MODEL_VISION_INFERENCE_WORKING": False,
-        "MODEL_USED_BY_BUDDY": False
+        "MODEL_USED_BY_sam": False
     }
 
     model_dir = os.path.abspath("models/Qwen2.5-VL-7B-int4")
@@ -33,7 +33,7 @@ def main():
         print(f"✗ MODEL_FILES_VALID FAILED: bin file missing or size mismatch.")
         sys.exit(1)
 
-    # Step 2: Initialize via Buddy's LocalModelEngine
+    # Step 2: Initialize via sam's LocalModelEngine
     print("\n[Step 2] Initializing via core.local_model_engine.get_local_model_engine()...")
     from core.local_model_engine import get_local_model_engine, LocalModelEngineState
     engine = get_local_model_engine()
@@ -91,8 +91,8 @@ def main():
     else:
         print("✗ MODEL_VISION_INFERENCE_WORKING FAILED: Empty vision response.")
 
-    # Step 5: Test Buddy Execution Path Integration (llm_router & ai.gateway)
-    print("\n[Step 5] Testing Buddy Intent Routing & AI Gateway Integration...")
+    # Step 5: Test sam Execution Path Integration (llm_router & ai.gateway)
+    print("\n[Step 5] Testing sam Intent Routing & AI Gateway Integration...")
     import ai
     from core.llm_router import route_intent
 
@@ -116,7 +116,7 @@ def main():
     print(f"AI Gateway Vision: Provider={gw_vis_res.get('provider')} | Model={gw_vis_res.get('model')} | Latency={t_gw_vis:.3f}s")
     assert gw_vis_res.get("provider") == "local", f"Expected vision provider 'local', got {gw_vis_res.get('provider')}"
 
-    # C. Intent Routing via Buddy's route_intent
+    # C. Intent Routing via sam's route_intent
     # Test 1: Normal text command
     print("\nRouting Test 1: Normal text command ('start notepad')...")
     intent1 = route_intent("start notepad")
@@ -139,8 +139,8 @@ def main():
     goal = agent.set_goal("open notepad", plan=[{"action": "open_app", "target": "notepad"}])
     print(f"Goal created in ExecutiveAgent: Goal ID={goal.goal_id[:8]} | Initial Status={goal.status}")
 
-    states["MODEL_USED_BY_BUDDY"] = True
-    print("✓ MODEL_USED_BY_BUDDY: All runtime calls successfully processed by local Qwen2.5-VL-7B-int4!")
+    states["MODEL_USED_BY_sam"] = True
+    print("✓ MODEL_USED_BY_sam: All runtime calls successfully processed by local Qwen2.5-VL-7B-int4!")
 
     # Step 6: Verify Fallback Behavior
     print("\n[Step 6] Verifying Fallback Behavior (Local -> Gemini -> OpenRouter)...")

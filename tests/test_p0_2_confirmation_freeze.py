@@ -1,5 +1,5 @@
 """
-Regression tests for BUDDY — P0.2 CRITICAL FIX
+Regression tests for sam — P0.2 CRITICAL FIX
 Non-blocking confirmation, zero resource locks during WAITING_FOR_USER,
 action capability registration, explicit permissions, and no-replan loop.
 """
@@ -141,7 +141,7 @@ def test_zero_resource_locks_held_during_waiting_for_user():
         assert lock.locked() is False, f"Lock {lock_name} is already locked!"
     
     # Execute a step that triggers confirmation
-    with patch("ws.server.assistant") as mock_asst:
+    with patch("services.assistant_manager.assistant") as mock_asst:
         mock_asst.executor = ActionExecutor(MagicMock())
         res = agent.execute_step({"action": "terminal_run", "command": "git push"}, goal=goal)
         
@@ -294,7 +294,7 @@ def test_unsupported_action_no_vision_no_replan():
     mock_browser_ctrl = MagicMock()
     mock_browser_ctrl.get_browser_pages_info.return_value = []
     
-    with patch("ws.server.assistant") as mock_asst, \
+    with patch("services.assistant_manager.assistant") as mock_asst, \
          patch("core.local_model_engine.get_local_model_engine") as mock_vlm, \
          patch("browser.browser_controller.BrowserController.get", return_value=mock_browser_ctrl), \
          patch("core.executive_agent._query_ai_gateway", return_value='{"action": "goal_completed", "parameters": {}}'), \

@@ -57,7 +57,7 @@ def find_existing_browser_target(target_domain: str) -> Dict[str, Any]:
 
     # 1. Inspect CDP endpoint if available
     try:
-        req = urllib.request.Request(f"{CDP_ENDPOINT}/json", headers={"User-Agent": "Buddy-Assistant"})
+        req = urllib.request.Request(f"{CDP_ENDPOINT}/json", headers={"User-Agent": "sam-Assistant"})
         with urllib.request.urlopen(req, timeout=1.0) as resp:
             if resp.status == 200:
                 cdp_tabs = json.loads(resp.read().decode("utf-8"))
@@ -167,7 +167,7 @@ def activate_cdp_tab(tab_id: str) -> bool:
         return False
     try:
         url = f"{CDP_ENDPOINT}/json/activate/{tab_id}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Buddy-Assistant"})
+        req = urllib.request.Request(url, headers={"User-Agent": "sam-Assistant"})
         with urllib.request.urlopen(req, timeout=1.0) as resp:
             return resp.status == 200
     except Exception as exc:

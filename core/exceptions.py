@@ -1,7 +1,7 @@
 import sys
 
-class BuddyError(Exception):
-    """Base exception for Buddy AI Assistant errors."""
+class samError(Exception):
+    """Base exception for sam AI Assistant errors."""
     def __init__(self, message: str, user_message: str = "An unexpected error occurred.", root_cause: Exception = None):
         super().__init__(message)
         self.user_message = user_message
@@ -9,43 +9,43 @@ class BuddyError(Exception):
         self.stack_trace = sys.exc_info()[2]
 
 
-class AppLaunchError(BuddyError):
+class AppLaunchError(samError):
     """Raised when an application fails to launch or verify."""
     pass
 
 
-class IntentResolutionError(BuddyError):
+class IntentResolutionError(samError):
     """Raised when intent router or LLMs fail to resolve commands."""
     pass
 
 
-class WorkflowError(BuddyError):
+class WorkflowError(samError):
     """Raised when a workflow execution encounters a critical step failure."""
     pass
 
 
-class BrowserError(BuddyError):
+class BrowserError(samError):
     """Raised when Playwright browser automation fails."""
     pass
 
 
-class WhatsAppError(BuddyError):
+class WhatsAppError(samError):
     """Raised when WhatsApp Web messaging fails or logs out."""
     pass
 
 
-class SpeechError(BuddyError):
+class SpeechError(samError):
     """Raised when speech recognition, VAD, or TTS fails."""
     pass
 
 
-class LocalInferenceError(BuddyError):
+class LocalInferenceError(samError):
     """Raised when local model inference fails (OOM, load error, generation error).
     The LLM router catches this to trigger cloud fallback."""
     pass
 
 
-class ElementNotFoundError(BuddyError):
+class ElementNotFoundError(samError):
     """Raised when a UI element is not found during Native/UIA control lookup."""
     pass
 

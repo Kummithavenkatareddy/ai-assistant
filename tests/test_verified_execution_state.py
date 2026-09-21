@@ -63,7 +63,7 @@ def test_failed_action_does_not_emit_action_succeeded():
         bus_mock.publish.side_effect = mock_publish
         mock_bus_fn.return_value = bus_mock
 
-        with patch("ws.server.assistant") as mock_assistant:
+        with patch("services.assistant_manager.assistant") as mock_assistant:
             mock_speech = MagicMock()
             mock_assistant.speech = mock_speech
 

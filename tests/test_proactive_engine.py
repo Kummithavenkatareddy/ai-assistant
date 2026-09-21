@@ -35,32 +35,36 @@ def test_decision_scoring_above_and_below_threshold():
     engine._speak_initiative = MagicMock()
     
     # 1. Below threshold: importance=0.8, confidence=0.8 -> score = 0.64 <= 0.70 (silent)
-    with patch("services.proactive_suggestion_engine.ask_ai_general") as mock_ask:
-        mock_ask.return_value = json.dumps({
-            "should_speak": True,
-            "initiative_type": "Reminder",
-            "text": "Hello below",
-            "importance": 0.8,
-            "confidence": 0.8,
-            "reasoning": "test"
-        })
+    with patch("ai.generate_chat") as mock_ai:
+        mock_ai.return_value = {
+            "text": json.dumps({
+                "should_speak": True,
+                "initiative_type": "Reminder",
+                "text": "Hello below",
+                "importance": 0.8,
+                "confidence": 0.8,
+                "reasoning": "test"
+            })
+        }
         engine._run_llm_proactivity_check({}, "100%", "online")
         engine._speak_initiative.assert_not_called()
         
     # 2. Above threshold: importance=0.9, confidence=0.9 -> score = 0.81 > 0.70 (speaks)
-    with patch("services.proactive_suggestion_engine.ask_ai_general") as mock_ask:
-        mock_ask.return_value = json.dumps({
-            "should_speak": True,
-            "initiative_type": "Reminder",
-            "text": "Hello above",
-            "importance": 0.9,
-            "confidence": 0.9,
-            "reasoning": "test"
-        })
+    with patch("ai.generate_chat") as mock_ai:
+        mock_ai.return_value = {
+            "text": json.dumps({
+                "should_speak": True,
+                "initiative_type": "Reminder",
+                "text": "Hello above",
+                "importance": 0.9,
+                "confidence": 0.9,
+                "reasoning": "test"
+            })
+        }
         engine._run_llm_proactivity_check({}, "100%", "online")
         engine._speak_initiative.assert_called_once_with("Reminder", "Hello above")
 
-@patch("ws.events.get_system_state")
+@patch("core.events.get_system_state")
 def test_interruption_safety_suppression(mock_get_state):
     assistant = MagicMock()
     assistant.speech.is_speaking_or_queued.return_value = False
@@ -100,14 +104,14 @@ def test_cooldown_deduplication():
     assert engine._check_cooldown("Warning", 5.0) is True
 
 @patch("core.desktop_context_manager.get_desktop_context_manager")
-@patch("ws.server.assistant")
-@patch("ws.events.get_system_state")
+@patch("services.assistant_manager.assistant")
+@patch("core.events.get_system_state")
 @patch("core.executive_agent.get_executive_agent")
 def test_urgent_alerts_battery_and_network(mock_exec_agent, mock_get_state, mock_assistant, mock_desktop_mgr):
     mock_get_state.return_value = "IDLE"
     mock_exec_agent.return_value.goal_status = "IDLE"
-    import ws.events
-    ws.events.vad_active = False
+    import core.events
+    core.events.vad_active = False
     
     engine = ProactiveEngine(mock_assistant)
     engine.interruption_threshold = 0.70

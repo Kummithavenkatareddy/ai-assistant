@@ -47,7 +47,7 @@ def test_create_memory_from_episode(mock_generate_embeddings, mock_ask_ai):
         "summary": "Implemented EpisodicMemoryManager in python",
         "people": ["Reddy"],
         "applications": ["VS Code"],
-        "project": "Buddy AI Assistant",
+        "project": "sam AI Assistant",
         "websites": ["github.com"],
         "topic": "Episodic Memory",
         "importance": 8,
@@ -73,7 +73,7 @@ def test_create_memory_from_episode(mock_generate_embeddings, mock_ask_ai):
     assert row["summary"] == "Implemented EpisodicMemoryManager in python"
     assert json.loads(row["people"]) == ["Reddy"]
     assert json.loads(row["applications"]) == ["VS Code"]
-    assert row["project"] == "Buddy AI Assistant"
+    assert row["project"] == "sam AI Assistant"
     assert json.loads(row["websites"]) == ["github.com"]
     assert row["topic"] == "Episodic Memory"
     assert row["importance"] == 8
@@ -90,7 +90,7 @@ def test_remember_explicitly(mock_generate_embeddings, mock_ask_ai):
         "summary": "Reddy prefers Python over Go for AI assistants",
         "people": ["Reddy"],
         "applications": [],
-        "project": "Buddy AI Assistant",
+        "project": "sam AI Assistant",
         "websites": [],
         "topic": "Preferences",
         "importance": 9,
@@ -122,12 +122,12 @@ def test_semantic_retrieval(mock_generate_embeddings):
         c.execute(
             "INSERT INTO episodic_memories (timestamp, summary, people, applications, project, websites, topic, duration, importance, emotion, follow_up, embedding) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("2026-07-05 12:00:00", "Worked on local vision models", "[]", "[]", "buddy", "[]", "vision", 100.0, 7, "focused", "", json.dumps([1.0, 0.0, 0.0]))
+            ("2026-07-05 12:00:00", "Worked on local vision models", "[]", "[]", "sam", "[]", "vision", 100.0, 7, "focused", "", json.dumps([1.0, 0.0, 0.0]))
         )
         c.execute(
             "INSERT INTO episodic_memories (timestamp, summary, people, applications, project, websites, topic, duration, importance, emotion, follow_up, embedding) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("2026-07-05 12:05:00", "Listened to Spotify while debugging", "[]", "[]", "buddy", "[]", "music", 50.0, 3, "happy", "", json.dumps([0.0, 1.0, 0.0]))
+            ("2026-07-05 12:05:00", "Listened to Spotify while debugging", "[]", "[]", "sam", "[]", "music", 50.0, 3, "happy", "", json.dumps([0.0, 1.0, 0.0]))
         )
         
     # Search query: "vision models". Mock embeddings to return [0.9, 0.1, 0.0]
@@ -155,7 +155,7 @@ def test_daily_summary_and_yesterday_retrieval(mock_ask_ai):
         c.execute(
             "INSERT INTO episodic_memories (timestamp, summary, people, applications, project, websites, topic, duration, importance, emotion, follow_up, embedding) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (f"{yesterday} 15:00:00", "Implemented memory layer", "[]", json.dumps(["VS Code"]), "buddy", "[]", "dev", 200.0, 8, "neutral", "", "[]")
+            (f"{yesterday} 15:00:00", "Implemented memory layer", "[]", json.dumps(["VS Code"]), "sam", "[]", "dev", 200.0, 8, "neutral", "", "[]")
         )
         
     mock_ask_ai.return_value = f"""{yesterday} Summary

@@ -1,5 +1,5 @@
 """
-Website adapters package for Buddy.
+Website adapters package for sam.
 """
 
 from services.browser.search.adapters.youtube_adapter import YouTubeAdapter

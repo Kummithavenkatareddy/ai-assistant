@@ -10,7 +10,7 @@ async def test_live_confirmation_flow():
     events_received = []
     
     async with websockets.connect(uri) as ws:
-        print("[TEST] Connected to Buddy WebSocket!")
+        print("[TEST] Connected to sam WebSocket!")
         
         async def listen_loop():
             try:

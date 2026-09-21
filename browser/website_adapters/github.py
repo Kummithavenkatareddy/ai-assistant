@@ -1,5 +1,5 @@
 """
-GitHub Website Adapter for Buddy Phase 2.
+GitHub Website Adapter for sam Phase 2.
 Supports:
   - open github
   - search github for <repository>

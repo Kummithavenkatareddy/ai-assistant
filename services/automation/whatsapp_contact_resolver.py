@@ -295,8 +295,9 @@ def classify_search_result(
     is_group = (
         sec_name in ("Groups", "Groups in common")
         or has_group_membership_snippet
-        or (primary and any(w in primary.lower() for w in group_indicators))
+        or (primary and any((w in primary.lower().split() if len(w) <= 3 else w in primary.lower()) for w in group_indicators))
     )
+
 
     if is_group and sec_name != "Contacts":
         return WhatsAppSearchResult(

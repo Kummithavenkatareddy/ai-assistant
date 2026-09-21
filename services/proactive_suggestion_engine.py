@@ -4,7 +4,7 @@ import datetime
 import json
 from typing import Dict, Any, Optional, List
 from logs.logger import logger
-from ws.events import emit_event, get_system_state
+from core.events import emit_event, get_system_state
 from memory.memory_manager import get_memory
 from services.context_collector import SystemContextCollector
 
@@ -309,7 +309,7 @@ class ProactiveSuggestionEngine:
         for entry in history_metrics["raw_history"][:5]:
             recent_cmds_str += f"- Command: '{entry.get('command')}', Action: '{entry.get('action')}', Result: '{entry.get('result')}'\n"
             
-        prompt = f"""You are the proactive intelligence layer for the Buddy Assistant.
+        prompt = f"""You are the proactive intelligence layer for the sam Assistant.
 Your goal is to suggest a helpful intervention for the developer, Reddy, based on his current context.
 
 Current Context:
@@ -327,7 +327,7 @@ Recent Command History (Newest First):
 - Repeated commands max count: {history_metrics['most_repeated_command_count']}
 
 Triggering Rules:
-Buddy may suggest when:
+sam may suggest when:
 1. Application starts / project context is loaded (Project Continuation).
 2. User returns after long inactivity.
 3. User has been working continuously for extended periods (e.g. >= 1 hour).

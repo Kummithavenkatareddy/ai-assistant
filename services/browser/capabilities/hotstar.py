@@ -1,5 +1,5 @@
 """
-JioHotstar Capability for Buddy P1.0.
+JioHotstar Capability for sam P1.0.
 
 Provides deterministic JioHotstar navigation, content search, and sports discovery
 with strict safeguards against automated subscription payments.

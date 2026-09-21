@@ -1,5 +1,5 @@
 """
-Tests covering BUDDY P0.2 Critical Input Pipeline & Contact Resolution Hardening:
+Tests covering sam P0.2 Critical Input Pipeline & Contact Resolution Hardening:
 A. input consumer starts successfully
 B. input event is consumed
 C. AssistantManager receives the event
@@ -175,13 +175,13 @@ def test_j_stt_cleanup_preserves_meaning_without_hallucination():
 # Test K: cancel_active_goal() does not raise NameError
 # ==============================================================================
 def test_k_cancel_active_goal_no_name_error():
-    from ui.terminal_ui import BuddyTerminalWindow
+    from ui.terminal_ui import samTerminalWindow
     # Instantiate window or test cancel_active_goal directly
     mock_mgr = MagicMock()
     
     with patch("PySide6.QtWidgets.QMainWindow.__init__", return_value=None), \
          patch("core.executive_agent.get_executive_agent") as mock_get_agent:
-        window = BuddyTerminalWindow.__new__(BuddyTerminalWindow)
+        window = samTerminalWindow.__new__(samTerminalWindow)
         window.assistant = mock_mgr
         mock_agent = MagicMock()
         mock_get_agent.return_value = mock_agent

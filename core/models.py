@@ -4,7 +4,7 @@ from typing import Optional, Any, Dict
 
 class ActionResult(dict):
     """
-    Standard ActionResult contract for Buddy.
+    Standard ActionResult contract for sam.
     Subclasses dict for 100% backward compatibility with dictionary consumers and string equality tests.
     """
     def __init__(

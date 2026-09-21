@@ -1,5 +1,5 @@
 """
-BUDDY — P0.4 WhatsApp Mixed Search Result Semantic Resolution Tests
+sam — P0.4 WhatsApp Mixed Search Result Semantic Resolution Tests
 
 Comprehensive test suite verifying:
 1. Search result row != contact identity.

@@ -1,5 +1,5 @@
 """
-Unit & Integration tests for BUDDY P0.2:
+Unit & Integration tests for sam P0.2:
 A. exact contact match
 B. emoji contact: "Lingesaaa 🏋️" → "lingesaaa"
 C. fuzzy: "Lingesa" → "Lingesaaa 🏋️"
@@ -398,11 +398,11 @@ def test_o_input_queue_event_consumed_after_startup():
 # ==============================================================================
 def test_p_terminal_ui_cancel_active_goal_no_name_error():
     pytest.importorskip("PySide6")
-    from ui.terminal_ui import BuddyTerminalWindow
+    from ui.terminal_ui import samTerminalWindow
 
     with patch("PySide6.QtWidgets.QMainWindow.__init__", return_value=None), \
          patch("core.executive_agent.get_executive_agent") as mock_get_agent:
-        window = BuddyTerminalWindow.__new__(BuddyTerminalWindow)
+        window = samTerminalWindow.__new__(samTerminalWindow)
         window.assistant = MagicMock()
         mock_agent = MagicMock()
         mock_get_agent.return_value = mock_agent

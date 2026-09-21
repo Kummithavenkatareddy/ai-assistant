@@ -16,7 +16,7 @@ from services.browser.search.website_search_controller import WebsiteSearchContr
 
 
 class BrowserAutomationController:
-    """High-level browser automation coordinator for Buddy."""
+    """High-level browser automation coordinator for sam."""
 
     _instance: Optional["BrowserAutomationController"] = None
 

@@ -1,5 +1,5 @@
 """
-Chrome automation package for Buddy.
+Chrome automation package for sam.
 Provides structured Chrome state detection, process/window management, profile selection,
 and deterministic address-bar navigation.
 """

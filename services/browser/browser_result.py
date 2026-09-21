@@ -1,5 +1,5 @@
 """
-Browser Result and State Machine for Buddy P1.0.
+Browser Result and State Machine for sam P1.0.
 
 Provides standard ActionResult factory and state tracking for browser tasks.
 All capabilities MUST return core.models.ActionResult.

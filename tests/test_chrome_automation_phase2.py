@@ -1,5 +1,5 @@
 """
-Buddy Phase 2: Browser Automation Foundation Test Suite
+sam Phase 2: Browser Automation Foundation Test Suite
 Covers Scenarios A through T:
 A. Chrome process not running
 B. Chrome process running but no window

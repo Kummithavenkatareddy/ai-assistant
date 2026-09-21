@@ -1,5 +1,5 @@
 """
-Browser Automation Subsystem for Buddy P1.0.
+Browser Automation Subsystem for sam P1.0.
 
 Provides website-aware navigation, search, streaming, and booking capabilities.
 """

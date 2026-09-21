@@ -23,12 +23,12 @@ def main():
     with agent._lock:
         agent.goals.clear()
 
-    # Track spoken messages from Buddy
+    # Track spoken messages from sam
     spoken_messages = []
     def mock_speak(text, completed_event=None):
         if text:
             spoken_messages.append(text)
-            print(f"[BUDDY TTS] Spoke: {text!r}")
+            print(f"[sam TTS] Spoke: {text!r}")
         if completed_event and hasattr(completed_event, "set"):
             completed_event.set()
 
@@ -104,11 +104,11 @@ def main():
     print(f"All goals in ExecutiveAgent: {goal_texts}")
     assert "yes" not in goal_texts, "ERROR: Duplicate goal 'yes' was created!"
 
-    # Verify Buddy's speech behavior: did Buddy falsely claim success?
+    # Verify sam's speech behavior: did sam falsely claim success?
     print(f"\nAll Spoken Responses during flow: {spoken_messages}")
     false_claims = [m for m in spoken_messages if "sent" in m.lower() or "delivered" in m.lower()]
     print(f"False completion announcements detected: {false_claims}")
-    assert len(false_claims) == 0, f"ERROR: Buddy made a false completion announcement: {false_claims}"
+    assert len(false_claims) == 0, f"ERROR: sam made a false completion announcement: {false_claims}"
 
     print("\n" + "=" * 60)
     print("TASK 8 VERIFICATION PASSED CLEANLY!")

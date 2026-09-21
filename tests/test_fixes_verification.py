@@ -59,7 +59,7 @@ def test_extract_json_from_vl_invalid():
 # ──────────────────────────────────────────────────────────────────────────────
 
 @patch("services.proactive_suggestion_engine.ask_ai_general")
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 def test_goal_queueing_sequential(mock_assistant, mock_ask_ai):
     agent = ExecutiveAgent()
     

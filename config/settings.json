@@ -1,22 +1,50 @@
 {
+  "assistant": {
+    "name": "Sam",
+    "full_name": "Sam AI Assistant",
+    "wake_phrase": "hey sam",
+    "startup_greeting": "Hey! Sam is online and ready. What are we working on?"
+  },
   "wake_words": {
+    "phrase": "hey sam",
     "models": {
-      "hey_jarvis": {
-        "enabled": true,
-        "model_file": "hey_jarvis_v0.1.onnx",
+      "hey_sam": {
+        "enabled": false,
+        "model_file": "hey_sam_v0.1.onnx",
         "threshold": 0.5,
-        "description": "OpenWakeWord neural model for 'Hey Jarvis'"
+        "description": "Custom OpenWakeWord neural model for 'Hey Sam' (if present in models directory)"
       }
     },
     "keyword_fallback": {
       "enabled": true,
-      "keywords": ["buddy", "hey buddy"],
-      "description": "Lightweight text-based fallback for 'Buddy' / 'Hey Buddy' wake words"
+      "keywords": [
+        "hey sam",
+        "sam"
+      ],
+      "description": "Keyword fallback detector for 'Hey Sam' / 'Sam'"
     },
     "response_phrase": "Yes?",
     "wake_response_enabled": true,
     "wake_response_text": "Yes?",
     "listen_timeout_after_wake": 8,
     "chunk_duration_ms": 80
+  },
+  "stt": {
+    "provider": "faster_whisper",
+    "model": "tiny.en",
+    "device": "cpu",
+    "compute_type": "int8",
+    "language": "en",
+    "vad_filter": true,
+    "beam_size": 1
+  },
+  "tts": {
+    "provider": "kokoro",
+    "model_path": "models/kokoro/kokoro-v1.0.onnx",
+    "voices_path": "models/kokoro/voices-v1.0.bin",
+    "voice": "af_heart",
+    "speed": 1.0,
+    "lang": "en-us",
+    "streaming": true
   }
 }

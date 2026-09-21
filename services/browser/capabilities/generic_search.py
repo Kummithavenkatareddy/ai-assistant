@@ -1,5 +1,5 @@
 """
-Generic Search Capability for Buddy P1.0.
+Generic Search Capability for sam P1.0.
 
 Provides resilient search interaction on generic websites and search engines
 using selector hierarchy and state-based waiting.

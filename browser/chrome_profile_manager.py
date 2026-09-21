@@ -1,5 +1,5 @@
 """
-Chrome Profile Manager for Buddy Phase 2.
+Chrome Profile Manager for sam Phase 2.
 Inspects local Chrome profiles, detects Profile Chooser screens, resolves profile ambiguity,
 and tracks active session profiles without storing credentials or cookies.
 """

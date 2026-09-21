@@ -39,7 +39,7 @@ class VisionAutomationCapability(AutomationCapability):
 
     def _get_speech_service(self):
         try:
-            from ws.server import assistant
+            from services.assistant_manager import assistant
             if assistant and getattr(assistant, "speech", None):
                 return assistant.speech
         except Exception:

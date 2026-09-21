@@ -9,7 +9,7 @@ key = os.getenv("OPENROUTER_API_KEY", "").strip("'\" ")
 payload = {
     "model": "nex-agi/nex-n2.5-mini:free",
     "messages": [
-        {"role": "system", "content": "You are Buddy, a helpful desktop assistant. Output valid JSON."},
+        {"role": "system", "content": "You are sam, a helpful desktop assistant. Output valid JSON."},
         {"role": "user", "content": "Say hello in JSON format: {\"response\": \"...\"}"}
     ],
     "response_format": {"type": "json_object"}

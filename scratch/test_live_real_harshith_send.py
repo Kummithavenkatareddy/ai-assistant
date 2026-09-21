@@ -11,7 +11,7 @@ logger = logging.getLogger("live_test")
 
 def run_live_test():
     logger.info("=== STARTING REAL PRODUCTION LIVE TEST (NO MOCKS) ===")
-    from ws.server import assistant
+    from services.assistant_manager import assistant
     from speech.input_event import UserInputEvent, get_input_queue
     from core.executive_agent import get_executive_agent
     from core.confirmation_manager import get_confirmation_manager

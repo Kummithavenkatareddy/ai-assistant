@@ -28,7 +28,7 @@ def clean_state():
             q.get_nowait()
         except Exception:
             break
-    from ws.server import assistant as ws_assistant
+    from services.assistant_manager import assistant as ws_assistant
     from unittest.mock import Mock, MagicMock
     if ws_assistant and hasattr(ws_assistant, "executor") and ws_assistant.executor:
         if isinstance(ws_assistant.executor.speech, (Mock, MagicMock)):
@@ -302,7 +302,7 @@ def test_scenario_d_bulk_send_requires_confirmation():
     mock_speech.listen_quick.return_value = ""
     mock_speech.is_speaking_or_queued.return_value = False
 
-    from ws.server import assistant as ws_assistant
+    from services.assistant_manager import assistant as ws_assistant
     ws_assistant.speech = mock_speech
     ws_assistant.executor.speech = mock_speech
     assistant = ws_assistant
@@ -497,7 +497,7 @@ def test_unknown_contact_never_executes_and_no_confirmation():
     assistant.lifecycle.start()
     assistant._running = True
 
-    from ws.server import assistant as ws_assistant
+    from services.assistant_manager import assistant as ws_assistant
     old_ws_speech = ws_assistant.speech
     ws_assistant.speech = mock_speech
     ws_assistant.executor.speech = mock_speech

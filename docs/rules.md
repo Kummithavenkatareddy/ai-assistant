@@ -1,8 +1,8 @@
-# BUDDY — Global Rules & Engineering Rules
+# sam — Global Rules & Engineering Rules
 
 ## 1. Purpose
 
-This document defines the behavioral, architectural, automation, safety, reliability, and execution rules that govern BUDDY.
+This document defines the behavioral, architectural, automation, safety, reliability, and execution rules that govern sam.
 
 These rules apply to the entire system.
 
@@ -12,7 +12,7 @@ Application-specific rules may add additional restrictions, but they must not co
 
 # 2. Core Product Rule
 
-BUDDY is a **general-purpose Windows AI agent**.
+sam is a **general-purpose Windows AI agent**.
 
 It must not be architected as:
 
@@ -52,7 +52,7 @@ Example:
 
 ```text
 User:
-"Open my Buddy project in VS Code."
+"Open my sam project in VS Code."
 ```
 
 The AI decides:
@@ -60,7 +60,7 @@ The AI decides:
 ```text
 application = VS Code
 operation = open_project
-target = Buddy project
+target = sam project
 ```
 
 The AI should not decide:
@@ -110,7 +110,7 @@ Application Capability
 
 # 5. Generic Windows Automation Comes First
 
-BUDDY must maintain a reusable generic Windows automation foundation.
+sam must maintain a reusable generic Windows automation foundation.
 
 Generic operations include:
 
@@ -234,7 +234,7 @@ Vision exists to handle cases where structured automation is unavailable.
 
 # 10. Never Invent an Automation Interface
 
-BUDDY must never assume that an application provides an API, protocol, UDP interface, accessibility property, or control that has not been established.
+sam must never assume that an application provides an API, protocol, UDP interface, accessibility property, or control that has not been established.
 
 Do not implement imaginary mechanisms such as:
 
@@ -242,7 +242,7 @@ Do not implement imaginary mechanisms such as:
 "WhatsApp UDP API"
 ```
 
-unless such an interface actually exists and is available to BUDDY.
+unless such an interface actually exists and is available to sam.
 
 If an application exposes no usable native interface:
 
@@ -336,7 +336,7 @@ Risk evaluation should consider:
 
 # 14. Do Not Ask for Confirmation for Everything
 
-BUDDY should be autonomous.
+sam should be autonomous.
 
 Do not interrupt the user with unnecessary confirmation prompts for every low-risk action.
 
@@ -381,7 +381,7 @@ Rahul K
 Rahul Reddy
 ```
 
-and BUDDY cannot determine which person the user means:
+and sam cannot determine which person the user means:
 
 ```text
 ASK FOR CLARIFICATION
@@ -407,7 +407,7 @@ execute destructive command
 modify security settings
 ```
 
-BUDDY must know whether the action has an external side effect before execution.
+sam must know whether the action has an external side effect before execution.
 
 ---
 
@@ -441,7 +441,7 @@ as the source of truth.
 
 # 18. No Arbitrary Stored Phone Numbers
 
-BUDDY must never:
+sam must never:
 
 * invent a phone number
 * guess a phone number
@@ -557,7 +557,7 @@ Do not use vision to open a URL when an actual browser control mechanism can do 
 
 # 23. Generic Windows Application Rule
 
-BUDDY should attempt to support applications through common Windows mechanisms before creating specialized code.
+sam should attempt to support applications through common Windows mechanisms before creating specialized code.
 
 Example:
 
@@ -834,13 +834,13 @@ action timeout
 verification timeout
 ```
 
-BUDDY must not hang indefinitely waiting for an application.
+sam must not hang indefinitely waiting for an application.
 
 ---
 
 # 36. Recovery Rule
 
-When an automation mechanism fails, BUDDY should use an appropriate fallback when one exists.
+When an automation mechanism fails, sam should use an appropriate fallback when one exists.
 
 Example:
 
@@ -972,13 +972,13 @@ report (1).pdf
 report-final.pdf
 ```
 
-BUDDY must not silently choose one unless the intended target is unambiguous from context.
+sam must not silently choose one unless the intended target is unambiguous from context.
 
 ---
 
 # 42. No Fabricated Success
 
-BUDDY must never claim:
+sam must never claim:
 
 ```text
 "I sent the message."
@@ -1004,7 +1004,7 @@ The reported result must correspond to actual evidence.
 
 # 43. No Fabricated Capability
 
-If BUDDY does not support an operation, it must not pretend that it does.
+If sam does not support an operation, it must not pretend that it does.
 
 Correct:
 
@@ -1258,7 +1258,7 @@ where appropriate.
 
 # 55. Local Model Rule
 
-BUDDY's long-term local model architecture uses:
+sam's long-term local model architecture uses:
 
 ```text
 Qwen2.5-VL-7B-int4
@@ -1369,7 +1369,7 @@ User:
 
 ```
 
-BUDDY should be able to stop or safely terminate an active workflow where technically possible.
+sam should be able to stop or safely terminate an active workflow where technically possible.
 
 Cancellation must consider whether an action is already in a non-interruptible or externally committed state.
 
@@ -1377,7 +1377,7 @@ Cancellation must consider whether an action is already in a non-interruptible o
 
 # 61. Context Rule
 
-BUDDY must maintain enough context to understand the current task.
+sam must maintain enough context to understand the current task.
 
 However, context must not be used to make unsafe assumptions.
 
@@ -1399,7 +1399,7 @@ if multiple Rahul contacts exist.
 
 # 62. Human-in-the-Loop Rule
 
-BUDDY should involve the user only when necessary.
+sam should involve the user only when necessary.
 
 Appropriate reasons:
 
@@ -1471,7 +1471,7 @@ A capability may report:
 unsupported
 ```
 
-without causing the entire BUDDY system to fail.
+without causing the entire sam system to fail.
 
 The router can attempt another mechanism or capability.
 
@@ -1522,7 +1522,7 @@ AI should be used where reasoning is actually necessary.
 
 # 69. Resource Rule
 
-BUDDY should avoid unnecessary resource consumption.
+sam should avoid unnecessary resource consumption.
 
 Particularly:
 
@@ -1629,9 +1629,9 @@ If these questions cannot be answered, the feature is not architecturally comple
 
 # 74. North-Star Rule
 
-The ultimate rule for BUDDY is:
+The ultimate rule for sam is:
 
-> **Do not build isolated automation that merely works for one application. Build reusable computer-use infrastructure that allows BUDDY to reliably operate many Windows applications.**
+> **Do not build isolated automation that merely works for one application. Build reusable computer-use infrastructure that allows sam to reliably operate many Windows applications.**
 
 Every implementation decision should move the system toward that goal.
 

@@ -1,5 +1,5 @@
 """
-Structured execution failure reporting for Buddy.
+Structured execution failure reporting for sam.
 
 Replaces generic failure strings with typed failure metadata identifying the exact stage,
 type, reason, and recoverability of failures.

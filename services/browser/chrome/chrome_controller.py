@@ -320,7 +320,7 @@ class ChromeController:
 
         # 1. CDP Check
         try:
-            req = urllib.request.Request("http://localhost:9222/json", headers={"User-Agent": "Buddy-Assistant"})
+            req = urllib.request.Request("http://localhost:9222/json", headers={"User-Agent": "sam-Assistant"})
             with urllib.request.urlopen(req, timeout=0.5) as resp:
                 if resp.status == 200:
                     cdp_tabs = json.loads(resp.read().decode("utf-8"))

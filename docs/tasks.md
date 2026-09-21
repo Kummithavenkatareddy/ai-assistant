@@ -1,9 +1,9 @@
 # `task.md`
 
 ````markdown
-# BUDDY — Development Task Roadmap
+# sam — Development Task Roadmap
 
-**Project:** BUDDY  
+**Project:** sam  
 **Type:** Local Windows Desktop AI Assistant  
 **Primary Goal:** Build a reliable, general-purpose Windows computer-use platform that can understand user intent, plan actions, operate installed applications, and verify results.
 
@@ -11,7 +11,7 @@
 
 # 1. Product North Star
 
-BUDDY should not be designed as a collection of hardcoded automations such as:
+sam should not be designed as a collection of hardcoded automations such as:
 
 - "WhatsApp automation"
 - "Open Chrome"
@@ -19,7 +19,7 @@ BUDDY should not be designed as a collection of hardcoded automations such as:
 - "Type here"
 - "Press Enter"
 
-Instead, BUDDY should become a reusable Windows automation platform.
+Instead, sam should become a reusable Windows automation platform.
 
 The target flow is:
 
@@ -136,7 +136,7 @@ Create and maintain:
 PRD.md
 ```
 
-Requirements must describe BUDDY as a general Windows automation platform.
+Requirements must describe sam as a general Windows automation platform.
 
 Acceptance criteria:
 
@@ -483,7 +483,7 @@ UIElement(
 )
 ```
 
-The rest of BUDDY should work with this abstraction rather than raw UIA objects.
+The rest of sam should work with this abstraction rather than raw UIA objects.
 
 ---
 
@@ -728,7 +728,7 @@ Rahul K
 Rahul Sharma
 ```
 
-BUDDY must not randomly choose one.
+sam must not randomly choose one.
 
 Return:
 
@@ -876,7 +876,7 @@ For:
 "Send a WhatsApp message to Harshith"
 ```
 
-BUDDY must NOT:
+sam must NOT:
 
 ```text
 look up Harshith in contacts.db
@@ -926,7 +926,7 @@ Rahul K
 Rahul Sharma
 ```
 
-BUDDY must not guess.
+sam must not guess.
 
 Return:
 
@@ -1146,7 +1146,7 @@ should use WindowsWindowManager.
 
 **Status:** [TODO]
 
-BUDDY should be able to inspect:
+sam should be able to inspect:
 
 ```text
 title
@@ -1322,7 +1322,7 @@ Voice capture should not block because another action is executing.
 
 **Status:** [PARTIAL]
 
-If BUDDY is executing a long action:
+If sam is executing a long action:
 
 ```text
 User command 1
@@ -1346,7 +1346,7 @@ Cancel
 Never mind
 ```
 
-and BUDDY should cancel cancellable work.
+and sam should cancel cancellable work.
 
 Do not cancel irreversible actions after their external side effect has already occurred.
 
@@ -1898,7 +1898,7 @@ into:
 
 # 23. Definition of Done
 
-BUDDY should not be considered production-ready merely because individual commands work.
+sam should not be considered production-ready merely because individual commands work.
 
 A capability is considered complete when:
 
@@ -1938,7 +1938,7 @@ application-specific adapters/selectors
 tests
 ```
 
-The rest of BUDDY should already provide:
+The rest of sam should already provide:
 
 ```text
 AI reasoning
@@ -1958,8 +1958,8 @@ That is the core architectural goal.
 
 # 25. North-Star Rule
 
-> BUDDY is not a WhatsApp bot, browser bot, or collection of scripted automations.
+> sam is not a WhatsApp bot, browser bot, or collection of scripted automations.
 
-> BUDDY is a general-purpose Windows computer-use platform where AI determines intent and plans actions, while deterministic automation infrastructure performs and verifies those actions reliably.
+> sam is a general-purpose Windows computer-use platform where AI determines intent and plans actions, while deterministic automation infrastructure performs and verifies those actions reliably.
 
 Every future implementation decision should be evaluated against this principle.

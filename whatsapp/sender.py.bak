@@ -1,5 +1,5 @@
 """
-WhatsApp message sender for Buddy.
+WhatsApp message sender for sam.
 
 Sends messages via WhatsApp Web using Playwright.
 
@@ -10,7 +10,7 @@ This opens the chat for the given phone number with the message pre-filled
 in the compose box. The sender then clicks the send button.
 
 Pre-requisite: User must be logged into WhatsApp Web in the Playwright
-browser session before the first send. Buddy will navigate there and wait.
+browser session before the first send. sam will navigate there and wait.
 """
 
 from __future__ import annotations

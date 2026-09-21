@@ -1,5 +1,5 @@
 """
-Centralized Confirmation Manager for Buddy.
+Centralized Confirmation Manager for sam.
 
 Provides a unified, deterministic pending-confirmation mechanism.
 Ensures both TEXT and VOICE confirmation responses resolve the SAME active pending confirmation,
@@ -115,6 +115,20 @@ class ConfirmationManager:
                 f"[ConfirmationManager] Registered pending confirmation id={conf_id} "
                 f"for goal_id={goal_id} action={action_name} prompt={prompt_text!r}"
             )
+            try:
+                from core.event_bus import get_event_bus
+                from core.events import emit_event
+                payload = {
+                    "confirmation_id": conf_id,
+                    "goal_id": goal_id,
+                    "action": action_name,
+                    "prompt": prompt_text,
+                    "parameters": parameters,
+                }
+                get_event_bus().publish("confirmation_required", payload)
+                emit_event("CONFIRMATION_REQUIRED", payload)
+            except Exception:
+                pass
             return pending
 
     def get_pending(self) -> Optional[PendingConfirmation]:

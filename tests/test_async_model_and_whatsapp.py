@@ -119,7 +119,7 @@ def test_send_whatsapp_message_sequence():
     with patch("os.startfile") as mock_start, \
          patch("services.automation.whatsapp_automation.WhatsAppAutomation.focus_whatsapp_window", return_value=(True, 12345)), \
          patch("pyautogui.press") as mock_press:
-        ok = send_whatsapp_message("+919999999999", "hello buddy")
+        ok = send_whatsapp_message("+919999999999", "hello sam")
         assert ok is True
         assert mock_start.call_count >= 1
         assert mock_press.call_count >= 1

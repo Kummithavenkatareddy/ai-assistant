@@ -146,6 +146,15 @@ def find_whatsapp_windows(wa_pids: Optional[set] = None) -> List[Dict[str, Any]]
             c = win32gui.GetClassName(hwnd)
             v = win32gui.IsWindowVisible(hwnd)
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            minimized = bool(win32gui.IsIconic(hwnd))
+            fg_hwnd = win32gui.GetForegroundWindow()
+            is_fg = (hwnd == fg_hwnd)
+            pname = ""
+            if HAS_PSUTIL and pid:
+                try:
+                    pname = psutil.Process(pid).name()
+                except Exception:
+                    pass
 
             title_match = "whatsapp" in t.lower()
             class_match = c in ("WinUIDesktopWin32WindowClass", "WinUIDesktopWin32App")
@@ -155,22 +164,21 @@ def find_whatsapp_windows(wa_pids: Optional[set] = None) -> List[Dict[str, Any]]
             if "gdi+" in t.lower():
                 return True
 
-            if (pid_match and (title_match or class_match)) or (title_match and class_match):
+            if (pid_match and (title_match or class_match)) or (title_match and class_match) or (title_match and c in ("Chrome_WidgetWin_1", "ApplicationFrameWindow")):
                 found_map[hwnd] = {
                     "hwnd": hwnd,
                     "title": t,
                     "class": c,
                     "pid": pid,
-                    "visible": v
+                    "visible": v,
+                    "minimized": minimized,
+                    "foreground": is_fg,
+                    "process_name": pname
                 }
-            elif title_match and c in ("Chrome_WidgetWin_1", "ApplicationFrameWindow"):
-                found_map[hwnd] = {
-                    "hwnd": hwnd,
-                    "title": t,
-                    "class": c,
-                    "pid": pid,
-                    "visible": v
-                }
+                logger.info(
+                    f"[WHATSAPP][WINDOW_SCAN] hwnd={hwnd} pid={pid} title={t!r} class={c!r} "
+                    f"visible={v} minimized={minimized} foreground={is_fg} process_name={pname!r}"
+                )
         except Exception:
             pass
         return True
@@ -494,6 +502,12 @@ class WhatsAppContactResolutionSession:
 
 class WhatsAppState(Enum):
     INIT = "INIT"
+    WHATSAPP_PROCESS_FOUND = "WHATSAPP_PROCESS_FOUND"
+    WHATSAPP_WINDOWS_ENUMERATED = "WHATSAPP_WINDOWS_ENUMERATED"
+    WHATSAPP_WINDOW_IDENTIFIED = "WHATSAPP_WINDOW_IDENTIFIED"
+    WHATSAPP_WINDOW_RESTORED = "WHATSAPP_WINDOW_RESTORED"
+    WHATSAPP_FOCUS_REQUESTED = "WHATSAPP_FOCUS_REQUESTED"
+    WHATSAPP_FOCUS_VERIFIED = "WHATSAPP_FOCUS_VERIFIED"
     WHATSAPP_WINDOW_REQUIRED = "WHATSAPP_WINDOW_REQUIRED"
     WHATSAPP_WINDOW_FOUND = "WHATSAPP_WINDOW_FOUND"
     WHATSAPP_FOCUSED = "WHATSAPP_FOCUSED"
@@ -856,13 +870,18 @@ class WhatsAppAutomation:
             self.current_state = WhatsAppState.WHATSAPP_NOT_INSTALLED
             return False, "WHATSAPP_NOT_INSTALLED", None
 
-        # 2. Check running processes
+        # 2. Check running processes & pre-existing windows
         pids = get_whatsapp_processes()
+        existing_windows = find_whatsapp_windows(pids) if pids else []
+
         if pids:
+            logger.info(f"[FOREGROUND][ACTION] state=WHATSAPP_PROCESS_FOUND pids={sorted(list(pids))}")
             logger.info(f"[FOREGROUND][ACTION] whatsapp_process_found pids={sorted(list(pids))}")
-        else:
+
+        # If no UI window exists (e.g. process is only WhatsApp.Root.exe background broker with /nowindow, or app not started), invoke protocol/app launch
+        if not existing_windows:
             target_uri = uri or "whatsapp:"
-            logger.info(f"[WhatsAppAutomation] Launching protocol: {target_uri}")
+            logger.info(f"[WhatsAppAutomation] No active window found. Launching protocol: {target_uri}")
             try:
                 os.startfile(target_uri)
             except Exception as exc:
@@ -878,7 +897,7 @@ class WhatsAppAutomation:
             while time.time() - t0 < process_timeout:
                 pids = get_whatsapp_processes()
                 if pids:
-                    logger.info(f"[FOREGROUND][ACTION] whatsapp_process_found pids={sorted(list(pids))}")
+                    logger.info(f"[FOREGROUND][ACTION] state=WHATSAPP_PROCESS_FOUND pids={sorted(list(pids))}")
                     break
                 time.sleep(0.2)
 
@@ -888,13 +907,18 @@ class WhatsAppAutomation:
                 self.current_state = WhatsAppState.WHATSAPP_LAUNCH_TIMEOUT
                 return False, "WHATSAPP_LAUNCH_TIMEOUT", None
 
-        # 3. Bounded polling for window
+        # 3. Bounded polling for window identification
         t0 = time.time()
         target_win = None
         while time.time() - t0 < max_wait:
             windows = find_whatsapp_windows(pids)
+            logger.info(f"[FOREGROUND][ACTION] state=WHATSAPP_WINDOWS_ENUMERATED count={len(windows)}")
             if windows:
                 target_win = windows[0]
+                logger.info(
+                    f"[FOREGROUND][ACTION] state=WHATSAPP_WINDOW_IDENTIFIED hwnd={target_win['hwnd']} "
+                    f"title={target_win['title']!r} class={target_win['class']!r} pid={target_win.get('pid')}"
+                )
                 logger.info(
                     f"[FOREGROUND][ACTION] whatsapp_window_found hwnd={target_win['hwnd']} "
                     f"title={target_win['title']!r} class={target_win['class']!r}"
@@ -908,8 +932,17 @@ class WhatsAppAutomation:
             self.current_state = WhatsAppState.WHATSAPP_WINDOW_TIMEOUT
             return False, "WHATSAPP_WINDOW_TIMEOUT", None
 
-        # 4. Focus window with bounded polling
+        # 4. Restore if minimized & Focus window
         hwnd = target_win["hwnd"]
+        if target_win.get("minimized", False):
+            if HAS_WIN32:
+                try:
+                    win32gui.ShowWindow(hwnd, 9)  # SW_RESTORE
+                except Exception:
+                    pass
+            logger.info(f"[FOREGROUND][ACTION] state=WHATSAPP_WINDOW_RESTORED hwnd={hwnd}")
+
+        logger.info(f"[FOREGROUND][ACTION] state=WHATSAPP_FOCUS_REQUESTED hwnd={hwnd}")
         focused = False
         t_focus = time.time()
         while time.time() - t_focus < 2.5:
@@ -918,13 +951,30 @@ class WhatsAppAutomation:
                 break
             time.sleep(0.3)
 
-        if focused:
+        # 5. Verify focus
+        fg_hwnd = win32gui.GetForegroundWindow() if HAS_WIN32 else None
+        fg_pid = None
+        if HAS_WIN32 and fg_hwnd:
+            try:
+                _, fg_pid = win32process.GetWindowThreadProcessId(fg_hwnd)
+            except Exception:
+                pass
+
+        verified = (fg_hwnd == hwnd) or (pids and fg_pid in pids)
+        logger.info(
+            f"[WHATSAPP][FOCUS] target_hwnd={hwnd} target_pid={target_win.get('pid')} "
+            f"foreground_hwnd={fg_hwnd} foreground_pid={fg_pid} result={'SUCCESS' if verified else 'FAILED'}"
+        )
+
+        if verified:
+            logger.info(f"[FOREGROUND][ACTION] state=WHATSAPP_FOCUS_VERIFIED hwnd={hwnd}")
             logger.info(f"[FOREGROUND][ACTION] whatsapp_focus result=SUCCESS hwnd={hwnd}")
             logger.info("[FOREGROUND][ACTION] whatsapp_launch result=SUCCESS")
             self.last_launch_state = "WHATSAPP_FOCUSED"
             self.current_state = WhatsAppState.WHATSAPP_FOCUSED
             return True, "WHATSAPP_FOCUSED", hwnd
         else:
+            logger.error(f"[FOREGROUND][ACTION] state=WHATSAPP_FOCUS_FAILED hwnd={hwnd}")
             logger.error(f"[FOREGROUND][ACTION] whatsapp_focus result=FAILED hwnd={hwnd}")
             logger.error("[FOREGROUND][ACTION] whatsapp_launch result=FOCUS_FAILED")
             self.last_launch_state = "WHATSAPP_FOCUS_FAILED"

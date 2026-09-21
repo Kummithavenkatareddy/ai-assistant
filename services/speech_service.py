@@ -30,3 +30,10 @@ class SpeechService:
     def get_last_stt_confidence(self) -> str:
         """Retrieve the STT confidence rating ('HIGH', 'MEDIUM', 'LOW')."""
         return last_metrics.get("confidence", "HIGH")
+
+    def stop(self) -> None:
+        """Stops the underlying speech services."""
+        try:
+            get_tts_service().stop()
+        except Exception:
+            pass

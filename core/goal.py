@@ -85,9 +85,11 @@ class Goal:
         dependencies: Optional[List[str]] = None,
         required_resources: Optional[List[str]] = None,
         goal_id: Optional[str] = None,
-        status: Optional[str] = None
+        status: Optional[str] = None,
+        request_id: Optional[str] = None
     ) -> None:
         self.goal_id: str = goal_id or str(uuid.uuid4())
+        self.request_id: Optional[str] = request_id
         self.goal_text: str = goal_text
         self.parent_id: Optional[str] = parent_id
         self.priority: int = priority
@@ -116,6 +118,7 @@ class Goal:
 
         self.execution_context: ExecutionContext = ExecutionContext()
         self.lock: threading.Lock = threading.Lock()
+        self.completion_event: threading.Event = threading.Event()
 
     @property
     def authoritative_result(self) -> Dict[str, Any]:
@@ -184,6 +187,7 @@ class Goal:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "goal_id": self.goal_id,
+            "request_id": self.request_id,
             "goal_text": self.goal_text,
             "parent_id": self.parent_id,
             "priority": self.priority,

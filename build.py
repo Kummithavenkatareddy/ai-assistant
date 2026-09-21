@@ -1,5 +1,5 @@
 """
-Build script for packaging Buddy into a Windows Executable.
+Build script for packaging sam into a Windows Executable.
 """
 
 import subprocess
@@ -16,7 +16,7 @@ def build():
         "--onefile",
         "--noconsole",
         "--icon=assets/icon.ico",
-        "--name", "Buddy",
+        "--name", "sam",
         "main.py"
     ]
     
@@ -26,7 +26,7 @@ def build():
         print("Build failed.")
         sys.exit(result.returncode)
         
-    print("Build successful. Output in 'dist/Buddy.exe'.")
+    print("Build successful. Output in 'dist/sam.exe'.")
     
     # Copy essential directories to dist/ so the executable has its configuration
     print("Copying config and database to dist/...")

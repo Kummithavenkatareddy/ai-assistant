@@ -1,5 +1,5 @@
 """
-Base Website Adapter Contract for Buddy Phase 2 Browser Automation.
+Base Website Adapter Contract for sam Phase 2 Browser Automation.
 """
 
 from __future__ import annotations

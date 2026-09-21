@@ -1,5 +1,5 @@
 """
-Browser Capability Registry for Buddy P1.0.
+Browser Capability Registry for sam P1.0.
 
 Provides strategy pattern management for website-specific capabilities
 with priority resolution and graceful fallback to generic browser operations.

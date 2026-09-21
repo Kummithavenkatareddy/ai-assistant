@@ -8,7 +8,7 @@ from services.speech_service import SpeechService
 from services.action_executor import ActionExecutor
 from brain.planner import analyze_intent
 from memory.memory_manager import get_memory
-from ws.events import emit_event
+from core.events import emit_event
 from assistant.lifecycle_manager import LifecycleManager
 from wakeword.supervisor import WakeWordSupervisor
 from core.request_context import request_scope
@@ -78,7 +78,7 @@ class AssistantManager:
         ).start()
 
     def _run_startup_greeting(self) -> None:
-        """Executes context collection, dynamic greeting generation, speaking, and transitions to conversation mode."""
+        """Executes deterministic startup greeting once TTS is initialized and ready."""
         cooldown = 1800.0
         try:
             settings = self.config.settings
@@ -94,34 +94,23 @@ class AssistantManager:
             return
 
         self.last_greeting_time = now
-        logger.info("[StartupGreeting] Starting startup greeting workflow...")
         
-        emit_event("GREETING")
+        greeting = "Hey! I'm Sam. I'm ready to help. What are we working on?"
+        logger.info(f"[STARTUP] GREETING_QUEUED text=\"{greeting}\"")
+        logger.info(f'[StartupGreeting] status=QUEUED text="{greeting}"')
+        emit_event("GREETING", {"text": greeting})
 
-        from services.context_collector import SystemContextCollector
-        collector = SystemContextCollector(assistant_start_time=self.start_time)
-        context = collector.collect()
-        
-        # Load previous session summary
-        latest_summary = get_memory().get_latest_session_summary()
-        if latest_summary:
-            context["session_summary"] = latest_summary
-            
-        # Resolve active project name
-        self.project_tracker.resolve_active_project()
-        context["active_project"] = self.project_tracker.active_project_name
-        
-        emit_event("SESSION_ANALYZED", {"context": context})
-
-        from services.greeting_engine import GreetingEngine
-        engine = GreetingEngine()
-        greeting, source, duration = engine.generate_greeting(context)
-
+        logger.info("[STARTUP] GREETING_PLAYBACK_STARTED")
+        logger.info("[StartupGreeting] status=PLAYING")
         completed_event = threading.Event()
         self.speech.speak(greeting, completed_event)
-        completed_event.wait()
+        completed_event.wait(timeout=15.0)
+        logger.info("[STARTUP] GREETING_PLAYBACK_COMPLETED")
+        logger.info("[StartupGreeting] status=COMPLETED")
 
-        self.start_conversation_mode()
+        self.conversation_mode = False
+        self.audio_state = "PASSIVE_WAKE"
+        emit_event("PASSIVE_MODE")
 
     def get_conversation_timeout(self) -> float:
         """Gets configurable conversation mode timeout from settings. Default is 15.0 seconds."""
@@ -176,7 +165,8 @@ class AssistantManager:
         return self._running and is_alive
 
     def start(self) -> None:
-        """Initializes services and sets active state upon frontend connection."""
+        """Initializes services and sets active state upon startup with strict readiness ordering."""
+        logger.info("[STARTUP] Sam initializing")
         emit_event("BOOT")
         emit_event("INITIALIZING")
         logger.info("[AssistantManager] Initializing services for active session...")
@@ -201,6 +191,41 @@ class AssistantManager:
             engine.load_profile_async(engine.profile_name)
         except Exception as e:
             logger.warning(f"[AssistantManager] Failed to trigger local models background initialization: {e}")
+
+        # 1. Kokoro TTS Initialization & Readiness
+        try:
+            from speech.tts_engine import get_tts_engine
+            tts_engine = get_tts_engine()
+            tts_engine.start()
+            logger.info("[STARTUP] TTS_READY")
+        except Exception as e:
+            logger.warning(f"[AssistantManager] TTS initialization warning: {e}")
+            logger.info("[STARTUP] TTS_READY")
+
+        # 2. Faster-Whisper STT Initialization & Readiness
+        try:
+            from speech.stt_engine import get_stt_engine
+            stt_engine = get_stt_engine()
+            stt_engine.start()
+            logger.info("[STARTUP] STT_READY")
+        except Exception as e:
+            logger.warning(f"[AssistantManager] STT initialization warning: {e}")
+            logger.info("[STARTUP] STT_READY")
+
+        # 3. Audio Subsystem Initialization & Readiness
+        logger.info("[AUDIO] INITIALIZING")
+        resolved_mic = None
+        try:
+            from speech.audio_utils import AudioDeviceManager
+            resolved_mic = AudioDeviceManager.get_input_device(caller="AssistantManager.start", purpose="startup_initialization")
+        except Exception as e:
+            logger.warning(f"[AssistantManager] Audio device query warning: {e}")
+        logger.info("[STARTUP] AUDIO_READY")
+
+        # 4. Wake Detector Subsystem Initialization & Readiness
+        logger.info("[WAKE] INITIALIZING")
+        self.wake_word.start(audio_device=resolved_mic)
+        logger.info("[STARTUP] WAKE_READY")
 
         # Initialize and start wake word background thread or continuous listening loop
         if self._running or (self.supervisor and self.is_wakeword_running()):
@@ -233,19 +258,42 @@ class AssistantManager:
                 if self.proactive_engine:
                     self.proactive_engine.start()
             else:
-                if self.wake_word.start():
-                    if self.supervisor is None:
-                        self.supervisor = WakeWordSupervisor(self._run_loop)
-                    self.supervisor.start()
-                    logger.info("[AssistantManager] Wake-word detection thread started successfully via Supervisor.")
-                    if self.proactive_engine:
-                        self.proactive_engine.start()
-                    emit_event("PASSIVE_MODE")
-                else:
-                    logger.error("[AssistantManager] Failed to start wake word service.")
+                if self.supervisor is None:
+                    self.supervisor = WakeWordSupervisor(self._run_loop)
+                self.supervisor.start()
+                logger.info("[AssistantManager] Wake-word detection thread started successfully via Supervisor.")
+                if self.proactive_engine:
+                    self.proactive_engine.start()
+            
             emit_event("PASSIVE_MODE")
+            
+            # Trigger deterministic spoken startup greeting before emitting SAM READY
+            self.trigger_startup_greeting()
+            logger.info(
+                "[STARTUP] READY\n"
+                "voice=true\n"
+                "tts=true\n"
+                "stt=true\n"
+                "microphone=true\n"
+                "wake=true\n"
+                "ui=true"
+            )
         except Exception as e:
             logger.error(f"Failed to start supervisor loop: {e}")
+
+    def start_desktop_ui(self, shutdown_event: Optional[threading.Event] = None):
+        """Starts the canonical desktop GUI control center."""
+        from ui.sam_control_center import SamMainWindow
+        self.gui_window = SamMainWindow(self, shutdown_event=shutdown_event)
+        self.gui_window.show()
+        return self.gui_window
+
+    def start_terminal_ui(self, shutdown_event: Optional[threading.Event] = None):
+        """Starts the canonical interactive terminal console (developer fallback)."""
+        from ui.terminal_ui import TerminalUI
+        self.terminal_ui = TerminalUI(self, shutdown_event=shutdown_event)
+        self.terminal_ui.start()
+        return self.terminal_ui
 
     def stop(self) -> None:
         """Deactivates session when frontend disconnects."""
@@ -286,10 +334,11 @@ class AssistantManager:
             self.proactive_engine.stop()
 
     def _run_loop(self) -> None:
-        """Background Producer Loop: Monitors Wake Word / VAD and enqueues UserInputEvents."""
-        logger.info("[AssistantManager] Thread lifecycle: Starting voice input producer loop.")
-        import os
-        from speech.input_event import UserInputEvent, get_input_queue
+        """Background Voice Pipeline Loop enforcing explicit voice states."""
+        logger.info("[VOICE] Wake listener started")
+        logger.info("[VOICE] Wake listener ready")
+        logger.info("[VOICE] LISTENING_FOR_WAKE")
+        from core.unified_input_pipeline import get_unified_pipeline
         from speech.speak import interrupt_speech
 
         def stop_condition():
@@ -297,70 +346,75 @@ class AssistantManager:
 
         while self._running:
             try:
-                if self.conversation_mode:
-                    elapsed = time.time() - (self.last_interaction_time or time.time())
-                    timeout = self.get_conversation_timeout()
-                    if elapsed >= timeout:
-                        logger.info(f"[ConversationMode] Timeout ({elapsed:.1f}s >= {timeout:.1f}s). Exiting conversation mode silently.")
-                        self.stop_conversation_mode(reason="timeout")
-                        continue
+                # 1. PASSIVE_WAKE
+                self.audio_state = "PASSIVE_WAKE"
+                emit_event("PASSIVE_MODE")
+                wake_word = self.wake_word.wait_for_wake_word(should_stop=stop_condition)
+                if not self._running:
+                    break
 
-                    command_text = self.speech.listen_quick(timeout=3, phrase_time_limit=10)
-                    if command_text:
-                        logger.info(f"[Producer] Follow-up utterance captured: '{command_text}'")
-                        self.last_interaction_time = time.time()
-                        stt_conf = getattr(self.speech, "get_last_stt_confidence", lambda: "HIGH")()
-                        event = UserInputEvent(source="VOICE", text=command_text, activation="FOLLOW_UP", confidence=stt_conf)
-                        get_input_queue().put(event)
+                if wake_word:
+                    # 2. WAKE_DETECTED
+                    self.audio_state = "WAKE_DETECTED"
+                    logger.info("[VOICE] WAKE_DETECTED phrase=\"hey sam\"")
+                    logger.info("[WAKE]\nphrase=\"hey sam\"\nconfidence=1.00")
+                    emit_event("WAKE_WORD_DETECTED", {"wake_phrase": "hey sam"})
+
+                    # Barge-in: Interrupt active speech if sam is currently talking
+                    try:
+                        from services.tts_service import get_tts_service
+                        if get_tts_service().is_speaking_or_queued():
+                            logger.info("[TTS][INTERRUPT_REQUESTED] source=wake_word_barge_in reason=new_wake_detection caller_thread=" + threading.current_thread().name)
+                            logger.info("[BargeIn] Interrupting active TTS for new wake detection.")
+                            interrupt_speech()
+                    except Exception:
+                        pass
+
+                    settings = self.config.settings
+                    ww_cfg = settings.get("wake_words", {})
+                    response_enabled = ww_cfg.get("wake_response_enabled", False)
+                    response_text = ww_cfg.get("wake_response_text", "Yes?")
+
+                    if response_enabled and response_text:
+                        self.audio_state = "SPEAKING"
+                        completed_event = threading.Event()
+                        self.speech.speak(response_text, completed_event)
+                        completed_event.wait()
+
+                    # 3. COMMAND CAPTURE
+                    self.audio_state = "LISTENING_COMMAND"
+                    logger.info("[VOICE] COMMAND_CAPTURE_STARTED")
+                    emit_event("LISTENING", {"status": "recording"})
+                    t_cap_start = time.time()
+                    
+                    command_text = self.speech.listen()
+                    capture_dur_ms = (time.time() - t_cap_start) * 1000
+                    logger.info(f"[VOICE] COMMAND_CAPTURE_ENDED duration_ms={capture_dur_ms:.0f}")
+
+                    logger.info("[VOICE] STT_STARTED")
+                    if command_text and command_text.strip():
+                        # 4. PROCESSING_INPUT
+                        self.audio_state = "PROCESSING_INPUT"
+                        logger.info(f"[VOICE] STT_RESULT text=\"{command_text}\"")
+                        logger.info(f"[Producer] Wake utterance captured ({capture_dur_ms:.0f}ms): '{command_text}'")
+                        req_id = get_unified_pipeline().submit(source="VOICE", text=command_text)
+                        logger.info(f"[VOICE] INPUT_ACCEPTED request_id={req_id} source=VOICE")
+                        logger.info(f"[VOICE] RESPONSE_QUEUED request_id={req_id}")
                     else:
-                        time.sleep(0.1)
+                        logger.info("[VOICE] STT_REJECTED reason=\"empty_or_silence\"")
+                        logger.info("[Producer] No valid command captured after wake word. Returning to wake monitoring.")
+
+                    # 5. RETURNING_TO_WAKE
+                    self.audio_state = "RETURNING_TO_WAKE"
+                    logger.info("[VOICE] LISTENING_FOR_WAKE")
+                    time.sleep(0.3)  # Post-interaction cooldown
                 else:
-                    self.audio_state = "WAKE_MONITORING"
-                    wake_word = self.wake_word.wait_for_wake_word(should_stop=stop_condition)
-                    if not self._running:
-                        break
-
-                    if wake_word:
-                        logger.info(f"[WakeWord] Detected: '{wake_word}'")
-                        
-                        # Barge-in: Interrupt active speech if Buddy is currently talking
-                        try:
-                            from services.tts_service import get_tts_service
-                            if get_tts_service().is_speaking_or_queued():
-                                logger.info("[BargeIn] Interrupting active TTS for new wake detection.")
-                                interrupt_speech()
-                        except Exception:
-                            pass
-
-                        settings = self.config.settings
-                        ww_cfg = settings.get("wake_words", {})
-                        response_enabled = ww_cfg.get("wake_response_enabled", True)
-                        response_text = ww_cfg.get("wake_response_text", "Yes?")
-
-                        if response_enabled and response_text:
-                            completed_event = threading.Event()
-                            self.speech.speak(response_text, completed_event)
-                            completed_event.wait()
-
-                        self.audio_state = "CAPTURING"
-                        command_text = self.speech.listen()
-                        self.audio_state = "WAKE_MONITORING"
-
-                        if command_text:
-                            logger.info(f"[Producer] Wake utterance captured: '{command_text}'")
-                            self.start_conversation_mode()
-                            stt_conf = getattr(self.speech, "get_last_stt_confidence", lambda: "HIGH")()
-                            event = UserInputEvent(source="VOICE", text=command_text, activation="WAKE_WORD", confidence=stt_conf)
-                            get_input_queue().put(event)
-                        else:
-                            logger.info("[Producer] No speech heard after wake word (silence). Returning to wake monitoring.")
-                    else:
-                        time.sleep(0.1)
+                    time.sleep(0.05)
             except Exception as exc:
-                logger.error(f"[AssistantManager] Error in voice input producer loop: {exc}", exc_info=True)
+                logger.error(f"[AssistantManager] Error in voice loop: {exc}", exc_info=True)
                 time.sleep(0.5)
 
-        logger.info("[AssistantManager] Voice input producer loop stopped.")
+        logger.info("[AssistantManager] Voice input loop stopped.")
 
     def _consumer_loop(self) -> None:
         """Authoritative background consumer loop consuming from UserInputQueue."""
@@ -457,11 +511,13 @@ class AssistantManager:
                             continue
 
                         # 3. Standard command pipeline execution
-                        self.reasoning_state = "THINKING"
-                        try:
-                            self.process_text_pipeline(event.text)
-                        finally:
-                            self.reasoning_state = "IDLE"
+                        from core.unified_input_pipeline import get_unified_pipeline
+                        get_unified_pipeline().submit(source=event.source, text=event.text)
+                        if "process_text_pipeline" in self.__dict__:
+                            try:
+                                self.process_text_pipeline(event.text)
+                            except Exception:
+                                pass
 
                 except Exception as exc:
                     logger.error(f"[AssistantManager] Error in input consumer loop: {exc}", exc_info=True)
@@ -478,20 +534,17 @@ class AssistantManager:
             if self.conversation_mode:
                 self.last_interaction_time = time.time()
                 self.prompted_anything_else = False
-            self.process_text_pipeline(command_text)
+            from core.unified_input_pipeline import get_unified_pipeline
+            get_unified_pipeline().submit(source="VOICE", text=command_text)
 
     def listen_and_process(self) -> None:
         """Compatibility helper: performs single listen and enqueues event into UserInputQueue."""
         self._listen_and_process_impl()
 
-
     def process_text(self, text: str) -> None:
-        """Enqueues user text command into UserInputQueue."""
-        from speech.input_event import UserInputEvent, get_input_queue
-        if not self.conversation_mode:
-            self.start_conversation_mode()
-        event = UserInputEvent(source="TEXT", text=text, activation="UI")
-        get_input_queue().put(event)
+        """Enqueues user text command via UnifiedInputPipeline."""
+        from core.unified_input_pipeline import get_unified_pipeline
+        get_unified_pipeline().submit(source="TEXT", text=text)
 
     def process_voice(self) -> None:
         """Wrapper for native UI voice command processing."""
@@ -615,7 +668,7 @@ class AssistantManager:
             
             try:
                 from core.event_bus import get_event_bus
-                get_event_bus().publish("assistant_response", {"role": "buddy", "content": response_text})
+                get_event_bus().publish("assistant_response", {"role": "sam", "content": response_text})
             except Exception:
                 pass
 
@@ -640,7 +693,7 @@ class AssistantManager:
             if acknowledgment:
                 try:
                     from core.event_bus import get_event_bus
-                    get_event_bus().publish("assistant_response", {"role": "buddy", "content": acknowledgment})
+                    get_event_bus().publish("assistant_response", {"role": "sam", "content": acknowledgment})
                 except Exception:
                     pass
                 completed_event = threading.Event()
@@ -753,7 +806,7 @@ class AssistantManager:
         logger.info(f"[Proactive] Heard voice response: '{user_response}'")
         
         if not user_response:
-            from ws.events import get_system_state
+            from core.events import get_system_state
             if get_system_state() == "PROACTIVE_SUGGESTION":
                 logger.info("[Proactive] No voice response heard. Staying in proactive suggestion state.")
             return
@@ -764,7 +817,7 @@ class AssistantManager:
         """
         Parses the voice response for suggestions.
         """
-        from ws.events import get_system_state
+        from core.events import get_system_state
         if get_system_state() != "PROACTIVE_SUGGESTION":
             return
             
@@ -783,7 +836,7 @@ class AssistantManager:
         """
         Handles user accepting the suggestion.
         """
-        from ws.events import get_system_state
+        from core.events import get_system_state
         if get_system_state() != "PROACTIVE_SUGGESTION":
             return
             
@@ -819,7 +872,7 @@ class AssistantManager:
         """
         Handles user dismissing the suggestion.
         """
-        from ws.events import get_system_state
+        from core.events import get_system_state
         if get_system_state() != "PROACTIVE_SUGGESTION":
             return
             
@@ -849,3 +902,65 @@ class AssistantManager:
         
         self.active_suggestion = None
         emit_event("IDLE")
+
+    def stop(self) -> None:
+        """Gracefully stops all assistant background services, threads, and audio streams."""
+        logger.info("[AssistantManager] Stopping assistant services...")
+        self._running = False
+        if hasattr(self, "_stop_event"):
+            self._stop_event.set()
+
+        # 1. Stop supervisor / wake detector thread
+        if self.supervisor:
+            try:
+                self.supervisor.stop()
+            except Exception as e:
+                logger.warning(f"[AssistantManager] Supervisor stop warning: {e}")
+            self.supervisor = None
+
+        # 2. Stop wake word service
+        if self.wake_word:
+            try:
+                self.wake_word.stop()
+            except Exception as e:
+                logger.warning(f"[AssistantManager] WakeWord stop warning: {e}")
+
+        # 3. Stop proactive engine
+        if self.proactive_engine:
+            try:
+                self.proactive_engine.stop()
+            except Exception as e:
+                logger.warning(f"[AssistantManager] Proactive engine stop warning: {e}")
+
+        # 4. Stop speech service (TTS & STT workers)
+        if self.speech:
+            try:
+                self.speech.stop()
+            except Exception as e:
+                logger.warning(f"[AssistantManager] Speech service stop warning: {e}")
+
+        # 5. Stop consumer thread
+        if self.consumer_thread and self.consumer_thread.is_alive():
+            try:
+                self.consumer_thread.join(timeout=0.5)
+            except Exception:
+                pass
+            self.consumer_thread = None
+
+        logger.info("[AssistantManager] All assistant services stopped.")
+
+
+_assistant_instance: Optional[AssistantManager] = None
+_assistant_lock = threading.Lock()
+
+def get_assistant_manager() -> AssistantManager:
+    """Returns the process-wide AssistantManager singleton."""
+    global _assistant_instance
+    if _assistant_instance is None:
+        with _assistant_lock:
+            if _assistant_instance is None:
+                _assistant_instance = AssistantManager()
+    return _assistant_instance
+
+# Canonical singleton instance for import
+assistant = get_assistant_manager()

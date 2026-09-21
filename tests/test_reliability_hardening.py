@@ -49,7 +49,7 @@ def test_wakeword_diagnostics():
     diag.record_neural_check("hey_jarvis", 0.8, 0.5)  # detection
     diag.record_neural_check("hey_jarvis", 0.4, 0.5)  # near miss
     diag.record_neural_check("hey_jarvis", 0.1, 0.5)  # below
-    diag.record_fallback_check("hey buddy", "buddy")  # fallback detection
+    diag.record_fallback_check("hey sam", "sam")  # fallback detection
     diag.record_detection_latency(120.0)
     
     report = diag.get_report()

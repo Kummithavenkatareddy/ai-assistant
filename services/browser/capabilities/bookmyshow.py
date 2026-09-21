@@ -1,5 +1,5 @@
 """
-BookMyShow Capability for Buddy P1.0.
+BookMyShow Capability for sam P1.0.
 
 Provides deterministic movie and cinema showtime search on BookMyShow
 with city handling and strict safeguards preventing automated ticket purchasing.

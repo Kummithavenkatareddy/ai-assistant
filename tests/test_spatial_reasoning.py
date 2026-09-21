@@ -222,7 +222,7 @@ def mock_speak(text, completed_event=None):
         completed_event.set()
 
 @patch("services.speech_service.SpeechService")
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 def test_integration_turn_visual_resolution(mock_assistant, mock_speech_service):
     # Setup mocks
     speech = mock_speech_service()

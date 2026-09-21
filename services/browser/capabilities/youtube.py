@@ -1,5 +1,5 @@
 """
-YouTube Capability for Buddy P1.0.
+YouTube Capability for sam P1.0.
 
 Provides deterministic YouTube navigation, search, result extraction,
 and video playback with title and channel matching.

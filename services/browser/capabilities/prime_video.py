@@ -1,5 +1,5 @@
 """
-Amazon Prime Video Capability for Buddy P1.0.
+Amazon Prime Video Capability for sam P1.0.
 
 Provides deterministic Prime Video navigation, search, and title discovery
 with strict safeguards preventing automated purchases, rentals, or subscriptions.

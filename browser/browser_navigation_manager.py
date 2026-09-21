@@ -1,5 +1,5 @@
 """
-Browser Navigation Manager for Buddy Phase 2.
+Browser Navigation Manager for sam Phase 2.
 Implements the 6-tier deterministic browser navigation hierarchy:
   Tier 1: Existing browser tab / session reuse
   Tier 2: Address bar navigation (Ctrl+L -> paste/type -> Enter)

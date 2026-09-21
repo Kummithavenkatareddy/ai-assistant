@@ -1,5 +1,5 @@
 """
-Browser Automation Manager for Buddy Phase 2.
+Browser Automation Manager for sam Phase 2.
 Central coordinator implementing the full Browser Automation Subsystem:
   BrowserAutomationManager
   ├── BrowserSessionManager (chrome_session_manager.py)
@@ -38,7 +38,7 @@ from browser.browser_capability import BrowserCapability
 
 
 class BrowserAutomationManager:
-    """Master controller for all browser automation in Buddy."""
+    """Master controller for all browser automation in sam."""
 
     _instance: Optional["BrowserAutomationManager"] = None
 

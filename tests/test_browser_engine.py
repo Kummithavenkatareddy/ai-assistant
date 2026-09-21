@@ -1,5 +1,5 @@
 """
-Unit and Integration Test Suite for Buddy P1.0 Browser Automation Engine.
+Unit and Integration Test Suite for sam P1.0 Browser Automation Engine.
 
 Covers tests A through X:
 A. open youtube

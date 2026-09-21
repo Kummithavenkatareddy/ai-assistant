@@ -4,13 +4,13 @@ from logging.handlers import RotatingFileHandler
 
 # Define logs directory and file
 LOG_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_FILE = os.path.join(LOG_DIR, "buddy.log")
+LOG_FILE = os.path.join(LOG_DIR, "sam.log")
 
 # Ensure the logs directory exists
 os.makedirs(LOG_DIR, exist_ok=True)
 
 # Create a logger
-logger = logging.getLogger("buddy")
+logger = logging.getLogger("sam")
 logger.setLevel(logging.DEBUG)  # Capture everything up to DEBUG
 
 class RequestIdFilter(logging.Filter):

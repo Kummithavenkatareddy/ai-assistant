@@ -1,5 +1,5 @@
 """
-Website Adapters Package for Buddy Phase 2 Browser Automation.
+Website Adapters Package for sam Phase 2 Browser Automation.
 """
 
 from browser.website_adapters.base import BaseWebsiteAdapter

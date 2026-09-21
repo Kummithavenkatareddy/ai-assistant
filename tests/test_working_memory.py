@@ -79,17 +79,17 @@ def test_memory_ranking_weighted_score():
     # Insert multiple memories with different importances & project attachments
     db.add_working_memory("Normal priority memory", "global", 5.0)
     time.sleep(1) # wait slightly to distinguish timestamp recencies
-    db.add_working_memory("High priority memory", "buddy_project", 9.5)
+    db.add_working_memory("High priority memory", "sam_project", 9.5)
     time.sleep(1)
     db.add_working_memory("Low priority memory", "global", 2.0)
     
-    # Ranked query matching active project "buddy_project"
-    ranked = db.get_ranked_memories(query_text="priority", active_project="buddy_project", limit=5)
+    # Ranked query matching active project "sam_project"
+    ranked = db.get_ranked_memories(query_text="priority", active_project="sam_project", limit=5)
     
     # The high priority memory with project name matching should rank first
     assert len(ranked) == 3
     assert ranked[0]["content"] == "High priority memory"
-    assert ranked[0]["project_name"] == "buddy_project"
+    assert ranked[0]["project_name"] == "sam_project"
     
     # Pinned memories should always rise to top
     all_mems = db.all_working_memories()
@@ -97,20 +97,20 @@ def test_memory_ranking_weighted_score():
     low_priority_id = [m["id"] for m in all_mems if m["content"] == "Low priority memory"][0]
     db.pin_working_memory(low_priority_id, True)
     
-    ranked_with_pinned = db.get_ranked_memories(query_text="", active_project="buddy_project", limit=5)
+    ranked_with_pinned = db.get_ranked_memories(query_text="", active_project="sam_project", limit=5)
     assert ranked_with_pinned[0]["content"] == "Low priority memory" # Low priority is pinned, so it wins
 
 @patch("services.project_tracker.win32gui")
 def test_project_tracker(mock_win32gui):
     mock_win32gui.GetForegroundWindow.return_value = 5555
-    mock_win32gui.GetWindowText.return_value = "main.py - buddy_project_workspace - Visual Studio Code"
+    mock_win32gui.GetWindowText.return_value = "main.py - sam_project_workspace - Visual Studio Code"
     
     tracker = ProjectTracker()
     active_name = tracker.resolve_active_project()
-    assert active_name == "buddy_project_workspace"
+    assert active_name == "sam_project_workspace"
     
     status = tracker.get_active_project_status()
-    assert status["name"] == "buddy_project_workspace"
+    assert status["name"] == "sam_project_workspace"
     assert status["objective"] == "No active objective set."
 
 @patch("services.session_summary_engine.ask_ai_general")
@@ -130,7 +130,7 @@ def test_session_summary_generation(mock_get_memory, mock_ask_ai):
     # Mock LLM return
     mock_ask_ai.return_value = '{"summary_text": "Session completed successfully.", "achievements": ["Built HUD Timeline UI"], "next_suggested_task": "Write documentation"}'
     
-    SessionSummaryEngine.generate_summary(time.time() - 3600, "buddy_project")
+    SessionSummaryEngine.generate_summary(time.time() - 3600, "sam_project")
     
     # Check that summary was written to database
     mock_db.add_session_summary.assert_called_once_with(
@@ -141,7 +141,7 @@ def test_session_summary_generation(mock_get_memory, mock_ask_ai):
     # Check achievements written as working memories
     mock_db.add_working_memory.assert_called_once_with(
         content="Achievement: Built HUD Timeline UI",
-        project_name="buddy_project",
+        project_name="sam_project",
         importance=7.5
     )
 

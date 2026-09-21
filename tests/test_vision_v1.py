@@ -43,11 +43,11 @@ class DummyVisionProvider(VisionProviderBase):
             "summary": "Google Search page displaying AI assistant info",
             "visible_elements": [
                 {"type": "button", "label": "Search", "confidence": 0.9, "bounding_box": {"x": 10, "y": 10, "width": 50, "height": 20}, "text": "Search"},
-                {"type": "text", "label": "Result Title", "confidence": 0.95, "bounding_box": {"x": 10, "y": 40, "width": 80, "height": 15}, "text": "Buddy Neural Vision"}
+                {"type": "text", "label": "Result Title", "confidence": 0.95, "bounding_box": {"x": 10, "y": 40, "width": 80, "height": 15}, "text": "sam Neural Vision"}
             ],
-            "important_text": ["Buddy Neural Vision"],
+            "important_text": ["sam Neural Vision"],
             "errors": [],
-            "ocr_text": "Buddy Neural Vision Google Search"
+            "ocr_text": "sam Neural Vision Google Search"
         }"""
 
     def answer(self, question: str, image: Image.Image) -> str:
@@ -203,7 +203,7 @@ def test_vision_manager_orchestration(mock_get_memory, mock_get_vm, mock_capture
     assert len(scene.elements) == 2
     assert scene.elements[0].label == "Search"
     assert scene.elements[0].bounding_box.width == 50
-    assert scene.ocr_text == "Buddy Neural Vision Google Search"
+    assert scene.ocr_text == "sam Neural Vision Google Search"
 
     # describe_screen (cached)
     scene2 = mgr.describe_screen("What is this?")
@@ -225,7 +225,7 @@ def test_vision_manager_orchestration(mock_get_memory, mock_get_vm, mock_capture
     assert cached_ctx is not None
     assert cached_ctx["summary"] == "Google Search page displaying AI assistant info"
     assert len(cached_ctx["elements"]) == 2
-    assert cached_ctx["ocr_text"] == "Buddy Neural Vision Google Search"
+    assert cached_ctx["ocr_text"] == "sam Neural Vision Google Search"
 
     planner_ctx = mgr.get_planner_context()
     assert "Visual Context" in planner_ctx
@@ -270,4 +270,4 @@ def test_desktop_context_manager_integration(mock_dcm_func):
         mock_cached.return_value = scene
         assert dcm_instance.current_screen_summary == "Google Search page displaying AI assistant info"
         assert len(dcm_instance.visible_objects) == 2
-        assert dcm_instance.visible_text == ["Buddy Neural Vision Google Search"]
+        assert dcm_instance.visible_text == ["sam Neural Vision Google Search"]

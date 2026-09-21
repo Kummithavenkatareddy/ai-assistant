@@ -1,5 +1,5 @@
 """
-YouTube Website Adapter for Buddy Phase 2.
+YouTube Website Adapter for sam Phase 2.
 Supports:
   - open youtube
   - search youtube for <query>

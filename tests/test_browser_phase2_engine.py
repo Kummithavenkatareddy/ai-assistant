@@ -1,5 +1,5 @@
 """
-Unit and Integration Test Suite for Buddy Phase 2 Browser Automation Engine.
+Unit and Integration Test Suite for sam Phase 2 Browser Automation Engine.
 Tests all requirements A through T from the specification:
   A. website alias resolution
   B. browser task classification

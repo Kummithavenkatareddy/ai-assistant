@@ -27,7 +27,7 @@ def get_memory_usage_mb() -> float:
 
 def run_benchmark():
     print("=" * 70)
-    print("   BUDDY FAST LOCAL MODEL BENCHMARK — QWEN3-1.7B-INT4-OV (OPENVINO)")
+    print("   sam FAST LOCAL MODEL BENCHMARK — QWEN3-1.7B-INT4-OV (OPENVINO)")
     print("=" * 70)
 
     cfg = _load_config()
@@ -60,7 +60,7 @@ def run_benchmark():
         "Hello",
         "What is Python?",
         "Classify this as ACTION or CHAT:\nOpen WhatsApp",
-        "Summarize: Buddy is a desktop AI assistant."
+        "Summarize: sam is a desktop AI assistant."
     ]
 
     benchmark_results = []

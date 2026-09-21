@@ -1,4 +1,4 @@
-# Buddy Desktop Automation Subsystem package
+# sam Desktop Automation Subsystem package
 from automation.desktop_automation_router import (
     AutomationAction,
     ActionResult,

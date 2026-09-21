@@ -1,3 +1,7 @@
+import os
+import threading
+from dataclasses import dataclass
+from typing import Optional, Dict, Any, Union
 import numpy as np
 import scipy.signal
 from logs.logger import logger
@@ -63,81 +67,535 @@ def trim_silence(audio: np.ndarray, model=None, sampling_rate: int = 16000) -> n
         logger.error(f"Error trimming silence: {e}")
         return audio
 
-def get_best_input_device_index(pa) -> dict:
+
+@dataclass(frozen=True)
+class AudioInputDevice:
+    name: str
+    hostapi: str
+    device_index: int
+    samplerate: int
+    channels: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "api": self.hostapi,
+            "hostapi": self.hostapi,
+            "index": self.device_index,
+            "native_rate": self.samplerate,
+            "default_samplerate": self.samplerate,
+            "native_channels": self.channels,
+            "max_input_channels": self.channels,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        return self.to_dict()[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.to_dict().get(key, default)
+
+
+@dataclass(frozen=True)
+class AudioOutputDevice:
+    name: str
+    hostapi: str
+    device_index: int
+    samplerate: int
+    channels: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "api": self.hostapi,
+            "hostapi": self.hostapi,
+            "index": self.device_index,
+            "native_rate": self.samplerate,
+            "default_samplerate": self.samplerate,
+            "native_channels": self.channels,
+            "max_output_channels": self.channels,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        return self.to_dict()[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.to_dict().get(key, default)
+
+
+class AudioDeviceManager:
     """
-    Scans the available audio input devices and selects the most optimal one.
-    On Windows, prefers WASAPI (hostApi containing 'WASAPI') over DirectSound/MME
-    because DirectSound on Intel Smart Sound mic arrays often returns digital noise
-    instead of real speech audio.
-
-    Returns a dict with:
-        index: int - device index
-        native_rate: int - device's native sample rate
-        native_channels: int - device's native channel count
+    Authoritative singleton manager for audio input and output device discovery & binding.
+    Resolves the physical microphone and speaker exactly ONCE into immutable descriptors.
+    Maintains a shared PyAudio instance to prevent PortAudio re-initialization race conditions.
     """
-    try:
-        from config.settings import load_settings
-        settings = load_settings()
-        # Allow hardcoding a specific index in settings.json if needed
-        configured_index = settings.get("audio", {}).get("input_device_index")
-        if configured_index is not None:
-            logger.info(f"[Audio] Using configured input device index: {configured_index}")
-            info = pa.get_device_info_by_index(int(configured_index))
-            return {
-                "index": int(configured_index),
-                "native_rate": int(info.get("defaultSampleRate", 16000)),
-                "native_channels": int(info.get("maxInputChannels", 1)),
-            }
-    except Exception as e:
-        logger.warning(f"[Audio] Failed to load input_device_index from settings: {e}")
+    _lock = threading.RLock()
+    _pa_lock = threading.RLock()
+    _shared_pa = None
+    _input_device: Optional[AudioInputDevice] = None
+    _output_device: Optional[AudioOutputDevice] = None
 
-    try:
-        default_info = pa.get_default_input_device_info()
-        default_index = default_info.get('index', 0)
-        default_name = default_info.get('name', '')
-    except Exception as e:
-        logger.error(f"[Audio] Failed to query default input device: {e}")
-        return {"index": 0, "native_rate": 16000, "native_channels": 1}
+    @classmethod
+    def get_pyaudio(cls):
+        """Returns the process-wide PyAudio singleton instance."""
+        with cls._pa_lock:
+            if cls._shared_pa is None:
+                try:
+                    import pyaudio
+                    cls._shared_pa = pyaudio.PyAudio()
+                except Exception as pa_err:
+                    logger.error(f"[AudioDeviceManager] Failed to instantiate PyAudio: {pa_err}")
+                    return None
+            return cls._shared_pa
 
-    logger.info(f"[Audio] System default input device: '{default_name}' (Index {default_index})")
+    @classmethod
+    def get_input_device(cls, pa=None, force_recheck: bool = False, caller: str = "caller", purpose: str = "input") -> AudioInputDevice:
+        return cls.resolve_input_device(pa=pa, force_recheck=force_recheck, caller=caller, purpose=purpose)
 
-    # On Windows, try to find a WASAPI (non-loopback) device matching the default mic name.
-    # WASAPI provides the most reliable audio capture on modern Windows systems.
-    import sys
-    if sys.platform == "win32":
-        clean_default = default_name.replace('\x00', '').replace('\ufffd', '').strip()
-        prefix = clean_default[:20].lower()
+    @classmethod
+    def resolve_input(cls, pa=None, force_recheck: bool = False, caller: str = "caller", purpose: str = "input") -> AudioInputDevice:
+        """Alias for resolve_input_device."""
+        return cls.resolve_input_device(pa=pa, force_recheck=force_recheck, caller=caller, purpose=purpose)
 
-        # Priority: WASAPI > DirectSound > MME
-        wasapi_candidate = None
-        for i in range(pa.get_device_count()):
+    @classmethod
+    def get_output_device(cls, pa=None, force_recheck: bool = False, caller: str = "caller", purpose: str = "output") -> AudioOutputDevice:
+        return cls.resolve_output_device(pa=pa, force_recheck=force_recheck, caller=caller, purpose=purpose)
+
+    @classmethod
+    def resolve_output(cls, pa=None, force_recheck: bool = False, caller: str = "caller", purpose: str = "output") -> AudioOutputDevice:
+        """Alias for resolve_output_device."""
+        return cls.resolve_output_device(pa=pa, force_recheck=force_recheck, caller=caller, purpose=purpose)
+
+    @classmethod
+    def set_preferred_output_device(cls, name_substring: str = "Realtek") -> None:
+        """Sets preferred physical output device name and clears cached output device."""
+        with cls._lock:
+            cls._preferred_output_name = name_substring
+            cls._output_device = None
+            logger.info(f"[AudioDeviceManager] Preferred output device set to: '{name_substring}'")
+
+    @classmethod
+    def shutdown(cls) -> None:
+        """Cleanly terminates the shared PyAudio instance at application shutdown."""
+        with cls._pa_lock:
+            if cls._shared_pa is not None:
+                try:
+                    cls._shared_pa.terminate()
+                except Exception:
+                    pass
+                cls._shared_pa = None
+
+    @classmethod
+    def resolve_input_device(
+        cls,
+        pa=None,
+        force_recheck: bool = False,
+        caller: str = "unknown",
+        purpose: str = "audio_capture"
+    ) -> AudioInputDevice:
+        """
+        Scans available audio input devices and resolves ONE persistent physical microphone.
+        Prefers WASAPI 'Microphone Array' > DirectSound 'Microphone Array' > MME 'Microphone Array'.
+        Never switches to 'Microsoft Sound Mapper' if a physical microphone exists.
+        """
+        with cls._lock:
+            if cls._input_device is not None and not force_recheck:
+                logger.info(
+                    f"[AUDIO_RESOLVE_CALL] caller=\"{caller}\" purpose=\"{purpose}\" "
+                    f"device=\"{cls._input_device.name}\" thread=\"{threading.current_thread().name}\""
+                )
+                return cls._input_device
+
+            if pa is None:
+                pa = cls.get_pyaudio()
+
+            if pa is None:
+                dev = AudioInputDevice(name="Default", hostapi="Default", device_index=0, samplerate=16000, channels=1)
+                cls._input_device = dev
+                return dev
+
             try:
-                info = pa.get_device_info_by_index(i)
-                if info.get('maxInputChannels', 0) <= 0:
-                    continue
-                name = info.get('name', '')
-                if 'Loopback' in name:
-                    continue
-                host_api = pa.get_host_api_info_by_index(info.get('hostApi', 0))
-                host_name = host_api.get('name', '')
-                if 'WASAPI' in host_name and name.lower().replace('\x00', '').replace('\ufffd', '')[:20].startswith(prefix[:15]):
-                    wasapi_candidate = {
-                        "index": i,
-                        "native_rate": int(info.get("defaultSampleRate", 48000)),
-                        "native_channels": int(info.get("maxInputChannels", 1)),
-                    }
-                    logger.info(f"[Audio] Found WASAPI input device: '{name}' (Index {i}, Rate: {wasapi_candidate['native_rate']}Hz, Ch: {wasapi_candidate['native_channels']})")
-                    break
-            except Exception:
-                continue
+                # 1. Check user config for hardcoded override
+                try:
+                    from config.settings import load_settings
+                    settings = load_settings()
+                    configured_index = settings.get("audio", {}).get("input_device_index")
+                    if configured_index is not None:
+                        info = pa.get_device_info_by_index(int(configured_index))
+                        host_api = pa.get_host_api_info_by_index(info.get('hostApi', 0)).get('name', 'Unknown')
+                        dev = AudioInputDevice(
+                            name=info.get("name", "Configured"),
+                            hostapi=host_api,
+                            device_index=int(configured_index),
+                            samplerate=int(info.get("defaultSampleRate", 16000)),
+                            channels=int(info.get("maxInputChannels", 1)),
+                        )
+                        cls._input_device = dev
+                        logger.info(
+                            f"[AUDIO_DEVICE] RESOLVED_ONCE\n"
+                            f"name=\"{dev.name}\"\n"
+                            f"index={dev.device_index}\n"
+                            f"hostapi=\"{dev.hostapi}\"\n"
+                            f"sample_rate={dev.samplerate}\n"
+                            f"channels={dev.channels}"
+                        )
+                        return dev
+                except Exception as e:
+                    logger.warning(f"[AudioDeviceManager] Failed to read configured input_device_index: {e}")
 
-        if wasapi_candidate:
-            logger.info(f"[Audio] Selected WASAPI device [{wasapi_candidate['index']}] for best audio quality")
-            return wasapi_candidate
+                # 2. Scan all input devices and bucket them by priority
+                wasapi_mic = None
+                dsound_mic = None
+                mme_mic = None
+                any_valid_input = None
 
-    # Fallback to system default
-    return {
-        "index": default_index,
-        "native_rate": int(default_info.get("defaultSampleRate", 16000)),
-        "native_channels": int(default_info.get("maxInputChannels", 1)),
-    }
+                device_count = pa.get_device_count()
+                for i in range(device_count):
+                    try:
+                        info = pa.get_device_info_by_index(i)
+                        if info.get('maxInputChannels', 0) <= 0:
+                            continue
+                        name = info.get('name', '')
+                        if 'Loopback' in name:
+                            continue
+                        host_api = pa.get_host_api_info_by_index(info.get('hostApi', 0)).get('name', '')
+                        rate = int(info.get('defaultSampleRate', 44100))
+                        ch = int(info.get('maxInputChannels', 1))
+
+                        dev_dict = {
+                            "index": i,
+                            "name": name,
+                            "native_rate": rate,
+                            "native_channels": ch,
+                            "api": host_api,
+                        }
+
+                        clean_name = name.lower().replace('\x00', '').replace('\ufffd', '')
+                        if 'speaker' in clean_name or 'output' in clean_name or 'loopback' in clean_name or 'mapper' in clean_name:
+                            continue
+
+                        is_mic = any(k in clean_name for k in ("microphone", "mic", "smart sound", "intel"))
+
+                        if is_mic:
+                            if 'wasapi' in host_api.lower() and wasapi_mic is None:
+                                wasapi_mic = dev_dict
+                            elif 'directsound' in host_api.lower() and dsound_mic is None:
+                                dsound_mic = dev_dict
+                            elif 'mme' in host_api.lower() and mme_mic is None:
+                                mme_mic = dev_dict
+
+                        if any_valid_input is None:
+                            any_valid_input = dev_dict
+                    except Exception:
+                        continue
+
+                # Choose highest quality physical microphone device (WASAPI preferred)
+                chosen = wasapi_mic or dsound_mic or mme_mic or any_valid_input
+
+                if chosen is None:
+                    try:
+                        def_info = pa.get_default_input_device_info()
+                        chosen = {
+                            "index": def_info.get("index", 0),
+                            "name": def_info.get("name", "Default"),
+                            "native_rate": int(def_info.get("defaultSampleRate", 16000)),
+                            "native_channels": int(def_info.get("maxInputChannels", 1)),
+                            "api": "Default",
+                        }
+                    except Exception:
+                        chosen = {"index": 0, "name": "Default", "native_rate": 16000, "native_channels": 1, "api": "Default"}
+
+                cls._input_device = AudioInputDevice(
+                    name=chosen["name"],
+                    hostapi=chosen["api"],
+                    device_index=chosen["index"],
+                    samplerate=chosen["native_rate"],
+                    channels=chosen["native_channels"],
+                )
+                logger.info(
+                    f"[AUDIO_DEVICE] RESOLVED_ONCE\n"
+                    f"name=\"{cls._input_device.name}\"\n"
+                    f"index={cls._input_device.device_index}\n"
+                    f"hostapi=\"{cls._input_device.hostapi}\"\n"
+                    f"sample_rate={cls._input_device.samplerate}\n"
+                    f"channels={cls._input_device.channels}"
+                )
+                logger.info(f"[VOICE] INPUT_DEVICE name=\"{cls._input_device.name}\" index={cls._input_device.device_index}")
+                logger.info(f"[VOICE] INPUT_SAMPLE_RATE={cls._input_device.samplerate}")
+                logger.info(f"[VOICE] INPUT_CHANNELS={cls._input_device.channels}")
+                logger.info("[VOICE] RESAMPLE_TARGET=16000")
+                return cls._input_device
+            except Exception as e:
+                logger.error(f"[AudioDeviceManager] Error resolving input device: {e}")
+                dev = AudioInputDevice(name="Default", hostapi="Default", device_index=0, samplerate=16000, channels=1)
+                cls._input_device = dev
+                return dev
+
+    @classmethod
+    def resolve_output_device(
+        cls,
+        pa=None,
+        force_recheck: bool = False,
+        caller: str = "unknown",
+        purpose: str = "audio_playback"
+    ) -> AudioOutputDevice:
+        """
+        Scans available audio output devices and resolves ONE persistent speaker device.
+        Prefers DirectSound / MME speaker outputs for flexible sample rate compatibility (24kHz Kokoro).
+        """
+        with cls._lock:
+            if cls._output_device is not None and not force_recheck:
+                logger.info(
+                    f"[AUDIO_RESOLVE_CALL] caller=\"{caller}\" purpose=\"{purpose}\" "
+                    f"device=\"{cls._output_device.name}\" thread=\"{threading.current_thread().name}\""
+                )
+                return cls._output_device
+
+            if pa is None:
+                pa = cls.get_pyaudio()
+
+            if pa is None:
+                dev = AudioOutputDevice(name="Default Speaker", hostapi="Default", device_index=0, samplerate=44100, channels=2)
+                cls._output_device = dev
+                return dev
+
+            try:
+                # 1. Check user config
+                try:
+                    from config.settings import load_settings
+                    settings = load_settings()
+                    configured_index = settings.get("audio", {}).get("output_device_index")
+                    if configured_index is not None:
+                        info = pa.get_device_info_by_index(int(configured_index))
+                        host_api = pa.get_host_api_info_by_index(info.get('hostApi', 0)).get('name', 'Unknown')
+                        dev = AudioOutputDevice(
+                            name=info.get("name", "Configured"),
+                            hostapi=host_api,
+                            device_index=int(configured_index),
+                            samplerate=int(info.get("defaultSampleRate", 44100)),
+                            channels=int(info.get("maxOutputChannels", 2)),
+                        )
+                        cls._output_device = dev
+                        logger.info(
+                            f"[TTS_AUDIO] OUTPUT_DEVICE_RESOLVED\n"
+                            f"index={dev.device_index}\n"
+                            f"name=\"{dev.name}\"\n"
+                            f"hostapi=\"{dev.hostapi}\"\n"
+                            f"sample_rate={dev.samplerate}\n"
+                            f"channels={dev.channels}"
+                        )
+                        return dev
+                except Exception:
+                    pass
+
+                preferred_name = getattr(cls, "_preferred_output_name", None) or os.getenv("PREFERRED_OUTPUT_DEVICE", "Realtek")
+                preferred_dsound = None
+                preferred_mme = None
+                preferred_wasapi = None
+                preferred_any = None
+
+                dsound_primary = None
+                dsound_headphone = None
+                dsound_speaker = None
+                mme_speaker = None
+                wasapi_speaker = None
+                any_valid_output = None
+
+                device_count = pa.get_device_count()
+                for i in range(device_count):
+                    try:
+                        info = pa.get_device_info_by_index(i)
+                        if info.get('maxOutputChannels', 0) <= 0:
+                            continue
+                        name = info.get('name', '')
+                        if 'Loopback' in name:
+                            continue
+                        host_api = pa.get_host_api_info_by_index(info.get('hostApi', 0)).get('name', '')
+                        rate = int(info.get('defaultSampleRate', 44100))
+                        ch = int(info.get('maxOutputChannels', 2))
+
+                        dev_dict = {
+                            "index": i,
+                            "name": name,
+                            "native_rate": rate,
+                            "native_channels": ch,
+                            "api": host_api,
+                        }
+
+                        clean_name = name.lower()
+                        if 'microphone' in clean_name or 'input' in clean_name:
+                            continue
+
+                        # Check preferred physical device (e.g. Realtek)
+                        if preferred_name and preferred_name.lower() in clean_name:
+                            if 'directsound' in host_api.lower() and preferred_dsound is None:
+                                preferred_dsound = dev_dict
+                            elif 'mme' in host_api.lower() and preferred_mme is None:
+                                preferred_mme = dev_dict
+                            elif 'wasapi' in host_api.lower() and preferred_wasapi is None:
+                                preferred_wasapi = dev_dict
+                            elif preferred_any is None:
+                                preferred_any = dev_dict
+
+                        # Check Primary Sound Driver (tracks active Windows default endpoint)
+                        if 'primary sound driver' in clean_name and 'directsound' in host_api.lower():
+                            if dsound_primary is None:
+                                dsound_primary = dev_dict
+
+                        # Check headphones / earbuds
+                        if any(k in clean_name for k in ("headphone", "earbud", "airpod", "headset")):
+                            if 'directsound' in host_api.lower() and dsound_headphone is None:
+                                dsound_headphone = dev_dict
+
+                        # Check general speakers
+                        is_speaker = any(k in clean_name for k in ("speaker", "realtek", "audio"))
+                        if is_speaker:
+                            if 'directsound' in host_api.lower() and dsound_speaker is None:
+                                dsound_speaker = dev_dict
+                            elif 'mme' in host_api.lower() and mme_speaker is None:
+                                mme_speaker = dev_dict
+                            elif 'wasapi' in host_api.lower() and wasapi_speaker is None:
+                                wasapi_speaker = dev_dict
+
+                        if any_valid_output is None:
+                            any_valid_output = dev_dict
+                    except Exception:
+                        continue
+
+                # Prioritize physical Realtek device over generic Primary Sound Driver or secondary devices
+                chosen = (
+                    preferred_dsound
+                    or preferred_mme
+                    or preferred_wasapi
+                    or preferred_any
+                    or dsound_speaker
+                    or mme_speaker
+                    or wasapi_speaker
+                    or dsound_primary
+                    or dsound_headphone
+                    or any_valid_output
+                )
+                if chosen is None:
+                    chosen = {"index": 0, "name": "Default Speaker", "native_rate": 44100, "native_channels": 2, "api": "Default"}
+
+                cls._output_device = AudioOutputDevice(
+                    name=chosen["name"],
+                    hostapi=chosen["api"],
+                    device_index=chosen["index"],
+                    samplerate=chosen["native_rate"],
+                    channels=chosen["native_channels"],
+                )
+                logger.info(
+                    f"[TTS_AUDIO] OUTPUT_DEVICE_RESOLVED\n"
+                    f"index={cls._output_device.device_index}\n"
+                    f"name=\"{cls._output_device.name}\"\n"
+                    f"hostapi=\"{cls._output_device.hostapi}\"\n"
+                    f"sample_rate={cls._output_device.samplerate}\n"
+                    f"channels={cls._output_device.channels}"
+                )
+                return cls._output_device
+            except Exception as e:
+                logger.error(f"[AudioDeviceManager] Error resolving output device: {e}")
+                dev = AudioOutputDevice(name="Default Speaker", hostapi="Default", device_index=0, samplerate=44100, channels=2)
+                cls._output_device = dev
+                return dev
+
+
+# Module-level backward compatibility wrappers
+def resolve_input_device(pa=None, force_recheck: bool = False, caller: str = "legacy_caller", purpose: str = "audio_capture") -> Dict[str, Any]:
+    dev = AudioDeviceManager.resolve_input_device(pa=pa, force_recheck=force_recheck, caller=caller, purpose=purpose)
+    return dev.to_dict()
+
+def resolve_output_device(pa=None, force_recheck: bool = False, caller: str = "legacy_caller", purpose: str = "audio_playback") -> Dict[str, Any]:
+    dev = AudioDeviceManager.resolve_output_device(pa=pa, force_recheck=force_recheck, caller=caller, purpose=purpose)
+    return dev.to_dict()
+
+def get_best_input_device_index(pa=None) -> Dict[str, Any]:
+    return resolve_input_device(pa=pa)
+
+
+def validate_audio_device(
+    pa=None,
+    direction: str = "INPUT",
+    device_index: int = 0,
+    rate: int = 16000,
+    channels: int = 1
+) -> dict:
+    """
+    Validates device parameters with PortAudio before opening streams.
+    Prevents PortAudio native assertions and invalid configurations.
+    """
+    try:
+        if pa is None:
+            pa = AudioDeviceManager.get_pyaudio()
+        if pa is None:
+            return {"status": "INVALID", "reason": "PyAudio is unavailable"}
+
+        device_count = pa.get_device_count()
+        if device_index < 0 or device_index >= device_count:
+            reason = f"Device index {device_index} out of range (0..{device_count-1})"
+            logger.error(
+                f"[AUDIO_VALIDATE]\n"
+                f"direction={direction}\n"
+                f"device_index={device_index}\n"
+                f"status=INVALID\n"
+                f"reason=\"{reason}\""
+            )
+            return {"status": "INVALID", "reason": reason}
+
+        info = pa.get_device_info_by_index(device_index)
+        host_api_idx = info.get('hostApi', 0)
+        host_api = pa.get_host_api_info_by_index(host_api_idx).get('name', 'Unknown')
+        name = info.get('name', 'Unknown')
+
+        if direction.upper() == "INPUT" and info.get('maxInputChannels', 0) < channels:
+            reason = f"Device has insufficient input channels ({info.get('maxInputChannels', 0)} < {channels})"
+            logger.error(
+                f"[AUDIO_VALIDATE]\n"
+                f"direction=INPUT\n"
+                f"device_index={device_index}\n"
+                f"device_name=\"{name}\"\n"
+                f"hostapi=\"{host_api}\"\n"
+                f"channels={channels}\n"
+                f"sample_rate={rate}\n"
+                f"status=INVALID\n"
+                f"reason=\"{reason}\""
+            )
+            return {"status": "INVALID", "reason": reason}
+
+        if direction.upper() == "OUTPUT" and info.get('maxOutputChannels', 0) < channels:
+            reason = f"Device has insufficient output channels ({info.get('maxOutputChannels', 0)} < {channels})"
+            logger.error(
+                f"[AUDIO_VALIDATE]\n"
+                f"direction=OUTPUT\n"
+                f"device_index={device_index}\n"
+                f"device_name=\"{name}\"\n"
+                f"hostapi=\"{host_api}\"\n"
+                f"channels={channels}\n"
+                f"sample_rate={rate}\n"
+                f"status=INVALID\n"
+                f"reason=\"{reason}\""
+            )
+            return {"status": "INVALID", "reason": reason}
+
+        logger.info(
+            f"[AUDIO_VALIDATE]\n"
+            f"direction={direction.upper()}\n"
+            f"device_index={device_index}\n"
+            f"device_name=\"{name}\"\n"
+            f"hostapi=\"{host_api}\"\n"
+            f"channels={channels}\n"
+            f"sample_rate={rate}\n"
+            f"status=VALID"
+        )
+        return {"status": "VALID", "info": info, "hostapi": host_api}
+    except Exception as exc:
+        reason = str(exc)
+        logger.error(
+            f"[AUDIO_VALIDATE]\n"
+            f"direction={direction.upper()}\n"
+            f"device_index={device_index}\n"
+            f"status=INVALID\n"
+            f"reason=\"{reason}\""
+        )
+        return {"status": "INVALID", "reason": reason}
+

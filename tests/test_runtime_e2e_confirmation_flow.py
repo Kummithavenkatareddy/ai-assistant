@@ -27,7 +27,7 @@ def test_e2e_runtime_whatsapp_confirmation_resumption():
     """
     logger.info("=== STARTING REAL RUNTIME E2E TEST ===")
     
-    from ws.server import assistant as ws_assistant
+    from services.assistant_manager import assistant as ws_assistant
     ws_assistant.lifecycle.start()
     assistant = ws_assistant
     agent = get_executive_agent()
@@ -40,7 +40,7 @@ def test_e2e_runtime_whatsapp_confirmation_resumption():
     # Mock SpeechService so audio doesn't block
     mock_speech = MagicMock()
     def mock_speak(text, completed_event=None):
-        logger.info(f"[E2E-SPEECH] Buddy spoke: {text!r}")
+        logger.info(f"[E2E-SPEECH] sam spoke: {text!r}")
         if completed_event and hasattr(completed_event, "set"):
             completed_event.set()
     mock_speech.speak.side_effect = mock_speak
@@ -128,7 +128,7 @@ def test_e2e_runtime_whatsapp_confirmation_rejection_no():
     8. No LLM call occurs.
     """
     logger.info("=== STARTING REJECTION E2E TEST ===")
-    from ws.server import assistant as ws_assistant
+    from services.assistant_manager import assistant as ws_assistant
     ws_assistant.lifecycle.start()
     assistant = ws_assistant
     agent = get_executive_agent()
@@ -140,7 +140,7 @@ def test_e2e_runtime_whatsapp_confirmation_rejection_no():
 
     mock_speech = MagicMock()
     def mock_speak(text, completed_event=None):
-        logger.info(f"[E2E-SPEECH] Buddy spoke: {text!r}")
+        logger.info(f"[E2E-SPEECH] sam spoke: {text!r}")
         if completed_event and hasattr(completed_event, "set"):
             completed_event.set()
     mock_speech.speak.side_effect = mock_speak
@@ -214,7 +214,7 @@ def test_e2e_whatsapp_failure_bypasses_replanning():
             completed_event.set()
     mock_speech.speak.side_effect = mock_speak
     mock_speech.listen_quick.return_value = "yes"
-    from ws.server import assistant as ws_assistant
+    from services.assistant_manager import assistant as ws_assistant
     ws_assistant.speech = mock_speech
     ws_assistant.executor.speech = mock_speech
 

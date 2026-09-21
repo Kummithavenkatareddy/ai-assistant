@@ -13,7 +13,7 @@ from logs.logger import logger
 from speech.vad import SileroVADDetector
 from speech.audio_utils import resample_audio, normalize_audio, trim_silence, convert_to_mono
 from speech.speak import speak
-from ws.events import emit_event, increment_audio_frames, set_vad_active
+from core.events import emit_event, increment_audio_frames, set_vad_active
 from speech.audio_lock import acquire_microphone
 
 last_metrics = {
@@ -33,25 +33,19 @@ def cancel_listening():
 def reset_cancel_listening():
     cancel_listening_event.clear()
 
+from speech.stt_engine import get_stt_engine
+
 def get_whisper_model():
-    """Lazily load the Whisper Model to prevent blocking application startup."""
-    global _whisper_model
-    if _whisper_model is None:
-        with _whisper_model_lock:
-            if _whisper_model is None:
-                logger.info("Initializing Speech Recognition and Whisper Model...")
-                try:
-                    from faster_whisper import WhisperModel
-                    _whisper_model = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
-                except Exception as e:
-                    logger.error(f"Failed to load Whisper model: {e}")
-                    _whisper_model = None
-    return _whisper_model
+    """Lazily load the Whisper Model via STT engine."""
+    engine = get_stt_engine()
+    engine.start()
+    return getattr(engine, "_model", None)
 
 def __getattr__(name):
     if name == 'whisper_model':
         return get_whisper_model()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 
 def _record_and_transcribe(
@@ -84,24 +78,31 @@ def _record_and_transcribe(
             logger.debug(f"[Speech] TTS active check skipped: {exc}")
 
         with acquire_microphone("SpeechListener"):
-            p = pyaudio.PyAudio()
+            from speech.audio_utils import AudioDeviceManager, validate_audio_device
+            p = AudioDeviceManager.get_pyaudio()
             TARGET_RATE = 16000
-            FORMAT = pyaudio.paInt16
+            FORMAT = pyaudio.paInt16 if pyaudio is not None else 2
             VAD_CHUNK = 512  # 32 ms at 16kHz — required by Silero VAD
             VAD_THRESHOLD = 0.4  # Slightly sensitive to catch beginning of speech
 
             # Get optimal device with native rate/channels
             try:
-                from speech.audio_utils import get_best_input_device_index
-                device_meta = get_best_input_device_index(p)
-                input_device_idx = device_meta["index"]
-                native_rate = device_meta["native_rate"]
-                native_channels = device_meta["native_channels"]
-                device_info = p.get_device_info_by_index(input_device_idx)
-                logger.info(f"[Audio] Selected input device: {device_info.get('name')} (Index: {input_device_idx}, Rate: {native_rate}Hz, Ch: {native_channels})")
+                device_meta = AudioDeviceManager.get_input_device(caller="SpeechListener", purpose="speech_recognition")
+                input_device_idx = device_meta.device_index
+                native_rate = device_meta.samplerate
+                native_channels = device_meta.channels
+                val_res = validate_audio_device(
+                    p,
+                    direction="INPUT",
+                    device_index=input_device_idx,
+                    rate=native_rate,
+                    channels=native_channels
+                )
+                if val_res.get("status") != "VALID":
+                    logger.warning(f"[Audio] Device validation warning: {val_res.get('reason')}")
             except Exception as e:
-                logger.warning(f"[Audio] Failed to get selected input device info: {e}. Falling back to defaults.")
-                input_device_idx = None
+                logger.warning(f"[Audio] Failed to resolve input device info: {e}. Falling back to defaults.")
+                input_device_idx = 0
                 native_rate = TARGET_RATE
                 native_channels = 1
 
@@ -121,7 +122,7 @@ def _record_and_transcribe(
                 sampling_rate=TARGET_RATE,
                 min_silence_duration_ms=min_silence_ms,
                 speech_pad_ms=400,
-                min_speech_duration_ms=250
+                min_speech_duration_ms=600
             )
 
             try:
@@ -208,15 +209,31 @@ def _record_and_transcribe(
                             pre_roll_chunks.pop(0)
 
                         if vad_res and 'start' in vad_res:
-                            # Barge-in check: If speech is currently playing, check peak volume to differentiate feedback
-                            from speech.speech_worker import get_speech_worker
-                            is_speaking = get_speech_worker().is_speaking_or_queued()
+                            # Barge-in check: If speech is currently playing, check audio ownership and barge-in toggle
+                            from services.tts_service import get_tts_service
+                            tts_svc = get_tts_service()
+                            is_speaking = tts_svc.is_speaking_or_queued()
+                            barge_in_enabled = tts_svc.is_barge_in_enabled()
                             if is_speaking:
-                                if peak > 0.08:
-                                    logger.info("[Speech] Barge-in detected! Interrupting active speech playback.")
-                                    get_speech_worker().interrupt()
+                                if barge_in_enabled:
+                                    if peak > 0.18:
+                                        logger.info(
+                                            f"[WAKE_DURING_TTS] rms={peak:.5f} speech=true tts_active=true "
+                                            f"barge_in_enabled=true barge_in_triggered=true reason=user_speech_above_threshold"
+                                        )
+                                        logger.info("[Speech] Barge-in detected! Interrupting active speech playback.")
+                                        tts_svc.interrupt(source="barge_in")
+                                    else:
+                                        logger.info(
+                                            f"[WAKE_DURING_TTS] rms={peak:.5f} speech=true tts_active=true "
+                                            f"barge_in_enabled=true barge_in_triggered=false reason=speaker_feedback_ignored"
+                                        )
+                                        continue
                                 else:
-                                    # Quiet feedback noise, ignore VAD trigger
+                                    logger.info(
+                                        f"[WAKE_DURING_TTS] rms={peak:.5f} speech=true tts_active=true "
+                                        f"barge_in_enabled=false barge_in_triggered=false reason=barge_in_disabled"
+                                    )
                                     continue
 
                             logger.info("[SESSION] User speaking")
@@ -252,12 +269,12 @@ def _record_and_transcribe(
                             logger.info(f"[Speech] Reached phrase time limit of {phrase_time_limit}s.")
                             break
             finally:
-                try:
-                    stream.stop_stream()
-                    stream.close()
-                except Exception:
-                    pass
-                p.terminate()
+                if stream is not None:
+                    try:
+                        stream.stop_stream()
+                        stream.close()
+                    except Exception:
+                        pass
     finally:
         set_vad_active(False)
 
@@ -302,7 +319,13 @@ def _record_and_transcribe(
     try:
         logger.info("[Timing] Whisper started")
         whisper_start = time.time()
-        segments, info = model.transcribe(clean_audio, beam_size=beam_size)
+        audio_dur_ms = len(clean_audio) / 16.0
+        segments, info = model.transcribe(
+            clean_audio,
+            language="en",
+            temperature=0.0,
+            beam_size=beam_size
+        )
         segments = list(segments)
 
         avg_logprob = sum(seg.avg_logprob for seg in segments) / len(segments) if segments else 0.0
@@ -323,12 +346,16 @@ def _record_and_transcribe(
             print(f"\033[92m[WHISPER]\033[0m\n{transcribed_text}\n")
         logger.info(f"[Confidence] {confidence} (avg_logprob: {avg_logprob:.2f}, no_speech_prob: {no_speech_prob:.2f})")
 
-        # Retry with extended (untrimmed) buffer if confidence is low, or output is empty
-        if not transcribed_text or no_speech_prob > 0.6 or confidence == "low":
-            logger.warning("[Speech] Low confidence or empty transcription. Retrying with extended buffer.")
+        # Retry with extended (untrimmed) buffer ONLY if output is genuinely empty or borderline
+        if not transcribed_text and audio_len_sec >= 0.6:
+            logger.warning("[Speech] Empty transcription on valid audio duration. Retrying with extended buffer.")
             
-            # The untrimmed audio_data already contains pre-roll and extra tail silence
-            segments_retry, _ = model.transcribe(audio_data, beam_size=beam_size)
+            segments_retry, _ = model.transcribe(
+                audio_data,
+                language="en",
+                temperature=0.0,
+                beam_size=beam_size
+            )
             segments_retry = list(segments_retry)
 
             avg_logprob_retry = sum(seg.avg_logprob for seg in segments_retry) / len(segments_retry) if segments_retry else 0.0
@@ -343,25 +370,26 @@ def _record_and_transcribe(
                 confidence_retry = "low"
 
             logger.info(f"[Whisper Retry] Transcript: \"{transcribed_text_retry}\"")
-            logger.info(f"[Confidence Retry] {confidence_retry} (avg_logprob: {avg_logprob_retry:.2f}, no_speech_prob: {no_speech_prob_retry:.2f})")
 
-            # Update if the retry actually succeeded and got good confidence
             if transcribed_text_retry and no_speech_prob_retry <= 0.6 and confidence_retry != "low":
                 logger.info("[Speech] Retry succeeded with extended buffer.")
                 transcribed_text = transcribed_text_retry
                 avg_logprob = avg_logprob_retry
                 confidence = confidence_retry
-            else:
-                logger.warning("[Speech] Retry did not yield high-quality transcription.")
 
         whisper_dur = time.time() - whisper_start
+        rtf = whisper_dur / (audio_dur_ms / 1000.0) if audio_dur_ms > 0 else 0.0
         last_metrics["whisper_sec"] = whisper_dur
         last_metrics["confidence"] = confidence.upper()
         last_metrics["transcript"] = transcribed_text
         logger.info(f"[Timing] Whisper completed: {whisper_dur:.2f} sec")
         logger.info(
             f"[STT]\n"
-            f"transcript='{transcribed_text}'\n"
+            f"provider=FASTER_WHISPER\n"
+            f"model={WHISPER_MODEL_SIZE}\n"
+            f"audio_duration_ms={audio_dur_ms:.1f}\n"
+            f"inference_ms={whisper_dur*1000:.1f}\n"
+            f"rtf={rtf:.2f}\n"
             f"confidence={confidence.upper()}"
         )
 
@@ -389,10 +417,10 @@ def _record_and_transcribe(
 def listen() -> str:
     """Listens to the microphone and transcribes speech using faster-whisper."""
     return _record_and_transcribe(
-        timeout=7,
-        phrase_time_limit=15,
-        min_silence_ms=800,
-        beam_size=5,
+        timeout=5,
+        phrase_time_limit=10,
+        min_silence_ms=600,
+        beam_size=1,
         is_quick=False
     )
 

@@ -1,5 +1,5 @@
 """
-Website Resolver for Buddy P1.0.
+Website Resolver for sam P1.0.
 
 Deterministically resolves website identities and domain canonical URLs
 without invoking heavy LLMs for standard site names and common aliases.

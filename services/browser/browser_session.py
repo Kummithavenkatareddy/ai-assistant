@@ -1,5 +1,5 @@
 """
-Browser Session Manager for Buddy P1.0.
+Browser Session Manager for sam P1.0.
 
 Manages persistent browser sessions, Playwright CDP connections, tab deduplication,
 anti-bot/login friction detection, and task interruption.
@@ -154,7 +154,7 @@ class BrowserSession:
 
         # B. Check CDP HTTP targets
         try:
-            req = urllib.request.Request(f"{CDP_ENDPOINT}/json", headers={"User-Agent": "Buddy-Assistant"})
+            req = urllib.request.Request(f"{CDP_ENDPOINT}/json", headers={"User-Agent": "sam-Assistant"})
             with urllib.request.urlopen(req, timeout=0.8) as resp:
                 if resp.status == 200:
                     cdp_tabs = json.loads(resp.read().decode("utf-8"))

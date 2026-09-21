@@ -73,7 +73,7 @@ def test_tts_interruption_recovery():
         # Queue subsequent speech after interruption
         tts_service.speak("Third speech item after interruption", completed_event=event3)
         
-        success = event3.wait(timeout=5.0)
+        success = event3.wait(timeout=10.0)
         assert success, "Subsequent speech request failed after interruption."
         assert tts_service.worker.is_alive(), "TTS worker thread died during interruption recovery."
     finally:

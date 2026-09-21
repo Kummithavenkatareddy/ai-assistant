@@ -1,7 +1,7 @@
 """
 Local Model Engine — two-tier persistent runtime for on-device OpenVINO models.
 
-Buddy supports two local model tiers:
+sam supports two local model tiers:
   1. FAST LOCAL:
      - Model: Qwen3-1.7B-int4-ov
      - Location: ./models/qwen3-1.7b-int4-ov
@@ -278,6 +278,7 @@ class FastLocalRuntime:
             self._state = LocalModelEngineState.LOADING
             t0 = time.time()
             logger.info(f"[FastLocalRuntime] Loading OpenVINO LLMPipeline from '{self._model_path}'...")
+            logger.info("[MODEL] FAST_LOCAL_LOAD_STARTED")
 
             ov_genai, ov = _import_openvino_genai()
             if ov_genai is None:
@@ -285,6 +286,7 @@ class FastLocalRuntime:
                 self._state = LocalModelEngineState.FAILED
                 err = "OpenVINO GenAI is not installed or importable."
                 logger.error(f"[FastLocalRuntime] {err}")
+                logger.error(f"[MODEL] FAST_LOCAL_LOAD_FAILED error=\"{err}\"")
                 raise LocalInferenceError(err)
 
             if not os.path.exists(self._model_path):
@@ -292,6 +294,7 @@ class FastLocalRuntime:
                 self._state = LocalModelEngineState.FAILED
                 err = f"Model directory '{self._model_path}' does not exist."
                 logger.error(f"[FastLocalRuntime] {err}")
+                logger.error(f"[MODEL] FAST_LOCAL_LOAD_FAILED error=\"{err}\"")
                 raise FileNotFoundError(err)
 
             # Device selection (AUTO preferred; fallback to GPU / CPU)
@@ -320,10 +323,12 @@ class FastLocalRuntime:
                     f"[FastLocalRuntime] Model loaded successfully ({self._load_time_s:.2f}s) "
                     f"on device '{target_device}'"
                 )
+                logger.info("[MODEL] FAST_LOCAL_LOAD_COMPLETED")
             except Exception as load_exc:
                 self._is_available = False
                 self._state = LocalModelEngineState.FAILED
                 logger.error(f"[FastLocalRuntime] Pipeline loading failed: {load_exc}")
+                logger.error(f"[MODEL] FAST_LOCAL_LOAD_FAILED error=\"{load_exc}\"")
                 raise LocalInferenceError(
                     f"Failed to load fast local model {self._model_name}: {load_exc}",
                     root_cause=load_exc,
@@ -340,10 +345,12 @@ class FastLocalRuntime:
                     f"[FastLocalRuntime] Warmup complete in {self._warmup_time_s:.2f}s "
                     f"(sample: '{warm_out[:20]}') -> READY"
                 )
+                logger.info("[MODEL] FAST_LOCAL_READY")
             except Exception as warm_exc:
                 logger.warning(f"[FastLocalRuntime] Warmup execution warning: {warm_exc}")
                 self._is_loaded = True
                 self._state = LocalModelEngineState.DEGRADED
+                logger.info("[MODEL] FAST_LOCAL_READY state=DEGRADED")
 
     def generate(
         self,
@@ -503,6 +510,7 @@ class HeavyLocalRuntime:
             self._state = LocalModelEngineState.LOADING
             t0 = time.time()
             logger.info(f"[HeavyLocalRuntime] Initializing {self._model_name}")
+            logger.info("[MODEL] HEAVY_LOCAL_LOADING startup_blocking=false")
             logger.info(f"[HeavyLocalRuntime] Loading OpenVINO pipeline from '{self._model_path}'...")
 
             ov_genai, ov = _import_openvino_genai()
@@ -548,6 +556,7 @@ class HeavyLocalRuntime:
                         self._state = LocalModelEngineState.READY
                         self._load_time_s = time.time() - t0
                         logger.info(f"[HeavyLocalRuntime] Model loaded successfully ({self._load_time_s:.2f}s)")
+                        logger.info("[MODEL] HEAVY_LOCAL_READY")
                         return
                     else:
                         logger.warning(f"[HeavyLocalRuntime] Model directory '{self._model_path}' not found.")
@@ -923,7 +932,7 @@ class LocalModelEngine:
     def load_profile_async(self, profile_name: str) -> None:
         """
         Asynchronously loads and warms up both models in separate background threads
-        so Buddy startup remains completely responsive.
+        so sam startup remains completely responsive.
         Fast Qwen3 loads first and becomes usable immediately!
         """
         if profile_name == "CLOUD_ONLY":
@@ -933,20 +942,30 @@ class LocalModelEngine:
             return
 
         def _fast_loader():
+            logger.info("[THREAD] START name=FastLocalModelLoaderThread daemon=True")
+            logger.info("[MODEL] FAST_LOCAL_LOAD_CALLBACK_ENTERED")
             try:
                 self.fast_runtime.load_and_warmup()
                 from core.event_bus import get_event_bus
                 get_event_bus().publish("fast_local_model_ready", {"model": self.fast_runtime.model_name, "state": "READY"})
             except Exception as exc:
                 logger.warning(f"[LocalModelEngine] Background fast model load failed: {exc}")
+                logger.info(f"[MODEL] FAST_LOCAL_FAILED error=\"{exc}\"")
+            finally:
+                logger.info("[MODEL] FAST_LOCAL_LOAD_CALLBACK_EXITED")
+                logger.info("[THREAD] STOP name=FastLocalModelLoaderThread")
 
         def _heavy_loader():
+            logger.info("[THREAD] START name=HeavyLocalModelLoaderThread daemon=True")
             try:
                 self.heavy_runtime.load_models()
                 from core.event_bus import get_event_bus
                 get_event_bus().publish("local_model_ready", {"profile": self.heavy_runtime.model_name, "state": "READY"})
             except Exception as exc:
                 logger.warning(f"[LocalModelEngine] Background heavy model load failed: {exc}")
+                logger.info(f"[MODEL] HEAVY_LOCAL_FAILED startup_blocking=false error=\"{exc}\"")
+            finally:
+                logger.info("[THREAD] STOP name=HeavyLocalModelLoaderThread")
 
         # Launch background loaders
         threading.Thread(target=_fast_loader, name="FastLocalModelLoaderThread", daemon=True).start()

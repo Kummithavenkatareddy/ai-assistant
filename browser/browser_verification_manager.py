@@ -1,5 +1,5 @@
 """
-Browser Verification Manager for Buddy Phase 2.
+Browser Verification Manager for sam Phase 2.
 Evaluates browser state, element availability, and window properties to determine truthful verification statuses.
 Ensures verification_status='UNAVAILABLE' with success=True is never treated as an action failure.
 """

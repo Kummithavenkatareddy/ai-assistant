@@ -19,7 +19,7 @@ class ChromeProfileManager:
 
     def __init__(self, preference_file: Optional[str] = None) -> None:
         self.preference_file = preference_file or os.path.join(
-            os.path.expanduser("~"), ".buddy", "browser_profile_preference.json"
+            os.path.expanduser("~"), ".sam", "browser_profile_preference.json"
         )
         self._profiles_cache: Optional[Dict[str, Dict[str, Any]]] = None
 

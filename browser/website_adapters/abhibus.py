@@ -1,5 +1,5 @@
 """
-AbhiBus Website Adapter for Buddy Phase 2.
+AbhiBus Website Adapter for sam Phase 2.
 Supports:
   - open abhibus
   - multi-step bus search workflow:

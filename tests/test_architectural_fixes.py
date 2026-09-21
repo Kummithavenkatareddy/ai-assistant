@@ -1,5 +1,5 @@
 """
-Unit & Integration tests verifying architectural fixes in Buddy's execution flow:
+Unit & Integration tests verifying architectural fixes in sam's execution flow:
 TEST 1: Text confirmation resumes existing goal, no new 'yes' goal created
 TEST 2: Text rejection cancels existing goal, no new 'no' goal created
 TEST 3: Confirmation timeout cleanly handled, no automation timeout or fabricated 'search button' error
@@ -160,7 +160,7 @@ def test_scenario_4_voice_confirmation_clean_mic_transitions():
         mock_settings.return_value = {
             "wake_words": {
                 "models": {},
-                "keyword_fallback": {"enabled": True, "keywords": ["buddy"]}
+                "keyword_fallback": {"enabled": True, "keywords": ["sam"]}
             }
         }
         with patch("wakeword.detector.pyaudio.PyAudio") as mock_pa:

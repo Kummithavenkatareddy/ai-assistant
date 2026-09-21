@@ -161,7 +161,7 @@ def test_voice_affirmation_processing(mock_get_memory, mock_emit, assistant):
         "trigger_reason": "Errors"
     }
     
-    with patch("ws.events.get_system_state", return_value="PROACTIVE_SUGGESTION"):
+    with patch("core.events.get_system_state", return_value="PROACTIVE_SUGGESTION"):
         assistant.accept_suggestion()
         mock_emit.assert_any_call("SUGGESTION_ACCEPTED")
         assert assistant.conversation_mode is True
@@ -179,7 +179,7 @@ def test_voice_affirmation_processing(mock_get_memory, mock_emit, assistant):
     mock_db.log.reset_mock()
     mock_emit.reset_mock()
     
-    with patch("ws.events.get_system_state", return_value="PROACTIVE_SUGGESTION"):
+    with patch("core.events.get_system_state", return_value="PROACTIVE_SUGGESTION"):
         assistant.dismiss_suggestion()
         mock_emit.assert_any_call("SUGGESTION_DISMISSED")
         mock_emit.assert_any_call("IDLE")

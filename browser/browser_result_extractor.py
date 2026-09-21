@@ -1,5 +1,5 @@
 """
-Browser Result Extractor for Buddy Phase 2.
+Browser Result Extractor for sam Phase 2.
 Formats and returns structured results from browser operations and website workflows.
 """
 

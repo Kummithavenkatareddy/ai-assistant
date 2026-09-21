@@ -1,5 +1,5 @@
 """
-Website Adapter Registry for Buddy Phase 2 Browser Automation.
+Website Adapter Registry for sam Phase 2 Browser Automation.
 Resolves website names and aliases to their canonical definitions and adapters.
 """
 

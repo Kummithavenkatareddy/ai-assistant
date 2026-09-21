@@ -38,7 +38,7 @@ class OpenRouterProvider(BaseProvider):
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
             "HTTP-Referer": "https://github.com/Kummithavenkatareddy/ai-assistant",
-            "X-Title": "Buddy Assistant"
+            "X-Title": "sam Assistant"
         }
 
     def chat(
@@ -100,9 +100,15 @@ class OpenRouterProvider(BaseProvider):
             except requests.exceptions.HTTPError as http_err:
                 last_exc = http_err
                 status_code = getattr(http_err.response, "status_code", None)
-                if status_code in (402, 404, 429) and i < len(models_to_try) - 1:
+                if status_code in (402, 429):
                     logger.warning(
-                        f"[OpenRouterProvider] Model '{model_name}' returned HTTP {status_code}. "
+                        f"[OpenRouterProvider] OpenRouter returned HTTP {status_code} ({model_name}). "
+                        "Aborting model cycle to trigger provider cooldown immediately."
+                    )
+                    raise http_err
+                if status_code == 404 and i < len(models_to_try) - 1:
+                    logger.warning(
+                        f"[OpenRouterProvider] Model '{model_name}' not found (HTTP 404). "
                         f"Trying next fallback model '{models_to_try[i + 1]}'..."
                     )
                     continue
@@ -193,9 +199,15 @@ class OpenRouterProvider(BaseProvider):
             except requests.exceptions.HTTPError as http_err:
                 last_exc = http_err
                 status_code = getattr(http_err.response, "status_code", None)
-                if status_code in (402, 404, 429) and i < len(models_to_try) - 1:
+                if status_code in (402, 429):
                     logger.warning(
-                        f"[OpenRouterProvider] Vision model '{model_name}' returned HTTP {status_code}. "
+                        f"[OpenRouterProvider] OpenRouter Vision returned HTTP {status_code} ({model_name}). "
+                        "Aborting model cycle to trigger provider cooldown immediately."
+                    )
+                    raise http_err
+                if status_code == 404 and i < len(models_to_try) - 1:
+                    logger.warning(
+                        f"[OpenRouterProvider] Vision model '{model_name}' not found (HTTP 404). "
                         f"Trying next fallback model '{models_to_try[i + 1]}'..."
                     )
                     continue

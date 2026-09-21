@@ -1,5 +1,5 @@
 """
-Structured Browser Intent for Buddy P1.0.
+Structured Browser Intent for sam P1.0.
 
 Provides normalized representations of user browser intentions without
 relying on heavy LLM inference for standard navigation, streaming, and booking tasks.

@@ -1,5 +1,5 @@
 """
-redBus Capability for Buddy P1.0.
+redBus Capability for sam P1.0.
 
 Provides deterministic bus search on redBus with city/date normalization
 and strict safeguards preventing automated booking or payments.

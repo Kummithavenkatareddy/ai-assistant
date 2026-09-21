@@ -20,7 +20,7 @@ def clean_db():
     yield
 
 @patch("services.proactive_suggestion_engine.ask_ai_general")
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 def test_goal_planning_and_execution_success(mock_assistant, mock_ask_ai):
     agent = ExecutiveAgent()
     
@@ -71,7 +71,7 @@ def test_goal_planning_and_execution_success(mock_assistant, mock_ask_ai):
          assert state["last_task"] == "open VS Code"
 
 @patch("services.proactive_suggestion_engine.ask_ai_general")
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 def test_goal_controls_pause_resume_cancel(mock_assistant, mock_ask_ai):
     agent = ExecutiveAgent()
     
@@ -117,7 +117,7 @@ def test_goal_controls_pause_resume_cancel(mock_assistant, mock_ask_ai):
          time.sleep(0.5)  # Allow background worker thread to finish cleanly
 
 @patch("services.proactive_suggestion_engine.ask_ai_general")
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 def test_goal_replanning_on_failure(mock_assistant, mock_ask_ai):
     agent = ExecutiveAgent()
     
@@ -175,7 +175,7 @@ def test_goal_replanning_on_failure(mock_assistant, mock_ask_ai):
          assert state["retry_count"] == 1
 
 @patch("services.proactive_suggestion_engine.ask_ai_general")
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 def test_workspace_continuation_question(mock_assistant, mock_ask_ai):
     agent = ExecutiveAgent()
     db = get_memory()
@@ -186,13 +186,13 @@ def test_workspace_continuation_question(mock_assistant, mock_ask_ai):
         c.execute(
             "INSERT INTO episodic_memories (timestamp, summary, people, applications, project, websites, topic, duration, importance, emotion, follow_up, embedding) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (f"{yesterday} 16:00:00", "Worked on Visual Studio Code memory subsystem", "[]", json.dumps(["Code.exe"]), "buddy_project", "[]", "memory", 300.0, 8, "neutral", "", "[]")
+            (f"{yesterday} 16:00:00", "Worked on Visual Studio Code memory subsystem", "[]", json.dumps(["Code.exe"]), "sam_project", "[]", "memory", 300.0, 8, "neutral", "", "[]")
         )
         
     mock_ask_ai.return_value = json.dumps({
         "reasoning_summary": "Continue work",
-        "tasks": ["open VS Code", "open Buddy project"],
-        "question": "Should we continue from the buddy_project memory subsystem?"
+        "tasks": ["open VS Code", "open sam project"],
+        "question": "Should we continue from the sam_project memory subsystem?"
     })
     
     mock_speech = MagicMock()
@@ -207,5 +207,5 @@ def test_workspace_continuation_question(mock_assistant, mock_ask_ai):
         
     state = agent.get_state()
     assert state["goal_status"] == "PAUSED"
-    assert state["pending_question"] == "Should we continue from the buddy_project memory subsystem?"
+    assert state["pending_question"] == "Should we continue from the sam_project memory subsystem?"
 

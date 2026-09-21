@@ -1,5 +1,5 @@
 """
-Website adapter contract for Buddy's browser automation.
+Website adapter contract for sam's browser automation.
 Defines the standard interface for site-specific navigation, search, and capability verification.
 """
 

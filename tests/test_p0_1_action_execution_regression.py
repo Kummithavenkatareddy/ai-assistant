@@ -70,7 +70,7 @@ def test_browser_open_verification_unavailable():
     with patch("browser.browser_controller.open_url", return_value=True), \
          patch("browser.browser_controller.verify_url_opened", return_value=BrowserVerificationResult(verified=False, verification_status="UNAVAILABLE", browser_running=True)), \
          patch.object(agent, "_replan_on_failure") as mock_replan, \
-         patch("ws.server.assistant") as mock_assistant:
+         patch("services.assistant_manager.assistant") as mock_assistant:
         mock_assistant.speech = mock_speech
         mock_assistant.executor = ActionExecutor(mock_speech)
 

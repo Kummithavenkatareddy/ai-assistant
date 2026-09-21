@@ -1,16 +1,16 @@
-# BUDDY — Product Requirements Document
+# sam — Product Requirements Document
 
 ## 1. Product Identity
 
-**Product Name:** BUDDY
+**Product Name:** sam
 
 **Product Type:** Local AI-powered Windows desktop agent
 
 **Primary Goal:**
 
-BUDDY is a general-purpose AI desktop agent that understands natural-language instructions and can autonomously interact with Windows and installed applications to accomplish tasks on the user's behalf.
+sam is a general-purpose AI desktop agent that understands natural-language instructions and can autonomously interact with Windows and installed applications to accomplish tasks on the user's behalf.
 
-BUDDY is not primarily a WhatsApp automation tool, browser automation tool, or chatbot.
+sam is not primarily a WhatsApp automation tool, browser automation tool, or chatbot.
 
 Those are individual application capabilities built on top of a broader **Windows Desktop Automation Platform**.
 
@@ -22,11 +22,11 @@ The long-term product is:
 
 # 2. Product Vision
 
-The long-term vision is to make BUDDY capable of acting as a practical computer-use agent for Windows.
+The long-term vision is to make sam capable of acting as a practical computer-use agent for Windows.
 
 A user should eventually be able to say things such as:
 
-- "Open VS Code and open my Buddy project."
+- "Open VS Code and open my sam project."
 - "Find the PDF I downloaded yesterday and move it to Documents."
 - "Open Chrome and search for the latest Python release."
 - "Open WhatsApp and send Rahul a message saying I'll be late."
@@ -47,7 +47,7 @@ The underlying automation platform must therefore be designed to support new app
 
 # 3. Core Product Principle
 
-BUDDY separates **intent and reasoning** from **computer interaction**.
+sam separates **intent and reasoning** from **computer interaction**.
 
 The AI determines:
 
@@ -61,7 +61,7 @@ For example:
 
 User:
 
-> "Open VS Code and open my Buddy project."
+> "Open VS Code and open my sam project."
 
 The AI should produce an intent/action such as:
 
@@ -161,7 +161,7 @@ The system should remain extensible beyond developer workflows.
 
 ## 6.1 Natural Language Understanding
 
-BUDDY must accept natural-language instructions through supported input channels.
+sam must accept natural-language instructions through supported input channels.
 
 Examples:
 
@@ -178,7 +178,7 @@ Examples:
 
 "Run the tests."
 
-"Open my Buddy project in VS Code."
+"Open my sam project in VS Code."
 ```
 
 The user should not need to know the internal automation system.
@@ -211,7 +211,7 @@ It delegates execution to the automation architecture.
 
 # 8. AI Gateway
 
-BUDDY uses a centralized AI Gateway rather than allowing individual subsystems to independently select models.
+sam uses a centralized AI Gateway rather than allowing individual subsystems to independently select models.
 
 The long-term model architecture is:
 
@@ -239,13 +239,13 @@ The gateway provides a common interface for:
 * action interpretation
 * structured outputs
 
-The rest of BUDDY should not need to know which provider produced a response.
+The rest of sam should not need to know which provider produced a response.
 
 ---
 
 # 9. Windows Desktop Automation Platform
 
-This is the core technical foundation of BUDDY.
+This is the core technical foundation of sam.
 
 The platform must provide reusable automation primitives that work across applications wherever Windows exposes sufficient control.
 
@@ -312,7 +312,7 @@ The platform should eventually support:
 
 # 10. Automation Strategy
 
-BUDDY should use the most deterministic available mechanism.
+sam should use the most deterministic available mechanism.
 
 Preferred hierarchy:
 
@@ -379,7 +379,7 @@ The Executive Agent should not need to know which level was used.
 
 # 12. Application Capability Architecture
 
-BUDDY must support both generic and specialized capabilities.
+sam must support both generic and specialized capabilities.
 
 ## 12.1 Generic Windows Capability
 
@@ -544,7 +544,7 @@ Application:
 
 # 16. Application Capability Registry
 
-BUDDY should maintain a registry of available capabilities.
+sam should maintain a registry of available capabilities.
 
 Conceptually:
 
@@ -619,7 +619,7 @@ The exact implementation may evolve, but the system must maintain a clear bounda
 
 # 18. Permission and Safety Model
 
-BUDDY must not treat all desktop actions equally.
+sam must not treat all desktop actions equally.
 
 The Permission Engine evaluates actions centrally.
 
@@ -660,11 +660,11 @@ The exact risk classification must be centralized and configurable.
 
 # 19. Confirmation Policy
 
-BUDDY should not ask the user for confirmation for every action.
+sam should not ask the user for confirmation for every action.
 
 This would make an autonomous assistant impractical.
 
-If the user explicitly instructs BUDDY to perform an ordinary low-risk action, BUDDY should execute it without unnecessary confirmation.
+If the user explicitly instructs sam to perform an ordinary low-risk action, sam should execute it without unnecessary confirmation.
 
 Clarification or confirmation should occur when:
 
@@ -700,7 +700,7 @@ Execution success must not simply mean:
 "the automation command ran without throwing an exception."
 ```
 
-BUDDY needs a verification layer.
+sam needs a verification layer.
 
 Verification should determine whether the intended state was actually reached.
 
@@ -781,7 +781,7 @@ That must not automatically be converted into an action failure.
 
 # 22. Failure Handling
 
-BUDDY must distinguish between different failure classes.
+sam must distinguish between different failure classes.
 
 Examples:
 
@@ -823,11 +823,11 @@ report failure
 
 # 23. Multi-Step Task Execution
 
-BUDDY must eventually support multi-step tasks.
+sam must eventually support multi-step tasks.
 
 Example:
 
-> "Open VS Code, open my Buddy project, run the tests, and tell me if they pass."
+> "Open VS Code, open my sam project, run the tests, and tell me if they pass."
 
 Possible plan:
 
@@ -852,7 +852,7 @@ The Executive Agent should use those results to determine the next step.
 
 # 24. Autonomous Recovery
 
-When execution fails, BUDDY should not immediately give up.
+When execution fails, sam should not immediately give up.
 
 Example:
 
@@ -881,7 +881,7 @@ success
 
 Recovery should be bounded.
 
-BUDDY must avoid infinite retries or uncontrolled action loops.
+sam must avoid infinite retries or uncontrolled action loops.
 
 ---
 
@@ -903,7 +903,7 @@ Vision should provide visual understanding while the automation layer remains re
 
 # 26. Reliability Requirements
 
-BUDDY must prioritize:
+sam must prioritize:
 
 ### Determinism
 
@@ -948,7 +948,7 @@ The automation layer must account for this.
 
 # 27. Logging and Diagnostics
 
-BUDDY should provide structured logs for:
+sam should provide structured logs for:
 
 ```text
 intent received
@@ -967,11 +967,11 @@ final result
 
 Logs should make it possible to understand:
 
-> Why did BUDDY perform this action?
+> Why did sam perform this action?
 
 and:
 
-> Why did BUDDY decide that the action succeeded or failed?
+> Why did sam decide that the action succeeded or failed?
 
 ---
 
@@ -1030,13 +1030,13 @@ Capability Registry
 DesktopAutomationRouter
 ```
 
-This is critical to BUDDY's long-term scalability.
+This is critical to sam's long-term scalability.
 
 ---
 
 # 30. Security Requirements
 
-BUDDY is a local desktop agent with potentially significant computer control.
+sam is a local desktop agent with potentially significant computer control.
 
 Therefore:
 
@@ -1105,7 +1105,7 @@ A current regression baseline reported during development is:
 0 tests failed
 ```
 
-However, this test result does **not** mean the full long-term BUDDY architecture is complete.
+However, this test result does **not** mean the full long-term sam architecture is complete.
 
 The existing test coverage is heavily concentrated around currently implemented functionality, especially browser and WhatsApp execution.
 
@@ -1134,7 +1134,7 @@ WhatsApp itself should be the source of truth for WhatsApp UI-based name resolut
 
 ### Stored phone numbers
 
-BUDDY must not invent or select arbitrary stored phone numbers for a contact name.
+sam must not invent or select arbitrary stored phone numbers for a contact name.
 
 ### Coordinate-first automation
 
@@ -1152,16 +1152,16 @@ Vision should not replace structured Windows automation.
 
 # 34. Long-Term Success Definition
 
-BUDDY should eventually make the following interaction possible:
+sam should eventually make the following interaction possible:
 
 ```text
 USER:
 
-"Buddy, open my project, run the tests,
+"sam, open my project, run the tests,
 and if they fail, investigate the failure."
 ```
 
-BUDDY should be able to:
+sam should be able to:
 
 ```text
 Understand request
@@ -1191,13 +1191,13 @@ If failed:
 
 The user should not need to manually translate the request into clicks, coordinates, keyboard commands, or application-specific procedures.
 
-That is the fundamental purpose of BUDDY.
+That is the fundamental purpose of sam.
 
 ---
 
 # 35. Non-Goals
 
-BUDDY is not intended to become:
+sam is not intended to become:
 
 * a generic chatbot with no computer control
 * a collection of unrelated automation scripts
@@ -1214,7 +1214,7 @@ BUDDY is not intended to become:
 
 The ultimate objective is:
 
-> **BUDDY should be able to understand a user's computer task, determine the applications and actions required, execute those actions through the most reliable available Windows automation mechanism, verify the resulting state, recover when possible, and involve the user only when ambiguity, risk, or missing information genuinely requires human input.**
+> **sam should be able to understand a user's computer task, determine the applications and actions required, execute those actions through the most reliable available Windows automation mechanism, verify the resulting state, recover when possible, and involve the user only when ambiguity, risk, or missing information genuinely requires human input.**
 
 Everything else in the architecture should support this goal.
 

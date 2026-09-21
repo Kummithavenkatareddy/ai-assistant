@@ -1,4 +1,4 @@
-# BROWSER AUTOMATION ENGINE AUDIT — BUDDY PHASE 2
+# BROWSER AUTOMATION ENGINE AUDIT — sam PHASE 2
 **Comprehensive System Diagnostic, Real-World Failures, Mechanism Inventory & Architectural Assessment**
 
 **Document Version:** 2.1.0  
@@ -14,7 +14,7 @@ In the preceding development cycles, basic browser launching was introduced:
 ```python
 browser_open("https://www.youtube.com")
 ```
-When invoked, Chrome can open or reuse an existing window and open a new tab. However, Buddy currently cannot reliably execute or complete the actual browser task after opening Chrome. 
+When invoked, Chrome can open or reuse an existing window and open a new tab. However, sam currently cannot reliably execute or complete the actual browser task after opening Chrome. 
 
 Treating browser automation purely as `browser_open(URL)` is fundamentally inadequate for real-world interactive workflows, which require an end-to-end deterministic lifecycle:
 ```
@@ -39,7 +39,7 @@ open/focus browser
 - **Current State:** The outcome generation logic was patched in `core/executive_agent.py` and `core/conversation_manager.py`, but the browser engine still lacks a dedicated verification manager and clear separation between task success and verification telemetry.
 
 ### Failure 2: `"open tenforty repository"`
-- **Observed Behavior:** Chrome was opened, but Buddy did NOT reliably search, locate, or open the requested GitHub repository.
+- **Observed Behavior:** Chrome was opened, but sam did NOT reliably search, locate, or open the requested GitHub repository.
 - **Root Cause:**
   1. The Intent Router / `parse_browser_intent()` treated `"open tenforty repository"` as a generic `OPEN_WEBSITE` command where `target = "tenforty repository"`.
   2. Because `"tenforty repository"` is not a registered domain or alias, it defaulted to a naive Google search or invalid URL.
@@ -47,14 +47,14 @@ open/focus browser
   4. Ambiguity handling for multiple matching repositories was completely missing.
 
 ### Failure 3: `"navigate me to profile settings in github"`
-- **Observed Behavior:** Buddy opened GitHub or remained on the default page, but did NOT navigate to the GitHub settings page.
+- **Observed Behavior:** sam opened GitHub or remained on the default page, but did NOT navigate to the GitHub settings page.
 - **Root Cause:**
   1. `browser_open` has no concept of website sections or sub-destinations.
   2. The system lacked deterministic knowledge that GitHub profile settings maps directly to `https://github.com/settings/profile`.
   3. No check existed to determine whether the user is logged into GitHub in the active Chrome profile; if authentication is required, the system could not report `LOGIN_REQUIRED`.
 
 ### Failure 4: `"show me buses available from bangalore to udayagiri on 26 september in abhibus"`
-- **Observed Behavior:** Buddy failed to complete the multi-step AbhiBus search workflow.
+- **Observed Behavior:** sam failed to complete the multi-step AbhiBus search workflow.
 - **Root Cause:**
   1. `services/browser/browser_intent.py` regex failed to parse `"show me buses available from ..."`, `"on 26 september"`, and `"in abhibus"` simultaneously.
   2. `date_normalizer.py` only supported relative dates (`tomorrow`, `today`) and numeric formats (`DD/MM/YYYY`). It failed on natural month names like `"26 september"`, marking them ambiguous and defaulting to today.

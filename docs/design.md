@@ -1,8 +1,8 @@
-# BUDDY — Technical Design
+# sam — Technical Design
 
 ## 1. Design Objective
 
-BUDDY is designed as a general-purpose Windows AI agent.
+sam is designed as a general-purpose Windows AI agent.
 
 The technical design must support two things simultaneously:
 
@@ -514,7 +514,7 @@ collapse(...)
 scroll(...)
 ```
 
-The adapter should normalize UI Automation details for the rest of BUDDY.
+The adapter should normalize UI Automation details for the rest of sam.
 
 ---
 
@@ -1649,7 +1649,7 @@ This prevents concurrent tasks from interfering with each other.
 
 # 62. Desktop Context
 
-BUDDY should maintain a lightweight desktop context.
+sam should maintain a lightweight desktop context.
 
 Possible information:
 
@@ -1990,7 +1990,7 @@ The Executive Agent should not need application-specific code changes for every 
 
 # 78. Final Design Principle
 
-BUDDY should be built as:
+sam should be built as:
 
 ```text
                 AI AGENT
@@ -2032,7 +2032,7 @@ The architecture must optimize for **reliable computer use**, not merely success
 
 A feature that works once is not enough.
 
-A feature becomes part of BUDDY when it is:
+A feature becomes part of sam when it is:
 
 ```text
 reusable

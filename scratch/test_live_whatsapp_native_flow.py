@@ -10,7 +10,7 @@ logger = logging.getLogger("live_probe")
 
 def run_native_probe():
     logger.info("==================================================")
-    logger.info("BUDDY — P0.2 WHATSAPP NATIVE FLOW PROBE")
+    logger.info("sam — P0.2 WHATSAPP NATIVE FLOW PROBE")
     logger.info("==================================================")
 
     # 1. Verify contacts.db does NOT contain Harshith

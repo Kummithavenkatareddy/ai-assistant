@@ -5,11 +5,11 @@ import threading
 from datetime import datetime
 from typing import Optional, Dict, Any
 from logs.logger import logger
-from ws.events import emit_event
+from core.events import emit_event
 from core.goal import GoalStatus
 
 class ProactiveEngine:
-    """Buddy's Attention System. Continuously monitors system context and decides if/when to speak proactively."""
+    """sam's Attention System. Continuously monitors system context and decides if/when to speak proactively."""
     def __init__(self, assistant=None) -> None:
         self.assistant = assistant
         self.interruption_threshold: float = 0.70
@@ -54,7 +54,7 @@ class ProactiveEngine:
                 logger.warning("[ProactiveEngine] Monitoring thread did not terminate within timeout on stop().")
 
     def can_interrupt(self) -> bool:
-        """Determines if Buddy is allowed to interrupt the user for a standard proactive suggestion."""
+        """Determines if sam is allowed to interrupt the user for a standard proactive suggestion."""
         now = time.time()
         # 1. Enforce global cooldown between suggestions
         if now - self.last_interruption_time < self.global_cooldown:
@@ -63,8 +63,8 @@ class ProactiveEngine:
         return self.can_interrupt_urgent()
 
     def can_interrupt_urgent(self) -> bool:
-        """Determines if Buddy is allowed to interrupt the user for an urgent system alert (bypasses global cooldown)."""
-        from ws.events import get_system_state, get_vad_active
+        """Determines if sam is allowed to interrupt the user for an urgent system alert (bypasses global cooldown)."""
+        from core.events import get_system_state, get_vad_active
         from core.request_context import is_foreground_active
 
         # 0. Foreground user request/action is currently running
@@ -274,10 +274,10 @@ class ProactiveEngine:
             
         time_now = datetime.now().strftime("%I:%M %p")
         
-        prompt = f"""You are the Attention System for Buddy, a proactive desktop AI companion.
-Your job is to evaluate current desktop metrics and decide if Buddy should proactively speak to Reddy.
+        prompt = f"""You are the Attention System for sam, a proactive desktop AI companion.
+Your job is to evaluate current desktop metrics and decide if sam should proactively speak to Reddy.
 
-Buddy must only speak if something is genuinely worth mentioning (importance * confidence > threshold).
+sam must only speak if something is genuinely worth mentioning (importance * confidence > threshold).
 
 Current Context:
 - Foreground Application: {context.get('foreground_app')}
@@ -310,9 +310,9 @@ CRITICAL DIRECTIVE: Do NOT report, guess, or announce that any external action o
 
 Respond ONLY with a JSON object in the following format:
 {{
-  "should_speak": true, // or false if everything is normal and Buddy should remain silent
+  "should_speak": true, // or false if everything is normal and sam should remain silent
   "initiative_type": "InitiativeType",
-  "text": "Exact text Buddy will speak (e.g. 'I see you're watching a Python tutorial. Should I summarize it while you watch?').",
+  "text": "Exact text sam will speak (e.g. 'I see you're watching a Python tutorial. Should I summarize it while you watch?').",
   "importance": 0.8, // Float between 0.0 and 1.0
   "confidence": 0.9, // Float between 0.0 and 1.0
   "reasoning": "Brief rationale for this decision."
@@ -447,6 +447,6 @@ def get_proactive_engine() -> ProactiveEngine:
     if _engine is None:
         with _engine_lock:
             if _engine is None:
-                from ws.server import assistant
+                from services.assistant_manager import assistant
                 _engine = ProactiveEngine(assistant)
     return _engine

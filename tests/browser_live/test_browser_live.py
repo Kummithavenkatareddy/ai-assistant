@@ -1,5 +1,5 @@
 """
-Optional Real Browser Test Harness for Buddy P1.0.
+Optional Real Browser Test Harness for sam P1.0.
 
 Only runs when RUN_LIVE_BROWSER_TESTS=1 is set in the environment.
 Does NOT execute autonomous ticket purchases, payments, or bookings.

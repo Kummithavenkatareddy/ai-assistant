@@ -1,5 +1,5 @@
 """
-Centralized URL normalization for Buddy.
+Centralized URL normalization for sam.
 
 Normalizes URLs from raw LLM outputs, user speech, markdown syntax,
 and shorthand aliases into canonical URLs.

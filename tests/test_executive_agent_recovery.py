@@ -85,7 +85,7 @@ def clean_locks(request):
 # Scenario 1: Worker finishes in 8s (< timeout) — normal COMPLETED path
 # ---------------------------------------------------------------------------
 
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 def test_s1_fast_worker_uses_normal_path(mock_assistant):
     """Worker finishes before 10s timeout → normal COMPLETED, no TailCallback."""
     mock_assistant.speech = MagicMock()
@@ -154,7 +154,7 @@ def _run_sentinel_and_tail(agent, task, goal, worker_fn):
     return sentinel
 
 
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 @patch("core.conversation_manager.get_conversation_manager")
 def test_s2_late_success_emits_completed_not_failed(mock_conv_mgr, mock_assistant):
     """Worker takes 13s. TailCallback must emit COMPLETED, goal never FAILED."""
@@ -198,7 +198,7 @@ def test_s2_late_success_emits_completed_not_failed(mock_conv_mgr, mock_assistan
         get_event_bus().unsubscribe("goal_failed", sub_f)
 
 
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 @patch("core.conversation_manager.get_conversation_manager")
 def test_s3_late_failure_emits_failed_from_worker(mock_conv_mgr, mock_assistant):
     """Worker takes 13s then returns failure. TailCallback must preserve worker's error info."""
@@ -233,7 +233,7 @@ def test_s3_late_failure_emits_failed_from_worker(mock_conv_mgr, mock_assistant)
     )
 
 
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 @patch("core.conversation_manager.get_conversation_manager")
 def test_s4_worker_exception_after_timeout_handled_by_tail(mock_conv_mgr, mock_assistant):
     """Worker raises exception at 13s. TailCallback catches it and emits FAILED/EXCEPTION."""
@@ -270,7 +270,7 @@ def test_s4_worker_exception_after_timeout_handled_by_tail(mock_conv_mgr, mock_a
 # Scenario 5 & 6: Lock-holding invariant
 # ---------------------------------------------------------------------------
 
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 def test_s5_desktop_input_lock_held_until_worker_finishes(mock_assistant):
     """
     While TailCallback is waiting for the slow worker, DESKTOP_INPUT lock must
@@ -342,7 +342,7 @@ def test_s5_desktop_input_lock_held_until_worker_finishes(mock_assistant):
     )
 
 
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 def test_s6_network_lock_held_until_worker_finishes(mock_assistant):
     """While TailCallback is waiting for the slow worker, NETWORK lock must be held."""
     mock_assistant.speech = MagicMock()
@@ -405,7 +405,7 @@ def test_s6_network_lock_held_until_worker_finishes(mock_assistant):
 # Scenario 7: Non-long-running action escalates to WAITING on timeout
 # ---------------------------------------------------------------------------
 
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 def test_s7_non_long_running_action_escalates_to_waiting(mock_assistant):
     """click_element NOT in LONG_RUNNING_ACTIONS → WAITING at 10s (original behaviour)."""
     from core.confirmation_manager import get_confirmation_manager
@@ -436,7 +436,7 @@ def test_s7_non_long_running_action_escalates_to_waiting(mock_assistant):
 # Scenario 8: No duplicate execution — task_queue empty after TailCallback
 # ---------------------------------------------------------------------------
 
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 @patch("core.conversation_manager.get_conversation_manager")
 def test_s8_no_duplicate_execution_after_tail_callback(mock_conv_mgr, mock_assistant):
     """After TailCallback succeeds, task_queue must be empty; action run exactly once."""
@@ -478,7 +478,7 @@ def test_s8_no_duplicate_execution_after_tail_callback(mock_conv_mgr, mock_assis
 # Scenario 9: Goal never FAILED while worker alive
 # ---------------------------------------------------------------------------
 
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 def test_s9_goal_not_failed_while_worker_alive(mock_assistant):
     """execute_step returns ACTION_IN_PROGRESS (not FAILED) for whatsapp_send > 10s."""
     mock_assistant.speech = MagicMock()
@@ -522,7 +522,7 @@ def test_s9_goal_not_failed_while_worker_alive(mock_assistant):
 # Scenario 10: TTS announces success for late-success
 # ---------------------------------------------------------------------------
 
-@patch("ws.server.assistant")
+@patch("services.assistant_manager.assistant")
 @patch("core.conversation_manager.get_conversation_manager")
 def test_s10_tts_announces_success_for_late_success(mock_conv_mgr, mock_assistant):
     """When TailCallback processes late success, TTS must announce success (not failure)."""

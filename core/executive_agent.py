@@ -6,7 +6,7 @@ import threading
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 from logs.logger import logger
-from ws.events import emit_event, emit_chain_event
+from core.events import emit_event, emit_chain_event
 from core.vision_interfaces import GoalPlannerPlugin
 from core.goal import Goal, ExecutionContext, GoalStatus
 from core.event_bus import get_event_bus
@@ -130,6 +130,13 @@ class ExecutiveAgent:
                     goal.status = new_val
             elif new_val in (GoalStatus.FAILED, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_FOR_CONTACT_SELECTION, GoalStatus.WAITING, GoalStatus.CANCELLED, "FAILED", "WAITING_FOR_USER", "WAITING_FOR_CONTACT_SELECTION", "WAITING", "CANCELLED"):
                 goal.verified = False
+
+        if new_val in (
+            GoalStatus.SUCCEEDED, GoalStatus.COMPLETED, GoalStatus.FAILED, GoalStatus.CANCELLED,
+            GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.WAITING_FOR_CONTACT_SELECTION,
+            "SUCCEEDED", "COMPLETED", "FAILED", "CANCELLED", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "WAITING_FOR_CONTACT_SELECTION"
+        ):
+            goal.completion_event.set()
 
         logger.info(
             f"[GoalState] goal_id={goal.goal_id[:8]} "
@@ -333,12 +340,17 @@ class ExecutiveAgent:
             }
         return state
 
-    def set_goal(self, goal_text: str, plan: Optional[List[Dict[str, Any]]] = None) -> Goal:
+    def set_goal(
+        self,
+        goal_text: str,
+        plan: Optional[List[Dict[str, Any]]] = None,
+        request_id: Optional[str] = None
+    ) -> Goal:
         """Sets a new high-level goal, schedules it, and triggers asynchronous planning/execution."""
         parent_id = None
         dependencies = []
         
-        goal = Goal(goal_text, plan=plan, parent_id=parent_id, dependencies=dependencies)
+        goal = Goal(goal_text, plan=plan, parent_id=parent_id, dependencies=dependencies, request_id=request_id)
         
         # Auto-detect required resources based on initial plan if available
         if plan:
@@ -351,7 +363,7 @@ class ExecutiveAgent:
         with self._lock:
             active_goals = [
                 g for g in self.goals.values()
-                if g.status in ("PLANNING", "RUNNING", "WAITING", "PAUSED", GoalStatus.PLANNING, GoalStatus.RUNNING, GoalStatus.WAITING, GoalStatus.PAUSED)
+                if g.status in ("PLANNING", "RUNNING", GoalStatus.PLANNING, GoalStatus.RUNNING)
             ]
             self.goals[goal.goal_id] = goal
             
@@ -382,6 +394,11 @@ class ExecutiveAgent:
 
 
     def _plan_goal(self, goal: Goal) -> None:
+        from core.request_context import task_scope
+        with task_scope(request_id=getattr(goal, "request_id", None), goal_id=goal.goal_id, is_foreground=True):
+            self._plan_goal_inner(goal)
+
+    def _plan_goal_inner(self, goal: Goal) -> None:
         goal_text = goal.goal_text
         
         # Check planner cache
@@ -408,7 +425,7 @@ class ExecutiveAgent:
         logger.info(f"[ExecutiveAgent] Planner cache miss. Querying LLM to plan goal: '{goal_text}'")
         active_project = "global"
         try:
-            from ws.server import assistant
+            from services.assistant_manager import assistant
             if assistant and getattr(assistant, "project_tracker", None):
                 active_project = assistant.project_tracker.active_project_name
         except Exception:
@@ -438,7 +455,7 @@ class ExecutiveAgent:
             logger.debug(f"[ExecutiveAgent] No visual context available: {e}")
 
         # Constraint: Keep reasoning_summary extremely concise under 10 words (Goal 8, 14)
-        prompt = f"""You are the Executive Agent for Buddy, a desktop AI assistant.
+        prompt = f"""You are the Executive Agent for sam, a desktop AI assistant.
 Your job is to accept a high-level goal, analyze it, and break it down into a list of executable tasks.
 
 Context:
@@ -451,7 +468,7 @@ Context:
 
 High-Level Goal: {goal_text}
 
-You must break the goal into a sequence of concrete, simple tasks that can be executed by Buddy's actions.
+You must break the goal into a sequence of concrete, simple tasks that can be executed by sam's actions.
 Planning constraints:
 1. Detect prerequisites & dependencies (e.g. if WhatsApp is not open, open it first; wait for windows/inputs to load).
 2. Avoid unnecessary actions (do NOT search WhatsApp online if native WhatsApp is available; do NOT explain what you are doing in intermediate tasks).
@@ -461,7 +478,7 @@ Planning constraints:
 Each task must be a simple command like:
 - "open VS Code"
 - "start Spotify"
-- "open Buddy project"
+- "open sam project"
 - "run git status in terminal"
 - "search for AI agents on Google"
 - "send WhatsApp message to John"
@@ -471,7 +488,7 @@ Respond ONLY with a valid JSON object in the following format:
   "reasoning_summary": "Concise execution update.",
   "tasks": [
     "open VS Code",
-    "open Buddy project"
+    "open sam project"
   ],
   "question": "Clarification question if needed, or null"
 }}
@@ -492,7 +509,7 @@ Respond ONLY with a valid JSON object in the following format:
                 goal.task_queue = res.get("tasks", [])
                 goal.pending_question = res.get("question")
                 if goal.pending_question:
-                    goal.status = "PAUSED"
+                    goal.status = "WAITING_FOR_USER"
                 else:
                     goal.status = "RUNNING"
             
@@ -507,9 +524,45 @@ Respond ONLY with a valid JSON object in the following format:
             logger.info(f"[ExecutiveAgent] Planning completed for '{goal_text}'. Status: {goal.status} | Queue: {goal.task_queue}")
             get_event_bus().publish("goal_updated", goal.to_dict())
             
-            from ws.server import assistant
+            from services.assistant_manager import assistant
             if goal.pending_question:
+                # Detect missing slots and known entities
+                missing_slots = []
+                q_lower = goal.pending_question.lower()
+                g_lower = goal_text.lower()
+                if "platform" in q_lower or "which platform" in q_lower:
+                    missing_slots.append("platform")
+                if "message" in q_lower or "what message" in q_lower:
+                    missing_slots.append("message")
+                if "contact" in q_lower or "who" in q_lower:
+                    missing_slots.append("contact")
+                if not missing_slots:
+                    missing_slots = ["clarification"]
+
+                known_entities = {}
+                import re
+                m_contact = re.search(r"(?:to|contact)\s+([A-Za-z0-9_\s]+)", goal_text, re.IGNORECASE)
+                if m_contact:
+                    known_entities["contact"] = m_contact.group(1).strip()
+                if "whatsapp" in g_lower:
+                    known_entities["platform"] = "whatsapp"
+
+                from core.pending_interaction import PendingInteraction, get_pending_interaction_manager
+                pi = PendingInteraction(
+                    goal_id=goal.goal_id,
+                    task_id=getattr(goal, "task_id", None),
+                    request_id=getattr(goal, "request_id", None),
+                    original_request=goal.goal_text,
+                    question=goal.pending_question,
+                    missing_slots=missing_slots,
+                    known_entities=known_entities,
+                    action="whatsapp_send" if "whatsapp" in g_lower or "message" in g_lower else None,
+                    status="WAITING_FOR_USER"
+                )
+                get_pending_interaction_manager().register(pi)
+
                 get_event_bus().publish("goal_paused", goal.to_dict())
+                get_event_bus().publish("goal_waiting_user_input", goal.to_dict())
                 completed_event = threading.Event()
                 assistant.speech.speak(goal.pending_question, completed_event)
                 completed_event.wait()
@@ -522,10 +575,109 @@ Respond ONLY with a valid JSON object in the following format:
                 goal.status = "FAILED"
             get_event_bus().publish("goal_failed", goal.to_dict())
             
-            from ws.server import assistant
+            from services.assistant_manager import assistant
             completed_event = threading.Event()
             assistant.speech.speak("I was unable to plan execution for this goal.", completed_event)
             completed_event.wait()
+
+    def resume_goal_with_clarification(
+        self,
+        goal_id: str,
+        filled_slots: Dict[str, Any],
+        follow_up_text: str
+    ) -> bool:
+        """
+        Resumes an existing paused goal with user-provided clarification slots,
+        preventing duplicate task or goal creation.
+        """
+        with self._lock:
+            goal = self.goals.get(goal_id)
+            if not goal:
+                logger.warning(f"[ExecutiveAgent] Cannot resume: goal_id={goal_id} not found.")
+                return False
+
+        from core.pending_interaction import get_pending_interaction_manager
+        pim = get_pending_interaction_manager()
+        pending = pim.get_active()
+
+        with goal.lock:
+            if pending:
+                pending.known_entities.update(filled_slots)
+                for slot in list(pending.missing_slots):
+                    if slot in filled_slots and filled_slots[slot]:
+                        pending.missing_slots.remove(slot)
+                remaining_missing = list(pending.missing_slots)
+                known = dict(pending.known_entities)
+            else:
+                remaining_missing = []
+                known = dict(filled_slots)
+
+        logger.info(
+            f"[ExecutiveAgent] Resuming goal {goal_id}: known={known}, remaining_missing={remaining_missing}"
+        )
+
+        # Multi-turn clarification check: are more slots missing?
+        if remaining_missing:
+            next_slot = remaining_missing[0]
+            contact = known.get("contact", "the contact")
+            if next_slot == "message":
+                q = f"What message would you like to send to {contact}?"
+            elif next_slot == "platform":
+                q = f"Which platform should I use to send the message to {contact}?"
+            else:
+                q = f"Please provide {next_slot} for {goal.goal_text}."
+
+            with goal.lock:
+                goal.pending_question = q
+                goal.status = "WAITING_FOR_USER"
+            if pending:
+                pending.question = q
+                pending.status = "WAITING_FOR_USER"
+
+            logger.info(f"[ExecutiveAgent] Multi-turn clarification needed: {q}")
+            get_event_bus().publish("goal_paused", goal.to_dict())
+            try:
+                from services.assistant_manager import assistant
+                if assistant and hasattr(assistant, "speech") and assistant.speech:
+                    completed_evt = threading.Event()
+                    assistant.speech.speak(q, completed_evt)
+            except Exception as se:
+                logger.debug(f"[ExecutiveAgent] TTS speak failed: {se}")
+            return True
+
+        # All slots resolved
+        pim.resolve(goal_id)
+
+        contact = known.get("contact", "")
+        platform = str(known.get("platform", "whatsapp")).lower()
+        message = known.get("message", "")
+
+        if platform == "whatsapp" or "whatsapp" in goal.goal_text.lower():
+            task_dict = {
+                "action": "whatsapp_send",
+                "contact": contact,
+                "message": message,
+                "recipient_type": "NAME"
+            }
+            tasks = [task_dict]
+            updated_text = f"send message to {contact} on whatsapp saying that {message}"
+        else:
+            tasks = [f"send message to {contact} via {platform}: {message}"]
+            updated_text = f"send message to {contact} on {platform} saying that {message}"
+
+        with goal.lock:
+            goal.goal_text = updated_text
+            goal.task_queue = list(tasks)
+            goal.pending_question = None
+            goal.status = "RUNNING"
+            goal.required_resources = ["whatsapp", "DESKTOP_INPUT"] if platform == "whatsapp" else ["DESKTOP_INPUT"]
+
+        logger.info(f"[ExecutiveAgent] Resuming execution for goal '{goal.goal_text}' with tasks: {goal.task_queue}")
+        get_event_bus().publish("goal_updated", goal.to_dict())
+        get_event_bus().publish("goal_running", goal.to_dict())
+
+        self._start_goal_execution(goal)
+        return True
 
 
     def _start_goal_execution(self, goal: Goal) -> None:
@@ -544,14 +696,16 @@ Respond ONLY with a valid JSON object in the following format:
             t.start()
 
     def _execute_goal_loop(self, goal: Goal) -> None:
-        try:
-            self._execute_goal_loop_inner(goal)
-        finally:
-            with self._lock:
-                self._active_goal_threads.pop(goal.goal_id, None)
+        from core.request_context import task_scope
+        with task_scope(request_id=getattr(goal, "request_id", None), goal_id=goal.goal_id, is_foreground=True):
+            try:
+                self._execute_goal_loop_inner(goal)
+            finally:
+                with self._lock:
+                    self._active_goal_threads.pop(goal.goal_id, None)
 
     def _execute_goal_loop_inner(self, goal: Goal) -> None:
-        from ws.server import assistant
+        from services.assistant_manager import assistant
         from core.intent_result import IntentResult
         from core.vision_manager import get_vision_manager
         
@@ -910,6 +1064,9 @@ Respond ONLY with a valid JSON object in the following format:
                 if is_real_speech:
                     completed_event.wait(timeout=30.0)
 
+        # Signal completion to any awaiting scheduler workers
+        goal.completion_event.set()
+
         # Process next pending goal in queue if available
         self._process_next_pending_goal()
 
@@ -1051,7 +1208,7 @@ Respond ONLY with a valid JSON object in the following format:
         return result_container.get("res", {"success": False, "status": "FAILED", "failure_reason": "No execution result returned"})
 
     def _execute_step_inner(self, task: Any, goal: Optional[Goal] = None) -> Dict[str, Any]:
-        from ws.server import assistant
+        from services.assistant_manager import assistant
         from core.intent_result import IntentResult
         from core.exceptions import ElementNotFoundError
 
@@ -1293,7 +1450,7 @@ Respond ONLY with a valid JSON object in the following format:
 
         # Speak pending question via TTS
         try:
-            from ws.server import assistant
+            from services.assistant_manager import assistant
             if assistant and hasattr(assistant, "speech") and assistant.speech:
                 completed_evt = threading.Event()
                 try:
@@ -1399,7 +1556,7 @@ Respond ONLY with a valid JSON object in the following format:
 
                 # Emit TTS success
                 try:
-                    from ws.server import assistant
+                    from services.assistant_manager import assistant
                     if assistant and hasattr(assistant, "speech") and assistant.speech:
                         from core.conversation_manager import get_conversation_manager
                         conv_mgr = get_conversation_manager()
@@ -1440,7 +1597,7 @@ Respond ONLY with a valid JSON object in the following format:
 
                 # Emit TTS failure
                 try:
-                    from ws.server import assistant
+                    from services.assistant_manager import assistant
                     if assistant and hasattr(assistant, "speech") and assistant.speech:
                         from core.conversation_manager import get_conversation_manager
                         conv_mgr = get_conversation_manager()
@@ -1543,7 +1700,7 @@ Respond ONLY with a valid JSON object in the following format:
         else:
             open_tabs_str = "None detected or browser not active."
 
-        prompt = f"""You are the visual next-action planner for Buddy, a desktop AI assistant operating like a human.
+        prompt = f"""You are the visual next-action planner for sam, a desktop AI assistant operating like a human.
 Your job is to decide the SINGLE next action to perform towards achieving the high-level goal, based on the current desktop screenshot analysis and execution history.
 
 High-Level Goal: {goal.goal_text}
@@ -1608,7 +1765,7 @@ Supported action names:
         return prompt
 
     def _replan_on_failure(self, goal: Goal, failed_task: str, execution_summary: dict) -> bool:
-        prompt = f"""You are the Executive Agent for Buddy, a desktop AI assistant.
+        prompt = f"""You are the Executive Agent for sam, a desktop AI assistant.
 We are executing the goal: "{goal.goal_text}"
 We completed: {goal.completed_tasks}
 However, the task "{failed_task}" failed. Details: {execution_summary}
@@ -1700,6 +1857,7 @@ Respond ONLY with a valid JSON object:
                             g.task_queue = []
                             g.current_step = None
                             g.pending_question = None
+                        g.completion_event.set()
                         cancelled_names.append(g.goal_text)
                         get_event_bus().publish("goal_cancelled", g.to_dict())
         if cancelled_names:
@@ -1918,9 +2076,9 @@ Respond ONLY with a valid JSON object:
             time.sleep(0.1)
 
     def _generate_conversational_progress_update(self, task: str) -> str:
-        prompt = f"""You are Buddy, the desktop AI assistant.
+        prompt = f"""You are sam, the desktop AI assistant.
 Formulate a very brief, natural spoken update for Reddy that you are starting the following task.
-Keep it under 6 words. Speak directly as Buddy.
+Keep it under 6 words. Speak directly as sam.
 
 Task: {task}
 """

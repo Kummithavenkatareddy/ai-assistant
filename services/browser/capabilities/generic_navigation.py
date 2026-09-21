@@ -1,5 +1,5 @@
 """
-Generic Navigation Capability for Buddy P1.0.
+Generic Navigation Capability for sam P1.0.
 
 Handles opening generic websites and canonical URLs with deduplication,
 domain verification, and robust return contracts.

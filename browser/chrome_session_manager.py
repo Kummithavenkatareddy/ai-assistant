@@ -1,5 +1,5 @@
 """
-Chrome Session Manager for Buddy Phase 2.
+Chrome Session Manager for sam Phase 2.
 Detects running Chrome processes, enumerates and focuses windows, manages tab reuse,
 and prevents spawning duplicate browser processes.
 """
