@@ -166,5 +166,5 @@ def start_ui(assistant_manager, shutdown_event: Optional[threading.Event] = None
 
 
 # Export canonical desktop window alias for test and backward compatibility
-from ui.sam_control_center import SamMainWindow
+from ui.window import SamMainWindow
 samTerminalWindow = SamMainWindow

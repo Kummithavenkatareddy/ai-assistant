@@ -283,7 +283,7 @@ class AssistantManager:
 
     def start_desktop_ui(self, shutdown_event: Optional[threading.Event] = None):
         """Starts the canonical desktop GUI control center."""
-        from ui.sam_control_center import SamMainWindow
+        from ui.window import SamMainWindow
         self.gui_window = SamMainWindow(self, shutdown_event=shutdown_event)
         self.gui_window.show()
         return self.gui_window

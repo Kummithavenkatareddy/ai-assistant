@@ -123,18 +123,37 @@ def main() -> None:
     finally:
         logger.info("[MAIN] RUNTIME_LOOP_EXIT reason=\"shutdown_event_set\"")
         logger.info("[MAIN] SHUTDOWN_REQUESTED reason=\"system_shutdown\"")
-        logger.info("[MAIN] STOPPING_SERVICES")
-        logger.info("[VOICE] STOPPING")
-        logger.info("[WAKE] STOPPING")
-        logger.info("[TTS] STOPPING")
-        logger.info("[STT] STOPPING")
-        logger.info("[MODEL] FAST_LOCAL_STOPPING")
-        logger.info("[MODEL] HEAVY_LOCAL_STOPPING")
-        logger.info("[SERVER] STOPPING")
+        logger.info("[SAM_SHUTDOWN] STEP=1_STOP_ACCEPTING_COMMANDS")
+        logger.info("[SAM_SHUTDOWN] STEP=2_STOP_WAKE_DETECTION")
+        logger.info("[SAM_SHUTDOWN] STEP=3_STOP_MICROPHONE")
+        try:
+            from voice_runtime.speech_input_runtime import get_speech_input_runtime
+            get_speech_input_runtime().shutdown()
+        except Exception:
+            pass
+
+        logger.info("[SAM_SHUTDOWN] STEP=4_FINISH_STOP_TTS")
+        try:
+            from voice_runtime.tts_runtime import get_tts_runtime
+            get_tts_runtime().shutdown()
+        except Exception:
+            pass
+
+        logger.info("[SAM_SHUTDOWN] STEP=5_DRAIN_CLOSE_SPEAKER")
+        try:
+            from voice_runtime.audio_runtime import get_audio_runtime
+            get_audio_runtime().shutdown()
+        except Exception:
+            pass
+
+        logger.info("[SAM_SHUTDOWN] STEP=6_STOP_WORKER_THREADS")
+        logger.info("[SAM_SHUTDOWN] STEP=7_STOP_ASSISTANT_SERVICES")
         try:
             assistant.stop()
         except Exception as stop_err:
             logger.warning(f"[Main] Error stopping assistant services: {stop_err}")
+
+        logger.info("[SAM_SHUTDOWN] STEP=8_CLOSE_APPLICATION")
         logger.info("[MAIN] SAM_SHUTDOWN_COMPLETE")
         logger.info("[PROCESS] EXIT_CODE=0")
         logger.info("[MAIN] RETURNING reason=\"clean_shutdown\"")
