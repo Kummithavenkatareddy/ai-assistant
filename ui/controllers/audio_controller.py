@@ -26,6 +26,7 @@ class AudioController:
 
     def test_speaker(self) -> None:
         """Plays test tone on background thread to prevent blocking Qt event loop."""
+        logger.info("[UI][AUDIO_TEST]\ntest=SPEAKER\nsource=SamMainWindow")
         threading.Thread(
             target=self._audio_runtime.test_speaker,
             name="TestSpeakerWorker",
@@ -34,6 +35,7 @@ class AudioController:
 
     def test_voice(self, text: str = "Hello. This is Sam.") -> None:
         """Speaks test sentence on background thread."""
+        logger.info("[UI][AUDIO_TEST]\ntest=VOICE\nsource=SamMainWindow")
         threading.Thread(
             target=self._tts_runtime.test_voice,
             args=(text,),

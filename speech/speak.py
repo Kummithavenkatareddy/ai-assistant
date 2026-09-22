@@ -4,7 +4,7 @@ from typing import Optional
 from logs.logger import logger
 from services.tts_service import get_tts_service
 
-def speak(text: str, completed_event: Optional[threading.Event] = None) -> None:
+def speak(text: str, completed_event: Optional[threading.Event] = None, request_id: Optional[str] = None) -> None:
     """Speaks the given text asynchronously using the TTSService worker thread."""
     if not text or not text.strip():
         logger.warning("[TTS] Discarding empty speech enqueue request.")
@@ -16,7 +16,7 @@ def speak(text: str, completed_event: Optional[threading.Event] = None) -> None:
     import os
     if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
         print(f"\033[96m[SAM]\033[0m\n{text}\n")
-    get_tts_service().speak(text, completed_event)
+    get_tts_service().speak(text, request_id=request_id, completed_event=completed_event)
 
 def interrupt_speech() -> None:
     """Interrupt any active speech immediately and flush the queue."""

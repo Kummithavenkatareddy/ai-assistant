@@ -161,6 +161,22 @@ class TTSRuntime:
         )
         return samples, sample_rate
 
+    def _sanitize_or_fallback_text(self, text: str) -> str:
+        """Detects unsupported scripts for Kokoro af_heart (English) and provides safe fallback."""
+        if not text:
+            return ""
+
+        # Check for non-Latin / Indic scripts (Telugu, Hindi, Bengali, Tamil, etc.)
+        for ch in text:
+            cp = ord(ch)
+            if 0x0900 <= cp <= 0x0D7F or 0x0590 <= cp <= 0x08FF or 0x4E00 <= cp <= 0x9FFF:
+                logger.warning(
+                    f"[TTS][UNSUPPORTED_SCRIPT] text=\"{text[:60]}\" action=FALLBACK_ENGLISH "
+                    f"reason=\"Kokoro af_heart only supports English phonemes\""
+                )
+                return "I received your message, but spoken voice in this language is currently unsupported."
+        return text
+
     def speak(
         self,
         text: str,
@@ -178,6 +194,7 @@ class TTSRuntime:
             self.stop()
 
         req_id = request_id or _generate_tts_id()
+        logger.info(f"[TTSRuntime][REQUEST] request_id={req_id} text=\"{text[:60]}\"")
         logger.info(f"[TTS][{req_id}][QUEUED] text=\"{text[:60]}\"")
         self._set_state(TTSState.QUEUED, req_id, {"text": text})
         self._task_queue.put((req_id, text, completed_event))
@@ -213,13 +230,17 @@ class TTSRuntime:
                         self._state = TTSState.IDLE
                 continue
 
-            req_id, text, completed_evt = item
+            req_id, raw_text, completed_evt = item
             self._active_request_id = req_id
             self._stop_event.clear()
 
             try:
+                # Sanitize text against unsupported scripts
+                text = self._sanitize_or_fallback_text(raw_text)
+
                 # 1. Synthesizing
                 self._set_state(TTSState.SYNTHESIZING, req_id, {"text": text})
+                logger.info(f"[TTSRuntime][SYNTHESIS_START] request_id={req_id}")
                 logger.info(f"[TTS][{req_id}][SYNTH_START] text=\"{text[:60]}\"")
                 t_synth_start = time.time()
 
@@ -233,7 +254,15 @@ class TTSRuntime:
 
                 samples, sample_rate = self.synthesize(text)
                 synth_duration = (time.time() - t_synth_start) * 1000
+                logger.info(f"[TTSRuntime][SYNTHESIS_COMPLETE] request_id={req_id} synth_ms={synth_duration:.1f} samples={len(samples)} sr={sample_rate}")
                 logger.info(f"[TTS][{req_id}][SYNTH_COMPLETE] synth_ms={synth_duration:.1f} samples={len(samples)} sr={sample_rate}")
+
+                # Hard safety limit: maximum synthesized duration = 15 seconds
+                dur_sec = len(samples) / float(sample_rate) if sample_rate > 0 else 0.0
+                if dur_sec > 15.0:
+                    logger.error(f"[TTS][REJECT] reason=AUDIO_DURATION_LIMIT duration={dur_sec:.2f}s > 15.0s")
+                    self._set_state(TTSState.FAILED, req_id, {"error": "AUDIO_DURATION_LIMIT"})
+                    continue
 
                 if self._stop_event.is_set():
                     logger.info(f"[TTS][{req_id}][INTERRUPTED] before playback start.")
@@ -267,6 +296,7 @@ class TTSRuntime:
                     time.sleep(0.05)
                     # 5. Completed
                     self._set_state(TTSState.COMPLETED, req_id)
+                    logger.info(f"[TTSRuntime][COMPLETED] request_id={req_id}")
                     logger.info(f"[TTS][{req_id}][COMPLETED]")
                 else:
                     self._set_state(TTSState.FAILED, req_id, {"error": "AudioRuntime playback returned False"})
@@ -312,8 +342,16 @@ _tts_init_lock = threading.Lock()
 def get_tts_runtime() -> TTSRuntime:
     """Returns the singleton TTSRuntime instance."""
     global _global_tts_runtime
-    if _global_tts_runtime is None:
+    if (
+        _global_tts_runtime is None
+        or not _global_tts_runtime._running
+        or not _global_tts_runtime._worker_thread.is_alive()
+    ):
         with _tts_init_lock:
-            if _global_tts_runtime is None:
+            if (
+                _global_tts_runtime is None
+                or not _global_tts_runtime._running
+                or not _global_tts_runtime._worker_thread.is_alive()
+            ):
                 _global_tts_runtime = TTSRuntime()
     return _global_tts_runtime

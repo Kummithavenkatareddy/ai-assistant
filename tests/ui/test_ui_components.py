@@ -74,3 +74,22 @@ def test_main_window_instantiation(qapp):
     assert win.activity_log is not None
     assert win.audio_diag is not None
     win.close()
+
+
+def test_audio_diagnostics_button_clicks(qapp, monkeypatch):
+    called = []
+    monkeypatch.setattr(AudioController, "test_speaker", lambda self: called.append("SPEAKER"))
+    monkeypatch.setattr(AudioController, "test_voice", lambda self, txt="": called.append("VOICE"))
+    monkeypatch.setattr(AudioController, "stop_all_audio", lambda self: called.append("STOP"))
+
+    win = SamMainWindow()
+
+    win.audio_diag.btn_test_spk.click()
+    assert "SPEAKER" in called
+
+    win.audio_diag.btn_test_voc.click()
+    assert "VOICE" in called
+
+    win.audio_diag.btn_stop.click()
+    assert "STOP" in called
+    win.close()

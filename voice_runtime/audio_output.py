@@ -61,7 +61,7 @@ class AudioOutput:
             return self._device_info
 
     def _resolve_realtek_device(self) -> Tuple[int, str, str, int, int]:
-        """Pins output to Realtek DirectSound or physical Realtek speaker."""
+        """Pins output strictly to physical Realtek speaker (Speaker (Realtek(R) Audio))."""
         dev_count = self._pa.get_device_count()
         candidates = []
 
@@ -74,10 +74,15 @@ class AudioOutput:
                 host_api_idx = info.get("hostApi", 0)
                 api_name = self._pa.get_host_api_info_by_index(host_api_idx).get("name", "")
                 
-                # Check for Realtek speaker
+                # Check for physical Realtek speaker
                 is_realtek = "realtek" in name.lower() and "speaker" in name.lower()
                 is_directsound = "directsound" in api_name.lower()
+                is_primary_sound_driver = "primary sound driver" in name.lower()
                 
+                if is_primary_sound_driver:
+                    # Explicitly skip Primary Sound Driver
+                    continue
+
                 candidates.append((i, name, api_name, int(info.get("defaultSampleRate", 24000)), int(info.get("maxOutputChannels", 2)), is_realtek, is_directsound))
             except Exception:
                 continue
@@ -87,21 +92,20 @@ class AudioOutput:
             if c[5] and c[6]:
                 return c[0], c[1], c[2], c[3], c[4]
 
-        # Priority 2: Realtek (any API)
+        # Priority 2: Realtek (any host API, e.g. WASAPI or MME)
         for c in candidates:
             if c[5]:
                 return c[0], c[1], c[2], c[3], c[4]
 
-        # Priority 3: Fallback to default output device
-        default_idx = self._pa.get_default_output_device_info()["index"]
-        def_info = self._pa.get_device_info_by_index(default_idx)
-        def_api = self._pa.get_host_api_info_by_index(def_info.get("hostApi", 0)).get("name", "")
-        return (
-            default_idx,
-            def_info.get("name", "Default Speaker"),
-            def_api,
-            int(def_info.get("defaultSampleRate", 24000)),
-            int(def_info.get("maxOutputChannels", 2)),
+        # Priority 3: Any physical speaker excluding mapper/primary sound driver
+        for c in candidates:
+            if "speaker" in c[1].lower():
+                return c[0], c[1], c[2], c[3], c[4]
+
+        # Reject if only Primary Sound Driver or nothing is found
+        raise RuntimeError(
+            "[AUDIO_OUTPUT] Failed to resolve physical 'Speaker (Realtek(R) Audio)' device. "
+            "Primary Sound Driver resolution rejected by production policy."
         )
 
     def get_device_status(self) -> AudioDeviceStatus:
@@ -180,7 +184,15 @@ class AudioOutput:
 
         duration_sec = total_frames / float(sample_rate) if sample_rate > 0 else 0.0
 
-        # Structured diagnostic log
+        # Structured production output log
+        logger.info(
+            f"[AUDIO][PRODUCTION_OUTPUT]\n"
+            f"device_index={self._device_info.device_index}\n"
+            f"device_name=\"{self._device_info.name}\"\n"
+            f"host_api=\"{self._device_info.host_api}\"\n"
+            f"sample_rate={sample_rate}\n"
+            f"channels={channels}"
+        )
         logger.info(
             f"[AUDIO_OUTPUT]\n"
             f"request_id={request_id}\n"
@@ -199,6 +211,7 @@ class AudioOutput:
         t_start = time.time()
 
         try:
+            logger.info(f"[AUDIO][OPEN] request_id={request_id}")
             logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_OPEN]")
             stream = self._pa.open(
                 format=pyaudio.paInt16,
@@ -212,6 +225,7 @@ class AudioOutput:
                 self._current_stream = stream
                 self._is_playing = True
 
+            logger.info(f"[AUDIO][START] request_id={request_id}")
             logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_STARTED]")
 
             chunk_size = 4096
@@ -225,9 +239,11 @@ class AudioOutput:
                 stream.write(chunk)
                 offset += chunk_size
 
+            logger.info(f"[AUDIO][WRITE] request_id={request_id} bytes_written={min(offset, len(audio_bytes))}")
             logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_WRITE] bytes_written={min(offset, len(audio_bytes))}")
 
             if not interrupted:
+                logger.info(f"[AUDIO][DRAIN] request_id={request_id}")
                 logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_DRAIN]")
                 # Calculate remaining playback time to allow hardware/DMA buffer to complete
                 elapsed_so_far = time.time() - t_start
@@ -257,6 +273,7 @@ class AudioOutput:
                     stream.close()
                 except Exception:
                     pass
+                logger.info(f"[AUDIO][CLOSE] request_id={request_id}")
                 logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_CLOSE]")
 
             elapsed = time.time() - t_start

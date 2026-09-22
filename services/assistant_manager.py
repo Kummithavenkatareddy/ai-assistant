@@ -192,11 +192,11 @@ class AssistantManager:
         except Exception as e:
             logger.warning(f"[AssistantManager] Failed to trigger local models background initialization: {e}")
 
-        # 1. Kokoro TTS Initialization & Readiness
+        # 1. TTSRuntime & Kokoro Initialization & Readiness
         try:
-            from speech.tts_engine import get_tts_engine
-            tts_engine = get_tts_engine()
-            tts_engine.start()
+            from services.tts_service import get_tts_service
+            tts_svc = get_tts_service()
+            _ = tts_svc.runtime  # Ensures TTSRuntime and Kokoro are primed
             logger.info("[STARTUP] TTS_READY")
         except Exception as e:
             logger.warning(f"[AssistantManager] TTS initialization warning: {e}")

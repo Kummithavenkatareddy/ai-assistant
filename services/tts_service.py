@@ -27,11 +27,37 @@ class TTSService:
 
     @property
     def runtime(self) -> TTSRuntime:
+        if not self._runtime._running or not self._runtime._worker_thread.is_alive():
+            self._runtime = get_tts_runtime()
         return self._runtime
 
-    def speak(self, text: str, completed_event: Optional[threading.Event] = None, interrupt: bool = False) -> None:
+    @property
+    def worker(self):
+        """Compatibility property exposing the underlying persistent worker thread."""
+        return self.runtime._worker_thread
+
+    def speak(
+        self,
+        text: str,
+        request_id: Optional[str] = None,
+        completed_event: Optional[threading.Event] = None,
+        interrupt: bool = False,
+    ) -> str:
         """Enqueue speech task through TTSRuntime."""
-        self._runtime.speak(text=text, completed_event=completed_event, interrupt=interrupt)
+        return self._runtime.speak(
+            text=text,
+            request_id=request_id,
+            completed_event=completed_event,
+            interrupt=interrupt,
+        )
+
+    def is_speaking(self) -> bool:
+        """Returns True if TTSRuntime is actively synthesizing or playing."""
+        return self._runtime.is_speaking()
+
+    def get_state(self) -> str:
+        """Returns current string status of TTSRuntime (e.g. IDLE, PLAYING, etc.)."""
+        return self._runtime.get_state().value
 
     def set_barge_in_enabled(self, enabled: bool) -> None:
         self._barge_in_enabled = enabled
@@ -44,7 +70,7 @@ class TTSService:
         """Returns True strictly when hardware is actively outputting speech."""
         return self._runtime.get_state() in (TTSState.PLAYING, TTSState.DRAINING)
 
-    def interrupt(self, source: str = "direct") -> None:
+    def interrupt(self, request_id: Optional[str] = None, source: str = "direct") -> None:
         """Interrupt active speech immediately and flush remaining queue."""
         if source == "barge_in" and not self._barge_in_enabled:
             logger.info("[TTSService] Interruption rejected: barge_in is disabled.")
@@ -53,7 +79,7 @@ class TTSService:
         import traceback
         caller_stack = traceback.extract_stack(limit=4)
         caller_info = f"{caller_stack[-2].filename}:{caller_stack[-2].lineno}:{caller_stack[-2].name}" if len(caller_stack) >= 2 else "unknown"
-        logger.info(f"[TTSService] Interruption requested. caller_thread={threading.current_thread().name} source={source} caller={caller_info}")
+        logger.info(f"[TTSService] Interruption requested (req_id={request_id}). caller_thread={threading.current_thread().name} source={source} caller={caller_info}")
         self._runtime.stop()
 
     def cancel(self) -> None:

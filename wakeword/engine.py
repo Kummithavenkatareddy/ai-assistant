@@ -420,7 +420,7 @@ class SamWakeWordEngine(WakeWordEngine):
 
                     # 10s Heartbeat Check (suppressed during active TTS playback to prevent log contention)
                     if not is_tts_active and (now - t_last_heartbeat >= 2.0):
-                        elapsed_sec = self._total_frames / (SAMPLE_RATE / CHUNK_FRAMES)
+                        elapsed_sec = self._total_frames / (SAMPLE_RATE / CHUNK_SAMPLES)
                         hb_audio = np.concatenate(heartbeat_samples) if heartbeat_samples else np.array([], dtype=np.float32)
                         hb_rms = float(np.sqrt(np.mean(hb_audio**2))) if len(hb_audio) > 0 else 0.0
                         hb_peak = float(np.max(np.abs(hb_audio))) if len(hb_audio) > 0 else 0.0

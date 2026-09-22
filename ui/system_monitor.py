@@ -101,12 +101,12 @@ class SystemMonitorWorker(QThread):
 
         tts_status = "READY"
         try:
-            import speech.tts_engine as tts_mod
-            if getattr(tts_mod, "_tts_engine_instance", None) is not None:
-                tts_health = tts_mod._tts_engine_instance.health_check()
-                tts_status = tts_health.get("status", "READY")
-                if tts_health.get("speaking", False):
-                    tts_status = "SPEAKING"
+            from voice_runtime.tts_runtime import get_tts_runtime
+            runtime = get_tts_runtime()
+            if runtime.is_speaking():
+                tts_status = "SPEAKING"
+            else:
+                tts_status = "READY"
         except Exception:
             pass
 

@@ -1,8 +1,8 @@
 """
-Text-to-Speech (TTS) Engine abstraction and Kokoro TTS implementation for Sam.
-
-Provides natural female voice synthesis, streaming audio generation,
-non-blocking queue processing, and instantaneous barge-in interruption.
+[LEGACY / TEST ONLY]
+Text-to-Speech (TTS) Engine abstraction and legacy Kokoro TTS implementation.
+Production TTS path has been migrated to voice_runtime (TTSRuntime + AudioRuntime + AudioOutput).
+Retained strictly for legacy backward-compatibility in tests.
 """
 
 import time
