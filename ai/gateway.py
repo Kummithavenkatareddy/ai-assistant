@@ -165,6 +165,11 @@ def generate_chat(
 
     for i, p_name in enumerate(fallback_queue):
         try:
+            from core.latency_instrumentation import mark, mark_unavailable
+            from core.request_context import get_request_id
+            latency_request_id = get_request_id()
+            mark(latency_request_id, "MODEL_REQUEST_START")
+            mark_unavailable(latency_request_id, "MODEL_FIRST_TOKEN", "provider_chat_is_non_streaming")
             active_provider = get_provider(p_name)
             res = active_provider.chat(
                 prompt=prompt,
@@ -174,6 +179,7 @@ def generate_chat(
                 **kwargs
             )
             latency = time.time() - start_time
+            mark(latency_request_id, "MODEL_COMPLETE")
             usage = res.get("usage", {})
             resp_model = res.get("model", "unknown")
 

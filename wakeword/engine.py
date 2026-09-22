@@ -57,6 +57,12 @@ def is_hey_sam_match(text: str) -> bool:
     return False
 
 
+def is_confirmed_wake_phrase(value: str, configured_phrase: str = "hey sam") -> bool:
+    """Accept only the configured wake phrase at the command handoff boundary."""
+    normalize = lambda text: " ".join((text or "").lower().strip().split())
+    return normalize(value) == normalize(configured_phrase)
+
+
 class WakeWordEngine(ABC):
     """Abstract base class for wake-word detection engines."""
 
@@ -421,7 +427,22 @@ class SamWakeWordEngine(WakeWordEngine):
                     # 10s Heartbeat Check (suppressed during active TTS playback to prevent log contention)
                     if not is_tts_active and (now - t_last_heartbeat >= 2.0):
                         elapsed_sec = self._total_frames / (SAMPLE_RATE / CHUNK_SAMPLES)
-                        hb_audio = np.concatenate(heartbeat_samples) if heartbeat_samples else np.array([], dtype=np.float32)
+                        if heartbeat_samples:
+                            heartbeat_array = np.asarray(heartbeat_samples)
+                            logger.info(
+                                f"[WakeWord][HEARTBEAT_INPUT]\n"
+                                f"variable=heartbeat_samples\n"
+                                f"type={type(heartbeat_samples).__name__}\n"
+                                f"item_type={type(heartbeat_samples[0]).__name__}\n"
+                                f"dtype={heartbeat_array.dtype}\n"
+                                f"shape={heartbeat_array.shape}\n"
+                                f"ndim={heartbeat_array.ndim}\n"
+                                f"length={len(heartbeat_samples)}\n"
+                                f"detector_expected_frame_samples={CHUNK_SAMPLES}"
+                            )
+                            hb_audio = heartbeat_array.reshape(-1).astype(np.float32, copy=False)
+                        else:
+                            hb_audio = np.array([], dtype=np.float32)
                         hb_rms = float(np.sqrt(np.mean(hb_audio**2))) if len(hb_audio) > 0 else 0.0
                         hb_peak = float(np.max(np.abs(hb_audio))) if len(hb_audio) > 0 else 0.0
                         stt_calls_min = len(self._stt_call_timestamps)
@@ -504,6 +525,9 @@ class SamWakeWordEngine(WakeWordEngine):
                             else:
                                 self._speech_active_seconds += (now - t_last_check)
                                 logger.info(f"[WAKE][VAD] speech=true rms={window_rms:.5f}")
+                                logger.info(
+                                    "[WAKE][PASSIVE] vad=true wake_confirmed=false action=DISCARD"
+                                )
                                 with self._kw_lock:
                                     should_run = not self._fallback_checking
                                     if should_run:
@@ -613,6 +637,10 @@ class SamWakeWordEngine(WakeWordEngine):
                     with self._kw_lock:
                         self._detected_keyword = self.phrase
                     return
+                logger.info(
+                    f"[STT][PASSIVE_DISCARD] transcript_length={len(text)} "
+                    f"reason=\"wake_not_confirmed\""
+                )
         except Exception as exc:
             logger.debug(f"[WakeWord] Local keyword check error: {exc}")
         finally:

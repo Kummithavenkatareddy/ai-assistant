@@ -183,6 +183,13 @@ class TaskScheduler:
             metadata=metadata or {}
         )
 
+        from core.latency_instrumentation import mark
+        if task.metadata.get("latency_voice_capture_end") is not None:
+            mark(req_id, "VOICE_CAPTURE_END", task.metadata["latency_voice_capture_end"])
+        if task.metadata.get("latency_stt_final") is not None:
+            mark(req_id, "STT_FINAL", task.metadata["latency_stt_final"])
+        mark(req_id, "INTENT_CLASSIFIED")
+
         with self._tasks_lock:
             self._tasks[task_id] = task
 

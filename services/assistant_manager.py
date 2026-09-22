@@ -353,10 +353,13 @@ class AssistantManager:
                 if not self._running:
                     break
 
-                if wake_word:
+                from wakeword.engine import is_confirmed_wake_phrase
+                if is_confirmed_wake_phrase(wake_word or "", "hey sam"):
                     # 2. WAKE_DETECTED
                     self.audio_state = "WAKE_DETECTED"
                     logger.info("[VOICE] WAKE_DETECTED phrase=\"hey sam\"")
+                    logger.info('[WAKE][DETECTED] phrase="hey sam"')
+                    logger.info("[WAKE][STATE] PASSIVE -> ACTIVE_LISTENING")
                     logger.info("[WAKE]\nphrase=\"hey sam\"\nconfidence=1.00")
                     emit_event("WAKE_WORD_DETECTED", {"wake_phrase": "hey sam"})
 
@@ -385,10 +388,11 @@ class AssistantManager:
                     self.audio_state = "LISTENING_COMMAND"
                     logger.info("[VOICE] COMMAND_CAPTURE_STARTED")
                     emit_event("LISTENING", {"status": "recording"})
-                    t_cap_start = time.time()
+                    t_cap_start = time.perf_counter()
                     
                     command_text = self.speech.listen()
-                    capture_dur_ms = (time.time() - t_cap_start) * 1000
+                    capture_end = time.perf_counter()
+                    capture_dur_ms = (capture_end - t_cap_start) * 1000
                     logger.info(f"[VOICE] COMMAND_CAPTURE_ENDED duration_ms={capture_dur_ms:.0f}")
 
                     logger.info("[VOICE] STT_STARTED")
@@ -397,7 +401,14 @@ class AssistantManager:
                         self.audio_state = "PROCESSING_INPUT"
                         logger.info(f"[VOICE] STT_RESULT text=\"{command_text}\"")
                         logger.info(f"[Producer] Wake utterance captured ({capture_dur_ms:.0f}ms): '{command_text}'")
-                        req_id = get_unified_pipeline().submit(source="VOICE", text=command_text)
+                        req_id = get_unified_pipeline().submit(
+                            source="VOICE",
+                            text=command_text,
+                            metadata={"latency_voice_capture_end": capture_end, "latency_stt_final": capture_end},
+                        )
+                        from core.latency_instrumentation import mark
+                        mark(req_id, "VOICE_CAPTURE_END", capture_end)
+                        mark(req_id, "STT_FINAL", capture_end)
                         logger.info(f"[VOICE] INPUT_ACCEPTED request_id={req_id} source=VOICE")
                         logger.info(f"[VOICE] RESPONSE_QUEUED request_id={req_id}")
                     else:
@@ -406,9 +417,15 @@ class AssistantManager:
 
                     # 5. RETURNING_TO_WAKE
                     self.audio_state = "RETURNING_TO_WAKE"
+                    logger.info("[WAKE][STATE] ACTIVE_LISTENING -> PASSIVE")
                     logger.info("[VOICE] LISTENING_FOR_WAKE")
                     time.sleep(0.3)  # Post-interaction cooldown
                 else:
+                    if wake_word:
+                        logger.info(
+                            f"[WAKE][PASSIVE] wake_confirmed=false action=DISCARD "
+                            f"reason=unexpected_detector_value"
+                        )
                     time.sleep(0.05)
             except Exception as exc:
                 logger.error(f"[AssistantManager] Error in voice loop: {exc}", exc_info=True)

@@ -10,6 +10,7 @@ import os
 import time
 import queue
 import threading
+from pathlib import Path
 from typing import Optional, Tuple, List, Dict, Any
 import numpy as np
 from logs.logger import logger
@@ -18,6 +19,10 @@ from voice_runtime.audio_runtime import get_audio_runtime
 
 _tts_req_counter = 0
 _tts_req_lock = threading.Lock()
+_audio_test_counter = 0
+_audio_test_lock = threading.Lock()
+_p019_capture_lock = threading.Lock()
+_latency_request_by_tts: Dict[str, str] = {}
 
 
 def _generate_tts_id() -> str:
@@ -25,6 +30,38 @@ def _generate_tts_id() -> str:
     with _tts_req_lock:
         _tts_req_counter += 1
         return f"TTS-{_tts_req_counter:06d}"
+
+
+def _generate_audio_test_id() -> str:
+    global _audio_test_counter
+    with _audio_test_lock:
+        _audio_test_counter += 1
+        return f"SAM-AUDIO-{_audio_test_counter:03d}"
+
+
+def _capture_p019_pcm(audio_test_id: str, samples: np.ndarray, sample_rate: int, channels: int) -> None:
+    values = np.asarray(samples)
+    finite = values[np.isfinite(values)] if np.issubdtype(values.dtype, np.floating) else values
+    frames = int(values.shape[0]) if values.ndim else int(values.size)
+    rms = float(np.sqrt(np.mean(np.square(finite)))) if finite.size else 0.0
+    peak = float(np.max(np.abs(finite))) if finite.size else 0.0
+    logger.info(
+        f"[AUDIO][{audio_test_id}][TTS]\n"
+        f"SAMPLE_RATE={sample_rate}\nCHANNELS={channels}\nSAMPLES={values.size}\n"
+        f"FRAMES={frames}\nBYTES={values.nbytes}\nDTYPE={values.dtype}\n"
+        f"MIN={float(np.min(values)) if values.size else 0.0}\n"
+        f"MAX={float(np.max(values)) if values.size else 0.0}\nRMS={rms}\nPEAK={peak}\n"
+        f"NONZERO_RATIO={float(np.count_nonzero(values) / values.size) if values.size else 0.0}"
+    )
+    with _p019_capture_lock:
+        path = Path("debug_p019_exact_production_pcm.wav")
+        if not path.exists():
+            try:
+                from scipy.io import wavfile
+                wavfile.write(str(path), sample_rate, values)
+                logger.info(f"[AUDIO][{audio_test_id}][TTS] EXACT_PCM_CAPTURE={path}")
+            except Exception as exc:
+                logger.error(f"[AUDIO][{audio_test_id}][TTS] EXACT_PCM_CAPTURE_FAILED={exc}")
 
 
 class TTSRuntime:
@@ -194,6 +231,15 @@ class TTSRuntime:
             self.stop()
 
         req_id = request_id or _generate_tts_id()
+        try:
+            from core.request_context import get_request_id
+            from core.latency_instrumentation import mark
+            latency_request_id = get_request_id()
+            if latency_request_id:
+                _latency_request_by_tts[req_id] = latency_request_id
+                mark(latency_request_id, "TTS_REQUEST_START")
+        except Exception:
+            pass
         logger.info(f"[TTSRuntime][REQUEST] request_id={req_id} text=\"{text[:60]}\"")
         logger.info(f"[TTS][{req_id}][QUEUED] text=\"{text[:60]}\"")
         self._set_state(TTSState.QUEUED, req_id, {"text": text})
@@ -232,6 +278,11 @@ class TTSRuntime:
 
             req_id, raw_text, completed_evt = item
             self._active_request_id = req_id
+            audio_test_id = _generate_audio_test_id()
+            latency_request_id = _latency_request_by_tts.get(req_id)
+            if latency_request_id:
+                from core.latency_instrumentation import bind_audio
+                bind_audio(audio_test_id, latency_request_id)
             self._stop_event.clear()
 
             try:
@@ -241,6 +292,9 @@ class TTSRuntime:
                 # 1. Synthesizing
                 self._set_state(TTSState.SYNTHESIZING, req_id, {"text": text})
                 logger.info(f"[TTSRuntime][SYNTHESIS_START] request_id={req_id}")
+                if latency_request_id:
+                    from core.latency_instrumentation import mark
+                    mark(latency_request_id, "TTS_SYNTHESIS_START")
                 logger.info(f"[TTS][{req_id}][SYNTH_START] text=\"{text[:60]}\"")
                 t_synth_start = time.time()
 
@@ -253,6 +307,10 @@ class TTSRuntime:
                     continue
 
                 samples, sample_rate = self.synthesize(text)
+                if latency_request_id:
+                    from core.latency_instrumentation import mark
+                    mark(latency_request_id, "TTS_FIRST_AUDIO_READY")
+                _capture_p019_pcm(audio_test_id, samples, sample_rate, 2)
                 synth_duration = (time.time() - t_synth_start) * 1000
                 logger.info(f"[TTSRuntime][SYNTHESIS_COMPLETE] request_id={req_id} synth_ms={synth_duration:.1f} samples={len(samples)} sr={sample_rate}")
                 logger.info(f"[TTS][{req_id}][SYNTH_COMPLETE] synth_ms={synth_duration:.1f} samples={len(samples)} sr={sample_rate}")
@@ -283,6 +341,7 @@ class TTSRuntime:
                     sample_rate=sample_rate,
                     channels=2,
                     request_id=req_id,
+                    audio_test_id=audio_test_id,
                     blocking=True,
                 )
 

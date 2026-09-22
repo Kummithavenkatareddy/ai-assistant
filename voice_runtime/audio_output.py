@@ -17,6 +17,97 @@ try:
 except ImportError:
     pyaudio = None
 
+PLAYBACK_SAFETY_MARGIN_SECONDS = 0.08
+
+
+def minimum_playback_lifetime_seconds(frames: int, sample_rate: int, safety_margin: float = PLAYBACK_SAFETY_MARGIN_SECONDS) -> float:
+    """Return the minimum stream lifetime required for a PCM buffer."""
+    if frames < 0 or sample_rate <= 0 or safety_margin < 0:
+        raise ValueError("frames, sample_rate, and safety_margin must be non-negative; sample_rate must be positive")
+    return (frames / float(sample_rate)) + safety_margin
+
+
+def _resample_to_production_rate(pcm, sample_rate: int, channels: int, correlation: str):
+    target_rate = 48000
+    if sample_rate == target_rate:
+        return pcm, sample_rate
+    try:
+        from math import gcd
+        from scipy.signal import resample_poly
+
+        values = np.frombuffer(pcm, dtype=np.int16) if isinstance(pcm, bytes) else np.asarray(pcm)
+        input_dtype = values.dtype
+        if values.ndim == 1:
+            values = values.reshape(-1, channels)
+        if values.ndim != 2 or values.shape[1] != channels:
+            raise ValueError(f"expected {channels} channels, got shape {values.shape}")
+
+        if np.issubdtype(input_dtype, np.integer):
+            working = values.astype(np.float32) / 32767.0
+        else:
+            working = values.astype(np.float32)
+        divisor = gcd(target_rate, sample_rate)
+        resampled = resample_poly(working, target_rate // divisor, sample_rate // divisor, axis=0)
+        if np.issubdtype(input_dtype, np.integer):
+            converted = np.clip(np.rint(resampled * 32767.0), -32768, 32767).astype(np.int16)
+        else:
+            converted = resampled.astype(np.float32)
+        logger.info(
+            f"[AUDIO][RESAMPLE]\ninput_sample_rate={sample_rate}\noutput_sample_rate={target_rate}\n"
+            f"input_channels={channels}\noutput_channels={converted.shape[1]}\n"
+            f"input_frames={values.shape[0]}\noutput_frames={converted.shape[0]}"
+        )
+        return converted, target_rate
+    except Exception as exc:
+        logger.error(f"[AUDIO][{correlation}][RESAMPLE_ERROR] {type(exc).__name__}: {exc}")
+        raise
+
+
+def _stream_state(stream) -> str:
+    values = []
+    for name in ("is_active", "is_stopped"):
+        try:
+            values.append(f"{name}={getattr(stream, name)()}")
+        except Exception as exc:
+            values.append(f"{name}=UNAVAILABLE({exc})")
+    try:
+        values.append(f"write_available={stream.get_write_available()}")
+    except Exception:
+        pass
+    try:
+        values.append(f"cpu_load={stream.get_cpu_load()}")
+    except Exception:
+        pass
+    try:
+        values.append(f"latency={stream.get_output_latency()}")
+    except Exception:
+        pass
+    return " ".join(values)
+
+
+def _stream_probe(stream) -> dict:
+    values = {}
+    for name, attr in (("active", "is_active"), ("stopped", "is_stopped"), ("closed", "closed")):
+        try:
+            value = getattr(stream, attr)
+            values[name] = value() if callable(value) else value
+        except Exception as exc:
+            values[name] = f"UNKNOWN({exc})"
+    try:
+        values["write_available"] = stream.get_write_available()
+    except Exception as exc:
+        values["write_available"] = f"UNKNOWN({exc})"
+    return values
+
+
+def _log_stream_probe(stage: str, correlation: str, stream) -> None:
+    values = _stream_probe(stream)
+    logger.info(
+        f"[AUDIO][{correlation}][{stage}]\n"
+        f"stream_active={values['active']}\nstream_stopped={values['stopped']}\n"
+        f"stream_closed={values['closed']}\nwrite_available={values['write_available']}"
+    )
+
 
 class AudioOutput:
     """
@@ -87,25 +178,14 @@ class AudioOutput:
             except Exception:
                 continue
 
-        # Priority 1: Realtek + DirectSound
+        # Production is pinned to the physically verified WASAPI path.
         for c in candidates:
-            if c[5] and c[6]:
+            if c[5] and "wasapi" in c[2].lower():
                 return c[0], c[1], c[2], c[3], c[4]
 
-        # Priority 2: Realtek (any host API, e.g. WASAPI or MME)
-        for c in candidates:
-            if c[5]:
-                return c[0], c[1], c[2], c[3], c[4]
-
-        # Priority 3: Any physical speaker excluding mapper/primary sound driver
-        for c in candidates:
-            if "speaker" in c[1].lower():
-                return c[0], c[1], c[2], c[3], c[4]
-
-        # Reject if only Primary Sound Driver or nothing is found
         raise RuntimeError(
-            "[AUDIO_OUTPUT] Failed to resolve physical 'Speaker (Realtek(R) Audio)' device. "
-            "Primary Sound Driver resolution rejected by production policy."
+            "[AUDIO_OUTPUT] Required Windows WASAPI device 'Speaker (Realtek(R) Audio)' was not found. "
+            "DirectSound fallback is disabled."
         )
 
     def get_device_status(self) -> AudioDeviceStatus:
@@ -122,6 +202,7 @@ class AudioOutput:
         sample_rate: int = 24000,
         channels: int = 2,
         request_id: str = "REQ-001",
+        audio_test_id: Optional[str] = None,
         blocking: bool = False,
     ) -> bool:
         """
@@ -137,11 +218,11 @@ class AudioOutput:
             self._active_request_id = request_id
 
         if blocking:
-            return self._execute_playback(pcm, sample_rate, channels, request_id)
+            return self._execute_playback(pcm, sample_rate, channels, request_id, audio_test_id)
         else:
             self._worker_thread = threading.Thread(
                 target=self._execute_playback,
-                args=(pcm, sample_rate, channels, request_id),
+                args=(pcm, sample_rate, channels, request_id, audio_test_id),
                 name=f"AudioOutputWorker-{request_id}",
                 daemon=True,
             )
@@ -154,10 +235,24 @@ class AudioOutput:
         sample_rate: int,
         channels: int,
         request_id: str,
+        audio_test_id: Optional[str] = None,
     ) -> bool:
         """Internal playback execution with strict lifecycle logging."""
         if self._device_info is None:
             self.initialize()
+        correlation = audio_test_id or request_id
+        original_pcm = pcm
+        input_sample_rate = sample_rate
+        try:
+            pcm, sample_rate = _resample_to_production_rate(pcm, sample_rate, channels, correlation)
+        except Exception:
+            return False
+        if "wasapi" not in self._device_info.host_api.lower():
+            logger.error(
+                f"[AUDIO][ERROR]\nExpected host API=Windows WASAPI\n"
+                f"Actual host API={self._device_info.host_api}"
+            )
+            return False
 
         # Prepare audio buffer
         if isinstance(pcm, np.ndarray):
@@ -183,6 +278,27 @@ class AudioOutput:
             return False
 
         duration_sec = total_frames / float(sample_rate) if sample_rate > 0 else 0.0
+        capture_path = "debug_p020_exact_production_pcm.wav"
+        if not os.path.exists(capture_path):
+            try:
+                from scipy.io import wavfile
+                wavfile.write(capture_path, input_sample_rate, np.asarray(original_pcm))
+                logger.info(f"[AUDIO][{correlation}][PCM_CAPTURE] path={capture_path}")
+            except Exception as exc:
+                logger.error(f"[AUDIO][{correlation}][PCM_CAPTURE_ERROR] {type(exc).__name__}: {exc}")
+        pcm_values = np.frombuffer(audio_bytes, dtype=np.int16)
+        logger.info(
+            f"[AUDIO][{correlation}][OUTPUT]\n"
+            f"AUDIO_TEST_ID={correlation}\nDEVICE_NAME={self._device_info.name}\n"
+            f"DEVICE_INDEX={self._device_info.device_index}\nDEVICE_HOST_API={self._device_info.host_api}\n"
+            f"DEVICE_SAMPLE_RATE={sample_rate}\nDEVICE_CHANNELS={channels}\nDEVICE_FORMAT=int16\n"
+            f"SAMPLE_RATE={sample_rate}\nCHANNELS={channels}\nFRAMES={total_frames}\nBYTES={len(audio_bytes)}\n"
+            f"DTYPE=int16\nMIN={int(pcm_values.min()) if pcm_values.size else 0}\n"
+            f"MAX={int(pcm_values.max()) if pcm_values.size else 0}\n"
+            f"RMS={float(np.sqrt(np.mean(np.square(pcm_values)))) if pcm_values.size else 0.0}\n"
+            f"PEAK={int(np.max(np.abs(pcm_values))) if pcm_values.size else 0}\n"
+            f"NONZERO_RATIO={float(np.count_nonzero(pcm_values) / pcm_values.size) if pcm_values.size else 0.0}"
+        )
 
         # Structured production output log
         logger.info(
@@ -208,53 +324,97 @@ class AudioOutput:
 
         stream = None
         interrupted = False
-        t_start = time.time()
+        playback_begin = time.monotonic()
+        write_started_at = None
+        close_finished_at = None
 
         try:
+            logger.info(
+                f"[AUDIO][{correlation}][STREAM_OPEN_BEGIN]\n"
+                f"device_name={self._device_info.name}\n"
+                f"device_index={self._device_info.device_index}\n"
+                f"host_api={self._device_info.host_api}\n"
+                f"sample_rate={sample_rate}\nchannels={channels}\n"
+                f"dtype=int16\nframes={total_frames}\nbytes={len(audio_bytes)}\n"
+                f"duration_seconds={duration_sec:.6f}"
+            )
             logger.info(f"[AUDIO][OPEN] request_id={request_id}")
             logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_OPEN]")
-            stream = self._pa.open(
-                format=pyaudio.paInt16,
-                channels=channels,
-                rate=sample_rate,
-                output=True,
-                output_device_index=self._device_info.device_index,
-                frames_per_buffer=1024,
-            )
+            try:
+                stream = self._pa.open(
+                    format=pyaudio.paInt16,
+                    channels=channels,
+                    rate=sample_rate,
+                    output=True,
+                    output_device_index=self._device_info.device_index,
+                    frames_per_buffer=1024,
+                )
+            except Exception as err:
+                logger.error(f"[AUDIO][{correlation}][STREAM_OPEN_ERROR] {type(err).__name__}: {err}")
+                raise
             with self._lock:
                 self._current_stream = stream
                 self._is_playing = True
+            _log_stream_probe("STREAM_OPEN_END", correlation, stream)
+            try:
+                from core.latency_instrumentation import mark_audio
+                mark_audio(audio_test_id, "AUDIO_PLAYBACK_START")
+            except Exception:
+                pass
 
             logger.info(f"[AUDIO][START] request_id={request_id}")
+            logger.info(f"[AUDIO][{correlation}][STREAM_START_BEGIN] explicit_start_not_used")
+            logger.info(f"[AUDIO][{correlation}][STREAM_START_END] explicit_start_not_used {_stream_state(stream)}")
             logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_STARTED]")
 
             chunk_size = 4096
             offset = 0
+            write_started_at = time.perf_counter()
             while offset < len(audio_bytes):
                 if self._stop_requested.is_set():
                     interrupted = True
                     logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_STOP] Playback stopped by request.")
                     break
                 chunk = audio_bytes[offset:offset + chunk_size]
-                stream.write(chunk)
+                frames_to_write = len(chunk) // (2 * channels)
+                logger.info(
+                    f"[AUDIO][{correlation}][WRITE_BEGIN]\nframes_to_write={frames_to_write}\n"
+                    f"bytes_to_write={len(chunk)}\nstream_active={_stream_probe(stream)['active']}\n"
+                    f"stream_stopped={_stream_probe(stream)['stopped']}\n"
+                    f"write_available={_stream_probe(stream)['write_available']}"
+                )
+                try:
+                    write_return = stream.write(chunk)
+                except Exception as err:
+                    logger.error(f"[AUDIO][{correlation}][WRITE_ERROR] {type(err).__name__}: {err}")
+                    raise
+                logger.info(
+                    f"[AUDIO][{correlation}][WRITE_END]\nwrite_return={write_return}\n"
+                    f"stream_active={_stream_probe(stream)['active']}\n"
+                    f"stream_stopped={_stream_probe(stream)['stopped']}\n"
+                    f"stream_closed={_stream_probe(stream)['closed']}"
+                )
                 offset += chunk_size
 
+            logger.info(f"[AUDIO][{correlation}][OUTPUT] WRITE_END bytes_written={min(offset, len(audio_bytes))} {_stream_state(stream)}")
             logger.info(f"[AUDIO][WRITE] request_id={request_id} bytes_written={min(offset, len(audio_bytes))}")
             logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_WRITE] bytes_written={min(offset, len(audio_bytes))}")
 
             if not interrupted:
+                logger.info(f"[AUDIO][{correlation}][DRAIN_BEGIN] {_stream_state(stream)}")
+                logger.info(f"[AUDIO][{correlation}][OUTPUT] DRAIN_BEGIN {_stream_state(stream)}")
                 logger.info(f"[AUDIO][DRAIN] request_id={request_id}")
                 logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_DRAIN]")
                 # Calculate remaining playback time to allow hardware/DMA buffer to complete
-                elapsed_so_far = time.time() - t_start
-                remaining_sec = max(0.0, duration_sec - elapsed_so_far)
+                drain_deadline = playback_begin + minimum_playback_lifetime_seconds(total_frames, sample_rate)
                 # Sleep in small slices to remain responsive to stop requests
-                drain_deadline = time.time() + remaining_sec + 0.08
-                while time.time() < drain_deadline:
+                while time.monotonic() < drain_deadline:
                     if self._stop_requested.is_set():
                         interrupted = True
                         break
                     time.sleep(0.02)
+                logger.info(f"[AUDIO][{correlation}][OUTPUT] DRAIN_END {_stream_state(stream)}")
+                logger.info(f"[AUDIO][{correlation}][DRAIN_END] elapsed_seconds={time.monotonic() - playback_begin:.6f}")
 
         except Exception as err:
             logger.error(f"[AUDIO_OUTPUT][{request_id}] Playback error: {err}", exc_info=True)
@@ -265,18 +425,36 @@ class AudioOutput:
                 self._current_stream = None
 
             if stream is not None:
+                logger.info(
+                    f"[AUDIO][{correlation}][PRE_CLOSE]\nstream_active={_stream_probe(stream)['active']}\n"
+                    f"stream_stopped={_stream_probe(stream)['stopped']}\n"
+                    f"stream_closed={_stream_probe(stream)['closed']}\n"
+                    f"elapsed_since_write_ms={(time.perf_counter() - write_started_at) * 1000 if write_started_at else 'UNKNOWN'}"
+                )
+                logger.info(f"[AUDIO][{correlation}][STOP_BEGIN]")
                 try:
                     stream.stop_stream()
                 except Exception:
                     pass
+                logger.info(f"[AUDIO][{correlation}][STOP_END] {_stream_state(stream)}")
+                logger.info(f"[AUDIO][{correlation}][CLOSE_BEGIN]")
                 try:
                     stream.close()
                 except Exception:
                     pass
+                close_finished_at = time.perf_counter()
+                logger.info(f"[AUDIO][{correlation}][CLOSE_END]")
+                lifetime_ms = (close_finished_at - playback_begin) * 1000
+                logger.info(
+                    f"[AUDIO][{correlation}][LIFETIME]\nEXPECTED_AUDIO_DURATION_MS={duration_sec * 1000:.3f}\n"
+                    f"ACTUAL_PLAYBACK_LIFETIME_MS={lifetime_ms:.3f}\n"
+                    f"AUDIO_LIFETIME_SUFFICIENT={'YES' if lifetime_ms >= duration_sec * 1000 else 'NO'}"
+                )
                 logger.info(f"[AUDIO][CLOSE] request_id={request_id}")
                 logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_CLOSE]")
+                logger.info(f"[AUDIO][{correlation}][OUTPUT] STREAM_STOP STREAM_CLOSE {_stream_state(stream)}")
 
-            elapsed = time.time() - t_start
+            elapsed = time.monotonic() - playback_begin
             logger.info(
                 f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_COMPLETED] "
                 f"interrupted={interrupted} elapsed_sec={elapsed:.3f} expected_sec={duration_sec:.3f}"

@@ -41,15 +41,19 @@ class AudioRuntime:
         sample_rate: int = 24000,
         channels: int = 2,
         request_id: str = "REQ-001",
+        audio_test_id: Optional[str] = None,
         blocking: bool = False,
     ) -> bool:
         """Plays PCM audio through the physical speaker."""
         self.initialize()
+        if audio_test_id:
+            logger.info(f"[AUDIO][{audio_test_id}][RUNTIME] AUDIO_TEST_ID={audio_test_id}")
         return self._output.play(
             pcm=pcm,
             sample_rate=sample_rate,
             channels=channels,
             request_id=request_id,
+            audio_test_id=audio_test_id,
             blocking=blocking,
         )
 

@@ -239,8 +239,11 @@ def windows_endpoints() -> List[Dict[str, Any]]:
 
         class IMMDevice(IUnknown):
             _iid_ = GUID("{D666063F-1587-4E43-81F1-B948E807363F}")
-            _methods_ = [COMMETHOD([], HRESULT, "Activate"),
-                         COMMETHOD([], HRESULT, "OpenPropertyStore"),
+            _methods_ = [COMMETHOD([], HRESULT, "Activate", (['in'], ctypes.POINTER(GUID), "iid"),
+                                    (['in'], wintypes.DWORD, "context"), (['in'], ctypes.c_void_p, "params"),
+                                    (['out'], ctypes.POINTER(ctypes.c_void_p), "interface")),
+                         COMMETHOD([], HRESULT, "OpenPropertyStore", (['in'], wintypes.DWORD, "access"),
+                                    (['out'], ctypes.POINTER(ctypes.c_void_p), "store")),
                          COMMETHOD([], HRESULT, "GetId", (['out'], ctypes.POINTER(ctypes.c_wchar_p), "value")),
                          COMMETHOD([], HRESULT, "GetState", (['out'], ctypes.POINTER(wintypes.DWORD), "value"))]
 
@@ -252,9 +255,11 @@ def windows_endpoints() -> List[Dict[str, Any]]:
 
         class IMMDeviceEnumerator(IUnknown):
             _iid_ = GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
-            _methods_ = [COMMETHOD([], HRESULT, "EnumAudioEndpoints", (['in'], wintypes.DWORD, wintypes.DWORD),
+            _methods_ = [COMMETHOD([], HRESULT, "EnumAudioEndpoints", (['in'], wintypes.DWORD, "flow"),
+                                    (['in'], wintypes.DWORD, "state"),
                                     (['out'], ctypes.POINTER(ctypes.POINTER(IMMDeviceCollection)), "collection")),
-                         COMMETHOD([], HRESULT, "GetDefaultAudioEndpoint", (['in'], wintypes.DWORD, wintypes.DWORD),
+                         COMMETHOD([], HRESULT, "GetDefaultAudioEndpoint", (['in'], wintypes.DWORD, "flow"),
+                                    (['in'], wintypes.DWORD, "role"),
                                     (['out'], ctypes.POINTER(ctypes.POINTER(IMMDevice)), "device"))]
 
         clsid = GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
