@@ -363,6 +363,7 @@ class WhatsAppContactResolutionSession:
         poll_interval_sec: float = 0.12,
         stabilization_window_sec: float = 0.35,
         max_timeout_sec: float = 3.5,
+        target_type: str = "CONTACT",
     ):
         self.automation = automation
         self.hwnd_or_root = hwnd_or_root
@@ -371,15 +372,16 @@ class WhatsAppContactResolutionSession:
         self.poll_interval_sec = poll_interval_sec
         self.stabilization_window_sec = stabilization_window_sec
         self.max_timeout_sec = max_timeout_sec
+        self.target_type = target_type
         self.state = ContactResolutionSessionState.NOT_STARTED
         self.snapshots: List[List[str]] = []
         self.poll_count = 0
 
     def _get_candidates(self, query: str) -> Tuple[List[ContactIdentity], Dict[str, Any]]:
         if self.is_mock:
-            return self.automation._discover_candidates_mock(self.hwnd_or_root, query)
+            return self.automation._discover_candidates_mock(self.hwnd_or_root, query, target_type=self.target_type)
         else:
-            return self.automation._discover_candidates_live(self.hwnd_or_root, query)
+            return self.automation._discover_candidates_live(self.hwnd_or_root, query, target_type=self.target_type)
 
     def execute_search_session(
         self,
@@ -446,15 +448,7 @@ class WhatsAppContactResolutionSession:
                     logger.info(f"[WHATSAPP][RESOLUTION]\nstatus=RESOLVED match_type=EXACT")
                     return self.state, resolution, cand_map
 
-                if resolution.status.value in ("FUZZY_MATCH", "RESOLVED") and resolution.selected_contact:
-                    # Bounded fuzzy match requires results to stabilize across consecutive polls
-                    if consecutive_stable_count >= 2:
-                        self.state = ContactResolutionSessionState.RESULTS_STABLE
-                        self.state = ContactResolutionSessionState.RESOLVED
-                        logger.info(f"[WHATSAPP][RESOLUTION]\nstatus=RESOLVED match_type=FUZZY")
-                        return self.state, resolution, cand_map
-
-                if resolution.status.value == "AMBIGUOUS":
+                if resolution.status.value in ("AMBIGUOUS", "FUZZY_MATCH"):
                     if consecutive_stable_count >= 2 or self.is_mock:
                         self.state = ContactResolutionSessionState.RESULTS_STABLE
                         self.state = ContactResolutionSessionState.AMBIGUOUS
@@ -477,14 +471,13 @@ class WhatsAppContactResolutionSession:
             time.sleep(poll_sleep)
 
         # Timeout reached
-        if latest_resolution and latest_resolution.selected_contact:
+        if latest_resolution and latest_resolution.status == ResolutionStatus.EXACT and latest_resolution.selected_contact:
             self.state = ContactResolutionSessionState.RESULTS_STABLE
             self.state = ContactResolutionSessionState.RESOLVED
-            match_type = "EXACT" if latest_resolution.status == ResolutionStatus.EXACT else "FUZZY"
-            logger.info(f"[WHATSAPP][RESOLUTION]\nstatus=RESOLVED match_type={match_type}")
+            logger.info(f"[WHATSAPP][RESOLUTION]\nstatus=RESOLVED match_type=EXACT")
             return self.state, latest_resolution, latest_cand_map
 
-        if latest_resolution and latest_resolution.status == ResolutionStatus.AMBIGUOUS:
+        if latest_resolution and latest_resolution.status in (ResolutionStatus.AMBIGUOUS, ResolutionStatus.FUZZY_MATCH):
             self.state = ContactResolutionSessionState.AMBIGUOUS
             logger.warning(f"[WHATSAPP][RESOLUTION]\nstatus=AMBIGUOUS match_type=NONE")
             return self.state, latest_resolution, latest_cand_map
@@ -552,6 +545,8 @@ class WhatsAppState(Enum):
     SEND_FAILED = "SEND_FAILED"
     SEND_VERIFICATION_FAILED = "SEND_VERIFICATION_FAILED"
     TIMEOUT = "TIMEOUT"
+    RECIPIENT_MISMATCH = "RECIPIENT_MISMATCH"
+    CONTACT_RESOLUTION_FAILED = "CONTACT_RESOLUTION_FAILED"
 
 
 @dataclass
@@ -1118,6 +1113,19 @@ class WhatsAppAutomation:
             f"cached_phone='{mask_phone(cached_phone)}' phone_source='{phone_source}' phone_verified={phone_verified}"
         )
 
+        # Stage 0: Validate recipient identity is present
+        req_name_clean = (contact_name or "").strip()
+        req_phone_clean = (requested_phone or "").strip()
+        if not req_name_clean and not req_phone_clean:
+            logger.warning("[WhatsAppAutomation] send_message rejected: missing contact_name and requested_phone.")
+            return False, "Recipient contact_name or phone is required.", {
+                "success": False,
+                "error": "INVALID_RECIPIENT",
+                "error_type": "INVALID_RECIPIENT",
+                "verification_status": "FAILED",
+                "verification_reason": "Recipient contact_name or phone is required."
+            }
+
         # Explicit phone number path: ONLY allowed if user directly provided a phone number
         is_phone = (contact_name.startswith("+") and contact_name[1:].isdigit()) or (contact_name.isdigit() and len(contact_name) >= 10)
         has_direct_phone = bool(requested_phone or is_phone)
@@ -1134,6 +1142,7 @@ class WhatsAppAutomation:
             contact_name,
             message,
             requested_phone=requested_phone,
+            recipient_type=recipient_type,
             cached_phone=cached_phone,
             phone_source=phone_source,
             phone_verified=phone_verified
@@ -1145,6 +1154,7 @@ class WhatsAppAutomation:
         contact_name: str,
         message: str,
         requested_phone: Optional[str] = None,
+        recipient_type: Optional[str] = None,
         cached_phone: Optional[str] = None,
         phone_source: Optional[str] = None,
         phone_verified: bool = False,
@@ -1215,6 +1225,7 @@ class WhatsAppAutomation:
 
         # 3. Enumerate and Resolve Search Candidates with Async Stabilization Session
         self.current_state = WhatsAppState.SEARCH_RESULTS_READY
+        target_type = "GROUP" if recipient_type == "GROUP" else ("ANY" if recipient_type == "ANY" else "CONTACT")
         session = WhatsAppContactResolutionSession(
             automation=self,
             hwnd_or_root=root if root is not None else hwnd,
@@ -1223,6 +1234,7 @@ class WhatsAppAutomation:
             poll_interval_sec=self.SEARCH_POLL_INTERVAL_SEC,
             stabilization_window_sec=self.SEARCH_STABILIZATION_WINDOW_SEC,
             max_timeout_sec=self.SEARCH_MAX_TIMEOUT_SEC,
+            target_type=target_type,
         )
         session_state, resolution, candidate_map = session.execute_search_session(
             query=contact_name,
@@ -1266,6 +1278,33 @@ class WhatsAppAutomation:
             )
 
         selected_identity = resolution.selected_contact
+
+        # Stage 1: Validate resolved identity against requested identity
+        from services.automation.whatsapp_contact_resolver import check_recipient_integrity
+        is_match, reason = check_recipient_integrity(
+            requested_name=contact_name,
+            requested_phone=requested_phone,
+            actual_name=selected_identity.display_name,
+            actual_phone=selected_identity.phone_number
+        )
+        if not is_match:
+            self.current_state = WhatsAppState.CONTACT_RESOLUTION_FAILED
+            msg = f"RECIPIENT_MISMATCH: Resolved contact '{selected_identity.display_name}' does not match requested recipient '{contact_name}'."
+            logger.warning(f"[WhatsAppAutomation] {msg}")
+            return WhatsAppExecutionResult(
+                success=False,
+                contact=contact_name,
+                message=message,
+                phone=resolution.phone if resolution else None,
+                alternatives=resolution.alternatives if resolution else [],
+                verified=False,
+                verification_status="RECIPIENT_MISMATCH",
+                verification_reason=msg,
+                failure_stage="CONTACT_RESOLUTION",
+                error="RECIPIENT_MISMATCH",
+                state=self.current_state.value
+            )
+
         self.current_state = WhatsAppState.CONTACT_RESOLVED
         logger.info(f"[WhatsAppAutomation] Deterministically resolved WhatsApp contact: '{selected_identity.display_name}'")
 
@@ -1283,22 +1322,50 @@ class WhatsAppAutomation:
             f"phone_verified={str(eff_phone_verified).lower()}"
         )
 
-        # 4. Open Selected Conversation
+        # Stage 2: Open Selected Conversation
         logger.info(f"[WHATSAPP][CHAT]\nopening='{selected_identity.display_name}'")
         if root is not None:
             cand_ctrl = candidate_map.get(selected_identity.display_name) or self._find_candidate_control_by_identity(root, selected_identity)
             if cand_ctrl:
                 cand_ctrl.Click()
             else:
-                root.SendKeys("{Enter}")
+                self.current_state = WhatsAppState.UI_GROUNDING_FAILED
+                msg = f"CONTACT_NOT_FOUND: Search candidate control for '{selected_identity.display_name}' not found."
+                logger.warning(f"[WhatsAppAutomation] {msg}")
+                return WhatsAppExecutionResult(
+                    success=False,
+                    contact=contact_name,
+                    message=message,
+                    verified=False,
+                    verification_status="NOT_FOUND",
+                    verification_reason=msg,
+                    failure_stage="UI_GROUNDING",
+                    error="CONTACT_NOT_FOUND",
+                    state=self.current_state.value
+                )
         else:
             cand_pos = candidate_map.get(selected_identity.display_name)
+            if not cand_pos or cand_pos == (0, 0):
+                self.current_state = WhatsAppState.UI_GROUNDING_FAILED
+                msg = f"CONTACT_NOT_FOUND: Search candidate position for '{selected_identity.display_name}' not found."
+                logger.warning(f"[WhatsAppAutomation] {msg}")
+                return WhatsAppExecutionResult(
+                    success=False,
+                    contact=contact_name,
+                    message=message,
+                    verified=False,
+                    verification_status="NOT_FOUND",
+                    verification_reason=msg,
+                    failure_stage="UI_GROUNDING",
+                    error="CONTACT_NOT_FOUND",
+                    state=self.current_state.value
+                )
             self._open_candidate_live(hwnd, cand_pos)
 
         self.current_state = WhatsAppState.CONVERSATION_OPENED
         time.sleep(0.4)
 
-        # 5. Verify Conversation Identity
+        # Stage 3: Verify Conversation Identity
         if root is not None:
             header_title = self._get_active_chat_header_title(root)
         else:
@@ -1308,12 +1375,26 @@ class WhatsAppAutomation:
 
         header_verified = False
         if header_title:
-            cand_norm = selected_identity.normalized_name
-            header_norm = normalize_name(header_title)
-            if cand_norm in header_norm or header_norm in cand_norm:
+            is_match_sel, _ = check_recipient_integrity(
+                requested_name=selected_identity.display_name,
+                requested_phone=selected_identity.phone_number,
+                actual_name=header_title
+            )
+            is_match_req, _ = check_recipient_integrity(
+                requested_name=contact_name,
+                requested_phone=requested_phone,
+                actual_name=header_title
+            )
+            if is_match_sel and is_match_req:
                 header_verified = True
-            elif similarity_ratio(cand_norm, header_norm) >= 0.80:
-                header_verified = True
+            else:
+                cand_norm = selected_identity.normalized_name
+                header_norm = normalize_name(header_title)
+                req_norm = normalize_name(contact_name)
+                if (cand_norm in header_norm or header_norm in cand_norm) and (req_norm in header_norm or header_norm in req_norm):
+                    header_verified = True
+                elif similarity_ratio(cand_norm, header_norm) >= 0.80 and similarity_ratio(req_norm, header_norm) >= 0.80:
+                    header_verified = True
 
         if not header_verified:
             logger.info(
@@ -1325,6 +1406,7 @@ class WhatsAppAutomation:
             logger.warning(
                 f"[WHATSAPP][CHAT] CHAT_HEADER_MISMATCH: "
                 f"expected='{selected_identity.display_name}', "
+                f"requested='{contact_name}', "
                 f"actual='{header_title}', verified=false"
             )
             logger.warning("[WHATSAPP][SEND]\nBLOCKED reason=CHAT_HEADER_MISMATCH")
@@ -1336,7 +1418,7 @@ class WhatsAppAutomation:
                 phone=mask_phone(selected_identity.phone_number or cached_phone),
                 verified=False,
                 verification_status="CHAT_NOT_VERIFIED",
-                verification_reason=f"Active chat header '{header_title}' did not match selected contact '{selected_identity.display_name}'.",
+                verification_reason=f"Active chat header '{header_title}' did not match requested recipient '{contact_name}'.",
                 failure_stage="UI_GROUNDING",
                 error="CHAT_HEADER_MISMATCH",
                 state=self.current_state.value
@@ -1533,9 +1615,33 @@ class WhatsAppAutomation:
 
         # 8. Send Verification
         if root is not None:
+            post_header = self._get_active_chat_header_title(root)
             verified = self._verify_last_sent_message(root, message)
         else:
+            post_header = self._get_active_chat_title_live(hwnd)
             verified = self._verify_sent_live(hwnd, message)
+
+        if post_header:
+            is_post_match, _ = check_recipient_integrity(
+                requested_name=contact_name,
+                requested_phone=requested_phone,
+                actual_name=post_header
+            )
+            if not is_post_match:
+                self.current_state = WhatsAppState.CONVERSATION_VERIFICATION_FAILED
+                msg = f"RECIPIENT_MISMATCH: Post-send active chat header '{post_header}' did not match requested recipient '{contact_name}'."
+                logger.error(f"[WhatsAppAutomation] {msg}")
+                return WhatsAppExecutionResult(
+                    success=False,
+                    contact=post_header,
+                    message=message,
+                    verified=False,
+                    verification_status="RECIPIENT_MISMATCH",
+                    verification_reason=msg,
+                    failure_stage="SEND_VERIFICATION",
+                    error="RECIPIENT_MISMATCH",
+                    state=self.current_state.value
+                )
 
         if verified:
             self.current_state = WhatsAppState.MESSAGE_SEND_VERIFIED
@@ -1661,7 +1767,8 @@ class WhatsAppAutomation:
     def _process_extracted_results(
         self,
         raw_results: List[WhatsAppSearchResult],
-        requested_name: str
+        requested_name: str,
+        target_type: str = "CONTACT"
     ) -> Tuple[List[ContactIdentity], Dict[str, Any]]:
         direct_chat_count = sum(1 for r in raw_results if r.result_type == WhatsAppResultType.DIRECT_CHAT)
         contact_count = sum(1 for r in raw_results if r.result_type == WhatsAppResultType.CONTACT)
@@ -1699,18 +1806,18 @@ class WhatsAppAutomation:
                     f"selectable={str(r.selectable).lower()}"
                 )
 
-        identities, cand_map = aggregate_search_results_into_identities(raw_results, target_type="CONTACT")
+        identities, cand_map = aggregate_search_results_into_identities(raw_results, target_type=target_type)
         return identities, cand_map
 
-    def _discover_candidates_live(self, hwnd: int, requested_name: str) -> Tuple[List[ContactIdentity], Dict[str, Any]]:
+    def _discover_candidates_live(self, hwnd: int, requested_name: str, target_type: str = "CONTACT") -> Tuple[List[ContactIdentity], Dict[str, Any]]:
         """Queries UIA tree for search result items under Chats, Contacts, Messages, Groups."""
         raw_results = WhatsAppSearchResultExtractor.extract_from_live(hwnd, self._get_uia(), self._uia_client)
-        return self._process_extracted_results(raw_results, requested_name)
+        return self._process_extracted_results(raw_results, requested_name, target_type=target_type)
 
-    def _discover_candidates_mock(self, root: Any, requested_name: str) -> Tuple[List[ContactIdentity], Dict[str, Any]]:
+    def _discover_candidates_mock(self, root: Any, requested_name: str, target_type: str = "CONTACT") -> Tuple[List[ContactIdentity], Dict[str, Any]]:
         """Discovers candidates from MockUIControl tree."""
         raw_results = WhatsAppSearchResultExtractor.extract_from_mock(root, self)
-        return self._process_extracted_results(raw_results, requested_name)
+        return self._process_extracted_results(raw_results, requested_name, target_type=target_type)
 
     def _open_candidate_live(self, hwnd: int, pos: Optional[Tuple[int, int]]) -> bool:
         """Clicks on the candidate coordinates or uses Down Arrow + Enter."""

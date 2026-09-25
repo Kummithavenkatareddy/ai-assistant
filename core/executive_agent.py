@@ -521,7 +521,8 @@ Respond ONLY with a valid JSON object in the following format:
                     "question": goal.pending_question
                 }
                 
-            logger.info(f"[ExecutiveAgent] Planning completed for '{goal_text}'. Status: {goal.status} | Queue: {goal.task_queue}")
+            logger.info(f"[PLAN] tasks={goal.task_queue}")
+            logger.debug(f"[ExecutiveAgent] Planning completed for '{goal_text}'. Status: {goal.status} | Queue: {goal.task_queue}")
             get_event_bus().publish("goal_updated", goal.to_dict())
             
             from services.assistant_manager import assistant
@@ -540,12 +541,31 @@ Respond ONLY with a valid JSON object in the following format:
                     missing_slots = ["clarification"]
 
                 known_entities = {}
-                import re
-                m_contact = re.search(r"(?:to|contact)\s+([A-Za-z0-9_\s]+)", goal_text, re.IGNORECASE)
-                if m_contact:
-                    known_entities["contact"] = m_contact.group(1).strip()
-                if "whatsapp" in g_lower:
+                from whatsapp.whatsapp_intent_parser import parse_whatsapp_intent
+                wa_parsed = parse_whatsapp_intent(goal_text)
+                if wa_parsed and not wa_parsed.get("error"):
+                    if wa_parsed.get("contact"):
+                        known_entities["contact"] = wa_parsed["contact"]
+                    if wa_parsed.get("message"):
+                        known_entities["message"] = wa_parsed["message"]
                     known_entities["platform"] = "whatsapp"
+                else:
+                    import re
+                    m_contact = re.search(r"(?:to|contact|send)\s+([A-Za-z0-9_\s]+?)(?:\s+(?:a|the|this)?\s*(?:whatsapp\s+)?message|\s+saying|\s+that|$)", goal_text, re.IGNORECASE)
+                    if m_contact:
+                        known_entities["contact"] = m_contact.group(1).strip()
+                    if "whatsapp" in g_lower:
+                        known_entities["platform"] = "whatsapp"
+
+                # Also inspect goal.task_queue if planner already extracted structured slots
+                for t in getattr(goal, "task_queue", []):
+                    if isinstance(t, dict):
+                        if t.get("contact") and "contact" not in known_entities:
+                            known_entities["contact"] = t["contact"]
+                        if t.get("message") and "message" not in known_entities:
+                            known_entities["message"] = t["message"]
+                        if t.get("action") == "whatsapp_send":
+                            known_entities["platform"] = "whatsapp"
 
                 from core.pending_interaction import PendingInteraction, get_pending_interaction_manager
                 pi = PendingInteraction(
@@ -645,12 +665,35 @@ Respond ONLY with a valid JSON object in the following format:
                 logger.debug(f"[ExecutiveAgent] TTS speak failed: {se}")
             return True
 
+        contact = str(known.get("contact", "")).strip()
+        platform = str(known.get("platform", "whatsapp")).lower()
+        message = str(known.get("message", "")).strip()
+
+        # Invariant: Never execute whatsapp_send when contact or message is empty
+        if (platform == "whatsapp" or "whatsapp" in goal.goal_text.lower()) and (not contact or not message):
+            missing_slot = "contact" if not contact else "message"
+            q = "Who would you like to message?" if not contact else f"What message would you like to send to {contact}?"
+            logger.warning(f"[ExecutiveAgent] Incomplete WhatsApp parameters: contact='{contact}', message='{message}'. Reprompting: {q}")
+            with goal.lock:
+                goal.pending_question = q
+                goal.status = "WAITING_FOR_USER"
+            if pending:
+                pending.question = q
+                pending.status = "WAITING_FOR_USER"
+                if missing_slot not in pending.missing_slots:
+                    pending.missing_slots.append(missing_slot)
+            get_event_bus().publish("goal_paused", goal.to_dict())
+            try:
+                from services.assistant_manager import assistant
+                if assistant and hasattr(assistant, "speech") and assistant.speech:
+                    completed_evt = threading.Event()
+                    assistant.speech.speak(q, completed_evt)
+            except Exception as se:
+                logger.debug(f"[ExecutiveAgent] TTS speak failed: {se}")
+            return True
+
         # All slots resolved
         pim.resolve(goal_id)
-
-        contact = known.get("contact", "")
-        platform = str(known.get("platform", "whatsapp")).lower()
-        message = known.get("message", "")
 
         if platform == "whatsapp" or "whatsapp" in goal.goal_text.lower():
             task_dict = {
@@ -709,12 +752,12 @@ Respond ONLY with a valid JSON object in the following format:
         from core.intent_result import IntentResult
         from core.vision_manager import get_vision_manager
         
-        logger.info(f"[GoalExecutor] Started thread for Goal '{goal.goal_text}' (ID: {goal.goal_id})")
+        logger.debug(f"[GoalExecutor] Started thread for Goal '{goal.goal_text}' (ID: {goal.goal_id})")
         
         # Enforce desktop resource locking so queued goals wait for DESKTOP_INPUT to be released
-        logger.info(f"[GoalExecutor] Goal '{goal.goal_text}' waiting for DESKTOP_INPUT lock to be released...")
+        logger.debug(f"[GoalExecutor] Goal '{goal.goal_text}' waiting for DESKTOP_INPUT lock to be released...")
         with self.resource_locks["DESKTOP_INPUT"]:
-            logger.info(f"[GoalExecutor] DESKTOP_INPUT lock is released. Starting loop.")
+            logger.debug(f"[GoalExecutor] DESKTOP_INPUT lock is released. Starting loop.")
         
         vision_mgr = get_vision_manager()
         
@@ -861,7 +904,7 @@ Respond ONLY with a valid JSON object in the following format:
 
             # Resource Locking Strategy
             required_resources = get_required_resources_for_action(action_name)
-            logger.info(f"[GoalExecutor] Action '{action_name}' requires resources {required_resources}. Acquiring locks...")
+            logger.debug(f"[GoalExecutor] Action '{action_name}' requires resources {required_resources}. Acquiring locks...")
 
             acquired_locks = []
             for res_name in sorted(required_resources):
@@ -873,7 +916,13 @@ Respond ONLY with a valid JSON object in the following format:
             summary = {}
             step_res = {}
             try:
-                logger.info(f"[GoalExecutor] Locks acquired. Executing task step via execute_step: {tracking_task_str}")
+                logger.info(f"[TASK_START] {action_name} task='{tracking_task_str}'")
+                try:
+                    from core.user_event_stream import emit_user_event
+                    emit_user_event("TASK_STARTED", tracking_task_str, {"action": action_name, "goal_id": goal.goal_id})
+                except Exception:
+                    pass
+                logger.debug(f"[GoalExecutor] Locks acquired. Executing task step via execute_step: {tracking_task_str}")
                 step_res = self.execute_step(decision if original_task is None else original_task, goal=goal)
 
                 # ── Tail-Callback Path ─────────────────────────────────────────────
@@ -885,7 +934,7 @@ Respond ONLY with a valid JSON object in the following format:
                 if step_res.get("status") == "ACTION_IN_PROGRESS":
                     tail_worker = step_res["worker_thread"]
                     tail_result_container = step_res["result_container"]
-                    logger.info(
+                    logger.debug(
                         f"[GoalExecutor] ACTION_IN_PROGRESS detected for '{action_name}'. "
                         f"Transferring lock ownership to TailCallback thread. "
                         f"Locks will NOT be released here."
@@ -913,7 +962,7 @@ Respond ONLY with a valid JSON object in the following format:
                 for lock in reversed(acquired_locks):
                     lock.release()
                 if acquired_locks:
-                    logger.info(f"[GoalExecutor] Released locks: {[r for r in sorted(required_resources)]}")
+                    logger.debug(f"[GoalExecutor] Released locks: {[r for r in sorted(required_resources)]}")
 
             step_status = step_res.get("status") or step_res.get("status_string")
             is_waiting = (
@@ -923,13 +972,15 @@ Respond ONLY with a valid JSON object in the following format:
             )
 
             if is_waiting:
-                logger.info(f"[GoalExecutor] Goal '{goal.goal_text}' step paused/waiting/cancelled (status={step_status}). Preserving queue and stopping loop.")
+                logger.debug(f"[GoalExecutor] Goal '{goal.goal_text}' step paused/waiting/cancelled (status={step_status}). Preserving queue and stopping loop.")
                 break
 
             if success:
-                logger.info(f"[FOREGROUND][ACTION] {action_name} succeeded: '{tracking_task_str}'")
                 verif_msg = summary.get("verification_status") or summary.get("verification") or "OK"
-                logger.info(f"[FOREGROUND][VERIFY] {action_name} verification status: {verif_msg}")
+                logger.info(f"[VERIFICATION] status={verif_msg}")
+                logger.info(f"[TASK_COMPLETED] {action_name} task='{tracking_task_str}'")
+                logger.debug(f"[FOREGROUND][ACTION] {action_name} succeeded: '{tracking_task_str}'")
+                logger.debug(f"[FOREGROUND][VERIFY] {action_name} verification status: {verif_msg}")
                 with goal.lock:
                     if goal.task_queue:
                         goal.task_queue.pop(0)
@@ -940,16 +991,29 @@ Respond ONLY with a valid JSON object in the following format:
                     remaining_tasks = len(goal.task_queue)
 
                 get_event_bus().publish("task_completed", {"goal_id": goal.goal_id, "task": tracking_task_str, "success": True})
+                try:
+                    from core.user_event_stream import emit_user_event
+                    emit_user_event("TASK_COMPLETED", tracking_task_str, {"action": action_name, "goal_id": goal.goal_id})
+                except Exception:
+                    pass
 
                 if remaining_tasks == 0:
-                    logger.info(f"[FOREGROUND][GOAL] All planned tasks completed for '{goal.goal_text}'. Completing goal immediately.")
+                    logger.debug(f"[FOREGROUND][GOAL] All planned tasks completed for '{goal.goal_text}'. Completing goal immediately.")
                     with goal.lock:
                         goal.current_step = None
                         goal.estimated_progress = 100.0
                     self._transition_goal_state(goal, GoalStatus.COMPLETED, "all_planned_tasks_completed")
                     break
             else:
-                logger.warning(f"[FOREGROUND][ACTION] Action failed: '{tracking_task_str}'. Checking replan eligibility...")
+                err_type = str(summary.get("error_type") or summary.get("metadata", {}).get("error") or "")
+                fail_reason = str(summary.get("failure_reason") or "")
+                logger.info(f"[TASK_FAILED] {action_name} task='{tracking_task_str}' reason={fail_reason or err_type}")
+                try:
+                    from core.user_event_stream import emit_user_event
+                    emit_user_event("TASK_FAILED", tracking_task_str, {"action": action_name, "reason": fail_reason or err_type, "goal_id": goal.goal_id})
+                except Exception:
+                    pass
+                logger.debug(f"[FOREGROUND][ACTION] Action failed: '{tracking_task_str}'. Checking replan eligibility...")
                 with goal.lock:
                     if goal.task_queue:
                         goal.task_queue.pop(0)
@@ -1034,12 +1098,19 @@ Respond ONLY with a valid JSON object in the following format:
         if is_truly_completed:
             with goal.lock:
                 goal.verified = True
-            logger.info(f"[FOREGROUND][GOAL] COMPLETED: '{goal.goal_text}'")
+            logger.debug(f"[FOREGROUND][GOAL] COMPLETED: '{goal.goal_text}'")
             get_event_bus().publish("goal_completed", goal.to_dict())
             get_event_bus().publish("ACTION_SUCCEEDED", auth_res)
             from core.conversation_manager import get_conversation_manager
             conv_mgr = get_conversation_manager()
             spoken_response = conv_mgr.generate_execution_response(goal.goal_text, goal.execution_results, goal_status="COMPLETED")
+            if spoken_response:
+                logger.info(f"[AGENT_RESPONSE] {spoken_response}")
+                try:
+                    from core.user_event_stream import emit_user_event
+                    emit_user_event("SAM_RESPONSE", spoken_response, {"goal_id": goal.goal_id})
+                except Exception:
+                    pass
             
             if assistant and hasattr(assistant, "speech") and assistant.speech:
                 is_real_speech = type(assistant.speech).__name__ not in ("MagicMock", "Mock")
@@ -1058,6 +1129,13 @@ Respond ONLY with a valid JSON object in the following format:
                 from core.conversation_manager import get_conversation_manager
                 conv_mgr = get_conversation_manager()
                 spoken_response = conv_mgr.generate_execution_response(goal.goal_text, goal.execution_results, goal_status="FAILED")
+                if spoken_response:
+                    logger.info(f"[AGENT_RESPONSE] {spoken_response}")
+                    try:
+                        from core.user_event_stream import emit_user_event
+                        emit_user_event("SAM_RESPONSE", spoken_response, {"goal_id": goal.goal_id})
+                    except Exception:
+                        pass
                 is_real_speech = type(assistant.speech).__name__ not in ("MagicMock", "Mock")
                 completed_event = threading.Event()
                 assistant.speech.speak(spoken_response, completed_event)
@@ -1312,7 +1390,7 @@ Respond ONLY with a valid JSON object in the following format:
             action_name in (
                 "open_app", "launch_app", "whatsapp_send", "browser_open", "browser_search",
                 "browser_navigate_section", "browser_switch_tab", "browser_new_tab",
-                "terminal_run", "media_control"
+                "terminal_run", "media_control", "spotify_search", "spotify_play"
             )
             or not target
             or execution_status in ("cancelled", "rejected", "waiting_user", "blocked")
@@ -1495,12 +1573,12 @@ Respond ONLY with a valid JSON object in the following format:
         from core.event_bus import get_event_bus
 
         try:
-            logger.info(
+            logger.debug(
                 f"[TailCallback] Waiting for automation worker to finish "
                 f"for goal '{goal.goal_text}' (action={action_name})..."
             )
             worker_thread.join()  # Wait indefinitely — no timeout
-            logger.info(f"[TailCallback] Worker finished for goal '{goal.goal_text}'.")
+            logger.debug(f"[TailCallback] Worker finished for goal '{goal.goal_text}'.")
 
             step_res = result_container.get("res") or {}
             exc = result_container.get("exc")
@@ -1522,22 +1600,46 @@ Respond ONLY with a valid JSON object in the following format:
             else:
                 summary = step_res
 
+            # Recipient integrity validation in TailCallback
+            if action_name == "whatsapp_send" and success and isinstance(summary, dict):
+                req_contact = params.get("contact") or params.get("target") or ""
+                res_contact = summary.get("contact") or ""
+                if req_contact and res_contact:
+                    try:
+                        from services.automation.whatsapp_contact_resolver import check_recipient_integrity
+                        is_match, _ = check_recipient_integrity(req_contact, None, res_contact)
+                        if not is_match:
+                            logger.error(
+                                f"[TailCallback] RECIPIENT_MISMATCH: requested='{req_contact}', "
+                                f"actual='{res_contact}'. Overriding late success to FAILURE."
+                            )
+                            success = False
+                            summary["success"] = False
+                            summary["error"] = "RECIPIENT_MISMATCH"
+                            summary["error_type"] = "RECIPIENT_MISMATCH"
+                            summary["verification_status"] = "RECIPIENT_MISMATCH"
+                            summary["failure_reason"] = f"Recipient mismatch: requested '{req_contact}' but sent to '{res_contact}'"
+                    except Exception as re:
+                        logger.warning(f"[TailCallback] Recipient check error: {re}")
+
             with goal.lock:
                 goal.execution_results.append(summary)
                 goal._active_worker_thread = None
                 goal._active_worker_result = {}
 
             if success:
-                logger.info(
-                    f"[TailCallback][ACTION] Late SUCCESS for '{tracking_task_str}' "
-                    f"(action={action_name})"
-                )
                 verif_msg = (
                     summary.get("verification_status")
                     or summary.get("verification")
                     or "OK"
                 )
-                logger.info(f"[TailCallback][VERIFY] verification_status={verif_msg}")
+                logger.info(f"[VERIFICATION] status={verif_msg}")
+                logger.info(f"[TASK_COMPLETED] {action_name} task='{tracking_task_str}'")
+                logger.debug(
+                    f"[TailCallback][ACTION] Late SUCCESS for '{tracking_task_str}' "
+                    f"(action={action_name})"
+                )
+                logger.debug(f"[TailCallback][VERIFY] verification_status={verif_msg}")
 
                 with goal.lock:
                     if goal.task_queue:
@@ -1634,7 +1736,7 @@ Respond ONLY with a valid JSON object in the following format:
                 except RuntimeError:
                     pass  # already released
             if acquired_locks:
-                logger.info(f"[TailCallback] Released locks for goal '{goal.goal_text}'.")
+                logger.debug(f"[TailCallback] Released locks for goal '{goal.goal_text}'.")
             # Check if there's a next pending goal to schedule
             self._process_next_pending_goal()
 

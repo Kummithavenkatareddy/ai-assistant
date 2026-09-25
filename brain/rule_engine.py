@@ -239,6 +239,62 @@ class RuleEngine:
                 confidence=1.0
             )
             
+        # Spotify Automation Rules
+        # Pattern: open/launch/start spotify and play/listen to <query>
+        m = re.match(r'^(?:open|launch|start)\s+spotify\s+(?:and|then|\,)\s+(?:play|listen\s+to)\s+(.+)$', clean_text, re.IGNORECASE)
+        if m:
+            clean_q = re.sub(r'^(?:the\s+)?(?:song\s+)?', '', m.group(1).strip(), flags=re.IGNORECASE).strip()
+            return IntentResult(
+                action="spotify_play",
+                parameters={"query": clean_q or m.group(1).strip()},
+                source="rule_engine",
+                confidence=1.0
+            )
+
+        # Pattern: play <query> on/in spotify
+        m = re.match(r'^play\s+(.+?)\s+(?:on|in)\s+spotify$', clean_text, re.IGNORECASE)
+        if m:
+            return IntentResult(
+                action="spotify_play",
+                parameters={"query": m.group(1).strip()},
+                source="rule_engine",
+                confidence=1.0
+            )
+
+        # Pattern: direct play/listen to <query> (e.g. play yeshanagula, play nee gundelona)
+        m = re.match(r'^(?:play|listen\s+to)\s+(.+)$', clean_text, re.IGNORECASE)
+        if m:
+            raw_q = m.group(1).strip()
+            if raw_q.lower() not in ("spotify", "music", "the music", "result", "the first result", "first result", "the result"):
+                clean_q = re.sub(r'^(?:the\s+)?(?:song\s+)?', '', raw_q, flags=re.IGNORECASE).strip()
+                clean_q = re.sub(r'\s+(?:on|in)\s+spotify$', '', clean_q, flags=re.IGNORECASE).strip()
+                return IntentResult(
+                    action="spotify_play",
+                    parameters={"query": clean_q or raw_q},
+                    source="rule_engine",
+                    confidence=1.0
+                )
+
+        # Pattern: search spotify for <query> or search for <query> on spotify
+        m = re.match(r'^(?:search\s+spotify\s+for\s+(.+)|search\s+for\s+(.+?)\s+(?:on|in)\s+spotify)$', clean_text, re.IGNORECASE)
+        if m:
+            q = (m.group(1) or m.group(2) or "").strip()
+            return IntentResult(
+                action="spotify_search",
+                parameters={"query": q},
+                source="rule_engine",
+                confidence=1.0
+            )
+
+        # Pattern: play the first result / play first result / play result
+        if re.match(r'^play\s+(?:the\s+)?(?:first\s+)?result$', clean_text, re.IGNORECASE):
+            return IntentResult(
+                action="spotify_play",
+                parameters={},
+                source="rule_engine",
+                confidence=1.0
+            )
+
         # Pattern: search for <query> on <engine>
         m = re.match(r'^search\s+for\s+(.+?)\s+on\s+(google|youtube|bing|github|hotstar|prime|prime\s+video|bookmyshow|bms|abhibus|redbus)$', clean_text, re.IGNORECASE)
         if m:
@@ -254,12 +310,22 @@ class RuleEngine:
                 confidence=1.0
             )
             
-        # Pattern: search <query> (defaults to google)
+        # Pattern: search <query> (defaults to google, unless spotify is targeted)
         m = re.match(r'^search\s+(.+)$', clean_text, re.IGNORECASE)
         if m:
+            raw_q = m.group(1).strip()
+            if "spotify" in raw_q.lower():
+                clean_sq = re.sub(r'\b(?:on|in|for)\s+spotify\b', '', raw_q, flags=re.IGNORECASE).strip()
+                clean_sq = re.sub(r'^\s*spotify\s+(?:for\s+)?', '', clean_sq, flags=re.IGNORECASE).strip()
+                return IntentResult(
+                    action="spotify_search",
+                    parameters={"query": clean_sq or raw_q},
+                    source="rule_engine",
+                    confidence=1.0
+                )
             return IntentResult(
                 action="browser_search",
-                parameters={"engine": "google", "query": m.group(1).strip()},
+                parameters={"engine": "google", "query": raw_q},
                 source="rule_engine",
                 confidence=1.0
             )

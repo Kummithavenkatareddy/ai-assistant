@@ -682,30 +682,66 @@ class SamMainWindow(QMainWindow):
 
     @Slot(str, str, str)
     def _append_activity_entry(self, ts: str, tag: str, message: str) -> None:
-        """Appends colorized, styled log entry to the activity console."""
-        tag_colors = {
-            "VOICE": "#bd93f9",   # Purple
-            "INPUT": "#00e5ff",   # Cyan
-            "TASK": "#58a6ff",    # Blue
-            "ACTION": "#ffb86c",  # Amber
-            "VERIFY": "#50fa7b",  # Emerald
-            "GOAL": "#ff79c6",    # Pink
-            "TTS": "#50fa7b",     # Green
-            "MODEL": "#00e5ff",   # Teal
-            "SYSTEM": "#8b949e",  # Gray
-            "STATE": "#79c0ff",   # Soft Blue
-            "ERROR": "#ff5555",   # Red
-        }
-        color = tag_colors.get(tag, "#c9d1d9")
-        html = (
-            f'<div style="margin-bottom: 3px;">'
-            f'<span style="color: #484f58; font-size: 11px;">{ts}</span> '
-            f'<span style="color: {color}; font-weight: bold;">[{tag}]</span> '
-            f'<span style="color: #c9d1d9;">{message}</span>'
-            f'</div>'
-        )
+        """Appends colorized, user-focused styled entry to the activity console."""
+        norm_tag = tag.upper().strip()
+        # Drop internal developer diagnostics
+        if norm_tag in ("STATE", "MODEL", "SYSTEM", "TTS", "VAD", "AUDIO", "LATENCY", "DEBUG", "TRACE"):
+            return
+
+        if norm_tag in ("YOU", "INPUT"):
+            html = (
+                f'<div style="margin-bottom: 4px;">'
+                f'<span style="color: #484f58; font-size: 11px;">{ts}</span> '
+                f'<span style="color: #58a6ff; font-weight: bold;">YOU:</span> '
+                f'<span style="color: #f0f6fc;">{message}</span>'
+                f'</div>'
+            )
+        elif norm_tag in ("SAM", "VOICE"):
+            html = (
+                f'<div style="margin-bottom: 4px;">'
+                f'<span style="color: #484f58; font-size: 11px;">{ts}</span> '
+                f'<span style="color: #bc8cff; font-weight: bold;">SAM:</span> '
+                f'<span style="color: #e6edf3;">{message}</span>'
+                f'</div>'
+            )
+        elif norm_tag == "CONFIRM":
+            html = (
+                f'<div style="margin-bottom: 4px; padding: 4px 8px; background: #2d1d05; '
+                f'border-left: 3px solid #d29922; color: #e3b341; font-weight: 500;">'
+                f'<span style="color: #8b949e; font-size: 11px;">{ts}</span> '
+                f'{message}'
+                f'</div>'
+            )
+        elif norm_tag == "ERROR":
+            html = (
+                f'<div style="margin-bottom: 3px; color: #f85149;">'
+                f'<span style="color: #484f58; font-size: 11px;">{ts}</span> '
+                f'{message}'
+                f'</div>'
+            )
+        elif norm_tag in ("EXEC", "TASK", "ACTION"):
+            if message.startswith("✓") or "Completed" in message:
+                col = "#56d364"
+            elif message.startswith("•"):
+                col = "#8b949e"
+            else:
+                col = "#79c0ff"
+            html = (
+                f'<div style="margin-bottom: 3px; color: {col};">'
+                f'<span style="color: #484f58; font-size: 11px;">{ts}</span> '
+                f'{message}'
+                f'</div>'
+            )
+        else:
+            html = (
+                f'<div style="margin-bottom: 3px;">'
+                f'<span style="color: #484f58; font-size: 11px;">{ts}</span> '
+                f'<span style="color: #8b949e; font-weight: bold;">[{norm_tag}]</span> '
+                f'<span style="color: #c9d1d9;">{message}</span>'
+                f'</div>'
+            )
+
         self.activity_log.append(html)
-        # Scroll to bottom
         sb = self.activity_log.verticalScrollBar()
         sb.setValue(sb.maximum())
 

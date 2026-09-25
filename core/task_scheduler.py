@@ -193,8 +193,9 @@ class TaskScheduler:
         with self._tasks_lock:
             self._tasks[task_id] = task
 
-        logger.info(f"[TASK] CREATED task_id={task_id} request_id={req_id} command='{command}' source={source.upper()}")
-        logger.info(
+        logger.info(f"[UNDERSTANDING] intent={intent_type} command='{command}'")
+        logger.debug(f"[TASK] CREATED task_id={task_id} request_id={req_id} command='{command}' source={source.upper()}")
+        logger.debug(
             f"[TASK] task_id={task_id} request_id={req_id} "
             f"intent={intent_type} classification={classification} "
             f"priority={priority.name} status=QUEUED (classified in {class_dur_ms:.1f}ms)"
@@ -267,8 +268,8 @@ class TaskScheduler:
         with task_scope(request_id=task.request_id, task_id=task.task_id, is_foreground=True):
             task.status = TaskStatus.EXECUTING
             task.started_at = time.time()
-            logger.info(f"[TASK] STARTED task_id={task.task_id} request_id={task.request_id} command='{task.command}'")
-            logger.info(f"[TASK_STARTED] task_id={task.task_id} request_id={task.request_id} command='{task.command}'")
+            logger.debug(f"[TASK] STARTED task_id={task.task_id} request_id={task.request_id} command='{task.command}'")
+            logger.debug(f"[TASK_STARTED] task_id={task.task_id} request_id={task.request_id} command='{task.command}'")
             emit_event("TASK_STARTED", task.to_dict())
 
             # Collect required resource locks
@@ -286,7 +287,7 @@ class TaskScheduler:
                     acquired.append(rlock)
                     lock_wait_ms = (time.time() - t_lock_0) * 1000
                     if lock_wait_ms > 10:
-                        logger.info(f"[ResourceLock] task_id={task.task_id} acquired resource='{res_name}' after {lock_wait_ms:.1f}ms wait.")
+                        logger.debug(f"[ResourceLock] task_id={task.task_id} acquired resource='{res_name}' after {lock_wait_ms:.1f}ms wait.")
 
                 # Run actual task dispatch
                 self._dispatch_task_execution(task)
@@ -297,18 +298,18 @@ class TaskScheduler:
                 exec_ms = exec_dur * 1000
 
                 if task.status in (TaskStatus.COMPLETED, TaskStatus.WAITING_FOR_CONFIRMATION):
-                    logger.info(f"[TASK] COMPLETED task_id={task.task_id} request_id={task.request_id} in {exec_dur:.2f}s")
-                    logger.info(f"[TASK_COMPLETED] task_id={task.task_id} request_id={task.request_id} in {exec_dur:.2f}s")
+                    logger.debug(f"[TASK] COMPLETED task_id={task.task_id} request_id={task.request_id} in {exec_dur:.2f}s")
+                    logger.debug(f"[TASK_COMPLETED] task_id={task.task_id} request_id={task.request_id} in {exec_dur:.2f}s")
                     
                     if task.source == "VOICE":
-                        logger.info(
+                        logger.debug(
                             f"[VOICE]\n"
                             f"request_id={task.request_id}\n"
                             f"execution_ms={exec_ms:.1f}\n"
                             f"total_ms={total_ms:.1f}"
                         )
                     else:
-                        logger.info(
+                        logger.debug(
                             f"[TEXT]\n"
                             f"request_id={task.request_id}\n"
                             f"execution_ms={exec_ms:.1f}\n"
@@ -316,7 +317,7 @@ class TaskScheduler:
                         )
                     emit_event("TASK_COMPLETED", task.to_dict())
                 elif task.status == TaskStatus.CANCELLED:
-                    logger.info(f"[TASK] CANCELLED task_id={task.task_id} request_id={task.request_id}")
+                    logger.debug(f"[TASK] CANCELLED task_id={task.task_id} request_id={task.request_id}")
                     emit_event("TASK_CANCELLED", task.to_dict())
                 elif task.status == TaskStatus.FAILED:
                     logger.error(f"[TASK] FAILED task_id={task.task_id} request_id={task.request_id} error={task.error}")
@@ -356,6 +357,12 @@ class TaskScheduler:
         task.status = TaskStatus.COMPLETED
 
         if response_text:
+            logger.info(f"[AGENT_RESPONSE] {response_text}")
+            try:
+                from core.user_event_stream import emit_user_event
+                emit_user_event("SAM_RESPONSE", response_text)
+            except Exception:
+                pass
             try:
                 from core.event_bus import get_event_bus
                 get_event_bus().publish("assistant_response", {"role": "sam", "content": response_text})
@@ -370,7 +377,7 @@ class TaskScheduler:
         from core.executive_agent import get_executive_agent
         agent = get_executive_agent()
         goal = agent.set_goal(task.command, plan=task.plan, request_id=task.request_id)
-        logger.info(f"[TASK] GOAL_ACCEPTED task_id={task.task_id} goal_id={goal.goal_id} request_id={task.request_id}")
+        logger.debug(f"[TASK] GOAL_ACCEPTED task_id={task.task_id} goal_id={goal.goal_id} request_id={task.request_id}")
         self._await_goal_completion(task, goal)
 
     def _handle_complex_task(self, task: Task) -> None:
@@ -378,7 +385,7 @@ class TaskScheduler:
         from core.executive_agent import get_executive_agent
         agent = get_executive_agent()
         goal = agent.set_goal(task.command, plan=task.plan, request_id=task.request_id)
-        logger.info(f"[TASK] GOAL_ACCEPTED task_id={task.task_id} goal_id={goal.goal_id} request_id={task.request_id}")
+        logger.debug(f"[TASK] GOAL_ACCEPTED task_id={task.task_id} goal_id={goal.goal_id} request_id={task.request_id}")
         self._await_goal_completion(task, goal)
 
     def _await_goal_completion(self, task: Task, goal: Any, timeout: float = 120.0) -> None:
@@ -395,7 +402,7 @@ class TaskScheduler:
         auth_res = getattr(goal, "authoritative_result", {})
         task.result = auth_res
         goal_status = str(getattr(goal, "status", ""))
-        logger.info(f"[TASK] GOAL_COMPLETED task_id={task.task_id} goal_id={getattr(goal, 'goal_id', '')} goal_status={goal_status} request_id={task.request_id}")
+        logger.debug(f"[TASK] GOAL_COMPLETED task_id={task.task_id} goal_id={getattr(goal, 'goal_id', '')} goal_status={goal_status} request_id={task.request_id}")
 
         if task.cancellation_token.is_set() or goal_status in ("CANCELLED", "GoalStatus.CANCELLED"):
             task.status = TaskStatus.CANCELLED

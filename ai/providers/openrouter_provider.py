@@ -6,13 +6,27 @@ from typing import Optional, Dict, Any, List
 from logs.logger import logger
 from ai.providers.base import BaseProvider
 
+import json
+import time
+
+_model_cooldowns: Dict[str, float] = {}
+
+def set_model_cooldown(model_name: str, duration_seconds: float = 60.0) -> None:
+    """Sets a temporary cooldown period for a specific model."""
+    _model_cooldowns[model_name] = time.time() + duration_seconds
+    logger.warning(
+        f"[OpenRouterProvider] Model '{model_name}' cooldown set for {duration_seconds:.1f}s."
+    )
+
+def is_model_available(model_name: str) -> bool:
+    """Checks if a model is currently available (not in cooldown)."""
+    cooldown_until = _model_cooldowns.get(model_name, 0.0)
+    return time.time() >= cooldown_until
+
 DEFAULT_FREE_CHAT_MODELS = [
     "nex-agi/nex-n2.5-mini:free",
-    "nex-agi/nex-n2.5-pro:free",
-    "inclusionai/ling-3.0-flash-vl:free",
-    "liquid/lfm-2.5-2.6b:free",
-    "google/gemma-4-31b-it:free",
-    "google/gemma-4-26b-a4b-it:free",
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "google/gemini-2.0-flash-exp:free",
 ]
 
 DEFAULT_FREE_VISION_MODELS = [
@@ -53,34 +67,102 @@ class OpenRouterProvider(BaseProvider):
         headers = self._get_headers()
 
         if model:
-            models_to_try = [model]
+            candidate_models = [model]
         else:
-            configured = os.getenv("CHAT_MODEL", "").strip().strip('"').strip("'")
-            models_to_try = []
-            if configured:
-                models_to_try.append(configured)
-            for m in DEFAULT_FREE_CHAT_MODELS:
-                if m not in models_to_try:
-                    models_to_try.append(m)
+            try:
+                from config.settings import get_openrouter_free_models
+                candidate_models = get_openrouter_free_models()
+            except Exception:
+                candidate_models = list(DEFAULT_FREE_CHAT_MODELS)
+
+        # Filter out models currently in cooldown
+        available_models = [m for m in candidate_models if is_model_available(m)]
+        models_to_try = available_models if available_models else candidate_models
 
         messages = []
         if system_instruction:
             messages.append({"role": "system", "content": system_instruction})
         messages.append({"role": "user", "content": prompt})
 
+        latency_request_id = kwargs.get("latency_request_id")
+        enable_stream = kwargs.get("stream", True)
+
         last_exc = None
         for i, model_name in enumerate(models_to_try):
             payload = {
                 "model": model_name,
                 "messages": messages,
-                "temperature": temperature
+                "temperature": temperature,
             }
 
             if kwargs.get("response_format") == "json" or kwargs.get("response_mime_type") == "application/json":
                 payload["response_format"] = {"type": "json_object"}
 
             logger.info(f"[OpenRouterProvider] Querying OpenRouter chat completions ({model_name})...")
+
+            # Try streaming mode first if requested
+            if enable_stream:
+                try:
+                    payload["stream"] = True
+                    resp = requests.post(
+                        url,
+                        headers=headers,
+                        json=payload,
+                        timeout=kwargs.get("timeout", (3.5, 12.0)),
+                        stream=True,
+                    )
+                    resp.raise_for_status()
+
+                    accumulated_content: List[str] = []
+                    first_token_marked = False
+                    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+                    for line in resp.iter_lines():
+                        if not line:
+                            continue
+                        line_str = line.decode("utf-8") if isinstance(line, bytes) else str(line)
+                        if not line_str.startswith("data: "):
+                            continue
+                        data_str = line_str[6:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                            choices = chunk.get("choices", [])
+                            if choices:
+                                delta = choices[0].get("delta", {})
+                                token = delta.get("content", "")
+                                if token:
+                                    if not first_token_marked:
+                                        first_token_marked = True
+                                        if latency_request_id:
+                                            try:
+                                                from core.latency_instrumentation import mark
+                                                mark(latency_request_id, "MODEL_FIRST_TOKEN")
+                                            except Exception:
+                                                pass
+                                    accumulated_content.append(token)
+                            if chunk.get("usage"):
+                                usage = chunk.get("usage")
+                        except Exception:
+                            continue
+
+                    full_text = "".join(accumulated_content).strip()
+                    if full_text:
+                        return {
+                            "text": full_text,
+                            "model": model_name,
+                            "usage": usage,
+                            "streamed": True,
+                        }
+                    else:
+                        logger.warning(f"[OpenRouterProvider] Streaming returned empty response for {model_name}. Retrying non-streaming...")
+                except Exception as stream_err:
+                    logger.debug(f"[OpenRouterProvider] Streaming error ({model_name}): {stream_err}. Falling back to standard...")
+
+            # Fallback or standard non-streaming
             try:
+                payload["stream"] = False
                 response = requests.post(url, headers=headers, json=payload, timeout=kwargs.get("timeout", (3.5, 10.0)))
                 response.raise_for_status()
 
@@ -95,18 +177,26 @@ class OpenRouterProvider(BaseProvider):
                 return {
                     "text": content.strip(),
                     "model": model_name,
-                    "usage": usage
+                    "usage": usage,
+                    "streamed": False,
                 }
             except requests.exceptions.HTTPError as http_err:
                 last_exc = http_err
                 status_code = getattr(http_err.response, "status_code", None)
                 if status_code in (402, 429):
+                    set_model_cooldown(model_name, 60.0)
                     logger.warning(
-                        f"[OpenRouterProvider] OpenRouter returned HTTP {status_code} ({model_name}). "
-                        "Aborting model cycle to trigger provider cooldown immediately."
+                        f"[OpenRouterProvider] Model '{model_name}' rate limited (HTTP {status_code}). "
+                        f"Placed in 60s cooldown."
                     )
-                    raise http_err
+                    if i < len(models_to_try) - 1:
+                        logger.info(f"[OpenRouterProvider] Cascading to next free model '{models_to_try[i + 1]}'...")
+                        continue
+                    else:
+                        logger.warning("[OpenRouterProvider] All candidate OpenRouter free models exhausted.")
+                        raise http_err
                 if status_code == 404 and i < len(models_to_try) - 1:
+                    set_model_cooldown(model_name, 120.0)
                     logger.warning(
                         f"[OpenRouterProvider] Model '{model_name}' not found (HTTP 404). "
                         f"Trying next fallback model '{models_to_try[i + 1]}'..."
@@ -115,6 +205,7 @@ class OpenRouterProvider(BaseProvider):
                 raise
             except Exception as exc:
                 last_exc = exc
+                set_model_cooldown(model_name, 30.0)
                 if i < len(models_to_try) - 1:
                     logger.warning(
                         f"[OpenRouterProvider] Model '{model_name}' failed: {exc}. "

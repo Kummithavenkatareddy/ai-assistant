@@ -1,5 +1,10 @@
 import os
 import json
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG_DIR = os.path.join(BASE_DIR, 'logs')
@@ -27,3 +32,265 @@ def load_settings() -> dict:
         with open(settings_path, "r") as f:
             return json.load(f)
     return {}
+
+
+def get_voice_mode() -> str:
+    """
+    Returns legacy voice chunking mode ('streaming' or 'batch').
+    Default is 'streaming'.
+    """
+    env_chunk = os.getenv("SAM_VOICE_CHUNK_MODE")
+    if env_chunk:
+        return "batch" if env_chunk.strip().lower() == "batch" else "streaming"
+    env_val = os.getenv("SAM_VOICE_MODE", "")
+    if env_val.strip().lower() in ("batch", "streaming"):
+        return env_val.strip().lower()
+    cfg = load_settings().get("voice", {})
+    mode_val = cfg.get("chunk_mode", cfg.get("mode", "streaming"))
+    return "batch" if str(mode_val).strip().lower() == "batch" else "streaming"
+
+
+def get_voice_provider() -> str:
+    """
+    Returns the authoritative active voice provider ('LOCAL', 'GEMINI', or 'SARVAM').
+    Defaults to 'LOCAL'.
+    Independent of LLM provider selection.
+    Evaluates:
+      1. SAM_VOICE_PROVIDER
+      2. SAM_VOICE_PIPELINE (if explicitly 'LOCAL' -> 'LOCAL', if 'CLOUD' -> checks provider or 'GEMINI')
+      3. SAM_VOICE_ENGINE (GEMINI_LIVE / CLOUD -> GEMINI)
+      4. SAM_VOICE_MODE
+      5. settings.json voice.provider / voice.pipeline / voice.engine / voice.mode
+    Raises ValueError on invalid values.
+    """
+    raw = os.getenv("SAM_VOICE_PROVIDER")
+    if not raw:
+        pipe = os.getenv("SAM_VOICE_PIPELINE")
+        if pipe:
+            p_up = pipe.strip().upper()
+            if p_up == "LOCAL":
+                return "LOCAL"
+            elif p_up in ("CLOUD", "LIVE", "GEMINI_LIVE"):
+                return "GEMINI"
+            elif p_up in ("GEMINI", "SARVAM"):
+                return p_up
+            else:
+                raise ValueError(f"Invalid voice pipeline: '{pipe}'. Expected 'LOCAL', 'GEMINI', or 'SARVAM'.")
+        raw = os.getenv("SAM_VOICE_ENGINE")
+    if not raw:
+        raw = os.getenv("SAM_VOICE_MODE")
+    if not raw:
+        v_cfg = load_settings().get("voice", {})
+        raw = v_cfg.get("provider") or v_cfg.get("pipeline") or v_cfg.get("engine") or v_cfg.get("mode")
+
+    val_str = str(raw or "LOCAL").strip().upper()
+    if val_str in ("CLOUD", "LIVE", "GEMINI_LIVE"):
+        val_str = "GEMINI"
+
+    if val_str not in ("LOCAL", "GEMINI", "SARVAM"):
+        raise ValueError(f"Invalid voice pipeline: '{val_str}'. Expected 'LOCAL', 'GEMINI', or 'SARVAM'.")
+    return val_str
+
+
+def get_voice_engine() -> str:
+    """
+    Backward-compatible alias returning 'LOCAL', 'GEMINI_LIVE', or 'SARVAM'.
+    """
+    provider = get_voice_provider()
+    if provider == "GEMINI":
+        return "GEMINI_LIVE"
+    return provider
+
+
+def get_voice_pipeline() -> str:
+    """
+    Returns active voice pipeline ('LOCAL' or 'CLOUD').
+    Defaults to 'LOCAL'.
+    """
+    pipe = os.getenv("SAM_VOICE_PIPELINE")
+    if pipe and pipe.strip().upper() not in ("LOCAL", "CLOUD"):
+        raise ValueError(f"Invalid voice pipeline: '{pipe}'. Expected 'LOCAL' or 'CLOUD'.")
+
+    prov = os.getenv("SAM_VOICE_PROVIDER")
+    if prov:
+        p_up = prov.strip().upper()
+        if p_up == "LOCAL":
+            return "LOCAL"
+        elif p_up in ("GEMINI", "SARVAM"):
+            return "CLOUD"
+
+    if pipe:
+        return pipe.strip().upper()
+
+    provider = get_voice_provider()
+    return "CLOUD" if provider in ("GEMINI", "SARVAM") else "LOCAL"
+
+
+def get_llm_provider() -> str:
+    """
+    Returns authoritative active LLM provider ('LOCAL' or 'CLOUD').
+    Defaults strictly to 'LOCAL'.
+    Completely independent of voice provider selection.
+    Evaluates:
+      1. SAM_LLM_PROVIDER env var
+      2. SAM_LLM_MODE env var
+      3. SAM_LLM_ENGINE env var
+      4. settings.json llm.provider / llm.mode / llm.engine
+    Raises ValueError on invalid values.
+    """
+    val = os.getenv("SAM_LLM_PROVIDER")
+    if not val:
+        val = os.getenv("SAM_LLM_MODE")
+    if not val:
+        val = os.getenv("SAM_LLM_ENGINE")
+    if not val:
+        llm_cfg = load_settings().get("llm", {})
+        val = llm_cfg.get("provider") or llm_cfg.get("mode") or llm_cfg.get("engine", "LOCAL")
+
+    val_str = str(val).strip().upper()
+    if val_str not in ("LOCAL", "CLOUD"):
+        raise ValueError(f"Invalid LLM provider/mode: '{val_str}'. Expected 'LOCAL' or 'CLOUD'.")
+    return val_str
+
+
+def get_llm_mode() -> str:
+    """Backward-compatible alias for get_llm_provider."""
+    return get_llm_provider()
+
+
+def get_llm_engine() -> str:
+    """Backward-compatible alias for get_llm_provider."""
+    return get_llm_provider()
+
+
+def is_gemini_real_api_allowed() -> bool:
+    """Returns True only when real Gemini API requests are explicitly allowed."""
+    return os.getenv("GEMINI_REAL_API_ALLOWED", "false").strip().lower() == "true"
+
+
+def get_gemini_live_model() -> str:
+    """
+    Returns the Gemini Live model name for the CLOUD voice pipeline.
+    Defaults to 'gemini-2.5-flash-native-audio-latest'.
+    """
+    env_val = os.getenv("GEMINI_LIVE_MODEL")
+    if env_val:
+        return env_val.strip()
+    return load_settings().get("voice", {}).get("gemini_live_model", "gemini-2.5-flash-native-audio-latest")
+
+
+DEFAULT_OPENROUTER_FREE_MODELS = [
+    "nex-agi/nex-n2.5-mini:free",
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "google/gemini-2.0-flash-exp:free",
+]
+
+
+def get_openrouter_free_models() -> list[str]:
+    """
+    Returns the configurable ordered list of OpenRouter free models for CLOUD LLM mode.
+    Order:
+      1. OPENROUTER_FREE_MODELS env var (comma-separated)
+      2. settings.json llm.openrouter_free_models or openrouter.free_models
+      3. Default fallback list
+    """
+    env_models = os.getenv("OPENROUTER_FREE_MODELS")
+    if env_models:
+        parsed = [m.strip().strip("'\"") for m in env_models.split(",") if m.strip()]
+        if parsed:
+            return parsed
+
+    cfg = load_settings()
+    cfg_models = cfg.get("llm", {}).get("openrouter_free_models") or cfg.get("openrouter", {}).get("free_models")
+    if isinstance(cfg_models, list) and cfg_models:
+        return [str(m).strip() for m in cfg_models if str(m).strip()]
+
+    # Check if CHAT_MODEL is configured and free
+    chat_model = os.getenv("CHAT_MODEL", "").strip().strip("'\"")
+    models = list(DEFAULT_OPENROUTER_FREE_MODELS)
+    if chat_model and chat_model not in models:
+        models.insert(0, chat_model)
+
+    return models[:3]
+
+
+def get_wakeword_mode() -> str:
+    """
+    Returns the active wake-word operational mode ('FALLBACK', 'CUSTOM', or 'AUTO').
+    Semantics:
+      - 'FALLBACK': Force VAD + Faster-Whisper exact 'hey sam' fallback.
+      - 'CUSTOM': Require custom OpenWakeWord ONNX model and speaker verifier.
+      - 'AUTO': Use custom model when both artifacts exist; otherwise safely use fallback.
+    Default: 'AUTO'.
+    """
+    raw = os.getenv("SAM_WAKEWORD_MODE")
+    if not raw:
+        ww_cfg = load_settings().get("wake_words", {})
+        raw = ww_cfg.get("mode", "auto")
+
+    val = str(raw).strip().upper()
+    if val not in ("FALLBACK", "CUSTOM", "AUTO"):
+        raise ValueError(
+            f"Invalid wakeword mode: '{raw}'. Supported values: 'fallback', 'custom', 'auto'."
+        )
+    return val
+
+
+def get_wakeword_model_path() -> str:
+    """
+    Returns the path to the custom OpenWakeWord base model (.onnx).
+    Default: 'models/wakeword/hey_sam.onnx'.
+    """
+    env_path = os.getenv("SAM_WAKEWORD_MODEL_PATH")
+    if env_path:
+        return env_path.strip()
+    ww_cfg = load_settings().get("wake_words", {})
+    return ww_cfg.get("model_path", "models/wakeword/hey_sam.onnx")
+
+
+def get_wakeword_verifier_path() -> str:
+    """
+    Returns the path to the custom OpenWakeWord speaker verifier model (.pkl).
+    Default: 'models/wakeword/hey_sam_speaker.pkl'.
+    """
+    env_path = os.getenv("SAM_WAKEWORD_VERIFIER_PATH")
+    if env_path:
+        return env_path.strip()
+    ww_cfg = load_settings().get("wake_words", {})
+    return ww_cfg.get("verifier_path", "models/wakeword/hey_sam_speaker.pkl")
+
+
+def get_wakeword_threshold() -> float:
+    """
+    Returns the activation score threshold for the base wake-word ONNX model.
+    Default: 0.5.
+    """
+    env_val = os.getenv("SAM_WAKEWORD_THRESHOLD")
+    if env_val is not None:
+        try:
+            return float(env_val)
+        except ValueError:
+            pass
+    ww_cfg = load_settings().get("wake_words", {})
+    return float(ww_cfg.get("wake_threshold", 0.5))
+
+
+def get_wakeword_verifier_threshold() -> float:
+    """
+    Returns the confidence threshold for the speaker verifier model.
+    Default: 0.5.
+    """
+    env_val = os.getenv("SAM_WAKEWORD_VERIFIER_THRESHOLD")
+    if env_val is not None:
+        try:
+            return float(env_val)
+        except ValueError:
+            pass
+    ww_cfg = load_settings().get("wake_words", {})
+    return float(ww_cfg.get("verifier_threshold", 0.5))
+
+
+
+
+
+

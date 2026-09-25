@@ -212,7 +212,15 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
 
             is_bulk = norm_contact.lower() in ("all", "all contacts", "all my contacts", "everyone", "broadcast")
             is_phone = (norm_contact.startswith("+") and norm_contact[1:].isdigit()) or (norm_contact.isdigit() and len(norm_contact) >= 10)
-            recipient_type = "PHONE_NUMBER" if is_phone else "NAME"
+            is_group = "group" in norm_contact.lower()
+            
+            if is_group:
+                recipient_type = "GROUP"
+            elif is_phone:
+                recipient_type = "PHONE_NUMBER"
+            else:
+                recipient_type = "NAME"
+                
             plan_item = {
                 "action": "whatsapp_send",
                 "contact": norm_contact,
@@ -223,6 +231,8 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
                 plan_item["phone"] = norm_contact
             if is_bulk:
                 plan_item["is_bulk"] = True
+            if is_group:
+                plan_item["is_group"] = True
 
             return plan_item
 

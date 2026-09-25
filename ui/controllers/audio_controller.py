@@ -49,12 +49,29 @@ class AudioController:
         self._audio_runtime.stop_playback()
 
     def start_push_to_talk(self) -> None:
-        """Starts mic capture."""
-        self._speech_input.start_push_to_talk()
+        """Starts mic capture on a background thread to prevent Qt UI thread freezing."""
+        from config.settings import get_voice_pipeline
+        if get_voice_pipeline() == "CLOUD":
+            logger.info("[PushToTalk] Cloud voice pipeline is active and continuously streaming.")
+            return
+
+        threading.Thread(
+            target=self._speech_input.start_push_to_talk,
+            name="PTTStartWorker",
+            daemon=True,
+        ).start()
 
     def stop_push_to_talk(self) -> None:
-        """Stops mic capture, transcribes, and submits."""
-        self._speech_input.stop_push_to_talk()
+        """Stops mic capture on a background thread."""
+        from config.settings import get_voice_pipeline
+        if get_voice_pipeline() == "CLOUD":
+            return
+
+        threading.Thread(
+            target=self._speech_input.stop_push_to_talk,
+            name="PTTStopWorker",
+            daemon=True,
+        ).start()
 
     def get_speaker_status(self) -> AudioDeviceStatus:
         return self._audio_runtime.get_speaker_status()

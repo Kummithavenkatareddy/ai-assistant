@@ -46,7 +46,8 @@ class WhatsAppCapability(AutomationCapability):
         elif not recipient_type:
             recipient_type = "PHONE_NUMBER" if phone else "NAME"
 
-        logger.info(f"[WhatsAppCapability] Executing whatsapp_send target='{contact_name}' recipient_type='{recipient_type}' phone='{phone}'")
+        logger.info(f"[TOOL_CALL] whatsapp.send_message recipient={contact_name}")
+        logger.debug(f"[WhatsAppCapability] Executing whatsapp_send target='{contact_name}' recipient_type='{recipient_type}' phone='{phone}'")
 
         # Ensure that if recipient_type == "NAME", any unverified phone or demo phone is cleared
         if recipient_type == "NAME":
@@ -157,6 +158,7 @@ class WhatsAppCapability(AutomationCapability):
             is_verified = bool(meta.get("verified", True))
             v_status = meta.get("verification_status") or ("MESSAGE_SEND_VERIFIED" if is_verified else "UNAVAILABLE")
             msg = meta.get("message") or f"Message sent to {contact_name}"
+            logger.info("[TOOL_RESULT] success=True")
             return ActionResult(
                 success=True,
                 action="whatsapp_send",
@@ -169,7 +171,9 @@ class WhatsAppCapability(AutomationCapability):
         else:
             status_code = meta.get("error") or "FAILED"
             if not status_code or status_code == "FAILED":
-                if "AMBIGUOUS" in status_msg.upper():
+                if "RECIPIENT_MISMATCH" in status_msg.upper():
+                    status_code = "RECIPIENT_MISMATCH"
+                elif "AMBIGUOUS" in status_msg.upper():
                     status_code = "AMBIGUOUS_CONTACT"
                 elif "CHAT_NOT_VERIFIED" in status_msg.upper() or "HEADER" in status_msg.upper():
                     status_code = "CHAT_NOT_VERIFIED"
@@ -187,6 +191,7 @@ class WhatsAppCapability(AutomationCapability):
                     status_code = "COMPOSER_NOT_FOUND"
             meta["status_code"] = status_code
 
+            logger.info(f"[TOOL_RESULT] success=False error={status_code}")
             return ActionResult(
                 success=False,
                 action="whatsapp_send",

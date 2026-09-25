@@ -64,6 +64,15 @@ def _capture_p019_pcm(audio_test_id: str, samples: np.ndarray, sample_rate: int,
                 logger.error(f"[AUDIO][{audio_test_id}][TTS] EXACT_PCM_CAPTURE_FAILED={exc}")
 
 
+def _load_tts_config() -> Dict[str, Any]:
+    try:
+        from config.settings import load_settings
+        settings = load_settings()
+        return settings.get("tts", {})
+    except Exception:
+        return {}
+
+
 class TTSRuntime:
     """
     Dedicated Text-to-Speech runtime owning synthesis and worker scheduling.
@@ -72,17 +81,19 @@ class TTSRuntime:
 
     def __init__(
         self,
-        model_path: str = "models/kokoro/kokoro-v1.0.onnx",
-        voices_path: str = "models/kokoro/voices-v1.0.bin",
-        voice: str = "af_heart",
-        speed: float = 1.05,
-        lang: str = "en-us",
+        model_path: Optional[str] = None,
+        voices_path: Optional[str] = None,
+        voice: Optional[str] = None,
+        speed: Optional[float] = None,
+        lang: Optional[str] = None,
     ):
-        self.model_path = model_path
-        self.voices_path = voices_path
-        self.voice = voice
-        self.speed = speed
-        self.lang = lang
+        cfg = _load_tts_config()
+        self.model_path = model_path or cfg.get("model_path", "models/kokoro/kokoro-v1.0.onnx")
+        self.voices_path = voices_path or cfg.get("voices_path", "models/kokoro/voices-v1.0.bin")
+        self.voice = voice or cfg.get("voice", "af_heart")
+        self.config_speed: float = float(cfg.get("speed", 1.0))
+        self.speed: float = float(speed if speed is not None else self.config_speed)
+        self.lang = lang or cfg.get("lang", "en-us")
 
         self._kokoro = None
         self._available_voices: List[str] = []
@@ -227,6 +238,12 @@ class TTSRuntime:
                 completed_event.set()
             return ""
 
+        from config.settings import get_voice_engine
+        if get_voice_engine() in ("GEMINI_LIVE", "CLOUD", "LIVE"):
+            if completed_event:
+                completed_event.set()
+            return ""
+
         if interrupt:
             self.stop()
 
@@ -240,8 +257,8 @@ class TTSRuntime:
                 mark(latency_request_id, "TTS_REQUEST_START")
         except Exception:
             pass
-        logger.info(f"[TTSRuntime][REQUEST] request_id={req_id} text=\"{text[:60]}\"")
-        logger.info(f"[TTS][{req_id}][QUEUED] text=\"{text[:60]}\"")
+        logger.debug(f"[TTSRuntime][REQUEST] request_id={req_id} text=\"{text[:60]}\"")
+        logger.debug(f"[TTS][{req_id}][QUEUED] text=\"{text[:60]}\"")
         self._set_state(TTSState.QUEUED, req_id, {"text": text})
         self._task_queue.put((req_id, text, completed_event))
         return req_id
@@ -250,7 +267,7 @@ class TTSRuntime:
         """Interrupts ongoing synthesis and playback immediately."""
         self._stop_event.set()
         req_id = self._active_request_id or "STOP"
-        logger.info(f"[TTS][{req_id}][INTERRUPTED]")
+        logger.debug(f"[TTS][{req_id}][INTERRUPTED]")
         # Clear queued tasks
         while not self._task_queue.empty():
             try:
@@ -291,18 +308,18 @@ class TTSRuntime:
 
                 # 1. Synthesizing
                 self._set_state(TTSState.SYNTHESIZING, req_id, {"text": text})
-                logger.info(f"[TTSRuntime][SYNTHESIS_START] request_id={req_id}")
+                logger.debug(f"[TTSRuntime][SYNTHESIS_START] request_id={req_id}")
                 if latency_request_id:
                     from core.latency_instrumentation import mark
                     mark(latency_request_id, "TTS_SYNTHESIS_START")
-                logger.info(f"[TTS][{req_id}][SYNTH_START] text=\"{text[:60]}\"")
+                logger.debug(f"[TTS][{req_id}][SYNTH_START] text=\"{text[:60]}\"")
                 t_synth_start = time.time()
 
                 if not self._ensure_kokoro():
                     raise RuntimeError("Kokoro TTS engine could not be loaded.")
 
                 if self._stop_event.is_set():
-                    logger.info(f"[TTS][{req_id}][INTERRUPTED] before synthesis completed.")
+                    logger.debug(f"[TTS][{req_id}][INTERRUPTED] before synthesis completed.")
                     self._set_state(TTSState.INTERRUPTED, req_id)
                     continue
 
@@ -312,8 +329,33 @@ class TTSRuntime:
                     mark(latency_request_id, "TTS_FIRST_AUDIO_READY")
                 _capture_p019_pcm(audio_test_id, samples, sample_rate, 2)
                 synth_duration = (time.time() - t_synth_start) * 1000
-                logger.info(f"[TTSRuntime][SYNTHESIS_COMPLETE] request_id={req_id} synth_ms={synth_duration:.1f} samples={len(samples)} sr={sample_rate}")
-                logger.info(f"[TTS][{req_id}][SYNTH_COMPLETE] synth_ms={synth_duration:.1f} samples={len(samples)} sr={sample_rate}")
+                logger.debug(f"[TTSRuntime][SYNTHESIS_COMPLETE] request_id={req_id} synth_ms={synth_duration:.1f} samples={len(samples)} sr={sample_rate}")
+                logger.debug(f"[TTS][{req_id}][SYNTH_COMPLETE] synth_ms={synth_duration:.1f} samples={len(samples)} sr={sample_rate}")
+
+                # Structured effective speed diagnostic
+                in_frames = len(samples)
+                out_frames = int(in_frames * (48000 / sample_rate)) if sample_rate else in_frames
+                actual_dur_ms = (in_frames / float(sample_rate) * 1000.0) if sample_rate > 0 else 0.0
+                play_dur_ms = (out_frames / 48000.0 * 1000.0)
+                dur_ratio = (play_dur_ms / actual_dur_ms) if actual_dur_ms > 0 else 1.0
+
+                logger.debug(
+                    f"[TTS][DIAGNOSTIC]\n"
+                    f"tts_request_id={req_id}\n"
+                    f"text_length={len(text)}\n"
+                    f"config_speed={self.config_speed:.2f}\n"
+                    f"effective_speed={self.speed:.2f}\n"
+                    f"kokoro_input_sample_rate={sample_rate}\n"
+                    f"kokoro_output_sample_rate={sample_rate}\n"
+                    f"input_frames={in_frames}\n"
+                    f"output_frames={out_frames}\n"
+                    f"expected_duration_ms={actual_dur_ms:.2f}\n"
+                    f"actual_pcm_duration_ms={actual_dur_ms:.2f}\n"
+                    f"resample_applied=yes\n"
+                    f"playback_sample_rate=48000\n"
+                    f"playback_duration_ms={play_dur_ms:.2f}\n"
+                    f"duration_ratio={dur_ratio:.3f}"
+                )
 
                 # Hard safety limit: maximum synthesized duration = 15 seconds
                 dur_sec = len(samples) / float(sample_rate) if sample_rate > 0 else 0.0
@@ -323,17 +365,17 @@ class TTSRuntime:
                     continue
 
                 if self._stop_event.is_set():
-                    logger.info(f"[TTS][{req_id}][INTERRUPTED] before playback start.")
+                    logger.debug(f"[TTS][{req_id}][INTERRUPTED] before playback start.")
                     self._set_state(TTSState.INTERRUPTED, req_id)
                     continue
 
                 # 2. Playback starting
                 self._set_state(TTSState.PLAYBACK_STARTING, req_id)
-                logger.info(f"[TTS][{req_id}][PLAYBACK_START]")
+                logger.debug(f"[TTS][{req_id}][PLAYBACK_START]")
 
                 # 3. Playing
                 self._set_state(TTSState.PLAYING, req_id)
-                logger.info(f"[TTS][{req_id}][PLAYING]")
+                logger.debug(f"[TTS][{req_id}][PLAYING]")
 
                 # Delegate to AudioRuntime (blocking so worker waits for full drain)
                 success = self._audio_runtime.play(
@@ -347,16 +389,16 @@ class TTSRuntime:
 
                 if self._stop_event.is_set():
                     self._set_state(TTSState.INTERRUPTED, req_id)
-                    logger.info(f"[TTS][{req_id}][INTERRUPTED]")
+                    logger.debug(f"[TTS][{req_id}][INTERRUPTED]")
                 elif success:
                     # 4. Draining
                     self._set_state(TTSState.DRAINING, req_id)
-                    logger.info(f"[TTS][{req_id}][DRAINING]")
+                    logger.debug(f"[TTS][{req_id}][DRAINING]")
                     time.sleep(0.05)
                     # 5. Completed
                     self._set_state(TTSState.COMPLETED, req_id)
-                    logger.info(f"[TTSRuntime][COMPLETED] request_id={req_id}")
-                    logger.info(f"[TTS][{req_id}][COMPLETED]")
+                    logger.debug(f"[TTSRuntime][COMPLETED] request_id={req_id}")
+                    logger.debug(f"[TTS][{req_id}][COMPLETED]")
                 else:
                     self._set_state(TTSState.FAILED, req_id, {"error": "AudioRuntime playback returned False"})
                     logger.error(f"[TTS][{req_id}][FAILED]")

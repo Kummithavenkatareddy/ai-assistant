@@ -38,7 +38,12 @@ def _resample_to_production_rate(pcm, sample_rate: int, channels: int, correlati
         values = np.frombuffer(pcm, dtype=np.int16) if isinstance(pcm, bytes) else np.asarray(pcm)
         input_dtype = values.dtype
         if values.ndim == 1:
-            values = values.reshape(-1, channels)
+            if channels == 1:
+                values = values.reshape(-1, 1)
+            elif channels == 2:
+                values = np.column_stack((values, values))
+            else:
+                values = np.repeat(values[:, None], channels, axis=1)
         if values.ndim != 2 or values.shape[1] != channels:
             raise ValueError(f"expected {channels} channels, got shape {values.shape}")
 
@@ -52,10 +57,15 @@ def _resample_to_production_rate(pcm, sample_rate: int, channels: int, correlati
             converted = np.clip(np.rint(resampled * 32767.0), -32768, 32767).astype(np.int16)
         else:
             converted = resampled.astype(np.float32)
-        logger.info(
+        input_dur = values.shape[0] / float(sample_rate)
+        output_dur = converted.shape[0] / float(target_rate)
+        ratio = output_dur / input_dur if input_dur > 0 else 1.0
+        logger.debug(
             f"[AUDIO][RESAMPLE]\ninput_sample_rate={sample_rate}\noutput_sample_rate={target_rate}\n"
             f"input_channels={channels}\noutput_channels={converted.shape[1]}\n"
-            f"input_frames={values.shape[0]}\noutput_frames={converted.shape[0]}"
+            f"input_frames={values.shape[0]}\noutput_frames={converted.shape[0]}\n"
+            f"input_duration_s={input_dur:.4f}\noutput_duration_s={output_dur:.4f}\n"
+            f"duration_ratio={ratio:.4f}"
         )
         return converted, target_rate
     except Exception as exc:
@@ -102,7 +112,7 @@ def _stream_probe(stream) -> dict:
 
 def _log_stream_probe(stage: str, correlation: str, stream) -> None:
     values = _stream_probe(stream)
-    logger.info(
+    logger.debug(
         f"[AUDIO][{correlation}][{stage}]\n"
         f"stream_active={values['active']}\nstream_stopped={values['stopped']}\n"
         f"stream_closed={values['closed']}\nwrite_available={values['write_available']}"
@@ -211,7 +221,7 @@ class AudioOutput:
         """
         with self._lock:
             if self._is_playing:
-                logger.info(f"[AUDIO_OUTPUT][{request_id}] Stopping existing playback before starting new request.")
+                logger.debug(f"[AUDIO_OUTPUT][{request_id}] Stopping existing playback before starting new request.")
                 self.stop()
 
             self._stop_requested.clear()
@@ -283,11 +293,11 @@ class AudioOutput:
             try:
                 from scipy.io import wavfile
                 wavfile.write(capture_path, input_sample_rate, np.asarray(original_pcm))
-                logger.info(f"[AUDIO][{correlation}][PCM_CAPTURE] path={capture_path}")
+                logger.debug(f"[AUDIO][{correlation}][PCM_CAPTURE] path={capture_path}")
             except Exception as exc:
                 logger.error(f"[AUDIO][{correlation}][PCM_CAPTURE_ERROR] {type(exc).__name__}: {exc}")
         pcm_values = np.frombuffer(audio_bytes, dtype=np.int16)
-        logger.info(
+        logger.debug(
             f"[AUDIO][{correlation}][OUTPUT]\n"
             f"AUDIO_TEST_ID={correlation}\nDEVICE_NAME={self._device_info.name}\n"
             f"DEVICE_INDEX={self._device_info.device_index}\nDEVICE_HOST_API={self._device_info.host_api}\n"
@@ -301,7 +311,7 @@ class AudioOutput:
         )
 
         # Structured production output log
-        logger.info(
+        logger.debug(
             f"[AUDIO][PRODUCTION_OUTPUT]\n"
             f"device_index={self._device_info.device_index}\n"
             f"device_name=\"{self._device_info.name}\"\n"
@@ -309,7 +319,7 @@ class AudioOutput:
             f"sample_rate={sample_rate}\n"
             f"channels={channels}"
         )
-        logger.info(
+        logger.debug(
             f"[AUDIO_OUTPUT]\n"
             f"request_id={request_id}\n"
             f"device_index={self._device_info.device_index}\n"
@@ -329,7 +339,7 @@ class AudioOutput:
         close_finished_at = None
 
         try:
-            logger.info(
+            logger.debug(
                 f"[AUDIO][{correlation}][STREAM_OPEN_BEGIN]\n"
                 f"device_name={self._device_info.name}\n"
                 f"device_index={self._device_info.device_index}\n"
@@ -338,8 +348,8 @@ class AudioOutput:
                 f"dtype=int16\nframes={total_frames}\nbytes={len(audio_bytes)}\n"
                 f"duration_seconds={duration_sec:.6f}"
             )
-            logger.info(f"[AUDIO][OPEN] request_id={request_id}")
-            logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_OPEN]")
+            logger.debug(f"[AUDIO][OPEN] request_id={request_id}")
+            logger.debug(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_OPEN]")
             try:
                 stream = self._pa.open(
                     format=pyaudio.paInt16,
@@ -362,10 +372,10 @@ class AudioOutput:
             except Exception:
                 pass
 
-            logger.info(f"[AUDIO][START] request_id={request_id}")
-            logger.info(f"[AUDIO][{correlation}][STREAM_START_BEGIN] explicit_start_not_used")
-            logger.info(f"[AUDIO][{correlation}][STREAM_START_END] explicit_start_not_used {_stream_state(stream)}")
-            logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_STARTED]")
+            logger.debug(f"[AUDIO][START] request_id={request_id}")
+            logger.debug(f"[AUDIO][{correlation}][STREAM_START_BEGIN] explicit_start_not_used")
+            logger.debug(f"[AUDIO][{correlation}][STREAM_START_END] explicit_start_not_used {_stream_state(stream)}")
+            logger.debug(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_STARTED]")
 
             chunk_size = 4096
             offset = 0
@@ -373,11 +383,11 @@ class AudioOutput:
             while offset < len(audio_bytes):
                 if self._stop_requested.is_set():
                     interrupted = True
-                    logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_STOP] Playback stopped by request.")
+                    logger.debug(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_STOP] Playback stopped by request.")
                     break
                 chunk = audio_bytes[offset:offset + chunk_size]
                 frames_to_write = len(chunk) // (2 * channels)
-                logger.info(
+                logger.debug(
                     f"[AUDIO][{correlation}][WRITE_BEGIN]\nframes_to_write={frames_to_write}\n"
                     f"bytes_to_write={len(chunk)}\nstream_active={_stream_probe(stream)['active']}\n"
                     f"stream_stopped={_stream_probe(stream)['stopped']}\n"
@@ -388,7 +398,7 @@ class AudioOutput:
                 except Exception as err:
                     logger.error(f"[AUDIO][{correlation}][WRITE_ERROR] {type(err).__name__}: {err}")
                     raise
-                logger.info(
+                logger.debug(
                     f"[AUDIO][{correlation}][WRITE_END]\nwrite_return={write_return}\n"
                     f"stream_active={_stream_probe(stream)['active']}\n"
                     f"stream_stopped={_stream_probe(stream)['stopped']}\n"
@@ -396,15 +406,15 @@ class AudioOutput:
                 )
                 offset += chunk_size
 
-            logger.info(f"[AUDIO][{correlation}][OUTPUT] WRITE_END bytes_written={min(offset, len(audio_bytes))} {_stream_state(stream)}")
-            logger.info(f"[AUDIO][WRITE] request_id={request_id} bytes_written={min(offset, len(audio_bytes))}")
-            logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_WRITE] bytes_written={min(offset, len(audio_bytes))}")
+            logger.debug(f"[AUDIO][{correlation}][OUTPUT] WRITE_END bytes_written={min(offset, len(audio_bytes))} {_stream_state(stream)}")
+            logger.debug(f"[AUDIO][WRITE] request_id={request_id} bytes_written={min(offset, len(audio_bytes))}")
+            logger.debug(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_WRITE] bytes_written={min(offset, len(audio_bytes))}")
 
             if not interrupted:
-                logger.info(f"[AUDIO][{correlation}][DRAIN_BEGIN] {_stream_state(stream)}")
-                logger.info(f"[AUDIO][{correlation}][OUTPUT] DRAIN_BEGIN {_stream_state(stream)}")
-                logger.info(f"[AUDIO][DRAIN] request_id={request_id}")
-                logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_DRAIN]")
+                logger.debug(f"[AUDIO][{correlation}][DRAIN_BEGIN] {_stream_state(stream)}")
+                logger.debug(f"[AUDIO][{correlation}][OUTPUT] DRAIN_BEGIN {_stream_state(stream)}")
+                logger.debug(f"[AUDIO][DRAIN] request_id={request_id}")
+                logger.debug(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_DRAIN]")
                 # Calculate remaining playback time to allow hardware/DMA buffer to complete
                 drain_deadline = playback_begin + minimum_playback_lifetime_seconds(total_frames, sample_rate)
                 # Sleep in small slices to remain responsive to stop requests
@@ -413,8 +423,8 @@ class AudioOutput:
                         interrupted = True
                         break
                     time.sleep(0.02)
-                logger.info(f"[AUDIO][{correlation}][OUTPUT] DRAIN_END {_stream_state(stream)}")
-                logger.info(f"[AUDIO][{correlation}][DRAIN_END] elapsed_seconds={time.monotonic() - playback_begin:.6f}")
+                logger.debug(f"[AUDIO][{correlation}][OUTPUT] DRAIN_END {_stream_state(stream)}")
+                logger.debug(f"[AUDIO][{correlation}][DRAIN_END] elapsed_seconds={time.monotonic() - playback_begin:.6f}")
 
         except Exception as err:
             logger.error(f"[AUDIO_OUTPUT][{request_id}] Playback error: {err}", exc_info=True)
@@ -425,37 +435,37 @@ class AudioOutput:
                 self._current_stream = None
 
             if stream is not None:
-                logger.info(
+                logger.debug(
                     f"[AUDIO][{correlation}][PRE_CLOSE]\nstream_active={_stream_probe(stream)['active']}\n"
                     f"stream_stopped={_stream_probe(stream)['stopped']}\n"
                     f"stream_closed={_stream_probe(stream)['closed']}\n"
                     f"elapsed_since_write_ms={(time.perf_counter() - write_started_at) * 1000 if write_started_at else 'UNKNOWN'}"
                 )
-                logger.info(f"[AUDIO][{correlation}][STOP_BEGIN]")
+                logger.debug(f"[AUDIO][{correlation}][STOP_BEGIN]")
                 try:
                     stream.stop_stream()
                 except Exception:
                     pass
-                logger.info(f"[AUDIO][{correlation}][STOP_END] {_stream_state(stream)}")
-                logger.info(f"[AUDIO][{correlation}][CLOSE_BEGIN]")
+                logger.debug(f"[AUDIO][{correlation}][STOP_END] {_stream_state(stream)}")
+                logger.debug(f"[AUDIO][{correlation}][CLOSE_BEGIN]")
                 try:
                     stream.close()
                 except Exception:
                     pass
                 close_finished_at = time.perf_counter()
-                logger.info(f"[AUDIO][{correlation}][CLOSE_END]")
+                logger.debug(f"[AUDIO][{correlation}][CLOSE_END]")
                 lifetime_ms = (close_finished_at - playback_begin) * 1000
-                logger.info(
+                logger.debug(
                     f"[AUDIO][{correlation}][LIFETIME]\nEXPECTED_AUDIO_DURATION_MS={duration_sec * 1000:.3f}\n"
                     f"ACTUAL_PLAYBACK_LIFETIME_MS={lifetime_ms:.3f}\n"
                     f"AUDIO_LIFETIME_SUFFICIENT={'YES' if lifetime_ms >= duration_sec * 1000 else 'NO'}"
                 )
-                logger.info(f"[AUDIO][CLOSE] request_id={request_id}")
-                logger.info(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_CLOSE]")
-                logger.info(f"[AUDIO][{correlation}][OUTPUT] STREAM_STOP STREAM_CLOSE {_stream_state(stream)}")
+                logger.debug(f"[AUDIO][CLOSE] request_id={request_id}")
+                logger.debug(f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_CLOSE]")
+                logger.debug(f"[AUDIO][{correlation}][OUTPUT] STREAM_STOP STREAM_CLOSE {_stream_state(stream)}")
 
             elapsed = time.monotonic() - playback_begin
-            logger.info(
+            logger.debug(
                 f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_COMPLETED] "
                 f"interrupted={interrupted} elapsed_sec={elapsed:.3f} expected_sec={duration_sec:.3f}"
             )
@@ -467,7 +477,7 @@ class AudioOutput:
         with self._lock:
             self._stop_requested.set()
             req = request_id or self._active_request_id or "UNKNOWN"
-            logger.info(f"[AUDIO_OUTPUT][{req}][STOP_REQUESTED]")
+            logger.debug(f"[AUDIO_OUTPUT][{req}][STOP_REQUESTED]")
 
         if self._worker_thread and self._worker_thread.is_alive():
             if threading.current_thread() != self._worker_thread:

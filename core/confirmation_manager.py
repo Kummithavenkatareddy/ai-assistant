@@ -111,7 +111,13 @@ class ConfirmationManager:
                 timeout=timeout
             )
             self._pending = pending
-            logger.info(
+            logger.info(f"[CONFIRMATION] required action={action_name} prompt={prompt_text!r}")
+            try:
+                from core.user_event_stream import emit_user_event
+                emit_user_event("CONFIRMATION_REQUIRED", prompt_text, {"confirmation_id": conf_id, "action": action_name})
+            except Exception:
+                pass
+            logger.debug(
                 f"[ConfirmationManager] Registered pending confirmation id={conf_id} "
                 f"for goal_id={goal_id} action={action_name} prompt={prompt_text!r}"
             )
@@ -216,9 +222,10 @@ class ConfirmationManager:
                     if goal_id not in self._confirmed_actions:
                         self._confirmed_actions[goal_id] = set()
                     self._confirmed_actions[goal_id].add(action_name)
-                    logger.info(f"[ConfirmationManager] Action '{action_name}' marked as CONFIRMED for goal_id={goal_id}")
+                    logger.debug(f"[ConfirmationManager] Action '{action_name}' marked as CONFIRMED for goal_id={goal_id}")
 
-            logger.info(
+            logger.info(f"[CONFIRMATION] {outcome.lower()} action={action_name}")
+            logger.debug(
                 f"[ConfirmationManager] Pending confirmation id={conf_id} "
                 f"resolved as {outcome} (input: {raw_input!r})"
             )
@@ -261,9 +268,10 @@ class ConfirmationManager:
                     if goal_id not in self._confirmed_actions:
                         self._confirmed_actions[goal_id] = set()
                     self._confirmed_actions[goal_id].add(action_name)
-                    logger.info(f"[ConfirmationManager] Action '{action_name}' marked as CONFIRMED for goal_id={goal_id}")
+                    logger.debug(f"[ConfirmationManager] Action '{action_name}' marked as CONFIRMED for goal_id={goal_id}")
 
-            logger.info(
+            logger.info(f"[CONFIRMATION] {outcome.lower()} action={action_name}")
+            logger.debug(
                 f"[ConfirmationManager] Pending confirmation id={conf_id} "
                 f"explicitly resolved as {outcome}. Reason: {reason}"
             )

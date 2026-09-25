@@ -39,6 +39,7 @@ def is_hey_sam_match(text: str) -> bool:
     Strict normalized matching for 'hey sam'.
     Normalizes lowercase, punctuation, and whitespace.
     Rejects standalone 'sam' or arbitrary phrases not containing 'hey sam'.
+    Supports acoustic and phonetic variations produced by Faster-Whisper.
     """
     if not text:
         return False
@@ -47,20 +48,25 @@ def is_hey_sam_match(text: str) -> bool:
     words = cleaned.split()
     if not words:
         return False
-    # Check for consecutive 'hey' followed by 'sam'
+
+    prefix_tokens = {"hey", "hay", "hi", "ay", "a"}
+    sam_tokens = {"sam", "sem", "sammy", "samm", "psalm"}
+    fused_tokens = {"heysam", "haysam", "hisam"}
+
     for i in range(len(words) - 1):
-        if words[i] == "hey" and words[i + 1] == "sam":
+        if words[i] in prefix_tokens and words[i + 1] in sam_tokens:
             return True
-    # Check for fused token 'heysam'
-    if "heysam" in words:
-        return True
+    for w in words:
+        if w in fused_tokens:
+            return True
     return False
 
 
 def is_confirmed_wake_phrase(value: str, configured_phrase: str = "hey sam") -> bool:
     """Accept only the configured wake phrase at the command handoff boundary."""
-    normalize = lambda text: " ".join((text or "").lower().strip().split())
-    return normalize(value) == normalize(configured_phrase)
+    clean = re.sub(r"[^\w\s]", " ", (value or "").lower()).strip()
+    clean_target = re.sub(r"[^\w\s]", " ", (configured_phrase or "").lower()).strip()
+    return " ".join(clean.split()) == " ".join(clean_target.split())
 
 
 class WakeWordEngine(ABC):
@@ -132,14 +138,28 @@ class SamWakeWordEngine(WakeWordEngine):
         self._pause_event = threading.Event()
         self._pause_event.set()
 
-        # Neural OpenWakeWord setup
-        self._oww_model = None
-        self._oww_names: List[str] = []
-        self._thresholds: Dict[str, float] = {}
+        # Neural OpenWakeWord & Personalized Verifier setup
+        from config.settings import (
+            get_wakeword_mode,
+            get_wakeword_model_path,
+            get_wakeword_verifier_path,
+            get_wakeword_threshold,
+            get_wakeword_verifier_threshold,
+        )
+        self.mode = get_wakeword_mode()
+        self.custom_model_path = get_wakeword_model_path()
+        self.custom_verifier_path = get_wakeword_verifier_path()
+        self.wake_threshold = get_wakeword_threshold()
+        self.verifier_threshold = get_wakeword_verifier_threshold()
+
+        self.custom_detector = None
+        self.speaker_verifier = None
+        self._custom_model_loaded = False
+        self._verifier_loaded = False
         self.active_detector_type = "keyword_fallback"
 
-        # Check for custom neural model for "hey sam"
-        self._init_neural_detector()
+        # Check and initialize detectors based on mode
+        self._init_detectors()
 
         # Keyword Fallback setup — strictly "hey sam" and phonetic variants (no standalone "sam")
         fb_cfg = self.config.get("keyword_fallback", {})
@@ -171,40 +191,105 @@ class SamWakeWordEngine(WakeWordEngine):
             self._vad = None
 
         logger.info(f"[WAKE] phrase='{self.phrase}'")
+        logger.info(f"[WAKE] mode={self.mode}")
         logger.info(f"[WAKE] detector={self.active_detector_type}")
         logger.info("[WAKE] state=PASSIVE")
         if self.active_detector_type == "keyword_fallback":
             logger.info("[VOICE] WAKE_FALLBACK_ACTIVE mode=keyword_fallback")
 
-    def _init_neural_detector(self) -> None:
-        """Initializes OpenWakeWord neural model if an actual model file exists."""
-        models_cfg = self.config.get("models", {})
-        custom_sam_cfg = models_cfg.get("hey_sam", {})
-        
-        # We only use neural model if a custom "hey_sam" model file actually exists
-        model_file = custom_sam_cfg.get("model_file", "hey_sam_v0.1.onnx")
-        model_path = self._find_custom_model_file(model_file)
-        
-        if custom_sam_cfg.get("enabled", False) and model_path and os.path.exists(model_path):
-            try:
-                from openwakeword.model import Model as OWWModel
-                self._oww_model = OWWModel(
-                    wakeword_models=[model_path],
-                    inference_framework="onnx"
-                )
-                self._oww_names = ["hey_sam"]
-                self._thresholds["hey_sam"] = custom_sam_cfg.get("threshold", 0.5)
-                self.active_detector_type = "openwakeword_neural"
-                logger.info(f"[WakeWord] Loaded custom neural model for 'hey sam': {model_path}")
-            except Exception as exc:
-                logger.warning(f"[WakeWord] Failed to load neural model '{model_file}': {exc}. Using keyword fallback.")
-                self._oww_model = None
-                self.active_detector_type = "keyword_fallback"
-        else:
-            logger.warning("[WakeWord] HEY_SAM_MODEL_UNAVAILABLE: No custom neural model found for 'hey sam'. Operating in keyword fallback mode.")
-            logger.warning("[WakeWord] NO_NATIVE_HEY_SAM_MODEL_AVAILABLE: Explicit wake model missing. Operating in VAD-gated STT fallback mode.")
-            self._oww_model = None
+    def _init_detectors(self) -> None:
+        """Initializes wake detectors according to configured mode (FALLBACK, CUSTOM, AUTO)."""
+        from wakeword.speaker_verifier import SpeakerWakeVerifier
+        from wakeword.openwakeword_detector import OpenWakeWordDetector
+
+        if self.mode == "FALLBACK":
             self.active_detector_type = "keyword_fallback"
+            logger.info("[WAKE] Operating in forced keyword fallback mode (VAD-gated Faster-Whisper).")
+            return
+
+        # Resolve paths: if a path with directory is given, only use fallback if it's just a filename
+        if os.path.exists(self.custom_model_path):
+            model_path = self.custom_model_path
+        elif not os.path.dirname(self.custom_model_path):
+            model_path = self._find_custom_model_file(self.custom_model_path) or self.custom_model_path
+        else:
+            model_path = self.custom_model_path
+
+        if os.path.exists(self.custom_verifier_path):
+            verifier_path = self.custom_verifier_path
+        elif not os.path.dirname(self.custom_verifier_path):
+            verifier_path = self._find_custom_model_file(self.custom_verifier_path) or self.custom_verifier_path
+        else:
+            verifier_path = self.custom_verifier_path
+
+        model_exists = bool(model_path and os.path.exists(model_path))
+        verifier_exists = bool(verifier_path and os.path.exists(verifier_path))
+
+        if not model_exists:
+            missing_str = f"base_model='{model_path}'"
+            if self.mode == "CUSTOM":
+                self.active_detector_type = "custom_unavailable"
+                self._custom_model_loaded = False
+                self._verifier_loaded = False
+                logger.error(
+                    f"[WAKE] CUSTOM mode active but artifacts missing: {missing_str}. "
+                    "Wake detection is DEGRADED/UNAVAILABLE. To enable, train models or switch to AUTO/FALLBACK."
+                )
+                return
+            else:
+                self.active_detector_type = "keyword_fallback"
+                logger.warning(
+                    f"[WAKE] AUTO mode: Custom base model missing ({missing_str}). "
+                    "Safely falling back to VAD-gated Faster-Whisper keyword fallback."
+                )
+                return
+
+        try:
+            if verifier_exists:
+                self.speaker_verifier = SpeakerWakeVerifier(
+                    verifier_path=verifier_path,
+                    threshold=self.verifier_threshold,
+                )
+                self._verifier_loaded = self.speaker_verifier.is_loaded
+            else:
+                self.speaker_verifier = None
+                self._verifier_loaded = False
+
+            self.custom_detector = OpenWakeWordDetector(
+                model_path=model_path,
+                wake_threshold=self.wake_threshold,
+                verifier=self.speaker_verifier,
+            )
+            self._custom_model_loaded = self.custom_detector.start()
+
+            if self._custom_model_loaded:
+                if self.speaker_verifier and self._verifier_loaded:
+                    self.active_detector_type = "openwakeword_personalized"
+                    logger.info(
+                        f"[WAKE] Successfully loaded two-stage personalized wake system: "
+                        f"model='{model_path}', verifier='{verifier_path}'"
+                    )
+                else:
+                    self.active_detector_type = "openwakeword_neural"
+                    logger.info(
+                        f"[WAKE] Successfully loaded OpenWakeWord neural model: '{model_path}' "
+                        f"(threshold={self.wake_threshold})"
+                    )
+            else:
+                raise RuntimeError("Failed to load base model session.")
+
+        except Exception as exc:
+            logger.error(f"[WAKE] Failed to load custom wake pipeline: {exc}")
+            if self.mode == "CUSTOM":
+                self.active_detector_type = "custom_unavailable"
+                self.custom_detector = None
+                self.speaker_verifier = None
+                logger.error("[WAKE] CUSTOM mode: Operating in DEGRADED/UNAVAILABLE state.")
+            else:
+                self.active_detector_type = "keyword_fallback"
+                self.custom_detector = None
+                self.speaker_verifier = None
+                logger.warning("[WAKE] AUTO mode: Safely falling back to VAD-gated Faster-Whisper keyword fallback.")
 
     def _find_custom_model_file(self, filename: str) -> Optional[str]:
         """Resolves custom wake word model path in models/ or openwakeword directory."""
@@ -251,13 +336,12 @@ class SamWakeWordEngine(WakeWordEngine):
 
     def process_audio(self, audio_data: np.ndarray) -> Optional[str]:
         """Processes audio array for neural inference if active."""
-        if self._oww_model is not None:
-            predictions = self._oww_model.predict(audio_data)
-            for name, score in predictions.items():
-                threshold = self._thresholds.get("hey_sam", 0.5)
-                if score >= threshold:
-                    self._on_detected("hey sam", score)
-                    return "hey sam"
+        if self.custom_detector is not None and self.custom_detector.is_running:
+            res = self.custom_detector.feed_audio(audio_data)
+            if res and res.get("status") == "WAKE_CONFIRMED":
+                self._on_detected("hey sam", float(res.get("score", 1.0)))
+                return "hey sam"
+            return None
         return None
 
     def wait_for_wake_word(self, should_stop=None) -> Optional[str]:
@@ -377,7 +461,7 @@ class SamWakeWordEngine(WakeWordEngine):
 
                     if first_frame:
                         first_frame = False
-                        logger.info("[VOICE] AUDIO_FRAME_RECEIVED")
+                        logger.debug("[VOICE] AUDIO_FRAME_RECEIVED")
 
                     self._total_frames += 1
                     from core.events import increment_audio_frames
@@ -429,7 +513,7 @@ class SamWakeWordEngine(WakeWordEngine):
                         elapsed_sec = self._total_frames / (SAMPLE_RATE / CHUNK_SAMPLES)
                         if heartbeat_samples:
                             heartbeat_array = np.asarray(heartbeat_samples)
-                            logger.info(
+                            logger.debug(
                                 f"[WakeWord][HEARTBEAT_INPUT]\n"
                                 f"variable=heartbeat_samples\n"
                                 f"type={type(heartbeat_samples).__name__}\n"
@@ -449,7 +533,7 @@ class SamWakeWordEngine(WakeWordEngine):
                         recent_durs = self._stt_durations_ms[-10:] if self._stt_durations_ms else []
                         avg_stt_ms = (sum(recent_durs) / len(recent_durs)) if recent_durs else 0.0
 
-                        logger.info(
+                        logger.debug(
                             f"[VOICE] AUDIO_HEARTBEAT frames={self._total_frames} "
                             f"seconds={elapsed_sec:.1f} rms={hb_rms:.5f} peak={hb_peak:.5f} "
                             f"device_index={input_device_idx} sample_rate={native_rate} channels={native_channels} "
@@ -462,17 +546,18 @@ class SamWakeWordEngine(WakeWordEngine):
                         heartbeat_samples.clear()
                         t_last_heartbeat = now
 
-                    # 1. Neural model path (if genuine custom model exists)
-                    if self._oww_model is not None and not is_tts_active:
+                    # 1. Personalized custom OpenWakeWord detector path
+                    if self.custom_detector is not None and self.custom_detector.is_running and not is_tts_active:
                         t0 = time.time()
-                        match = self.process_audio(audio_int16)
+                        event = self.custom_detector.feed_audio(audio_int16)
                         dur_ms = (time.time() - t0) * 1000
-                        if match:
+                        if event and event.get("status") == "WAKE_CONFIRMED":
                             self.last_detection_time_ms = dur_ms
-                            return match
+                            self._on_detected("hey sam", float(event.get("score", 1.0)))
+                            return "hey sam"
 
                     # 2. Keyword fallback path (VAD-gated rolling window to avoid CPU saturation)
-                    if self._fallback_enabled and self._keywords:
+                    elif self.active_detector_type == "keyword_fallback" and self._fallback_enabled and self._keywords:
                         rolling_buffer.append(float_chunk)
                         if len(rolling_buffer) > max_rolling_chunks:
                             rolling_buffer.pop(0)
@@ -481,7 +566,7 @@ class SamWakeWordEngine(WakeWordEngine):
 
                         # Periodic Fallback Heartbeat (~every 10s)
                         if not is_tts_active and (now - t_last_fallback_heartbeat >= 10.0):
-                            logger.info(
+                            logger.debug(
                                 f"[VOICE] WAKE_FALLBACK_HEARTBEAT processed_audio_seconds={self._processed_audio_seconds:.1f}"
                             )
                             t_last_fallback_heartbeat = now
@@ -496,7 +581,7 @@ class SamWakeWordEngine(WakeWordEngine):
 
                             # VAD / Speech Activity Gate:
                             is_speech = False
-                            if window_rms >= 0.015 and window_peak >= 0.045:
+                            if window_rms >= 0.008 and window_peak >= 0.025:
                                 if self._vad:
                                     try:
                                         speech_segs = self._vad.get_speech_segments(window_audio)
@@ -508,7 +593,7 @@ class SamWakeWordEngine(WakeWordEngine):
 
                             # Under active TTS, enforce TTS_SUPPRESSION
                             if is_tts_active:
-                                logger.info(
+                                logger.debug(
                                     f"[WAKE_DURING_TTS] rms={window_rms:.5f} speech={is_speech} "
                                     f"tts_active=true barge_in_enabled={barge_in_enabled} "
                                     f"barge_in_triggered=false reason=TTS_SUPPRESSION"
@@ -519,19 +604,21 @@ class SamWakeWordEngine(WakeWordEngine):
                             if not is_speech:
                                 self._silent_seconds += (now - t_last_check)
                                 if now - self._t_last_skip_log >= 2.0:
-                                    logger.info("[WAKE][SKIP] reason=NO_SPEECH")
+                                    logger.debug("[WAKE][SKIP] reason=NO_SPEECH")
                                     self._t_last_skip_log = now
                                 t_last_check = now
                             else:
                                 self._speech_active_seconds += (now - t_last_check)
-                                logger.info(f"[WAKE][VAD] speech=true rms={window_rms:.5f}")
-                                logger.info(
+                                logger.debug(f"[WAKE][VAD] speech=true rms={window_rms:.5f}")
+                                logger.debug(
                                     "[WAKE][PASSIVE] vad=true wake_confirmed=false action=DISCARD"
                                 )
                                 with self._kw_lock:
                                     should_run = not self._fallback_checking
                                     if should_run:
                                         self._fallback_checking = True
+                                    else:
+                                        self._pending_audio = np.array(window_audio, copy=True)
                                 if should_run:
                                     t_last_check = now
                                     audio_copy = np.array(window_audio, copy=True)
@@ -574,7 +661,7 @@ class SamWakeWordEngine(WakeWordEngine):
             rms = float(np.sqrt(np.mean(float_diag**2))) if len(float_diag) > 0 else 0.0
             peak = float(np.max(np.abs(float_diag))) if len(float_diag) > 0 else 0.0
             non_silent_ratio = float(np.count_nonzero(np.abs(float_diag) > 0.01)) / max(len(float_diag), 1)
-            logger.info(
+            logger.debug(
                 f"[VOICE_DIAGNOSTIC] duration=5.0s sample_rate={native_rate} "
                 f"rms={rms:.5f} peak={peak:.5f} non_silent_ratio={non_silent_ratio:.2f}"
             )
@@ -590,12 +677,12 @@ class SamWakeWordEngine(WakeWordEngine):
                 tts_svc = get_tts_service()
                 if tts_svc.is_speaking_or_cooldown(0.5):
                     if not self._was_tts_suppressed:
-                        logger.info("[VOICE] WAKE_SUPPRESSED reason=TTS")
+                        logger.debug("[VOICE] WAKE_SUPPRESSED reason=TTS")
                         self._was_tts_suppressed = True
                     return
                 else:
                     if self._was_tts_suppressed:
-                        logger.info("[VOICE] WAKE_RESUMED")
+                        logger.debug("[VOICE] WAKE_RESUMED")
                         self._was_tts_suppressed = False
             except Exception:
                 pass
@@ -603,20 +690,25 @@ class SamWakeWordEngine(WakeWordEngine):
             # VAD check guard: Skip STT immediately if audio is silence
             rms = float(np.sqrt(np.mean(audio_arr**2))) if len(audio_arr) > 0 else 0.0
             peak = float(np.max(np.abs(audio_arr))) if len(audio_arr) > 0 else 0.0
-            if rms < 0.012 and peak < 0.040:
-                logger.info("[WAKE][SKIP] reason=NO_SPEECH")
+            if rms < 0.008 and peak < 0.025:
+                logger.debug("[WAKE][SKIP] reason=NO_SPEECH")
                 return
 
-            # Peak-normalize the audio segment to ensure faint speech is audible
+            # Peak-normalize the audio segment with safe gain cap
             from speech.audio_utils import normalize_audio
-            norm_audio = normalize_audio(audio_arr, target_peak=0.9)
-
+            norm_audio = normalize_audio(audio_arr, target_peak=0.9, max_gain=3.0)
 
             candidate_dur_ms = (len(audio_arr) / float(SAMPLE_RATE)) * 1000.0
             t0 = time.time()
             from speech.stt_engine import get_stt_engine
             stt = get_stt_engine()
-            res = stt.transcribe(norm_audio, language="en")
+            res = stt.transcribe(
+                norm_audio,
+                language="en",
+                initial_prompt="Hey Sam.",
+                condition_on_previous_text=False,
+                temperature=0.0
+            )
             text = res.text.lower().strip()
             dur_ms = (time.time() - t0) * 1000
 
@@ -624,7 +716,7 @@ class SamWakeWordEngine(WakeWordEngine):
             self._stt_call_timestamps.append(now_ts)
             self._stt_durations_ms.append(dur_ms)
 
-            logger.info(f"[WAKE][STT] candidate_duration_ms={candidate_dur_ms:.0f} transcription_ms={dur_ms:.0f}")
+            logger.debug(f"[WAKE][STT] candidate_duration_ms={candidate_dur_ms:.0f} transcription_ms={dur_ms:.0f}")
 
             if text:
                 logger.debug(f"[WakeWord] Keyword check transcript: '{text}' ({dur_ms:.0f}ms)")
@@ -637,7 +729,7 @@ class SamWakeWordEngine(WakeWordEngine):
                     with self._kw_lock:
                         self._detected_keyword = self.phrase
                     return
-                logger.info(
+                logger.debug(
                     f"[STT][PASSIVE_DISCARD] transcript_length={len(text)} "
                     f"reason=\"wake_not_confirmed\""
                 )
@@ -645,7 +737,17 @@ class SamWakeWordEngine(WakeWordEngine):
             logger.debug(f"[WakeWord] Local keyword check error: {exc}")
         finally:
             with self._kw_lock:
-                self._fallback_checking = False
+                pending = getattr(self, "_pending_audio", None)
+                self._pending_audio = None
+                if pending is not None and self._running and not self._detected_keyword:
+                    threading.Thread(
+                        target=self._run_keyword_check_async,
+                        args=(pending,),
+                        daemon=True,
+                        name="WakeWordKeywordCheckPendingThread"
+                    ).start()
+                else:
+                    self._fallback_checking = False
 
     def _on_detected(self, name: str, score: float) -> None:
         self.last_detection_timestamp = time.time()
@@ -657,8 +759,13 @@ class SamWakeWordEngine(WakeWordEngine):
         return {
             "status": "RUNNING" if self._running else "STOPPED",
             "phrase": self.phrase,
+            "mode": getattr(self, "mode", "AUTO"),
             "detector": self.active_detector_type,
             "active": self._is_active,
             "last_detection_ms": self.last_detection_time_ms,
             "last_detection_ts": self.last_detection_timestamp,
+            "custom_model_loaded": getattr(self, "_custom_model_loaded", False),
+            "verifier_loaded": getattr(self, "_verifier_loaded", False),
+            "custom_detector": self.custom_detector.health_check() if getattr(self, "custom_detector", None) else None,
+            "speaker_verifier": self.speaker_verifier.health_check() if getattr(self, "speaker_verifier", None) else None,
         }

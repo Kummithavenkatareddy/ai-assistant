@@ -114,18 +114,119 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
             "required_resources": ["chrome_window", "DESKTOP_INPUT", "NETWORK"]
         }
 
+    # 2.5 Spotify Fast-Path & Compound Playback
+    # Pattern A: "open/launch/start spotify and play/listen to <query>"
+    m_spotify_compound = re.match(
+        r'^(?:open|launch|start)\s+spotify\s+(?:and|then|\,)\s+(?:play|listen\s+to)\s+(.+)$',
+        clean_text,
+        re.IGNORECASE
+    )
+    # Pattern B: "play/listen to <query> on/in spotify"
+    m_spotify_on = re.match(
+        r'^(?:play|listen\s+to)\s+(.+?)\s+(?:on|in)\s+spotify$',
+        clean_text,
+        re.IGNORECASE
+    )
+    # Pattern C: "search (?:for\s+)?<query> on/in spotify and play"
+    m_spotify_search_play = re.match(
+        r'^search\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+spotify\s+(?:and|then)\s+play(?:\s+(?:it|the\s+first\s+result|first\s+result))?$',
+        clean_text,
+        re.IGNORECASE
+    )
+    # Pattern D: "play <query> songs" or "play songs by <query>" or "play the song <query>"
+    m_spotify_music = re.match(
+        r'^(?:play\s+songs?\s+by\s+(.+)|play\s+(.+?\s+songs?)|play\s+the\s+song\s+(.+))$',
+        clean_text,
+        re.IGNORECASE
+    )
+    # Pattern D2: Direct "play/listen to <query>" (e.g., "play yeshanagula", "play nee gundelona")
+    m_spotify_direct = re.match(
+        r'^(?:play|listen\s+to)\s+(.+)$',
+        clean_text,
+        re.IGNORECASE
+    )
+
+    query = None
+    if m_spotify_compound:
+        query = m_spotify_compound.group(1).strip()
+    elif m_spotify_on:
+        query = m_spotify_on.group(1).strip()
+    elif m_spotify_search_play:
+        query = m_spotify_search_play.group(1).strip()
+    elif m_spotify_music:
+        query = (m_spotify_music.group(1) or m_spotify_music.group(2) or m_spotify_music.group(3)).strip()
+    elif m_spotify_direct:
+        cand = m_spotify_direct.group(1).strip()
+        if cand.lower() not in ("spotify", "music", "the music", "result", "the first result", "first result", "the result"):
+            query = cand
+
+    if query:
+        clean_q = re.sub(r'^(?:the\s+)?(?:song\s+)?', '', query, flags=re.IGNORECASE).strip()
+        if not clean_q:
+            clean_q = query
+        logger.info(f"[FastRouter] Matched compound Spotify playback for query='{clean_q}'")
+        return {
+            "classification": "ACTION",
+            "intent_type": "spotify_compound_play",
+            "plan": [
+                {"action": "open_app", "target": "spotify"},
+                {"action": "spotify_search", "query": clean_q, "target": "spotify"},
+                {"action": "spotify_play", "query": clean_q, "target": "spotify"}
+            ],
+            "response": f"Playing {clean_q} on Spotify.",
+            "required_resources": ["spotify", "DESKTOP_INPUT"]
+        }
+
+    # Pattern E: "search spotify for <query>" or "search for <query> on spotify"
+    m_spotify_search = re.match(
+        r'^(?:search\s+spotify\s+for|search\s+for\s+(.+?)\s+on\s+spotify)\s*(.+)?$',
+        clean_text,
+        re.IGNORECASE
+    )
+    if m_spotify_search:
+        q = (m_spotify_search.group(1) or m_spotify_search.group(2) or "").strip()
+        if q:
+            logger.info(f"[FastRouter] Matched Spotify search for query='{q}'")
+            return {
+                "classification": "ACTION",
+                "intent_type": "spotify_search",
+                "plan": [
+                    {"action": "open_app", "target": "spotify"},
+                    {"action": "spotify_search", "query": q, "target": "spotify"}
+                ],
+                "response": f"Searching Spotify for {q}.",
+                "required_resources": ["spotify", "DESKTOP_INPUT"]
+            }
+
+    # Pattern F: "play the first result" / "play result"
+    if re.match(r'^play\s+(?:the\s+)?(?:first\s+)?result$', clean_text, re.IGNORECASE):
+        logger.info("[FastRouter] Matched Spotify play first result")
+        return {
+            "classification": "ACTION",
+            "intent_type": "spotify_play",
+            "plan": [
+                {"action": "spotify_play", "target": "spotify"}
+            ],
+            "response": "Playing result.",
+            "required_resources": ["spotify", "DESKTOP_INPUT"]
+        }
+
     # 3. Direct App Launch Fast-Path
-    for app_name, phrases in OPEN_APPS.items():
-        for phrase in phrases:
-            if phrase in clean_text:
-                logger.info(f"[FastRouter] Matched app launch for '{app_name}'")
-                return {
-                    "classification": "ACTION",
-                    "intent_type": "open_app",
-                    "plan": [{"action": "open_app", "target": app_name}],
-                    "response": "On it.",
-                    "required_resources": ["DESKTOP_INPUT"]
-                }
+    # Guard: do NOT match if text contains chaining connectors or extra action verbs
+    has_chaining = any(conn in clean_text for conn in (" and ", " then ", " followed by ", ","))
+    has_extra_verbs = any(re.search(r'\b' + verb + r'\b', clean_text) for verb in ("play", "search", "send", "message", "run"))
+    if not (has_chaining or has_extra_verbs):
+        for app_name, phrases in OPEN_APPS.items():
+            for phrase in phrases:
+                if clean_text == phrase or clean_text.startswith(phrase + " "):
+                    logger.info(f"[FastRouter] Matched app launch for '{app_name}'")
+                    return {
+                        "classification": "ACTION",
+                        "intent_type": "open_app",
+                        "plan": [{"action": "open_app", "target": app_name}],
+                        "response": "On it.",
+                        "required_resources": ["DESKTOP_INPUT"]
+                    }
 
     # 4. System Action Fast-Path
     for action_key, phrases in SYSTEM_ACTIONS.items():

@@ -116,7 +116,7 @@ def _record_and_transcribe(
             max_pre_roll = max(int(0.5 * native_rate / NATIVE_CHUNK), 1)
             pre_roll_chunks = []
 
-            logger.info("Initializing VAD detector...")
+            logger.debug("Initializing VAD detector...")
             vad = SileroVADDetector(
                 threshold=VAD_THRESHOLD,
                 sampling_rate=TARGET_RATE,
@@ -134,13 +134,13 @@ def _record_and_transcribe(
                     input_device_index=input_device_idx,
                     frames_per_buffer=NATIVE_CHUNK
                 )
-                logger.info("[Audio] Device Opened")
+                logger.debug("[Audio] Device Opened")
             except Exception as e:
                 logger.error(f"Failed to open audio input stream: {e}")
                 speak("Microphone connection failed. Please check your audio settings or permissions.")
                 return ""
 
-            logger.info("Listening...")
+            logger.debug("Listening...")
             # Emit Speech Recognition Started
             emit_event("LISTENING", {"status": "recording"})
             
@@ -217,28 +217,28 @@ def _record_and_transcribe(
                             if is_speaking:
                                 if barge_in_enabled:
                                     if peak > 0.18:
-                                        logger.info(
+                                        logger.debug(
                                             f"[WAKE_DURING_TTS] rms={peak:.5f} speech=true tts_active=true "
                                             f"barge_in_enabled=true barge_in_triggered=true reason=user_speech_above_threshold"
                                         )
-                                        logger.info("[Speech] Barge-in detected! Interrupting active speech playback.")
+                                        logger.debug("[Speech] Barge-in detected! Interrupting active speech playback.")
                                         tts_svc.interrupt(source="barge_in")
                                     else:
-                                        logger.info(
+                                        logger.debug(
                                             f"[WAKE_DURING_TTS] rms={peak:.5f} speech=true tts_active=true "
                                             f"barge_in_enabled=true barge_in_triggered=false reason=speaker_feedback_ignored"
                                         )
                                         continue
                                 else:
-                                    logger.info(
+                                    logger.debug(
                                         f"[WAKE_DURING_TTS] rms={peak:.5f} speech=true tts_active=true "
                                         f"barge_in_enabled=false barge_in_triggered=false reason=barge_in_disabled"
                                     )
                                     continue
 
-                            logger.info("[SESSION] User speaking")
-                            logger.info("[VAD] Speech Detected")
-                            logger.info("[Speech] Detected speech start!")
+                            logger.debug("[SESSION] User speaking")
+                            logger.debug("[VAD] Speech Detected")
+                            logger.debug("[Speech] Detected speech start!")
                             import os
                             if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
                                 print("\033[96m[VAD]\033[0m\nSpeech started\n")
@@ -249,7 +249,7 @@ def _record_and_transcribe(
                             pre_roll_chunks.clear()
                         else:
                             if current_time - start_time > timeout:
-                                logger.info(f"[Speech] Timeout: No speech detected within {timeout}s.")
+                                logger.debug(f"[Speech] Timeout: No speech detected within {timeout}s.")
                                 break
                     else:
                         recorded_chunks.append(data)
@@ -257,16 +257,16 @@ def _record_and_transcribe(
                         if vad_res and 'end' in vad_res:
                             segment_duration = current_time - speech_start_time
                             if segment_duration >= 0.5:
-                                logger.info("[Speech] Detected speech end.")
+                                logger.debug("[Speech] Detected speech end.")
                                 import os
                                 if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
                                     print("\033[96m[VAD]\033[0m\nSpeech ended\n")
                                 break
                             else:
-                                logger.info(f"[Speech] Ignored end signal since segment duration was too short ({segment_duration:.2f}s < 0.5s)")
+                                logger.debug(f"[Speech] Ignored end signal since segment duration was too short ({segment_duration:.2f}s < 0.5s)")
 
                         if current_time - speech_start_time > phrase_time_limit:
-                            logger.info(f"[Speech] Reached phrase time limit of {phrase_time_limit}s.")
+                            logger.debug(f"[Speech] Reached phrase time limit of {phrase_time_limit}s.")
                             break
             finally:
                 if stream is not None:
@@ -280,10 +280,10 @@ def _record_and_transcribe(
 
     capture_dur = time.time() - start_time
     last_metrics["speech_capture_sec"] = capture_dur
-    logger.info(f"[Timing] Speech captured: {capture_dur:.2f} sec")
+    logger.debug(f"[Timing] Speech captured: {capture_dur:.2f} sec")
 
     if not speech_started or len(recorded_chunks) == 0:
-        logger.info(f"[Speech] No speech segment recorded (silence). Max amplitude: {max_amplitude:.6f}")
+        logger.debug(f"[Speech] No speech segment recorded (silence). Max amplitude: {max_amplitude:.6f}")
         return ""
 
 
@@ -304,11 +304,11 @@ def _record_and_transcribe(
     clean_audio = trim_silence(audio_data, vad.model, TARGET_RATE)
 
     if len(clean_audio) == 0:
-        logger.info("[Speech] Trimmed audio is empty.")
+        logger.debug("[Speech] Trimmed audio is empty.")
         return ""
 
     audio_len_sec = len(clean_audio) / 16000.0
-    logger.info(f"[Speech] Detected {audio_len_sec:.1f}s of speech")
+    logger.debug(f"[Speech] Detected {audio_len_sec:.1f}s of speech")
 
     model = get_whisper_model()
     if model is None:
@@ -317,7 +317,7 @@ def _record_and_transcribe(
 
     # Transcribe clean audio segment
     try:
-        logger.info("[Timing] Whisper started")
+        logger.debug("[Timing] Whisper started")
         whisper_start = time.time()
         audio_dur_ms = len(clean_audio) / 16.0
         segments, info = model.transcribe(
@@ -340,11 +340,11 @@ def _record_and_transcribe(
         else:
             confidence = "low"
 
-        logger.info(f"[Whisper] Transcript: \"{transcribed_text}\"")
+        logger.debug(f"[Whisper] Transcript: \"{transcribed_text}\"")
         import os
         if os.getenv("ENABLE_FRONTEND", "true").lower().strip() == "false":
             print(f"\033[92m[WHISPER]\033[0m\n{transcribed_text}\n")
-        logger.info(f"[Confidence] {confidence} (avg_logprob: {avg_logprob:.2f}, no_speech_prob: {no_speech_prob:.2f})")
+        logger.debug(f"[Confidence] {confidence} (avg_logprob: {avg_logprob:.2f}, no_speech_prob: {no_speech_prob:.2f})")
 
         # Retry with extended (untrimmed) buffer ONLY if output is genuinely empty or borderline
         if not transcribed_text and audio_len_sec >= 0.6:
@@ -369,10 +369,10 @@ def _record_and_transcribe(
             else:
                 confidence_retry = "low"
 
-            logger.info(f"[Whisper Retry] Transcript: \"{transcribed_text_retry}\"")
+            logger.debug(f"[Whisper Retry] Transcript: \"{transcribed_text_retry}\"")
 
             if transcribed_text_retry and no_speech_prob_retry <= 0.6 and confidence_retry != "low":
-                logger.info("[Speech] Retry succeeded with extended buffer.")
+                logger.debug("[Speech] Retry succeeded with extended buffer.")
                 transcribed_text = transcribed_text_retry
                 avg_logprob = avg_logprob_retry
                 confidence = confidence_retry
@@ -382,8 +382,8 @@ def _record_and_transcribe(
         last_metrics["whisper_sec"] = whisper_dur
         last_metrics["confidence"] = confidence.upper()
         last_metrics["transcript"] = transcribed_text
-        logger.info(f"[Timing] Whisper completed: {whisper_dur:.2f} sec")
-        logger.info(
+        logger.debug(f"[Timing] Whisper completed: {whisper_dur:.2f} sec")
+        logger.debug(
             f"[STT]\n"
             f"provider=FASTER_WHISPER\n"
             f"model={WHISPER_MODEL_SIZE}\n"
@@ -401,7 +401,7 @@ def _record_and_transcribe(
             avg_logprob=avg_logprob
         )
         if not is_valid:
-            logger.info(f"[Speech] Discarded transcript via Quality Gate: {reason}")
+            logger.debug(f"[Speech] Discarded transcript via Quality Gate: {reason}")
             return ""
 
         # Post-process for quick confirmations

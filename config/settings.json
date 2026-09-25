@@ -7,12 +7,17 @@
   },
   "wake_words": {
     "phrase": "hey sam",
+    "mode": "auto",
+    "model_path": "models/wakeword/hey_sam.onnx",
+    "verifier_path": "models/wakeword/hey_sam_speaker.pkl",
+    "wake_threshold": 0.5,
+    "verifier_threshold": 0.5,
     "models": {
       "hey_sam": {
-        "enabled": false,
-        "model_file": "hey_sam_v0.1.onnx",
+        "enabled": true,
+        "model_file": "hey_sam.onnx",
         "threshold": 0.5,
-        "description": "Custom OpenWakeWord neural model for 'Hey Sam' (if present in models directory)"
+        "description": "Custom OpenWakeWord neural model for 'Hey Sam'"
       }
     },
     "keyword_fallback": {
@@ -46,5 +51,18 @@
     "speed": 1.0,
     "lang": "en-us",
     "streaming": true
+  },
+  "voice": {
+    "provider": "LOCAL",
+    "engine": "LOCAL",
+    "mode": "LOCAL",
+    "gemini_live_model": "gemini-2.5-flash-native-audio-latest",
+    "description": "Voice provider: 'LOCAL' (Faster-Whisper STT + Kokoro TTS), 'GEMINI' (Gemini native realtime audio), or 'SARVAM'. Voice mode: 'streaming' or 'batch'.",
+    "pipeline": "LOCAL"
+  },
+  "llm": {
+    "engine": "LOCAL",
+    "description": "LLM engine: 'LOCAL' (Qwen3-1.7B primary, OpenRouter fallback, Gemini fallback) or 'CLOUD' (OpenRouter primary, Gemini fallback).",
+    "mode": "LOCAL"
   }
 }

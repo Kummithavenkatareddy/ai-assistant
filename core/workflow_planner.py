@@ -118,6 +118,8 @@ def _map_action_to_step_type(action: str) -> str:
         "browser_intent": "BROWSER_INTENT",
         "whatsapp_send": "WHATSAPP_SEND",
         "terminal_run": "TERMINAL_RUN",
+        "spotify_search": "SPOTIFY_SEARCH",
+        "spotify_play": "SPOTIFY_PLAY",
         "memory_store": "MEMORY_STORE",
         "memory_recall": "MEMORY_RECALL",
         "memory_forget": "MEMORY_FORGET",
@@ -140,21 +142,27 @@ def _build_dependencies(steps: list[dict]) -> None:
 
     Rules (deterministic, no dynamic reasoning):
     - BROWSER_SEARCH / BROWSER_OPEN depends on the most recent preceding OPEN_APP:chrome step
+    - SPOTIFY_SEARCH depends on the most recent preceding OPEN_APP:spotify step
+    - SPOTIFY_PLAY depends on the preceding SPOTIFY_SEARCH step, or OPEN_APP:spotify
     - All other steps have depends_on = [] (independent)
 
     Mutates the steps in-place by setting 'depends_on'.
     """
     last_browser_app_step_id: Optional[int] = None
+    last_spotify_app_step_id: Optional[int] = None
+    last_spotify_search_step_id: Optional[int] = None
 
     for step in steps:
         step_type = step["type"]
         step_id = step["step_id"]
 
-        # Track browser app launches
+        # Track app launches
         if step_type == "OPEN_APP":
-            app_key = step["params"].get("app", "")
+            app_key = step["params"].get("app", "") or step["params"].get("target", "")
             if app_key in _BROWSER_APP_KEYS:
                 last_browser_app_step_id = step_id
+            elif app_key == "spotify":
+                last_spotify_app_step_id = step_id
             step["depends_on"] = []
 
         elif step_type in _BROWSER_DEPENDENT_TYPES:
@@ -163,6 +171,30 @@ def _build_dependencies(steps: list[dict]) -> None:
                 step["depends_on"] = [last_browser_app_step_id]
                 logger.debug(
                     f"[WorkflowPlanner] Step {step_id} ({step_type}) depends on step {last_browser_app_step_id} (browser launch)"
+                )
+            else:
+                step["depends_on"] = []
+
+        elif step_type == "SPOTIFY_SEARCH":
+            if last_spotify_app_step_id is not None:
+                step["depends_on"] = [last_spotify_app_step_id]
+                logger.debug(
+                    f"[WorkflowPlanner] Step {step_id} (SPOTIFY_SEARCH) depends on step {last_spotify_app_step_id} (spotify launch)"
+                )
+            else:
+                step["depends_on"] = []
+            last_spotify_search_step_id = step_id
+
+        elif step_type == "SPOTIFY_PLAY":
+            if last_spotify_search_step_id is not None:
+                step["depends_on"] = [last_spotify_search_step_id]
+                logger.debug(
+                    f"[WorkflowPlanner] Step {step_id} (SPOTIFY_PLAY) depends on step {last_spotify_search_step_id} (spotify search)"
+                )
+            elif last_spotify_app_step_id is not None:
+                step["depends_on"] = [last_spotify_app_step_id]
+                logger.debug(
+                    f"[WorkflowPlanner] Step {step_id} (SPOTIFY_PLAY) depends on step {last_spotify_app_step_id} (spotify launch)"
                 )
             else:
                 step["depends_on"] = []
@@ -177,6 +209,7 @@ def _assign_output_keys(steps: list[dict]) -> None:
     Rules (static):
     - OPEN_APP → output_key = "app_{name}"
     - BROWSER_SEARCH → output_key = "search_result"
+    - SPOTIFY_SEARCH → output_key = "spotify_search_result"
     - All others → output_key = None
     """
     for step in steps:
@@ -186,6 +219,8 @@ def _assign_output_keys(steps: list[dict]) -> None:
             step["output_key"] = f"app_{app_name}" if app_name else None
         elif step_type == "BROWSER_SEARCH":
             step["output_key"] = "search_result"
+        elif step_type == "SPOTIFY_SEARCH":
+            step["output_key"] = "spotify_search_result"
         else:
             step["output_key"] = None
 

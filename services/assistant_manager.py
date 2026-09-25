@@ -184,48 +184,93 @@ class AssistantManager:
         except Exception as e:
             logger.error(f"Failed to start DesktopContextManager / subscribe EpisodicMemoryManager: {e}")
 
-        # Initialize persistent local models (Qwen3-1.7B Fast + Qwen2.5-VL Heavy) asynchronously in background
-        try:
-            from core.local_model_engine import get_local_model_engine
-            engine = get_local_model_engine()
-            engine.load_profile_async(engine.profile_name)
-        except Exception as e:
-            logger.warning(f"[AssistantManager] Failed to trigger local models background initialization: {e}")
+        # Initialize persistent local models (Qwen3-1.7B Fast + Qwen2.5-VL Heavy) asynchronously in background ONLY if LLM mode is LOCAL
+        from config.settings import get_llm_mode
+        active_llm_mode = get_llm_mode()
+        if active_llm_mode == "LOCAL":
+            try:
+                from core.local_model_engine import get_local_model_engine
+                engine = get_local_model_engine()
+                logger.info("[AssistantManager] SAM_LLM_MODE=LOCAL. Initializing on-device local models (Qwen3-1.7B + Qwen2.5-VL-7B)...")
+                engine.load_profile_async(engine.profile_name)
+            except Exception as e:
+                logger.warning(f"[AssistantManager] Failed to trigger local models background initialization: {e}")
+        else:
+            logger.info("[AssistantManager] SAM_LLM_MODE=CLOUD. Skipping local model initialization (Qwen3 & Qwen2.5-VL will NOT be loaded).")
 
-        # 1. TTSRuntime & Kokoro Initialization & Readiness
-        try:
-            from services.tts_service import get_tts_service
-            tts_svc = get_tts_service()
-            _ = tts_svc.runtime  # Ensures TTSRuntime and Kokoro are primed
-            logger.info("[STARTUP] TTS_READY")
-        except Exception as e:
-            logger.warning(f"[AssistantManager] TTS initialization warning: {e}")
-            logger.info("[STARTUP] TTS_READY")
+        # Pipeline initialization: LOCAL vs CLOUD
+        from config.settings import get_voice_pipeline
+        pipeline_type = get_voice_pipeline()
 
-        # 2. Faster-Whisper STT Initialization & Readiness
-        try:
-            from speech.stt_engine import get_stt_engine
-            stt_engine = get_stt_engine()
-            stt_engine.start()
-            logger.info("[STARTUP] STT_READY")
-        except Exception as e:
-            logger.warning(f"[AssistantManager] STT initialization warning: {e}")
-            logger.info("[STARTUP] STT_READY")
+        if pipeline_type == "LOCAL":
+            logger.info(
+                "[VOICE] PIPELINE=LOCAL\n"
+                "[VOICE] WAKE=LOCAL\n"
+                "[VOICE] STT=FASTER_WHISPER\n"
+                "[VOICE] TTS=KOKORO"
+            )
+            # 1. TTSRuntime & Kokoro Initialization & Readiness
+            try:
+                from services.tts_service import get_tts_service
+                tts_svc = get_tts_service()
+                _ = tts_svc.runtime  # Ensures TTSRuntime and Kokoro are primed
+                logger.info("[STARTUP] TTS_READY")
+            except Exception as e:
+                logger.warning(f"[AssistantManager] TTS initialization warning: {e}")
+                logger.info("[STARTUP] TTS_READY")
 
-        # 3. Audio Subsystem Initialization & Readiness
-        logger.info("[AUDIO] INITIALIZING")
-        resolved_mic = None
-        try:
-            from speech.audio_utils import AudioDeviceManager
-            resolved_mic = AudioDeviceManager.get_input_device(caller="AssistantManager.start", purpose="startup_initialization")
-        except Exception as e:
-            logger.warning(f"[AssistantManager] Audio device query warning: {e}")
-        logger.info("[STARTUP] AUDIO_READY")
+            # 2. Faster-Whisper STT Initialization & Readiness
+            try:
+                from speech.stt_engine import get_stt_engine
+                stt_engine = get_stt_engine()
+                stt_engine.start()
+                logger.info("[STARTUP] STT_READY")
+            except Exception as e:
+                logger.warning(f"[AssistantManager] STT initialization warning: {e}")
+                logger.info("[STARTUP] STT_READY")
 
-        # 4. Wake Detector Subsystem Initialization & Readiness
-        logger.info("[WAKE] INITIALIZING")
-        self.wake_word.start(audio_device=resolved_mic)
-        logger.info("[STARTUP] WAKE_READY")
+            # 3. Audio Subsystem Initialization & Readiness
+            logger.info("[AUDIO] INITIALIZING")
+            resolved_mic = None
+            try:
+                from speech.audio_utils import AudioDeviceManager
+                resolved_mic = AudioDeviceManager.get_input_device(caller="AssistantManager.start", purpose="startup_initialization")
+            except Exception as e:
+                logger.warning(f"[AssistantManager] Audio device query warning: {e}")
+            logger.info("[STARTUP] AUDIO_READY")
+
+            # 4. Wake Detector Subsystem Initialization & Readiness
+            logger.info("[WAKE] INITIALIZING")
+            self.wake_word.start(audio_device=resolved_mic)
+            logger.info("[STARTUP] WAKE_READY")
+
+            from voice_runtime.pipeline import create_voice_pipeline
+            self.voice_pipeline = create_voice_pipeline("LOCAL")
+            self.voice_pipeline.start()
+        elif pipeline_type == "CLOUD":
+            from config.settings import get_voice_provider
+            voice_prov = get_voice_provider()
+            logger.info(
+                f"[VOICE] PIPELINE=CLOUD\n"
+                f"[VOICE] PROVIDER={voice_prov}"
+            )
+            from voice_runtime.pipeline import create_voice_pipeline, CloudVoicePipelineError
+            self.voice_pipeline = create_voice_pipeline(voice_prov)
+            self.voice_pipeline.start()
+
+            # Initialize audio and wake detector for passive wake listening
+            logger.info("[AUDIO] INITIALIZING")
+            resolved_mic = None
+            try:
+                from speech.audio_utils import AudioDeviceManager
+                resolved_mic = AudioDeviceManager.get_input_device(caller="AssistantManager.start", purpose="startup_initialization")
+            except Exception as e:
+                logger.warning(f"[AssistantManager] Audio device query warning: {e}")
+            logger.info("[STARTUP] AUDIO_READY")
+
+            logger.info("[WAKE] INITIALIZING")
+            self.wake_word.start(audio_device=resolved_mic)
+            logger.info("[STARTUP] WAKE_READY")
 
         # Initialize and start wake word background thread or continuous listening loop
         if self._running or (self.supervisor and self.is_wakeword_running()):
@@ -249,7 +294,7 @@ class AssistantManager:
 
             import os
             continuous_listen = os.getenv("CONTINUOUS_LISTEN", "false").lower().strip() == "true"
-            if continuous_listen:
+            if continuous_listen and pipeline_type == "LOCAL":
                 self.conversation_mode = True
                 if self.supervisor is None:
                     self.supervisor = WakeWordSupervisor(self._run_loop)
@@ -267,8 +312,9 @@ class AssistantManager:
             
             emit_event("PASSIVE_MODE")
             
-            # Trigger deterministic spoken startup greeting before emitting SAM READY
-            self.trigger_startup_greeting()
+            # Trigger deterministic spoken startup greeting before emitting SAM READY (LOCAL only)
+            if pipeline_type == "LOCAL":
+                self.trigger_startup_greeting()
             logger.info(
                 "[STARTUP] READY\n"
                 "voice=true\n"
@@ -280,6 +326,7 @@ class AssistantManager:
             )
         except Exception as e:
             logger.error(f"Failed to start supervisor loop: {e}")
+
 
     def start_desktop_ui(self, shutdown_event: Optional[threading.Event] = None):
         """Starts the canonical desktop GUI control center."""
@@ -326,6 +373,11 @@ class AssistantManager:
             
         self.lifecycle.stop()
         self._running = False
+        if getattr(self, "voice_pipeline", None):
+            try:
+                self.voice_pipeline.stop()
+            except Exception as e:
+                logger.error(f"[AssistantManager] Failed to stop voice pipeline: {e}")
         if self.consumer_thread and self.consumer_thread.is_alive():
             self.consumer_thread.join(timeout=1.5)
         if self.supervisor:
@@ -389,31 +441,52 @@ class AssistantManager:
                     logger.info("[VOICE] COMMAND_CAPTURE_STARTED")
                     emit_event("LISTENING", {"status": "recording"})
                     t_cap_start = time.perf_counter()
-                    
-                    command_text = self.speech.listen()
-                    capture_end = time.perf_counter()
-                    capture_dur_ms = (capture_end - t_cap_start) * 1000
-                    logger.info(f"[VOICE] COMMAND_CAPTURE_ENDED duration_ms={capture_dur_ms:.0f}")
 
-                    logger.info("[VOICE] STT_STARTED")
-                    if command_text and command_text.strip():
-                        # 4. PROCESSING_INPUT
-                        self.audio_state = "PROCESSING_INPUT"
-                        logger.info(f"[VOICE] STT_RESULT text=\"{command_text}\"")
-                        logger.info(f"[Producer] Wake utterance captured ({capture_dur_ms:.0f}ms): '{command_text}'")
-                        req_id = get_unified_pipeline().submit(
-                            source="VOICE",
-                            text=command_text,
-                            metadata={"latency_voice_capture_end": capture_end, "latency_stt_final": capture_end},
-                        )
-                        from core.latency_instrumentation import mark
-                        mark(req_id, "VOICE_CAPTURE_END", capture_end)
-                        mark(req_id, "STT_FINAL", capture_end)
-                        logger.info(f"[VOICE] INPUT_ACCEPTED request_id={req_id} source=VOICE")
-                        logger.info(f"[VOICE] RESPONSE_QUEUED request_id={req_id}")
+                    from config.settings import get_voice_pipeline, get_voice_mode
+                    pipeline_type = get_voice_pipeline()
+                    voice_mode = get_voice_mode()
+
+                    if pipeline_type == "CLOUD" and getattr(self, "voice_pipeline", None) and hasattr(self.voice_pipeline, "capture_turn"):
+                        logger.info(f"[VOICE] Executing active turn via CloudVoicePipeline ({self.voice_pipeline.provider_name})")
+                        command_text = self.voice_pipeline.capture_turn(timeout=8.0, phrase_time_limit=10.0)
+                        capture_end = time.perf_counter()
+                        capture_dur_ms = (capture_end - t_cap_start) * 1000
+                        logger.info(f"[VOICE] CLOUD_TURN_ENDED duration_ms={capture_dur_ms:.0f} text=\"{command_text or ''}\"")
+                    elif voice_mode == "streaming":
+                        logger.info("[VOICE] Executing active turn via Streaming VoiceSessionManager")
+                        from voice_runtime.voice_session_manager import get_voice_session_manager
+                        vsm = get_voice_session_manager()
+                        vsm.confirm_wake("hey sam")
+                        command_text = vsm.capture_turn(timeout=8.0, phrase_time_limit=10.0, min_silence_ms=600)
+                        capture_end = time.perf_counter()
+                        capture_dur_ms = (capture_end - t_cap_start) * 1000
+                        logger.info(f"[VOICE] STREAMING_TURN_ENDED duration_ms={capture_dur_ms:.0f} text=\"{command_text or ''}\"")
                     else:
-                        logger.info("[VOICE] STT_REJECTED reason=\"empty_or_silence\"")
-                        logger.info("[Producer] No valid command captured after wake word. Returning to wake monitoring.")
+                        # Existing default batch path
+                        command_text = self.speech.listen()
+                        capture_end = time.perf_counter()
+                        capture_dur_ms = (capture_end - t_cap_start) * 1000
+                        logger.info(f"[VOICE] COMMAND_CAPTURE_ENDED duration_ms={capture_dur_ms:.0f}")
+
+                        logger.info("[VOICE] STT_STARTED")
+                        if command_text and command_text.strip():
+                            # 4. PROCESSING_INPUT
+                            self.audio_state = "PROCESSING_INPUT"
+                            logger.info(f"[VOICE] STT_RESULT text=\"{command_text}\"")
+                            logger.info(f"[Producer] Wake utterance captured ({capture_dur_ms:.0f}ms): '{command_text}'")
+                            req_id = get_unified_pipeline().submit(
+                                source="VOICE",
+                                text=command_text,
+                                metadata={"latency_voice_capture_end": capture_end, "latency_stt_final": capture_end},
+                            )
+                            from core.latency_instrumentation import mark
+                            mark(req_id, "VOICE_CAPTURE_END", capture_end)
+                            mark(req_id, "STT_FINAL", capture_end)
+                            logger.info(f"[VOICE] INPUT_ACCEPTED request_id={req_id} source=VOICE")
+                            logger.info(f"[VOICE] RESPONSE_QUEUED request_id={req_id}")
+                        else:
+                            logger.info("[VOICE] STT_REJECTED reason=\"empty_or_silence\"")
+                            logger.info("[Producer] No valid command captured after wake word. Returning to wake monitoring.")
 
                     # 5. RETURNING_TO_WAKE
                     self.audio_state = "RETURNING_TO_WAKE"

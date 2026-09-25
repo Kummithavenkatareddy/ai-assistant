@@ -169,15 +169,18 @@ def generate_chat(
             from core.request_context import get_request_id
             latency_request_id = get_request_id()
             mark(latency_request_id, "MODEL_REQUEST_START")
-            mark_unavailable(latency_request_id, "MODEL_FIRST_TOKEN", "provider_chat_is_non_streaming")
             active_provider = get_provider(p_name)
             res = active_provider.chat(
                 prompt=prompt,
                 system_instruction=system_instruction,
                 temperature=temperature,
                 model=model,
+                latency_request_id=latency_request_id,
+                stream=kwargs.get("stream", True),
                 **kwargs
             )
+            if not res.get("streamed", False):
+                mark_unavailable(latency_request_id, "MODEL_FIRST_TOKEN", "provider_chat_is_non_streaming")
             latency = time.time() - start_time
             mark(latency_request_id, "MODEL_COMPLETE")
             usage = res.get("usage", {})

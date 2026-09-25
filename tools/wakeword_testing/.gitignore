@@ -1,0 +1,19 @@
+# Ignore all audio recordings
+recordings/*
+!recordings/.gitkeep
+
+# Ignore all test evaluation result files
+results/*
+!results/.gitkeep
+
+# Audio files
+*.wav
+*.mp3
+*.flac
+
+# Result data
+*.csv
+
+# Python caches
+__pycache__/
+*.py[cod]

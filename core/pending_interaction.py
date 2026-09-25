@@ -113,18 +113,17 @@ class PendingInteractionManager:
             self.cancel(pending.goal_id)
             return False, None, {}
 
-        # Independent command heuristics:
-        # If the input is clearly a standard system action, do not absorb it as clarification
-        independent_prefixes = ("open ", "launch ", "start ", "run ", "search ", "browse ", "go to ")
-        # But allow "open <app>" if the question asked for a platform (though normally user says "on whatsapp")
-        if any(lower.startswith(p) for p in independent_prefixes):
-            # Check if this could be an answer to platform slot
-            if "platform" in pending.missing_slots:
-                # e.g., "open whatsapp" can mean whatsapp
-                pass
-            else:
-                logger.info(f"[PendingInteraction] Input '{clean}' matches independent command prefix. Not absorbing as clarification.")
-                return False, None, {}
+        # Affirmative response to clarification question (e.g. "Did you mean Suhas Naik?")
+        if lower in ("yes", "yeah", "yep", "sure", "correct", "right", "confirm", "send it"):
+            suggested = pending.known_entities.get("suggested_contact")
+            if not suggested and pending.question:
+                m_mean = re.search(r"Did you mean\s+([A-Za-z0-9_\s\.]+?)\??$", pending.question, re.IGNORECASE)
+                if m_mean:
+                    suggested = m_mean.group(1).strip()
+            if suggested:
+                logger.info(f"[PendingInteraction] User confirmed suggested contact '{suggested}' with '{clean}'")
+                filled = {"contact": suggested}
+                return True, pending, filled
 
         # Semantic slot extraction
         filled: Dict[str, Any] = {}

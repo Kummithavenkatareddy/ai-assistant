@@ -14,6 +14,7 @@ from typing import Optional, Dict, Any
 from logs.logger import logger
 from core.events import emit_event
 from core.task_scheduler import get_task_scheduler, Task
+from core.runtime_mode import RuntimeMode, get_runtime_mode
 
 
 class UnifiedInputPipeline:
@@ -47,7 +48,8 @@ class UnifiedInputPipeline:
         req_id = f"req_{uuid.uuid4().hex[:8]}"
         norm_source = source.upper().strip()
 
-        logger.info(
+        logger.info(f"[REQUEST] User: {clean_text}")
+        logger.debug(
             f"[INPUT]\n"
             f"request_id={req_id}\n"
             f"source={norm_source}\n"
@@ -57,6 +59,12 @@ class UnifiedInputPipeline:
         if not clean_text:
             logger.warning(f"[UnifiedInputPipeline] Received empty input from source={norm_source}. Discarding.")
             return req_id
+
+        try:
+            from core.user_event_stream import emit_user_event
+            emit_user_event("USER_MESSAGE", clean_text, {"source": norm_source, "request_id": req_id})
+        except Exception:
+            pass
 
         # Interrupt check: If user says interrupt words ("stop", "cancel", "never mind"), cancel active speech immediately
         lower_t = clean_text.lower()
@@ -94,13 +102,46 @@ class UnifiedInputPipeline:
             logger.info(f"[UnifiedInputPipeline] Resumed existing goal {pending.goal_id} in {acceptance_dur_ms:.1f}ms")
             return req_id
 
-        # Enqueue task into task scheduler immediately
+        mode = get_runtime_mode()
+
+        if norm_source == "TEXT" and mode == RuntimeMode.V2:
+            # Mode V2: Sole execution through V2 Production Adapter
+            threading.Thread(
+                target=self._dispatch_v2_text,
+                args=(clean_text, req_id, metadata, False),
+                name=f"V2Dispatch-{req_id}",
+                daemon=True,
+            ).start()
+
+            acceptance_dur_ms = (time.time() - t0) * 1000
+            emit_event("INPUT_ACCEPTED", {
+                "request_id": req_id,
+                "task_id": f"task_v2_{req_id}",
+                "source": norm_source,
+                "text": clean_text,
+                "status": "QUEUED_V2",
+                "latency_ms": acceptance_dur_ms,
+            })
+            logger.info(f"[UnifiedInputPipeline] Accepted {norm_source} command into V2 in {acceptance_dur_ms:.1f}ms")
+            return req_id
+
+        # Mode LEGACY or SHADOW (or VOICE): Enqueue into legacy task scheduler
         task = self._scheduler.create_task(
             command=clean_text,
             source=norm_source,
             request_id=req_id,
             metadata=metadata
         )
+
+        # In SHADOW mode for TEXT, run V2 dry-run asynchronously (zero duplicate side-effects)
+        if norm_source == "TEXT" and mode == RuntimeMode.SHADOW:
+            threading.Thread(
+                target=self._dispatch_v2_text,
+                args=(clean_text, req_id, metadata, True),
+                name=f"V2ShadowDispatch-{req_id}",
+                daemon=True,
+            ).start()
+            logger.info(f"[UnifiedInputPipeline] Enqueued parallel V2 SHADOW dry-run for req_id={req_id}")
 
         acceptance_dur_ms = (time.time() - t0) * 1000
 
@@ -117,6 +158,23 @@ class UnifiedInputPipeline:
         logger.info(f"[UnifiedInputPipeline] Accepted {norm_source} command in {acceptance_dur_ms:.1f}ms -> task_id={task.task_id}")
 
         return req_id
+
+    def _dispatch_v2_text(
+        self,
+        clean_text: str,
+        req_id: str,
+        metadata: Optional[Dict[str, Any]] = None,
+        is_shadow: bool = False,
+    ) -> None:
+        """Runs V2 turn in background thread to satisfy the sub-10ms input acceptance contract."""
+        try:
+            from core.integration.production_adapter import get_v2_production_adapter
+            adapter = get_v2_production_adapter()
+            turn_meta = dict(metadata or {})
+            turn_meta["request_id"] = req_id
+            adapter.submit_text(clean_text, metadata=turn_meta, is_shadow=is_shadow)
+        except Exception as exc:
+            logger.error(f"[UnifiedInputPipeline][V2_DISPATCH_ERROR] {exc}", exc_info=True)
 
     def accept(
         self,

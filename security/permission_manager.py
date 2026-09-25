@@ -66,7 +66,8 @@ class PermissionManager:
             "browser_navigate_section", "browser_switch_tab", "browser_new_tab",
             "github_repo_search", "click_element", "input_text",
             "website_search", "movie_search", "bus_search", "browser_play",
-            "play_video", "browser_intent"
+            "play_video", "browser_intent",
+            "spotify_search", "spotify_play"
         ):
             return PermissionResult(
                 is_allowed=True,
@@ -166,7 +167,20 @@ class PermissionManager:
                     reason=f"Recipient '{contact}' is unknown or not found in WhatsApp. Requires clarification."
                 )
 
-            # 5. Default: Normal explicit WhatsApp message (No routine confirmation required)
+            # 5. Group messaging requires confirmation
+            is_group = (
+                bool(params.get("is_group"))
+                or params.get("recipient_type") == "GROUP"
+                or params.get("target_type") == "GROUP"
+            )
+            if is_group:
+                return PermissionResult(
+                    is_allowed=True,
+                    risk=RiskLevel.CONFIRMATION_REQUIRED,
+                    reason=f"Sending WhatsApp message to group '{contact}' requires user confirmation."
+                )
+
+            # 6. Default: Normal explicit WhatsApp message (No routine confirmation required)
             return PermissionResult(
                 is_allowed=True,
                 risk=RiskLevel.SAFE,

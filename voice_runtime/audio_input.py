@@ -143,7 +143,7 @@ class AudioInput:
                 with self._lock:
                     self._stream = stream
 
-                logger.info(f"[AUDIO_INPUT] Microphone stream opened on device={self._device_info.device_index}")
+                logger.debug(f"[AUDIO_INPUT] Microphone stream opened on device={self._device_info.device_index}")
 
                 while not self._stop_event.is_set():
                     try:
@@ -175,7 +175,7 @@ class AudioInput:
             bus = self._get_bus()
             if bus:
                 bus.publish("LISTENING_STOPPED", {})
-            logger.info("[AUDIO_INPUT] Microphone stream stopped.")
+            logger.debug("[AUDIO_INPUT] Microphone stream stopped.")
 
     def stop(self) -> None:
         """Stops microphone capture."""

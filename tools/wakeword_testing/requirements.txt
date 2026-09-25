@@ -1,0 +1,7 @@
+# Standalone dependencies for isolated wake-word testing harness
+# These packages already exist in the project's 'agent' virtual environment.
+openwakeword>=0.6.0
+onnxruntime>=1.17.0
+numpy>=1.26.0
+PyAudioWPatch>=0.2.12
+scipy>=1.12.0

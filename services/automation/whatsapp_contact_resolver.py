@@ -552,9 +552,9 @@ class ResolutionStatus(str, Enum):
             return True
         val = other.value if isinstance(other, Enum) else str(other)
         if val == "RESOLVED":
-            return self.value in ("EXACT", "FUZZY_MATCH", "RESOLVED")
+            return self.value in ("EXACT", "RESOLVED")
         if self.value == "RESOLVED":
-            return val in ("EXACT", "FUZZY_MATCH", "RESOLVED")
+            return val in ("EXACT", "RESOLVED")
         return self.value == val
 
 
@@ -843,14 +843,35 @@ class WhatsAppContactResolver:
                 confidence="LOW"
             )
 
-        # 6. Single dominant winner cleanly resolved
-        confidence_str = "HIGH" if best_score >= 80.0 else ("MEDIUM" if best_score >= 60.0 else "LOW")
-        match_type = "EXACT" if best_status == ResolutionStatus.EXACT else "FUZZY"
+        # If the best match is only a fuzzy match, strictly require user clarification instead of auto-selecting
+        if best_status == ResolutionStatus.FUZZY_MATCH:
+            question = (
+                f"I couldn't find an exact match for '{requested_query}'. "
+                f"Did you mean {best_cand.display_name}?"
+            )
+            logger.warning(
+                f"[WhatsAppResolver] Refusing automatic fuzzy substitution: requested='{requested_query}' "
+                f"vs fuzzy candidate='{best_cand.display_name}'. User confirmation required."
+            )
+            return ContactResolutionResult(
+                status=ResolutionStatus.AMBIGUOUS,
+                query=requested_query,
+                requested_query=requested_query,
+                selected_contact=None,
+                contact_name="",
+                normalized_name="",
+                candidates=[(c, s) for c, s, _, _ in positive_candidates],
+                alternatives=alternatives,
+                match_reason=f"Fuzzy candidate '{best_cand.display_name}' requires explicit user confirmation",
+                score=best_score,
+                confidence="MEDIUM",
+                clarification_question=question
+            )
 
-        if best_status == ResolutionStatus.EXACT:
-            best_cand.identity_status = "NAME_MATCH"
-        elif best_status == ResolutionStatus.FUZZY_MATCH:
-            best_cand.identity_status = "FUZZY_CANDIDATE"
+        # 6. Single dominant winner cleanly resolved (EXACT only)
+        confidence_str = "HIGH" if best_score >= 80.0 else "MEDIUM"
+        match_type = "EXACT"
+        best_cand.identity_status = "NAME_MATCH"
 
         # Hard contract: Do NOT synthesize phone numbers for candidates unless explicitly USER_PROVIDED
         if not best_cand.phone_number and norm_requested_phone:
@@ -963,10 +984,10 @@ class WhatsAppContactResolver:
                 return 70.0, "Minor typo / character elongation (dist=2)", ResolutionStatus.FUZZY_MATCH
 
         # Signal 7: Prefix Token / Candidate starts with query match
-        if c_norm.startswith(norm_query):
-            return 85.0, "Candidate starts with query", ResolutionStatus.EXACT
-        if any(ct.startswith(qt) or qt.startswith(ct) for qt in query_tokens for ct in cand_tokens):
-            return 80.0, "Prefix token match", ResolutionStatus.EXACT
+        if len(norm_query) >= 3 and c_norm.startswith(norm_query):
+            return 85.0, "Candidate starts with query", ResolutionStatus.FUZZY_MATCH
+        if any(len(qt) >= 3 and len(ct) >= 3 and ct.startswith(qt) for qt in query_tokens for ct in cand_tokens):
+            return 70.0, "Prefix token match", ResolutionStatus.FUZZY_MATCH
 
         # Signal 8: Exact Word Set / Full Name Subset match
         query_words = set(query_tokens)
@@ -981,9 +1002,9 @@ class WhatsAppContactResolver:
                 return 78.0, "Candidate words subset of query", ResolutionStatus.EXACT
 
         # Signal 9: Substring matches
-        if norm_query.startswith(c_norm):
+        if len(c_norm) >= 3 and len(norm_query) >= 3 and norm_query.startswith(c_norm):
             return 70.0, "Query starts with candidate", ResolutionStatus.FUZZY_MATCH
-        if norm_query in c_norm:
+        if len(norm_query) >= 3 and norm_query in c_norm:
             return 65.0, "Query substring of candidate", ResolutionStatus.FUZZY_MATCH
 
         # Signal 10: High Fuzzy Sequence Similarity (SequenceMatcher ratio)
@@ -994,3 +1015,85 @@ class WhatsAppContactResolver:
             return 45.0, f"Moderate fuzzy similarity ({ratio:.2f})", ResolutionStatus.FUZZY_MATCH
 
         return 0.0, "No match", ResolutionStatus.NOT_FOUND
+
+
+def check_recipient_integrity(
+    requested_name: Optional[str],
+    requested_phone: Optional[str],
+    actual_name: Optional[str],
+    actual_phone: Optional[str] = None,
+    known_aliases: Optional[Dict[str, str]] = None
+) -> Tuple[bool, str]:
+    """
+    Enforces the Hard Recipient Integrity Invariant:
+    requested_identity == resolved_identity == selected_identity == verified_identity.
+
+    Validates that actual recipient strictly matches requested recipient.
+    Zero tolerance for recipient substitution (e.g. 'rishi' -> 'Rakshita H R').
+    """
+    # 1. Missing requested identity check
+    req_name_clean = (requested_name or "").strip()
+    req_phone_clean = (requested_phone or "").strip()
+    if not req_name_clean and not req_phone_clean:
+        return False, "Missing requested recipient identity (both name and phone are empty/None)"
+
+    # 2. Conflicting phone numbers check (if both provided)
+    norm_req_phone = normalize_phone(req_phone_clean) if req_phone_clean else ""
+    norm_act_phone = normalize_phone(actual_phone) if actual_phone else ""
+    if norm_req_phone and norm_act_phone:
+        if norm_req_phone != norm_act_phone:
+            return False, f"Phone mismatch: requested={mask_phone(norm_req_phone)} vs actual={mask_phone(norm_act_phone)}"
+        return True, "Phone number match"
+
+    # If only requested_phone was provided, validate phone match
+    if norm_req_phone and not req_name_clean:
+        if norm_act_phone and norm_req_phone == norm_act_phone:
+            return True, "Phone number match"
+        return False, f"Requested phone {mask_phone(norm_req_phone)} does not match actual {mask_phone(norm_act_phone)}"
+
+    # 3. Name validation
+    req_norm = normalize_name(req_name_clean)
+    act_norm = normalize_name(actual_name or "")
+
+    if not req_norm:
+        return False, "Empty requested recipient name"
+    if not act_norm:
+        return False, "Empty actual recipient name"
+
+    # Explicit user alias match
+    known_aliases = known_aliases or {}
+    for alias_k, target in known_aliases.items():
+        if normalize_name(alias_k) == req_norm and normalize_name(target) == act_norm:
+            return True, "User alias match"
+
+    # Exact normalized name match (e.g. "rishi" == "Rishi", "Rishi!" == "rishi")
+    if req_norm == act_norm:
+        return True, "Exact normalized name match"
+
+    req_tokens = req_norm.split()
+    act_tokens = act_norm.split()
+
+    # All requested tokens exist as discrete tokens in actual name
+    # e.g., requested "rishi" in actual "Rishi BIT", "Rishi Kumar", "Dr. Rishi"
+    # or requested "family" in actual "Family Group"
+    if req_tokens and all(qt in act_tokens for qt in req_tokens):
+        return True, "Query tokens discrete subset of actual recipient name"
+
+    # All actual tokens exist in requested name
+    # e.g., requested "Rishi Kumar", actual "Rishi"
+    if act_tokens and all(ct in req_tokens for ct in act_tokens):
+        return True, "Actual recipient tokens discrete subset of requested name"
+
+    # Bounded single typo and character elongation tolerance ONLY when lengths are similar (e.g. "Lingesa" vs "Lingesaaa 🏋️")
+    if len(req_norm) >= 4 and len(act_norm) >= 4 and abs(len(req_norm) - len(act_norm)) <= 2:
+        collapse_req = re.sub(r'(.)\1+', r'\1', req_norm)
+        collapse_act = re.sub(r'(.)\1+', r'\1', act_norm)
+        if collapse_req == collapse_act:
+            return True, "Character elongation match"
+
+        dist = _damerau_levenshtein_distance(req_norm, act_norm)
+        if dist == 1:
+            return True, "Minor single typo match"
+
+    return False, f"RECIPIENT_MISMATCH: requested '{requested_name}' does not match actual '{actual_name}'"
+

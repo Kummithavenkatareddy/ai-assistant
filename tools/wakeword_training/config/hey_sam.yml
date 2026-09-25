@@ -1,0 +1,62 @@
+# Official openWakeWord training configuration for "Hey Sam"
+# Reference: https://github.com/dscripka/openWakeWord
+
+# Target phrase configuration
+target_phrase:
+  - "hey sam"
+
+# Custom model output configuration
+model_name: "hey_sam"
+output_dir: "models/wakeword"
+
+# Synthetic audio generation parameters (Piper / TTS generation)
+tts:
+  engine: "piper"
+  voices:
+    - "en_US-lessac-medium"
+    - "en_US-libritts-high"
+    - "en_US-ryan-medium"
+    - "en_GB-alan-medium"
+  total_samples: 15000
+  pitch_variation: 0.15
+  speed_variation: 0.20
+
+# Audio augmentation settings
+augmentation:
+  noise_dataset: "tools/wakeword_training/background"
+  rir_dataset: "mit_rirs"
+  snr_range: [5, 25]
+  time_stretch_range: [0.85, 1.15]
+  pitch_shift_semitones: [-2, 2]
+
+# Training hyperparameters
+training:
+  batch_size: 128
+  steps: 25000
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  loss: "binary_crossentropy"
+  optimizer: "adamw"
+
+# Negative data sources
+negative_data:
+  speech_datasets:
+    - "librispeech_train_clean_100"
+    - "common_voice_en"
+  adversarial_phrases:
+    - "hey"
+    - "sam"
+    - "hey pam"
+    - "hey dan"
+    - "hey man"
+    - "hey siri"
+    - "alexa"
+    - "what is up sam"
+
+# Feature representation (Audio Spectrogram Transformer embeddings)
+features:
+  sample_rate: 16000
+  window_size_samples: 1280  # 80ms
+  hop_size_samples: 1280
+  n_features: 96
+  n_frames: 16               # ~1.28s total context window

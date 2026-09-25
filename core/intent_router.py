@@ -31,6 +31,14 @@ def route_intent(text: str) -> Optional[Dict[str, Any]]:
         elif intent_type == "whatsapp_send":
             step = classified["plan"][0]
             return {"type": "WHATSAPP_SEND", "contact": step.get("contact"), "message": step.get("message")}
+        elif intent_type in ("spotify_compound_play", "spotify_play"):
+            plan_step = classified["plan"][-1]
+            q = plan_step.get("query", "")
+            return {"type": "SPOTIFY_PLAY", "query": q, "confidence": 1.0}
+        elif intent_type == "spotify_search":
+            plan_step = classified["plan"][-1]
+            q = plan_step.get("query", "")
+            return {"type": "SPOTIFY_SEARCH", "query": q, "confidence": 1.0}
 
     return None
 

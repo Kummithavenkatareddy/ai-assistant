@@ -41,3 +41,13 @@ database/*.sqlite
 
 # Data files
 data/
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.pkl
+tools/wakeword_training/positive/*.wav
+tools/wakeword_training/negative/*.wav
+tools/wakeword_training/background/*.wav
+tools/wakeword_training/validation/*.wav
+tools/wakeword_training/**/*.pkl

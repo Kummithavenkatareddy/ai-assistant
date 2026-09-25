@@ -262,6 +262,12 @@ class FastLocalRuntime:
 
     def load_and_warmup(self) -> None:
         """Loads the OpenVINO LLMPipeline and runs a lightweight warmup generation."""
+        from config.settings import get_llm_mode
+        if get_llm_mode() == "CLOUD":
+            logger.info("[FastLocalRuntime] SAM_LLM_MODE is CLOUD. Aborting fast local model loading.")
+            self._is_available = False
+            return
+
         if self._is_loaded:
             return
 
@@ -362,6 +368,13 @@ class FastLocalRuntime:
         Executes fast text generation on resident Qwen3-1.7B-int4-ov.
         Thread-safe execution using self._inference_lock.
         """
+        from config.settings import get_llm_mode
+        if get_llm_mode() == "CLOUD":
+            raise LocalInferenceError(
+                "Fast local model is disabled in CLOUD LLM mode.",
+                user_message="Local models disabled in cloud mode.",
+            )
+
         if not self._is_available:
             raise LocalInferenceError(
                 "Fast local runtime is marked as unavailable.",
@@ -413,6 +426,28 @@ class FastLocalRuntime:
                 )
                 raise LocalInferenceError(f"Fast local inference failed: {exc}", root_cause=exc)
 
+    def unload(self) -> None:
+        """
+        Safely unloads Qwen3-1.7B OpenVINO pipeline and releases associated memory.
+        Waits for active inference to finish/cancel before releasing.
+        """
+        with self._inference_lock:
+            with self._lock:
+                if not self._is_loaded and self._pipeline is None:
+                    self._state = LocalModelEngineState.IDLE
+                    return
+                logger.info(f"[FastLocalRuntime] Unloading {self._model_name}...")
+                self._is_loaded = False
+                self._state = LocalModelEngineState.IDLE
+                self._pipeline = None
+                self._tokenizer = None
+                gc.collect()
+                logger.info(f"[FastLocalRuntime] Unloaded {self._model_name} successfully.")
+
+    def get_memory_mb(self) -> float:
+        """Returns approximate resident memory for Qwen3-1.7B."""
+        return 1450.0 if self._is_loaded else 0.0
+
     def get_status(self) -> Dict[str, Any]:
         return {
             "tier": "FAST_LOCAL",
@@ -421,6 +456,7 @@ class FastLocalRuntime:
             "path": self._model_path,
             "device": self._device_used,
             "loaded": self._is_loaded,
+            "memory_mb": self.get_memory_mb(),
             "state": self._state.value if isinstance(self._state, LocalModelEngineState) else str(self._state),
             "available": self._is_available,
             "load_time_s": self._load_time_s,
@@ -494,6 +530,12 @@ class HeavyLocalRuntime:
 
     def load_models(self) -> None:
         """Loads Qwen2.5-VL-7B-int4. Safe to call multiple times."""
+        from config.settings import get_llm_mode
+        if get_llm_mode() == "CLOUD":
+            logger.info("[HeavyLocalRuntime] SAM_LLM_MODE is CLOUD. Aborting heavy local model loading.")
+            self._is_available = False
+            return
+
         if self._models_loaded:
             return
 
@@ -629,6 +671,13 @@ class HeavyLocalRuntime:
         system_prompt: str = "You are a helpful assistant.",
     ) -> str:
         """Complex reasoning and action planning via Qwen2.5-VL-7B-int4."""
+        from config.settings import get_llm_mode
+        if get_llm_mode() == "CLOUD":
+            raise LocalInferenceError(
+                "Heavy local model is disabled in CLOUD LLM mode.",
+                user_message="Local models disabled in cloud mode.",
+            )
+
         if not self._is_available:
             raise LocalInferenceError("Heavy local model engine is marked as unavailable.")
 
@@ -707,6 +756,13 @@ class HeavyLocalRuntime:
         prompt: str = "Identify all UI elements on this screen. Return JSON with keys: application, screen_type, summary, visible_elements (array of {type, label, confidence, bounding_box, text}), important_text, errors, ocr_text.",
     ) -> Dict[str, Any]:
         """Visual UI grounding using resident Qwen2.5-VL-7B-int4."""
+        from config.settings import get_llm_mode
+        if get_llm_mode() == "CLOUD":
+            raise LocalInferenceError(
+                "Heavy local model is disabled in CLOUD LLM mode.",
+                user_message="Local models disabled in cloud mode.",
+            )
+
         if not self._is_available:
             raise LocalInferenceError("Heavy local model engine is marked as unavailable.")
 
@@ -826,6 +882,37 @@ class HeavyLocalRuntime:
 
         return {"raw_output": output_text, "elements": [], "parse_error": True}
 
+    def unload(self) -> None:
+        """
+        Safely unloads Qwen2.5-VL-7B runtime and releases associated memory/resources.
+        Waits for active inference to finish/cancel before releasing.
+        """
+        with self._inference_lock:
+            with self._lock:
+                if not self._models_loaded and self.vision_pipeline is None and self._pt_model is None:
+                    self._state = LocalModelEngineState.IDLE
+                    return
+                logger.info(f"[HeavyLocalRuntime] Unloading {self._model_name}...")
+                self._models_loaded = False
+                self._state = LocalModelEngineState.IDLE
+                self.vision_pipeline = None
+                self.text_pipeline = None
+                self._pt_model = None
+                self._pt_processor = None
+                self._pt_tokenizer = None
+                gc.collect()
+                try:
+                    torch = _import_torch()
+                    if torch is not None and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                logger.info(f"[HeavyLocalRuntime] Unloaded {self._model_name} successfully.")
+
+    def get_memory_mb(self) -> float:
+        """Returns approximate resident memory for Qwen2.5-VL-7B."""
+        return 4900.0 if self._models_loaded else 0.0
+
     def get_status(self) -> Dict[str, Any]:
         return {
             "tier": "HEAVY_LOCAL",
@@ -834,6 +921,7 @@ class HeavyLocalRuntime:
             "path": self._model_path,
             "device": self.device,
             "loaded": self._models_loaded,
+            "memory_mb": self.get_memory_mb(),
             "state": self._state.value if isinstance(self._state, LocalModelEngineState) else str(self._state),
             "available": self._is_available,
             "load_time_s": self._load_time_s,
@@ -917,6 +1005,13 @@ class LocalModelEngine:
 
     def load_models(self) -> None:
         """Loads heavy model (and fast model if configured). Safe to call multiple times."""
+        from config.settings import get_llm_mode
+        if get_llm_mode() == "CLOUD":
+            logger.info("[LocalModelEngine] SAM_LLM_MODE is CLOUD. Skipping load_models.")
+            self.fast_runtime._is_available = False
+            self.heavy_runtime._is_available = False
+            return
+
         # Load heavy model
         try:
             self.heavy_runtime.load_models()
@@ -935,10 +1030,11 @@ class LocalModelEngine:
         so sam startup remains completely responsive.
         Fast Qwen3 loads first and becomes usable immediately!
         """
-        if profile_name == "CLOUD_ONLY":
+        from config.settings import get_llm_mode
+        if profile_name in ("CLOUD", "CLOUD_ONLY") or get_llm_mode() == "CLOUD":
             self.fast_runtime._is_available = False
             self.heavy_runtime._is_available = False
-            logger.info("[LocalModelEngine] CLOUD_ONLY profile selected — local models disabled.")
+            logger.info("[LocalModelEngine] CLOUD LLM mode active — local models will NOT be loaded.")
             return
 
         def _fast_loader():
@@ -971,11 +1067,76 @@ class LocalModelEngine:
         threading.Thread(target=_fast_loader, name="FastLocalModelLoaderThread", daemon=True).start()
         threading.Thread(target=_heavy_loader, name="HeavyLocalModelLoaderThread", daemon=True).start()
 
-    def switch_profile(self, profile_name: str) -> None:
-        """Legacy compatibility wrapper."""
-        if profile_name == "CLOUD_ONLY":
+    def unload_models(self) -> None:
+        """
+        Stops new local inference, safely unloads Qwen3-1.7B and Qwen2.5-VL-7B models,
+        releases OpenVINO compiled models/pipelines, releases memory, runs safe GC,
+        and confirms resource release.
+        """
+        with self._lock:
+            logger.info("[LocalModelEngine] Releasing on-device local model resources...")
+            # 1. Stop new local inference
             self.fast_runtime._is_available = False
             self.heavy_runtime._is_available = False
+
+            # 2. Wait for active inference to finish/cancel & unload runtimes
+            self.fast_runtime.unload()
+            self.heavy_runtime.unload()
+
+            # 3. Release memory and run GC
+            gc.collect()
+
+            # 4. Confirmation
+            is_unloaded = (not self.fast_runtime.is_loaded) and (not self.heavy_runtime.is_loaded)
+            status_str = "UNLOADED" if is_unloaded else "LOADED"
+            logger.info(f"[LocalModelEngine] LOCAL_MODELS: {status_str}")
+            logger.info(f"[LocalModelEngine] FAST_MODEL_MEMORY: {self.fast_runtime.get_memory_mb():.1f} MB ({status_str.lower()})")
+            logger.info(f"[LocalModelEngine] HEAVY_MODEL_MEMORY: {self.heavy_runtime.get_memory_mb():.1f} MB ({status_str.lower()})")
+
+            try:
+                from core.event_bus import get_event_bus
+                get_event_bus().publish("local_models_unloaded", {"state": status_str})
+            except Exception:
+                pass
+
+    def switch_llm_mode(self, new_mode: str) -> None:
+        """
+        Transitions runtime dynamically between LOCAL and CLOUD LLM modes:
+        LOCAL -> CLOUD:
+          1. Stop new local inference.
+          2. Wait for active local inference to finish/cancel safely.
+          3. Unload Qwen3 runtime.
+          4. Unload Qwen2.5-VL runtime.
+          5. Release OpenVINO compiled models/pipelines.
+          6. Release associated model memory/resources.
+          7. Run safe garbage collection where appropriate.
+          8. Confirm local model resources are released.
+          9. Start cloud provider mode.
+        CLOUD -> LOCAL:
+          Initialize local models only when LOCAL mode is selected.
+        """
+        target = str(new_mode).strip().upper()
+        if target == "CLOUD":
+            logger.info("[LocalModelEngine] Executing dynamic transition: LOCAL -> CLOUD")
+            self.unload_models()
+            os.environ["SAM_LLM_MODE"] = "CLOUD"
+            os.environ["SAM_LLM_ENGINE"] = "CLOUD"
+            logger.info("[LocalModelEngine] Dynamic transition to CLOUD complete. Cloud provider mode active.")
+        elif target == "LOCAL":
+            logger.info("[LocalModelEngine] Executing dynamic transition: CLOUD -> LOCAL")
+            os.environ["SAM_LLM_MODE"] = "LOCAL"
+            os.environ["SAM_LLM_ENGINE"] = "LOCAL"
+            self.fast_runtime._is_available = True
+            self.heavy_runtime._is_available = True
+            self.load_profile_async(self.profile_name)
+            logger.info("[LocalModelEngine] Dynamic transition to LOCAL complete. Background model loaders triggered.")
+        else:
+            raise ValueError(f"Invalid LLM mode: '{new_mode}'. Expected 'LOCAL' or 'CLOUD'.")
+
+    def switch_profile(self, profile_name: str) -> None:
+        """Legacy compatibility wrapper."""
+        if profile_name in ("CLOUD", "CLOUD_ONLY"):
+            self.unload_models()
             logger.info("[LocalModelEngine] CLOUD_ONLY selected.")
             return
         self.load_models()
@@ -1017,19 +1178,29 @@ class LocalModelEngine:
 
     def get_status(self) -> Dict[str, Any]:
         """Returns diagnostic dict for health checks / UI display."""
+        fast_loaded = self.fast_runtime.is_loaded
+        heavy_loaded = self.heavy_runtime.is_loaded
+        models_loaded = fast_loaded or heavy_loaded
+
+        fast_mem_mb = self.fast_runtime.get_memory_mb()
+        heavy_mem_mb = self.heavy_runtime.get_memory_mb()
+
         status: Dict[str, Any] = {
+            "LOCAL_MODELS": "LOADED" if models_loaded else "UNLOADED",
+            "FAST_MODEL_MEMORY": f"{fast_mem_mb:.1f} MB" if fast_loaded else "0.0 MB (unloaded)",
+            "HEAVY_MODEL_MEMORY": f"{heavy_mem_mb:.1f} MB" if heavy_loaded else "0.0 MB (unloaded)",
             "fast_local": self.get_fast_status(),
             "heavy_local": self.get_heavy_status(),
             "profile": self.heavy_runtime.model_name,
             "type": "unified",
             "device": self.heavy_runtime.device,
-            "loaded": self.heavy_runtime.is_loaded,
+            "loaded": models_loaded,
             "state": self.heavy_runtime.state.value if isinstance(self.heavy_runtime.state, LocalModelEngineState) else str(self.heavy_runtime.state),
             "fallback_enabled": self._fallback_enabled,
         }
         try:
             torch = _import_torch()
-            if torch.cuda.is_available():
+            if torch is not None and torch.cuda.is_available():
                 status["gpu_name"] = torch.cuda.get_device_name(0)
         except Exception:
             status["gpu_info"] = "unavailable"

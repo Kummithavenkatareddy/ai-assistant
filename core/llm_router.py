@@ -385,25 +385,35 @@ def route_intent(text: str) -> Any:
             rule_result.fallback_count = 0
             return rule_result
 
-        # 2. Local Model (on-device fast local / heavy local inference)
+        # Check LLM engine configuration (LOCAL vs CLOUD)
+        from config.settings import get_llm_engine
         try:
-            from core.local_model_engine import get_local_model_engine
-            engine = get_local_model_engine()
-            if engine.fast_runtime.state not in ("LOADING", "FAILED") or engine.heavy_runtime.state not in ("LOADING", "FAILED"):
-                logger.info(f"[llm_router] Attempting on-device local model inference for: '{text}'")
-                res = _local_llm(text, fallback_count=0)
-                logger.info("[llm_router] ✓ Resolved via local model.")
-                return res
-            else:
-                logger.info(f"[llm_router] Local models unavailable (Fast: {engine.fast_runtime.state}, Heavy: {engine.heavy_runtime.state}). Bypassing local inference.")
-        except (LocalInferenceError, Exception) as local_exc:
-            logger.warning(f"[llm_router] Local model engine failed/unavailable ({local_exc}). Cascading to AI Gateway...")
+            llm_mode = get_llm_engine()
+        except Exception:
+            llm_mode = "LOCAL"
 
-        # 3. AI Gateway Fallback Chain (Local Ollama -> OpenRouter -> Gemini -> OpenAI)
+        # 2. Local Model (on-device fast local / heavy local inference) - only when LLM mode is LOCAL
+        if llm_mode == "LOCAL":
+            try:
+                from core.local_model_engine import get_local_model_engine
+                engine = get_local_model_engine()
+                if engine.fast_runtime.state not in ("LOADING", "FAILED") or engine.heavy_runtime.state not in ("LOADING", "FAILED"):
+                    logger.info(f"[llm_router] Attempting on-device local model inference for: '{text}'")
+                    res = _local_llm(text, fallback_count=0)
+                    logger.info("[llm_router] ✓ Resolved via local model.")
+                    return res
+                else:
+                    logger.info(f"[llm_router] Local models unavailable (Fast: {engine.fast_runtime.state}, Heavy: {engine.heavy_runtime.state}). Bypassing local inference.")
+            except (LocalInferenceError, Exception) as local_exc:
+                logger.warning(f"[llm_router] Local model engine failed/unavailable ({local_exc}). Cascading to AI Gateway...")
+        else:
+            logger.info(f"[llm_router] SAM_LLM_MODE is CLOUD. Directing to Cloud AI Gateway (OpenRouter -> Gemini).")
+
+        # 3. AI Gateway Fallback Chain (OpenRouter -> Gemini)
         try:
             prompt = f"""{_COMMAND_PARSER_SYSTEM_PROMPT}\nUser input:\n{text}"""
             logger.info(f"[llm_router] Querying AI Gateway for intent parsing...")
-            res = ai.generate_chat(prompt=prompt, response_format="json", provider="gemini")
+            res = ai.generate_chat(prompt=prompt, response_format="json", policy="cloud_agent")
             cleaned = _clean_json_text(res["text"])
             parsed_data = json.loads(cleaned)
             source_provider = res.get("provider") or os.getenv("AI_PROVIDER", "openrouter")

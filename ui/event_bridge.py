@@ -29,6 +29,7 @@ class UIEventBridge(QObject):
 
     # Structured activity console log: (timestamp_str, tag, message)
     activity_logged = Signal(str, str, str)
+    user_event_received = Signal(dict)
 
     # User confirmation dialogues
     confirmation_requested = Signal(dict)
@@ -79,59 +80,84 @@ class UIEventBridge(QObject):
             payload = data if isinstance(data, dict) else {"raw": data}
             ts_str = time.strftime("%H:%M:%S")
 
+            # 0. Dedicated User Event Stream
+            if event_type == "USER_EVENT":
+                self.user_event_received.emit(payload)
+                ev_type = str(payload.get("type", "")).upper()
+                content = payload.get("content", "")
+                meta = payload.get("metadata", {})
+                if ev_type == "USER_MESSAGE":
+                    self.activity_logged.emit(ts_str, "YOU", content)
+                elif ev_type == "SAM_RESPONSE":
+                    self.activity_logged.emit(ts_str, "SAM", content)
+                elif ev_type == "TASK_STARTED":
+                    self.activity_logged.emit(ts_str, "EXEC", f"▶ Starting: {content}")
+                elif ev_type == "TASK_PROGRESS":
+                    self.activity_logged.emit(ts_str, "EXEC", f"• {content}")
+                elif ev_type == "TASK_COMPLETED":
+                    self.activity_logged.emit(ts_str, "EXEC", f"✓ Completed: {content}")
+                elif ev_type == "TASK_FAILED":
+                    r = meta.get("reason", "")
+                    suffix = f" — {r}" if r else ""
+                    self.activity_logged.emit(ts_str, "ERROR", f"✗ Failed: {content}{suffix}")
+                elif ev_type == "CONFIRMATION_REQUIRED":
+                    self.activity_logged.emit(ts_str, "CONFIRM", f"⚠ Confirmation required: {content}")
+                return
+
             # 1. Task lifecycle
             if event_type in ("TASK_QUEUED", "state:TASK_QUEUED"):
                 task_dict = payload.get("data", payload)
                 self.task_queued.emit(task_dict)
-                cmd = task_dict.get("command", "")
-                self.activity_logged.emit(ts_str, "TASK", f"Queued: \"{cmd}\"")
+                # Filter out TASK_QUEUED from user activity console
 
             elif event_type in ("TASK_STARTED", "state:TASK_STARTED", "task_started"):
                 task_dict = payload.get("data", payload)
                 self.task_started.emit(task_dict)
                 cmd = task_dict.get("command") or task_dict.get("task", "")
-                self.activity_logged.emit(ts_str, "TASK", f"Executing: \"{cmd}\"")
+                if cmd:
+                    self.activity_logged.emit(ts_str, "EXEC", f"▶ Starting: {cmd}")
 
             elif event_type in ("TASK_COMPLETED", "state:TASK_COMPLETED", "task_completed"):
                 task_dict = payload.get("data", payload)
                 self.task_completed.emit(task_dict)
                 cmd = task_dict.get("command") or task_dict.get("task", "")
-                self.activity_logged.emit(ts_str, "TASK", f"Completed: \"{cmd}\"")
+                if cmd:
+                    self.activity_logged.emit(ts_str, "EXEC", f"✓ Completed: {cmd}")
 
             elif event_type in ("TASK_FAILED", "state:TASK_FAILED"):
                 task_dict = payload.get("data", payload)
                 self.task_failed.emit(task_dict)
                 cmd = task_dict.get("command", "")
                 err = task_dict.get("error", "Unknown error")
-                self.activity_logged.emit(ts_str, "ERROR", f"Failed: \"{cmd}\" — {err}")
+                if cmd:
+                    self.activity_logged.emit(ts_str, "ERROR", f"✗ Failed: {cmd} — {err}")
 
             elif event_type in ("TASK_CANCELLED", "state:TASK_CANCELLED", "goal_cancelled"):
                 task_dict = payload.get("data", payload)
                 self.task_cancelled.emit(task_dict)
                 cmd = task_dict.get("command", "")
-                self.activity_logged.emit(ts_str, "TASK", f"Cancelled: \"{cmd}\"")
+                if cmd:
+                    self.activity_logged.emit(ts_str, "EXEC", f"Cancelled: {cmd}")
 
             # 2. Input acceptance
             elif event_type in ("INPUT_ACCEPTED", "state:INPUT_ACCEPTED"):
                 inp = payload.get("data", payload)
-                src = inp.get("source", "TEXT")
                 text = inp.get("text", "")
-                self.activity_logged.emit(ts_str, "INPUT", f"[{src}] \"{text}\"")
+                if text:
+                    self.activity_logged.emit(ts_str, "YOU", text)
 
             # 3. Confirmation requests & resolutions
             elif event_type in ("confirmation_required", "CONFIRMATION_REQUIRED", "state:CONFIRMATION_REQUIRED"):
                 conf_dict = payload.get("data", payload)
                 self.confirmation_requested.emit(conf_dict)
                 prompt = conf_dict.get("prompt", "User confirmation required")
-                self.activity_logged.emit(ts_str, "ACTION", f"Confirmation required: {prompt}")
+                self.activity_logged.emit(ts_str, "CONFIRM", f"⚠ Confirmation required: {prompt}")
 
             elif event_type in ("confirmation_resolved", "state:confirmation_resolved"):
                 conf_dict = payload.get("data", payload)
                 self.confirmation_resolved.emit(conf_dict)
-                outcome = conf_dict.get("outcome", "RESOLVED")
-                self.activity_logged.emit(ts_str, "ACTION", f"Confirmation resolved: {outcome}")
 
-            # 4. Generic State changes
+            # 4. Generic State changes (update visualizer/badges, but do NOT flood console)
             elif event_type == "system_state" or event_type.startswith("state:"):
                 state = payload.get("state") or (event_type.split(":", 1)[1] if ":" in event_type else "IDLE")
                 inner_data = payload.get("data") or payload
@@ -139,29 +165,23 @@ class UIEventBridge(QObject):
                 if amp:
                     self.audio_rms_updated.emit(float(amp))
 
-                # Route to state_changed signal
+                # Route to state_changed signal for visualizer and state badges
                 self.state_changed.emit(state, inner_data)
 
-                # Log important state changes to activity log
-                if state in ("LISTENING", "SPEAKING", "EXECUTING", "ERROR", "WAITING_FOR_CONFIRMATION"):
-                    action_desc = inner_data.get("action") or inner_data.get("command") or state
-                    self.activity_logged.emit(ts_str, "STATE", f"State transition → {state} ({action_desc})")
-
-            # 5. Local model readiness
+            # 5. Local model readiness (update status indicators silently)
             elif event_type == "fast_local_model_ready":
                 st = payload.get("state", "READY")
                 self.model_status_updated.emit("FAST", st)
-                self.activity_logged.emit(ts_str, "MODEL", f"Fast model (Qwen3-1.7B): {st}")
 
             elif event_type == "local_model_ready":
                 st = payload.get("state", "READY")
                 self.model_status_updated.emit("HEAVY", st)
-                self.activity_logged.emit(ts_str, "MODEL", f"Heavy model (Qwen2.5-VL): {st}")
 
             # 6. Assistant textual responses
             elif event_type == "assistant_response":
                 content = payload.get("content", "")
-                self.activity_logged.emit(ts_str, "VOICE", f"Sam: \"{content}\"")
+                if content:
+                    self.activity_logged.emit(ts_str, "SAM", content)
 
         except Exception as err:
             logger.debug(f"[UIEventBridge] Error handling event '{event_type}': {err}")

@@ -120,6 +120,9 @@ def main() -> None:
             except Exception as e:
                 logger.error(f"[MAIN] Unhandled error in main loop: {e}", exc_info=True)
                 shutdown_event.set()
+    except Exception as e:
+        logger.error(f"[MAIN] Fatal error in main application loop: {e}", exc_info=True)
+        shutdown_event.set()
     finally:
         logger.info("[MAIN] RUNTIME_LOOP_EXIT reason=\"shutdown_event_set\"")
         logger.info("[MAIN] SHUTDOWN_REQUESTED reason=\"system_shutdown\"")

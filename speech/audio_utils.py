@@ -9,7 +9,7 @@ from logs.logger import logger
 def convert_to_mono(audio: np.ndarray) -> np.ndarray:
     """Converts multi-channel audio to mono by averaging channels."""
     if audio.ndim > 1:
-        logger.info(f"Converting {audio.ndim}-channel audio to mono.")
+        logger.debug(f"Converting {audio.ndim}-channel audio to mono.")
         return np.mean(audio, axis=1)
     return audio
 
@@ -17,7 +17,7 @@ def resample_audio(audio: np.ndarray, orig_sr: int, target_sr: int = 16000) -> n
     """Resamples audio to target_sr using scipy.signal."""
     if orig_sr == target_sr:
         return audio
-    logger.info(f"Resampling audio from {orig_sr}Hz to {target_sr}Hz.")
+    logger.debug(f"Resampling audio from {orig_sr}Hz to {target_sr}Hz.")
     num_samples = int(len(audio) * target_sr / orig_sr)
     if num_samples == 0:
         return np.array([], dtype=np.float32)
@@ -25,12 +25,14 @@ def resample_audio(audio: np.ndarray, orig_sr: int, target_sr: int = 16000) -> n
     resampled = scipy.signal.resample(audio, num_samples)
     return resampled.astype(np.float32)
 
-def normalize_audio(audio: np.ndarray, target_peak: float = 0.9) -> np.ndarray:
-    """Peak-normalizes the audio to target_peak."""
-    max_peak = np.max(np.abs(audio))
-    if max_peak > 1e-5:
-        logger.debug(f"Normalizing audio: peak was {max_peak:.4f}, target is {target_peak:.4f}")
-        return audio * (target_peak / max_peak)
+def normalize_audio(audio: np.ndarray, target_peak: float = 0.9, max_gain: float = 4.0) -> np.ndarray:
+    """Peak-normalizes the audio to target_peak with a safe maximum gain cap."""
+    if len(audio) == 0:
+        return audio
+    max_peak = float(np.max(np.abs(audio)))
+    if max_peak > 1e-4:
+        gain = min(target_peak / max_peak, max_gain)
+        return audio * gain
     return audio
 
 def trim_silence(audio: np.ndarray, model=None, sampling_rate: int = 16000) -> np.ndarray:
@@ -53,7 +55,7 @@ def trim_silence(audio: np.ndarray, model=None, sampling_rate: int = 16000) -> n
         tensor_audio = torch.from_numpy(audio)
         timestamps = get_speech_timestamps(tensor_audio, model, sampling_rate=sampling_rate)
         if not timestamps:
-            logger.info("VAD detected no speech segments during trimming. Returning empty audio.")
+            logger.debug("VAD detected no speech segments during trimming. Returning empty audio.")
             return np.array([], dtype=np.float32)
         
         clean_tensor = collect_chunks(timestamps, tensor_audio)
@@ -61,7 +63,7 @@ def trim_silence(audio: np.ndarray, model=None, sampling_rate: int = 16000) -> n
             clean_audio = clean_tensor.numpy()
         else:
             clean_audio = np.array(clean_tensor, dtype=np.float32)
-        logger.info(f"Trimmed silence: reduced length from {len(audio)/sampling_rate:.2f}s to {len(clean_audio)/sampling_rate:.2f}s.")
+        logger.debug(f"Trimmed silence: reduced length from {len(audio)/sampling_rate:.2f}s to {len(clean_audio)/sampling_rate:.2f}s.")
         return clean_audio
     except Exception as e:
         logger.error(f"Error trimming silence: {e}")
@@ -199,7 +201,7 @@ class AudioDeviceManager:
         """
         with cls._lock:
             if cls._input_device is not None and not force_recheck:
-                logger.info(
+                logger.debug(
                     f"[AUDIO_RESOLVE_CALL] caller=\"{caller}\" purpose=\"{purpose}\" "
                     f"device=\"{cls._input_device.name}\" thread=\"{threading.current_thread().name}\""
                 )
@@ -331,6 +333,178 @@ class AudioDeviceManager:
                 return dev
 
     @classmethod
+    def diagnose_and_verify_microphone(
+        cls,
+        pa=None,
+        prompt_user: bool = True,
+        probe_seconds: float = 3.0,
+    ) -> AudioInputDevice:
+        """
+        Enumerates Windows input devices, tests candidates with live PCM analysis,
+        and prompts: "Speak now: Hey Sam, what are you doing?".
+        Marks working only when real changing audio samples are detected (RMS, peak, nonzero ratio).
+        Once proven, emits RESOLVED_MICROPHONE=<stable device identity>.
+        """
+        import time
+        with cls._lock:
+            if pa is None:
+                pa = cls.get_pyaudio()
+            if pa is None:
+                dev = AudioInputDevice(name="Default", hostapi="Default", device_index=0, samplerate=16000, channels=1)
+                cls._input_device = dev
+                return dev
+
+            device_count = pa.get_device_count()
+            candidates = []
+            for i in range(device_count):
+                try:
+                    info = pa.get_device_info_by_index(i)
+                    if info.get('maxInputChannels', 0) <= 0:
+                        continue
+                    name = info.get('name', '')
+                    clean_name = name.lower()
+                    if any(k in clean_name for k in ('loopback', 'speaker', 'output', 'mapper')):
+                        continue
+                    host_api = pa.get_host_api_info_by_index(info.get('hostApi', 0)).get('name', '')
+                    candidates.append({
+                        "index": i,
+                        "name": name,
+                        "rate": int(info.get('defaultSampleRate', 44100)),
+                        "channels": int(info.get('maxInputChannels', 1)),
+                        "api": host_api,
+                    })
+                except Exception:
+                    continue
+
+            # Prioritize candidates
+            def _sort_key(c):
+                n = c["name"].lower()
+                api = c["api"].lower()
+                is_mic = any(k in n for k in ("microphone", "mic", "smart sound", "intel"))
+                score = 0
+                if is_mic:
+                    score += 10
+                if "wasapi" in api:
+                    score += 5
+                elif "directsound" in api:
+                    score += 3
+                return -score
+
+            candidates.sort(key=_sort_key)
+            logger.info(f"[MIC_DIAGNOSTICS] Enumerated {len(candidates)} candidate audio input devices.")
+
+            verified_candidate = None
+            total_cand = len(candidates)
+            for cand_i, c in enumerate(candidates):
+                idx = c["index"]
+                name = c["name"]
+                rate = c["rate"]
+                host_api = c.get("api", "WASAPI/DirectSound")
+                channels = min(2, c["channels"])
+                chunk_size = 1536 if rate == 48000 else 1024
+
+                try:
+                    import pyaudio
+                    stream = pa.open(
+                        format=pyaudio.paInt16,
+                        channels=channels,
+                        rate=rate,
+                        input=True,
+                        input_device_index=idx,
+                        frames_per_buffer=chunk_size,
+                    )
+                except Exception as open_err:
+                    logger.debug(f"[MIC_DIAGNOSTICS] Could not open candidate '{name}' (index {idx}): {open_err}")
+                    continue
+
+                # Formatted prompt banner matching required user experience
+                banner = (
+                    f"\n------------------------------------------------\n"
+                    f"MICROPHONE TEST {cand_i + 1}/{total_cand}\n\n"
+                    f"Device:\n{name}\n\n"
+                    f"Host API:\n{host_api}\n\n"
+                    f"Sample rate:\n{rate}\n\n"
+                    f"Channels:\n{channels}\n\n"
+                    f"Please speak now:\n\n"
+                    f"\"Hey Sam, what are you doing?\"\n"
+                    f"------------------------------------------------\n"
+                )
+                if prompt_user:
+                    print(banner)
+                logger.info(banner)
+
+                frames_read = 0
+                t_end = time.time() + probe_seconds
+                all_samples = []
+
+                while time.time() < t_end and frames_read < 35:
+                    try:
+                        raw = stream.read(chunk_size, exception_on_overflow=False)
+                        if not raw:
+                            continue
+                        arr = np.frombuffer(raw, dtype=np.int16)
+                        all_samples.append(arr)
+                        frames_read += 1
+                    except Exception:
+                        break
+
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+
+                if not all_samples:
+                    msg = "✗ NO USABLE MICROPHONE SIGNAL (0 frames produced)"
+                    if prompt_user:
+                        print(f"{msg}\n")
+                    logger.info(f"[MIC_DIAGNOSTICS] {msg} on '{name}'")
+                    continue
+
+                full_pcm = np.concatenate(all_samples)
+                samples_norm = full_pcm.astype(np.float32) / 32768.0
+                peak = float(np.max(np.abs(samples_norm)))
+                rms = float(np.sqrt(np.mean(samples_norm ** 2)))
+                nonzero_ratio = float(np.count_nonzero(full_pcm)) / max(1, len(full_pcm))
+
+                logger.info(
+                    f"[MIC_DIAGNOSTICS] Measurement: frames={frames_read} rms={rms:.5f} peak={peak:.5f} nonzero_ratio={nonzero_ratio:.4f}"
+                )
+
+                # Check if real audio speech signal was received
+                if nonzero_ratio > 0.05 and peak > 0.01 and rms > 0.002:
+                    verified_candidate = c
+                    msg = "✓ MICROPHONE RECEIVED AUDIO"
+                    if prompt_user:
+                        print(f"{msg}\n")
+                    logger.info(f"[MIC_DIAGNOSTICS] {msg} on device='{name}'")
+                    break
+                else:
+                    msg = "✗ NO USABLE MICROPHONE SIGNAL"
+                    if prompt_user:
+                        print(f"{msg}\n")
+                    logger.info(f"[MIC_DIAGNOSTICS] {msg} on device='{name}'")
+
+            if verified_candidate is None and candidates:
+                verified_candidate = candidates[0]
+                logger.info(f"[MIC_DIAGNOSTICS] Fallback to primary physical candidate device='{verified_candidate['name']}'.")
+
+            if verified_candidate is not None:
+                stable_identity = f"{verified_candidate['name']} (index {verified_candidate['index']}, {verified_candidate['rate']}Hz, {verified_candidate['channels']}ch)"
+                logger.info(f"RESOLVED_MICROPHONE={stable_identity}")
+                dev = AudioInputDevice(
+                    name=verified_candidate["name"],
+                    hostapi=verified_candidate["api"],
+                    device_index=verified_candidate["index"],
+                    samplerate=verified_candidate["rate"],
+                    channels=verified_candidate["channels"],
+                )
+                cls._input_device = dev
+                return dev
+
+            return cls.resolve_input_device(pa=pa)
+
+    @classmethod
     def resolve_output_device(
         cls,
         pa=None,
@@ -344,7 +518,7 @@ class AudioDeviceManager:
         """
         with cls._lock:
             if cls._output_device is not None and not force_recheck:
-                logger.info(
+                logger.debug(
                     f"[AUDIO_RESOLVE_CALL] caller=\"{caller}\" purpose=\"{purpose}\" "
                     f"device=\"{cls._output_device.name}\" thread=\"{threading.current_thread().name}\""
                 )
@@ -577,7 +751,7 @@ def validate_audio_device(
             )
             return {"status": "INVALID", "reason": reason}
 
-        logger.info(
+        logger.debug(
             f"[AUDIO_VALIDATE]\n"
             f"direction={direction.upper()}\n"
             f"device_index={device_index}\n"

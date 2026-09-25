@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import uuid
 import time
@@ -400,11 +401,14 @@ class ConversationManager:
                 context += f"- [{m.get('project_name')}] {m.get('content')}\n"
             context += "\n"
 
-        # Episodic memories semantic context
+        # Episodic memories semantic context (non-blocking: bounded timeout so embeddings never stall voice)
         try:
+            from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
             from memory.episodic_memory import get_episodic_memory_manager
             episodic_mgr = get_episodic_memory_manager()
-            relevant_episodics = episodic_mgr.retrieve_relevant_memories(user_input, active_project=active_project, limit=5, threshold=0.7)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(episodic_mgr.retrieve_relevant_memories, user_input, active_project, 5, 0.7)
+                relevant_episodics = fut.result(timeout=0.35)
             if relevant_episodics:
                 context += "Relevant Past Experiences / Episodic Memories:\n"
                 for em in relevant_episodics:
@@ -413,7 +417,7 @@ class ConversationManager:
                         context += f"  * Follow-up: {em.get('follow_up')}\n"
                 context += "\n"
         except Exception as e:
-            logger.warning(f"[ConversationManager] Failed to get episodic memories context: {e}")
+            logger.debug(f"[ConversationManager] Episodic memories retrieval bypassed/timed out: {e}")
 
         # Action history context
         history = db.history.recent(10)
@@ -947,6 +951,14 @@ class ConversationManager:
             or goal_status is None
         )
 
+        is_spotify_playback = (
+            ("spotify" in original_command.lower() and any(w in original_command.lower() for w in ("play", "song", "listen", "search")))
+            or any(
+                isinstance(r, dict) and str(r.get("action", "")).startswith("spotify_")
+                for r in execution_results
+            )
+        )
+
         if not all_success or not valid_completed_status:
             last_err = ""
             for r in reversed(execution_results):
@@ -961,9 +973,33 @@ class ConversationManager:
                     if err_candidate:
                         last_err = err_candidate
                         break
+            if is_spotify_playback:
+                return "Sorry, I couldn't play that on Spotify." if not last_err else f"Sorry, I couldn't play that on Spotify: {last_err}"
             if last_err:
                 return f"Sorry, the action failed: {last_err}"
             return "Sorry, I couldn't complete that action."
+
+        if is_spotify_playback:
+            track = ""
+            for r in execution_results:
+                if isinstance(r, dict):
+                    track = r.get("_current_track") or r.get("track") or r.get("parameters", {}).get("_current_track", "")
+                    if track:
+                        break
+            q = ""
+            for r in execution_results:
+                if isinstance(r, dict) and r.get("query"):
+                    q = r.get("query")
+                    break
+            if not q:
+                m_q = re.search(r'\bplay\s+(.+?)(?:\s+(?:on|in)\s+spotify|\s+songs?|$)', original_command, re.IGNORECASE)
+                if m_q:
+                    q = m_q.group(1).strip()
+            if track and track != "None":
+                return f"Playing {track} on Spotify."
+            if q:
+                return f"Playing {q} on Spotify."
+            return "Playing on Spotify."
 
         logger.info("[TRACE] AI_OUTCOME_REQUEST")
         prompt = f"""You are Sam, the intelligent personal desktop AI assistant.

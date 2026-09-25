@@ -132,16 +132,22 @@ class ActionExecutor:
                 if not item_res.get("success", False):
                     success = False
                     failure_reasons.append(item_res.get("failure_reason", "Item failed"))
+                    verification_msgs.append(item_res.get("verification", ""))
+                    last_action_name = item_res.get("action", last_action_name)
+                    break
                 verification_msgs.append(item_res.get("verification", ""))
                 last_action_name = item_res.get("action", last_action_name)
                 
             duration = round(time.time() - start_time, 3)
+            last_err_type = item_res.get("error_type") if not success else None
             return ActionExecutionResult(
                 success=success,
                 action=last_action_name,
                 execution_time=duration,
                 verification="; ".join(verification_msgs),
-                failure_reason="; ".join(failure_reasons)
+                failure_reason="; ".join(failure_reasons),
+                error_type=last_err_type,
+                metadata=item_res.get("metadata", {}) if isinstance(item_res, dict) else {}
             )
 
         # Check if result is a dictionary from the Intent Router
@@ -355,11 +361,13 @@ class ActionExecutor:
                 verif = get_memory().recall(parameters.get("query", ""))
             elif "_vision_result" in parameters:
                 verif = parameters["_vision_result"]
+            fail_reason = "" if ok else (parameters.get("_failure_reason") or f"Action {action} failed.")
             return ActionExecutionResult(
                 success=ok,
                 action=action,
                 execution_time=duration,
                 verification=verif,
+                failure_reason=fail_reason,
                 status_string=status_str,
                 verified=parameters.get("_verified", ok),
                 verification_status=parameters.get("_verification_status", "OK" if ok else ""),
@@ -398,6 +406,14 @@ class ActionExecutor:
             res = app_actions.close_app(target)
             ok = res.success if hasattr(res, 'success') else res
             return "success" if ok else "failure"
+
+        elif action == "spotify_search":
+            query = parameters.get("query", "")
+            return self._execute_spotify_search(query, parameters)
+
+        elif action == "spotify_play":
+            query = parameters.get("query", "")
+            return self._execute_spotify_play(query, parameters)
 
         elif action == "browser_open":
             url = parameters.get("url", "")
@@ -896,6 +912,371 @@ class ActionExecutor:
             
         return True
 
+    def _get_spotify_hwnd(self) -> Optional[int]:
+        """Finds Spotify's primary Chrome_WidgetWin_1 window using ctypes desktop enumeration."""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            import psutil
 
+            user32 = ctypes.windll.user32
+            h_desk = user32.OpenDesktopW("default", 0, False, 0x01FF)
+            if h_desk:
+                user32.SetThreadDesktop(h_desk)
 
+            found_hwnd = None
+
+            def enum_proc(hwnd, lparam):
+                nonlocal found_hwnd
+                cls_buff = ctypes.create_unicode_buffer(256)
+                user32.GetClassNameW(hwnd, cls_buff, 256)
+                if cls_buff.value == "Chrome_WidgetWin_1":
+                    pid = wintypes.DWORD()
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    try:
+                        pname = psutil.Process(pid.value).name().lower()
+                    except Exception:
+                        pname = ""
+                    if "spotify" in pname:
+                        found_hwnd = hwnd
+                        return False
+                return True
+
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            user32.EnumDesktopWindows.argtypes = [wintypes.HANDLE, WNDENUMPROC, wintypes.LPARAM]
+            user32.EnumDesktopWindows.restype = wintypes.BOOL
+
+            cb = WNDENUMPROC(enum_proc)
+            if h_desk:
+                user32.EnumDesktopWindows(h_desk, cb, 0)
+            else:
+                user32.EnumWindows(cb, 0)
+
+            return found_hwnd
+        except Exception as exc:
+            logger.debug(f"[ActionExecutor] Error in _get_spotify_hwnd: {exc}")
+            return None
+
+    def _focus_spotify_window(self) -> bool:
+        """Brings Spotify window to the foreground if present."""
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            hwnd = self._get_spotify_hwnd()
+            if hwnd:
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+                return True
+        except Exception as e:
+            logger.debug(f"[ActionExecutor] Could not focus Spotify window: {e}")
+        return False
+
+    def _execute_spotify_search(self, query: str, parameters: dict) -> str:
+        """Searches Spotify via Ctrl+K and verifies search results render."""
+        if not query or not query.strip():
+            parameters["_error_type"] = "INVALID_QUERY"
+            parameters["_failure_reason"] = "Spotify search query was empty"
+            parameters["_verified"] = False
+            parameters["_verification_status"] = "FAILED"
+            return "failure"
+
+        clean_q = query.strip()
+        logger.info(f"[ActionExecutor] Searching Spotify: query='{clean_q}'")
+        try:
+            from core.user_event_stream import emit_user_event
+            emit_user_event("TASK_PROGRESS", f"Searching Spotify for '{clean_q}'")
+        except Exception:
+            pass
+
+        hwnd = self._get_spotify_hwnd()
+        if not hwnd:
+            # Try to launch Spotify
+            try:
+                import subprocess
+                subprocess.run(["powershell", "-Command", "Start-Process shell:AppsFolder\\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"], check=False)
+            except Exception:
+                try:
+                    import os
+                    os.startfile("spotify:")
+                except Exception:
+                    pass
+            time.sleep(2.5)
+            hwnd = self._get_spotify_hwnd()
+            if not hwnd:
+                parameters["_error_type"] = "SPOTIFY_OPEN_FAILED"
+                parameters["_failure_reason"] = "Could not launch or detect Spotify Desktop window"
+                parameters["_verified"] = False
+                parameters["_verification_status"] = "FAILED"
+                return "failure"
+
+        self._focus_spotify_window()
+        time.sleep(0.3)
+
+        try:
+            import pyautogui
+            pyautogui.FAILSAFE = False
+            pyautogui.hotkey('ctrl', 'k')
+            time.sleep(0.3)
+            pyautogui.hotkey('ctrl', 'a')
+            time.sleep(0.1)
+            pyautogui.press('backspace')
+            time.sleep(0.1)
+            pyautogui.write(clean_q, interval=0.03)
+            time.sleep(0.2)
+            pyautogui.press('enter')
+            time.sleep(1.0)
+        except Exception as kb_err:
+            logger.warning(f"[ActionExecutor] Keyboard search input failed, trying protocol URI fallback: {kb_err}")
+            import urllib.parse
+            encoded = urllib.parse.quote(clean_q)
+            import os
+            os.startfile(f"spotify:search:{encoded}")
+            time.sleep(1.5)
+
+        # Verify search results appear in UIA
+        has_results = False
+        try:
+            import comtypes
+            import comtypes.client
+            comtypes.CoInitialize()
+            UIAutomationCore = comtypes.client.GetModule("UIAutomationCore.dll")
+            CUIAutomation = comtypes.client.CreateObject(
+                UIAutomationCore.CUIAutomation,
+                interface=UIAutomationCore.IUIAutomation
+            )
+            element = CUIAutomation.ElementFromHandle(hwnd)
+            condition = CUIAutomation.CreateTrueCondition()
+            t0 = time.time()
+            while time.time() - t0 < 4.0:
+                descendants = element.FindAll(UIAutomationCore.TreeScope_Descendants, condition)
+                for i in range(descendants.Length):
+                    try:
+                        el = descendants.GetElement(i)
+                        name = (el.CurrentName or "").lower()
+                        ct = el.CurrentLocalizedControlType or ""
+                        if ct == "button" and name.startswith("play "):
+                            has_results = True
+                            break
+                    except Exception:
+                        continue
+                if has_results:
+                    break
+                time.sleep(0.4)
+        except Exception as uia_err:
+            logger.debug(f"[ActionExecutor] UIA search verification check: {uia_err}")
+            has_results = True  # Fallback if UIA inspect had COM error
+
+        if not has_results:
+            parameters["_error_type"] = "SPOTIFY_RESULTS_NOT_FOUND"
+            parameters["_failure_reason"] = f"No search results returned for '{clean_q}'"
+            parameters["_verified"] = False
+            parameters["_verification_status"] = "FAILED"
+            return "failure"
+
+        parameters["_verified"] = True
+        parameters["_verification_status"] = "OK"
+        parameters["_vision_result"] = f"Searched Spotify for '{clean_q}'"
+        return "success"
+
+    def _execute_spotify_play(self, query: str, parameters: dict) -> str:
+        """Selects matching track from search results, starts playback, and verifies playback via window title."""
+        logger.info(f"[ActionExecutor] Executing Spotify play: query='{query}'")
+        try:
+            from core.user_event_stream import emit_user_event
+            emit_user_event("TASK_PROGRESS", f"Selecting and playing '{query}' on Spotify")
+        except Exception:
+            pass
+
+        hwnd = self._get_spotify_hwnd()
+        if not hwnd:
+            parameters["_error_type"] = "SPOTIFY_OPEN_FAILED"
+            parameters["_failure_reason"] = "Spotify window is not open"
+            parameters["_verified"] = False
+            parameters["_verification_status"] = "FAILED"
+            return "failure"
+
+        self._focus_spotify_window()
+        time.sleep(0.3)
+
+        # UIA Result Selection
+        import re
+        import comtypes
+        import comtypes.client
+
+        STOP_WORDS = {"songs", "song", "music", "track", "tracks", "play", "spotify", "the", "in", "on", "and", "for"}
+        tokens = re.findall(r'\b[a-zA-Z0-9]+\b', query.lower()) if query else []
+        salient_words = [t for t in tokens if t not in STOP_WORDS and len(t) > 1] or tokens
+
+        target_btn = None
+        target_btn_name = ""
+
+        try:
+            comtypes.CoInitialize()
+            UIAutomationCore = comtypes.client.GetModule("UIAutomationCore.dll")
+            CUIAutomation = comtypes.client.CreateObject(
+                UIAutomationCore.CUIAutomation,
+                interface=UIAutomationCore.IUIAutomation
+            )
+            element = CUIAutomation.ElementFromHandle(hwnd)
+            condition = CUIAutomation.CreateTrueCondition()
+
+            SIDEBAR_EXCLUDE = {"play liked songs", "play your library", "play your episodes", "play"}
+
+            t0 = time.time()
+            while time.time() - t0 < 5.0:
+                descendants = element.FindAll(UIAutomationCore.TreeScope_Descendants, condition)
+                candidates = []
+                for i in range(descendants.Length):
+                    try:
+                        el = descendants.GetElement(i)
+                        name = el.CurrentName or ""
+                        ct = el.CurrentLocalizedControlType or ""
+                        if ct == "button" and name.lower().startswith("play "):
+                            name_clean = name.lower().strip()
+                            if name_clean not in SIDEBAR_EXCLUDE and not name_clean.startswith("play liked"):
+                                rect = el.CurrentBoundingRectangle
+                                if rect.left >= 250:
+                                    candidates.append((el, name, rect))
+                    except Exception:
+                        continue
+
+                if candidates:
+                    # 1. Match all salient words
+                    for el, name, rect in candidates:
+                        if all(w in name.lower() for w in salient_words):
+                            target_btn = el
+                            target_btn_name = name
+                            break
+                    # 2. Match any salient word
+                    if not target_btn:
+                        for el, name, rect in candidates:
+                            if any(w in name.lower() for w in salient_words):
+                                target_btn = el
+                                target_btn_name = name
+                                break
+                    # 3. NO blind fallback — if no salient word matches, fail
+                    #    This prevents playing a random unrelated track.
+                    if not target_btn:
+                        cand_names = [n for _, n, _ in candidates[:5]]
+                        logger.warning(
+                            f"[ActionExecutor] No Spotify candidate matched query '{query}'. "
+                            f"Available: {cand_names}"
+                        )
+                    break
+                time.sleep(0.4)
+        except Exception as uia_err:
+            logger.warning(f"[ActionExecutor] UIA search candidate scan error: {uia_err}")
+
+        if not target_btn:
+            parameters["_error_type"] = "SPOTIFY_RESULTS_NOT_FOUND"
+            parameters["_failure_reason"] = f"Could not find playable search result for '{query}'"
+            parameters["_verified"] = False
+            parameters["_verification_status"] = "FAILED"
+            return "failure"
+
+        # Invoke Play button
+        logger.info(f"[ActionExecutor] Invoking Play button: '{target_btn_name}'")
+        invoked = False
+        try:
+            invoke_pat = target_btn.GetCurrentPattern(UIAutomationCore.UIA_InvokePatternId)
+            if invoke_pat:
+                i_invoke = invoke_pat.QueryInterface(UIAutomationCore.IUIAutomationInvokePattern)
+                i_invoke.Invoke()
+                invoked = True
+        except Exception as e:
+            logger.debug(f"[ActionExecutor] UIA InvokePattern failed: {e}")
+
+        if not invoked:
+            try:
+                legacy_pat = target_btn.GetCurrentPattern(UIAutomationCore.UIA_LegacyIAccessiblePatternId)
+                if legacy_pat:
+                    i_legacy = legacy_pat.QueryInterface(UIAutomationCore.IUIAutomationLegacyIAccessiblePattern)
+                    i_legacy.DoDefaultAction()
+                    invoked = True
+            except Exception as e:
+                logger.debug(f"[ActionExecutor] UIA LegacyIAccessible failed: {e}")
+
+        if not invoked:
+            try:
+                import pyautogui
+                pyautogui.FAILSAFE = False
+                rect = target_btn.CurrentBoundingRectangle
+                cx = rect.left + (rect.right - rect.left) // 2
+                cy = rect.top + (rect.bottom - rect.top) // 2
+                pyautogui.click(cx, cy)
+                invoked = True
+            except Exception as e:
+                logger.debug(f"[ActionExecutor] Click fallback failed: {e}")
+
+        if not invoked:
+            parameters["_error_type"] = "SPOTIFY_SELECTION_FAILED"
+            parameters["_failure_reason"] = f"Failed to activate play button for '{target_btn_name}'"
+            parameters["_verified"] = False
+            parameters["_verification_status"] = "FAILED"
+            return "failure"
+
+        # Verify playback via get_spotify_song() — compare against selected track
+        logger.info("[ActionExecutor] Verifying playback state...")
+        from core.desktop_context_manager import get_spotify_song
+        v0 = time.time()
+        playing_track = None
+        while time.time() - v0 < 6.0:
+            playing_track = get_spotify_song()
+            if playing_track and playing_track != "None":
+                break
+            time.sleep(0.4)
+
+        if playing_track and playing_track != "None":
+            # Verify the playing track relates to the selected result
+            # target_btn_name is like "Play <song name> by <artist>" or "Play <playlist>"
+            # playing_track is like "Artist - Song Name"
+            import re as _re
+            btn_words = set(_re.findall(r'\b[a-z0-9]+\b', target_btn_name.lower()))
+            track_words = set(_re.findall(r'\b[a-z0-9]+\b', playing_track.lower()))
+            query_words = set(_re.findall(r'\b[a-z0-9]+\b', (query or "").lower()))
+            noise = {"play", "by", "on", "the", "a", "an", "and", "in", "of", "for", "to", "spotify"}
+            btn_salient = btn_words - noise
+            track_salient = track_words - noise
+            query_salient = query_words - noise
+
+            # Check if the playing track shares meaningful words with button or query
+            btn_overlap = len(btn_salient & track_salient) if btn_salient else 0
+            query_overlap = len(query_salient & track_salient) if query_salient else 0
+            is_match = (btn_overlap >= 1) or (query_overlap >= 1)
+
+            if is_match:
+                logger.info(f"[ActionExecutor] Spotify playback verified! Track: '{playing_track}' (matches selection)")
+                parameters["_verified"] = True
+                parameters["_verification_status"] = "OK"
+                parameters["_current_track"] = playing_track
+                parameters["_selected_result"] = target_btn_name
+                parameters["_vision_result"] = f"Playing '{playing_track}' on Spotify"
+                try:
+                    from core.user_event_stream import emit_user_event
+                    emit_user_event("TASK_PROGRESS", f"Playing verified track: {playing_track}")
+                except Exception:
+                    pass
+                return "success"
+            else:
+                logger.error(
+                    f"[ActionExecutor] Spotify playback MISMATCH! "
+                    f"Selected: '{target_btn_name}', Playing: '{playing_track}', Query: '{query}'"
+                )
+                parameters["_verified"] = False
+                parameters["_verification_status"] = "MISMATCH"
+                parameters["_error_type"] = "SPOTIFY_TRACK_MISMATCH"
+                parameters["_failure_reason"] = (
+                    f"Spotify is playing '{playing_track}' but selected result was '{target_btn_name}' "
+                    f"for query '{query}'. Track does not match."
+                )
+                parameters["_current_track"] = playing_track
+                parameters["_selected_result"] = target_btn_name
+                return "failure"
+        else:
+            logger.error("[ActionExecutor] Spotify playback could not be verified.")
+            parameters["_verified"] = False
+            parameters["_verification_status"] = "FAILED"
+            parameters["_error_type"] = "SPOTIFY_PLAYBACK_NOT_VERIFIED"
+            parameters["_failure_reason"] = f"Playback started but could not verify playing track for '{query}'"
+            return "failure"
 

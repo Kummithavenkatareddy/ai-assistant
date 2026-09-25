@@ -48,7 +48,11 @@ class SpeechToTextEngine(ABC):
         self,
         audio_data: np.ndarray,
         cancellation_token: Optional[threading.Event] = None,
-        beam_size: int = 1
+        beam_size: int = 1,
+        language: Optional[str] = None,
+        initial_prompt: Optional[str] = None,
+        condition_on_previous_text: bool = False,
+        temperature: float = 0.0,
     ) -> TranscriptionResult:
         """Transcribes audio samples (16kHz mono float32) into text."""
         pass
@@ -128,7 +132,10 @@ class FasterWhisperSTT(SpeechToTextEngine):
         audio_data: np.ndarray,
         cancellation_token: Optional[threading.Event] = None,
         beam_size: Optional[int] = None,
-        language: Optional[str] = None
+        language: Optional[str] = None,
+        initial_prompt: Optional[str] = None,
+        condition_on_previous_text: bool = False,
+        temperature: float = 0.0,
     ) -> TranscriptionResult:
         """
         Transcribes 16kHz float32 audio numpy array.
@@ -150,11 +157,19 @@ class FasterWhisperSTT(SpeechToTextEngine):
 
         t0 = time.time()
         try:
+            transcribe_kwargs = {
+                "beam_size": use_beam,
+                "language": use_lang,
+                "vad_filter": True,
+                "condition_on_previous_text": condition_on_previous_text,
+                "temperature": temperature,
+            }
+            if initial_prompt:
+                transcribe_kwargs["initial_prompt"] = initial_prompt
+
             segments, info = self._model.transcribe(
                 audio_data,
-                beam_size=use_beam,
-                language=use_lang,
-                vad_filter=True
+                **transcribe_kwargs
             )
             segment_list = []
             for seg in segments:
