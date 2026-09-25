@@ -11,6 +11,7 @@ from logs.logger import logger
 from voice_runtime.audio_runtime import get_audio_runtime
 from voice_runtime.tts_runtime import get_tts_runtime
 from voice_runtime.speech_input_runtime import get_speech_input_runtime
+from voice_runtime.audio_input_runtime import get_audio_input_runtime
 from voice_runtime.runtime_state import AudioDeviceStatus
 
 
@@ -23,6 +24,25 @@ class AudioController:
         self._audio_runtime = get_audio_runtime()
         self._tts_runtime = get_tts_runtime()
         self._speech_input = get_speech_input_runtime()
+        self._input_runtime = get_audio_input_runtime()
+
+    def is_mic_active(self) -> bool:
+        """Returns True if the physical microphone runtime is currently streaming."""
+        return self._input_runtime.is_streaming()
+
+    def toggle_microphone(self) -> bool:
+        """
+        Toggles physical microphone streaming state through AudioInputRuntime.
+        Returns the new active streaming state (True if ON, False if OFF).
+        """
+        if self._input_runtime.is_streaming():
+            self._input_runtime.stop()
+            logger.info("[AudioController] Microphone toggled OFF via AudioInputRuntime.")
+            return False
+        else:
+            success = self._input_runtime.start()
+            logger.info(f"[AudioController] Microphone toggled ON via AudioInputRuntime (success={success}).")
+            return self._input_runtime.is_streaming()
 
     def test_speaker(self) -> None:
         """Plays test tone on background thread to prevent blocking Qt event loop."""

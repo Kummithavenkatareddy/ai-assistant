@@ -272,6 +272,22 @@ class AssistantManager:
             self.wake_word.start(audio_device=resolved_mic)
             logger.info("[STARTUP] WAKE_READY")
 
+        # Initialize AudioInputRuntime (single physical mic owner) and ConversationSession
+        try:
+            from voice_runtime.audio_input_runtime import get_audio_input_runtime
+            from voice_runtime.conversation_session import get_conversation_session
+            self.audio_runtime = get_audio_input_runtime()
+            self.audio_runtime.start()
+
+            self.conversation_session = get_conversation_session()
+            if getattr(self, "wake_word", None) and getattr(self.wake_word, "detector", None):
+                self.conversation_session.wake_detector = self.wake_word.detector
+            self.conversation_session.audio_input_runtime = self.audio_runtime
+            self.conversation_session.start()
+            logger.info("[AssistantManager] Live ConversationSession started with AudioInputRuntime.")
+        except Exception as exc:
+            logger.warning(f"[AssistantManager] Failed to start ConversationSession: {exc}")
+
         # Initialize and start wake word background thread or continuous listening loop
         if self._running or (self.supervisor and self.is_wakeword_running()):
             logger.warning("[AssistantManager] Assistant is already running.")
@@ -373,6 +389,16 @@ class AssistantManager:
             
         self.lifecycle.stop()
         self._running = False
+        if getattr(self, "conversation_session", None):
+            try:
+                self.conversation_session.stop()
+            except Exception as e:
+                logger.error(f"[AssistantManager] Failed to stop ConversationSession: {e}")
+        if getattr(self, "audio_runtime", None):
+            try:
+                self.audio_runtime.stop()
+            except Exception as e:
+                logger.error(f"[AssistantManager] Failed to stop AudioInputRuntime: {e}")
         if getattr(self, "voice_pipeline", None):
             try:
                 self.voice_pipeline.stop()
@@ -390,6 +416,17 @@ class AssistantManager:
         logger.info("[VOICE] Wake listener started")
         logger.info("[VOICE] Wake listener ready")
         logger.info("[VOICE] LISTENING_FOR_WAKE")
+
+        if getattr(self, "conversation_session", None) and getattr(self, "audio_runtime", None):
+            logger.info("[VOICE] Live ConversationSession active; monitoring conversation state.")
+            while self._running:
+                cs_state = getattr(self.conversation_session, "state", None)
+                if cs_state:
+                    self.audio_state = cs_state.value
+                time.sleep(0.5)
+            logger.info("[AssistantManager] Voice supervisor loop exited.")
+            return
+
         from core.unified_input_pipeline import get_unified_pipeline
         from speech.speak import interrupt_speech
 

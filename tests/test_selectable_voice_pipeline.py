@@ -50,6 +50,8 @@ def clean_env():
     orig_gemini_key = os.environ.get("GEMINI_API_KEY")
     orig_google_key = os.environ.get("GOOGLE_API_KEY")
     os.environ.pop("SAM_VOICE_PROVIDER", None)
+    os.environ.pop("SAM_VOICE_MODE", None)
+    os.environ.pop("SAM_VOICE_ENGINE", None)
     release_microphone_lock()
     set_active_voice_pipeline(None)
     

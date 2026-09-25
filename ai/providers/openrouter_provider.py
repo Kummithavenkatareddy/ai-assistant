@@ -24,13 +24,12 @@ def is_model_available(model_name: str) -> bool:
     return time.time() >= cooldown_until
 
 DEFAULT_FREE_CHAT_MODELS = [
-    "nex-agi/nex-n2.5-mini:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "google/gemini-2.0-flash-exp:free",
+    "qwen/qwen3.8-27b:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "liquid/lfm-2.5-2.6b:free",
 ]
 
 DEFAULT_FREE_VISION_MODELS = [
-    "inclusionai/ling-3.0-flash-vl:free",
     "google/gemma-4-31b-it:free",
     "google/gemma-4-26b-a4b-it:free",
 ]

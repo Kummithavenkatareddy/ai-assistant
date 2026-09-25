@@ -74,11 +74,9 @@ class ActionExecutor:
         """
         _CONFIDENCE_THRESHOLD = 0.65
         try:
-            from core.local_model_engine import get_local_model_engine, parse_robust_json, LocalInferenceError
-            engine = get_local_model_engine()
-
-            result = engine.analyze_image(
-                image,
+            from ai.providers.factory import get_provider
+            local_prov = get_provider("local")
+            res = local_prov.vision(
                 prompt=(
                     "Output raw JSON only. Do not add markdown backticks, explanations, or preambles. "
                     "Identify all UI elements on this screen. "
@@ -86,11 +84,14 @@ class ActionExecutor:
                     "visible_elements (array of {type, label, confidence, bounding_box, text}), "
                     "important_text, errors, ocr_text."
                 ),
+                image_data=image,
             )
-
-            if result.get("parse_error"):
-                logger.warning("[ActionExecutor] Local vision returned unparseable output.")
-                return None
+            raw_text = res.get("text", "")
+            try:
+                result = json.loads(raw_text)
+            except Exception:
+                from core.local_model_engine import parse_robust_json
+                result = parse_robust_json(raw_text) or {}
 
             # Confidence gate
             elements = result.get("visible_elements", [])

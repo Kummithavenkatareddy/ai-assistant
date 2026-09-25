@@ -27,7 +27,8 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
     QLabel, QFrame, QPushButton, QStackedWidget, QTableWidget,
     QTableWidgetItem, QHeaderView, QRadioButton, QButtonGroup,
-    QLineEdit, QComboBox, QProgressBar, QScrollArea, QMessageBox
+    QLineEdit, QComboBox, QProgressBar, QScrollArea, QMessageBox,
+    QDoubleSpinBox, QCheckBox, QSpinBox
 )
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QFont, QColor, QKeySequence, QShortcut
@@ -63,8 +64,10 @@ class SamMainWindow(QMainWindow):
     Main Desktop Control Center Window with 6-Page Left Sidebar Navigation.
     """
 
-    def __init__(self, assistant=None, shutdown_event: Optional[threading.Event] = None, parent=None):
+    def __init__(self, assistant=None, shutdown_event: Optional[threading.Event] = None, parent=None, **kwargs):
         super().__init__(parent)
+        if assistant is None and "assistant_manager" in kwargs:
+            assistant = kwargs["assistant_manager"]
         self.assistant = assistant
         self.shutdown_event = shutdown_event or threading.Event()
 
@@ -82,6 +85,7 @@ class SamMainWindow(QMainWindow):
         self._build_shell()
         self._bind_signals()
         self._setup_shortcuts()
+        self._sync_microphone_state()
 
         # Start periodic telemetry timer for System/Agents/Tasks/Files
         self._telemetry_timer = QTimer(self)
@@ -561,18 +565,21 @@ class SamMainWindow(QMainWindow):
         is_cloud_llm = (get_llm_mode() == "CLOUD")
         is_cloud_voice = (get_voice_pipeline() == "CLOUD")
 
+        from config.settings import get_local_llm_endpoint
+        local_ep = get_local_llm_endpoint()
+
         models_info = [
-            ("Qwen3-1.7B", "Fast Local Planner / Router", "UNLOADED" if is_cloud_llm else "READY"),
-            ("Qwen2.5-VL-7B", "Vision Grounding Heavy Model", "UNLOADED" if is_cloud_llm else "READY"),
+            ("Local Endpoint", f"External Local-AI ({local_ep})", "STANDBY" if is_cloud_llm else "CONFIGURED"),
+            ("OpenRouter", "Cloud LLM Provider Gateway", "CONFIGURED"),
+            ("Gemini", "Google Cloud Multimodal Reasoning", "CONFIGURED"),
             ("Faster-Whisper", "Local Speech-to-Text (STT)", "STANDBY" if is_cloud_voice else "READY"),
             ("Kokoro-82M", "Local Speech Synthesis (TTS)", "STANDBY" if is_cloud_voice else "READY"),
-            ("Gemini Live", "Cloud Realtime Voice Transport", "CONNECTED" if is_cloud_voice else "STANDBY"),
         ]
         for row, (name, profile, status) in enumerate(models_info):
             self.tbl_models.setItem(row, 0, QTableWidgetItem(name))
             self.tbl_models.setItem(row, 1, QTableWidgetItem(profile))
             item_status = QTableWidgetItem(status)
-            color = "#56d364" if status in ("READY", "CONNECTED") else ("#8b949e" if status == "UNLOADED" else "#e3b341")
+            color = "#56d364" if status in ("READY", "CONNECTED", "CONFIGURED") else ("#8b949e" if status == "UNLOADED" else "#e3b341")
             item_status.setForeground(QColor(color))
             self.tbl_models.setItem(row, 2, item_status)
 
@@ -635,69 +642,170 @@ class SamMainWindow(QMainWindow):
 
     # ── PAGE 5: SETTINGS PAGE ────────────────────────────────────────────────
     def _create_settings_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(12)
+        from services.config_manager import get_config_manager
+        self.config_manager = getattr(self.assistant, "config", None) or get_config_manager()
 
-        lbl_sec = QLabel("SYSTEM & ENGINE CONFIGURATION")
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(16, 14, 16, 14)
+        page_layout.setSpacing(10)
+
+        lbl_sec = QLabel("SYSTEM & ENGINE CONFIGURATION (CONFIGMANAGER)")
         lbl_sec.setStyleSheet("color: #58a6ff; font-weight: bold; font-size: 13px; letter-spacing: 1px;")
-        layout.addWidget(lbl_sec)
+        page_layout.addWidget(lbl_sec)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
 
         settings_card = QFrame()
         settings_card.setProperty("class", "card")
         s_layout = QVBoxLayout(settings_card)
-        s_layout.setSpacing(12)
+        s_layout.setSpacing(14)
 
-        # 1. Voice Engine Switcher
-        s_layout.addWidget(QLabel("VOICE PIPELINE (SPEECH I/O):"))
-        current_voice = get_voice_pipeline()
+        # 1. Voice Provider Switcher (LOCAL / SARVAM)
+        s_layout.addWidget(QLabel("1. VOICE PROVIDER (STT & TTS):"))
+        current_voice = self.config_manager.get_voice_provider()
 
         self.btn_group_voice = QButtonGroup(self)
         self.rb_voice_local = QRadioButton("LOCAL (Faster-Whisper STT + Kokoro-82M ONNX TTS)")
-        self.rb_voice_cloud = QRadioButton("CLOUD (Gemini Live native realtime bidirectional audio)")
+        self.rb_voice_sarvam = QRadioButton("SARVAM (Sarvam AI Indian Language Cloud STT + TTS)")
         self.btn_group_voice.addButton(self.rb_voice_local, 1)
-        self.btn_group_voice.addButton(self.rb_voice_cloud, 2)
+        self.btn_group_voice.addButton(self.rb_voice_sarvam, 2)
 
-        if current_voice == "CLOUD":
-            self.rb_voice_cloud.setChecked(True)
+        if current_voice == "SARVAM":
+            self.rb_voice_sarvam.setChecked(True)
         else:
             self.rb_voice_local.setChecked(True)
 
         s_layout.addWidget(self.rb_voice_local)
-        s_layout.addWidget(self.rb_voice_cloud)
+        s_layout.addWidget(self.rb_voice_sarvam)
 
-        # 2. LLM Engine Switcher
-        s_layout.addWidget(QLabel("LLM REASONING MODE:"))
-        current_llm = get_llm_mode()
+        # 2. LLM Provider Switcher (OPENROUTER / GEMINI / LOCAL)
+        s_layout.addWidget(QLabel("2. LLM REASONING PROVIDER:"))
+        current_llm = self.config_manager.get_llm_provider()
 
         self.btn_group_llm = QButtonGroup(self)
-        self.rb_llm_local = QRadioButton("LOCAL (Qwen3-1.7B fast + Qwen2.5-VL-7B complex + Cloud Fallbacks)")
-        self.rb_llm_cloud = QRadioButton("CLOUD (OpenRouter free models pool -> Gemini fallback)")
+        self.rb_llm_local = QRadioButton("LOCAL (External Local-AI Endpoint: http://127.0.0.1:8000/v1)")
+        self.rb_llm_openrouter = QRadioButton("OPENROUTER (Cloud Free Models Pool: DeepSeek, Llama, Qwen)")
+        self.rb_llm_gemini = QRadioButton("GEMINI (Google Gemini Cloud API: Flash & Pro)")
         self.btn_group_llm.addButton(self.rb_llm_local, 1)
-        self.btn_group_llm.addButton(self.rb_llm_cloud, 2)
+        self.btn_group_llm.addButton(self.rb_llm_openrouter, 2)
+        self.btn_group_llm.addButton(self.rb_llm_gemini, 3)
 
-        if current_llm == "CLOUD":
-            self.rb_llm_cloud.setChecked(True)
+        if current_llm == "OPENROUTER":
+            self.rb_llm_openrouter.setChecked(True)
+        elif current_llm == "GEMINI":
+            self.rb_llm_gemini.setChecked(True)
         else:
             self.rb_llm_local.setChecked(True)
 
         s_layout.addWidget(self.rb_llm_local)
-        s_layout.addWidget(self.rb_llm_cloud)
+        s_layout.addWidget(self.rb_llm_openrouter)
+        s_layout.addWidget(self.rb_llm_gemini)
 
-        # 3. Active Configuration Details Card
+        self.rb_llm_local.toggled.connect(self._on_llm_provider_changed)
+        self.rb_llm_openrouter.toggled.connect(self._on_llm_provider_changed)
+        self.rb_llm_gemini.toggled.connect(self._on_llm_provider_changed)
+
+        # 3. Model Selection
+        s_layout.addWidget(QLabel("3. MODEL SELECTION (ACTIVE PROVIDER):"))
+        self.cb_model_selection = QComboBox()
+        self.cb_model_selection.setStyleSheet("background-color: #161b22; border: 1px solid #30363d; padding: 6px; border-radius: 4px; color: #f0f6fc;")
+        self._populate_models_for_provider(current_llm)
+        s_layout.addWidget(self.cb_model_selection)
+
+        # 4. Fallback Order
+        s_layout.addWidget(QLabel("4. LLM FALLBACK ORDER (Comma-separated: OPENROUTER, GEMINI, LOCAL):"))
+        fb_order = self.config_manager.get_fallback_order()
+        self.txt_fallback_order = QLineEdit(", ".join(fb_order))
+        self.txt_fallback_order.setStyleSheet("background-color: #161b22; border: 1px solid #30363d; padding: 6px; border-radius: 4px; color: #f0f6fc;")
+        s_layout.addWidget(self.txt_fallback_order)
+
+        # 5. Wake-Word Settings
+        s_layout.addWidget(QLabel("5. WAKE-WORD CONFIGURATION (hey_sam.onnx):"))
+        ww_cfg = self.config_manager.get_wakeword_settings()
+        ww_grid = QHBoxLayout()
+
+        ww_phrase_col = QVBoxLayout()
+        ww_phrase_col.addWidget(QLabel("Wake Phrase:"))
+        self.txt_wake_phrase = QLineEdit(ww_cfg.get("phrase", "hey sam"))
+        self.txt_wake_phrase.setStyleSheet("background-color: #161b22; border: 1px solid #30363d; padding: 6px; border-radius: 4px; color: #f0f6fc;")
+        ww_phrase_col.addWidget(self.txt_wake_phrase)
+        ww_grid.addLayout(ww_phrase_col)
+
+        ww_thresh_col = QVBoxLayout()
+        ww_thresh_col.addWidget(QLabel("Sensitivity Threshold (0.1 - 1.0):"))
+        self.spin_wake_threshold = QDoubleSpinBox()
+        self.spin_wake_threshold.setRange(0.10, 1.00)
+        self.spin_wake_threshold.setSingleStep(0.05)
+        self.spin_wake_threshold.setValue(float(ww_cfg.get("wake_threshold", 0.50)))
+        self.spin_wake_threshold.setStyleSheet("background-color: #161b22; border: 1px solid #30363d; padding: 6px; border-radius: 4px; color: #f0f6fc;")
+        ww_thresh_col.addWidget(self.spin_wake_threshold)
+        ww_grid.addLayout(ww_thresh_col)
+
+        ww_resp_col = QVBoxLayout()
+        ww_resp_col.addWidget(QLabel("Wake Response Text:"))
+        self.txt_wake_response = QLineEdit(ww_cfg.get("wake_response_text", "Yes?"))
+        self.txt_wake_response.setStyleSheet("background-color: #161b22; border: 1px solid #30363d; padding: 6px; border-radius: 4px; color: #f0f6fc;")
+        ww_resp_col.addWidget(self.txt_wake_response)
+        ww_grid.addLayout(ww_resp_col)
+
+        s_layout.addLayout(ww_grid)
+
+        self.chk_wake_response = QCheckBox("Enable Spoken Wake Acknowledgment (TTS plays response phrase)")
+        self.chk_wake_response.setChecked(bool(ww_cfg.get("wake_response_enabled", True)))
+        s_layout.addWidget(self.chk_wake_response)
+
+        # 6. Conversation Timeout & Safe Runtime Settings
+        s_layout.addWidget(QLabel("6. CONVERSATIONAL SESSION & RUNTIME LIMITS:"))
+        rt_grid = QHBoxLayout()
+
+        timeout_col = QVBoxLayout()
+        timeout_col.addWidget(QLabel("Conversation Inactivity Timeout (s):"))
+        self.spin_conv_timeout = QDoubleSpinBox()
+        self.spin_conv_timeout.setRange(1.0, 120.0)
+        self.spin_conv_timeout.setSingleStep(1.0)
+        self.spin_conv_timeout.setValue(float(self.config_manager.get_conversation_timeout()))
+        self.spin_conv_timeout.setStyleSheet("background-color: #161b22; border: 1px solid #30363d; padding: 6px; border-radius: 4px; color: #f0f6fc;")
+        timeout_col.addWidget(self.spin_conv_timeout)
+        rt_grid.addLayout(timeout_col)
+
+        tts_spd_col = QVBoxLayout()
+        tts_spd_col.addWidget(QLabel("TTS Speech Speed (0.5x - 2.0x):"))
+        self.spin_tts_speed = QDoubleSpinBox()
+        self.spin_tts_speed.setRange(0.5, 2.0)
+        self.spin_tts_speed.setSingleStep(0.1)
+        self.spin_tts_speed.setValue(float(self.config_manager.settings.get("tts", {}).get("speed", 1.0)))
+        self.spin_tts_speed.setStyleSheet("background-color: #161b22; border: 1px solid #30363d; padding: 6px; border-radius: 4px; color: #f0f6fc;")
+        tts_spd_col.addWidget(self.spin_tts_speed)
+        rt_grid.addLayout(tts_spd_col)
+
+        listen_dur_col = QVBoxLayout()
+        listen_dur_col.addWidget(QLabel("Listen Timeout After Wake (s):"))
+        self.spin_listen_timeout = QDoubleSpinBox()
+        self.spin_listen_timeout.setRange(1.0, 30.0)
+        self.spin_listen_timeout.setSingleStep(1.0)
+        self.spin_listen_timeout.setValue(float(ww_cfg.get("listen_timeout_after_wake", 8.0)))
+        self.spin_listen_timeout.setStyleSheet("background-color: #161b22; border: 1px solid #30363d; padding: 6px; border-radius: 4px; color: #f0f6fc;")
+        listen_dur_col.addWidget(self.spin_listen_timeout)
+        rt_grid.addLayout(listen_dur_col)
+
+        s_layout.addLayout(rt_grid)
+
+        # 7. Active Architectural Configuration Card
         act_card = QFrame()
-        act_card.setStyleSheet("background-color: #161b22; border-radius: 6px; padding: 8px;")
+        act_card.setStyleSheet("background-color: #161b22; border-radius: 6px; padding: 10px; border: 1px solid #21262d;")
         act_layout = QVBoxLayout(act_card)
         act_layout.setSpacing(4)
         act_lbl = QLabel("ACTIVE ARCHITECTURAL CONFIGURATION:")
         act_lbl.setStyleSheet("color: #79c0ff; font-weight: bold; font-size: 10px; letter-spacing: 1px;")
         act_layout.addWidget(act_lbl)
 
-        free_models = get_openrouter_free_models()
-        self.lbl_cfg_llm = QLabel(f"• LLM Mode: {current_llm} (OpenRouter: {free_models[0]} -> Gemini Fallback)")
-        self.lbl_cfg_voice = QLabel(f"• Voice Mode: {current_voice} ({'Gemini Live native audio' if current_voice == 'CLOUD' else 'Faster-Whisper + Kokoro'})")
-        self.lbl_cfg_models = QLabel(f"• Local Models: {'UNLOADED (RAM/GPU Reclaimed)' if current_llm == 'CLOUD' else 'READY'}")
+        cur_model = self.config_manager.get_selected_model()
+        self.lbl_cfg_llm = QLabel(f"• LLM Provider: {current_llm} | Model: {cur_model} | Fallback: {', '.join(fb_order)}")
+        self.lbl_cfg_voice = QLabel(f"• Voice Provider: {current_voice} ({'Sarvam AI STT/TTS' if current_voice == 'SARVAM' else 'Faster-Whisper + Kokoro'})")
+        self.lbl_cfg_models = QLabel(f"• Conversation Timeout: {self.config_manager.get_conversation_timeout():.1f}s | Wake Sensitivity: {ww_cfg.get('wake_threshold', 0.5):.2f}")
         
         self.lbl_cfg_llm.setStyleSheet("color: #c9d1d9; font-size: 11px;")
         self.lbl_cfg_voice.setStyleSheet("color: #c9d1d9; font-size: 11px;")
@@ -707,10 +815,10 @@ class SamMainWindow(QMainWindow):
         act_layout.addWidget(self.lbl_cfg_models)
         s_layout.addWidget(act_card)
 
-        # 4. Audio Input Device & Diagnostics Button
+        # 8. Audio Input Device & Diagnostics Button
         dev_row = QHBoxLayout()
         self.cb_mic = QComboBox()
-        self.cb_mic.setStyleSheet("background-color: #161b22; border: 1px solid #30363d; padding: 6px; border-radius: 4px;")
+        self.cb_mic.setStyleSheet("background-color: #161b22; border: 1px solid #30363d; padding: 6px; border-radius: 4px; color: #f0f6fc;")
         self._populate_audio_devices()
         dev_row.addWidget(self.cb_mic, stretch=1)
 
@@ -738,7 +846,7 @@ class SamMainWindow(QMainWindow):
         s_layout.addWidget(self.lbl_mic_diag_result)
 
         # Save Button
-        self.btn_save_settings = QPushButton("SAVE & APPLY CONFIGURATION")
+        self.btn_save_settings = QPushButton("SAVE & APPLY CONFIGURATION VIA CONFIGMANAGER")
         self.btn_save_settings.setStyleSheet("""
             QPushButton {
                 background-color: #238636;
@@ -760,10 +868,36 @@ class SamMainWindow(QMainWindow):
         self.lbl_save_status.setStyleSheet("color: #56d364; font-weight: bold; padding: 4px;")
         s_layout.addWidget(self.lbl_save_status)
 
-        layout.addWidget(settings_card)
-        layout.addStretch()
+        scroll.setWidget(settings_card)
+        page_layout.addWidget(scroll)
 
         return page
+
+    def _get_selected_llm_provider(self) -> str:
+        """Returns the currently checked LLM provider string."""
+        if hasattr(self, "rb_llm_openrouter") and self.rb_llm_openrouter.isChecked():
+            return "OPENROUTER"
+        elif hasattr(self, "rb_llm_gemini") and self.rb_llm_gemini.isChecked():
+            return "GEMINI"
+        return "LOCAL"
+
+    def _on_llm_provider_changed(self):
+        """Updates available model choices based on selected LLM provider."""
+        sel_prov = self._get_selected_llm_provider()
+        self._populate_models_for_provider(sel_prov)
+
+    def _populate_models_for_provider(self, provider: str):
+        """Populates the model selection combo box for the specified provider."""
+        if not hasattr(self, "cb_model_selection"):
+            return
+        self.cb_model_selection.clear()
+        avail = self.config_manager.get_available_models(provider)
+        for m in avail:
+            self.cb_model_selection.addItem(m)
+        cur_model = self.config_manager.get_selected_model(provider)
+        idx = self.cb_model_selection.findText(str(cur_model) if cur_model else "")
+        if idx >= 0:
+            self.cb_model_selection.setCurrentIndex(idx)
 
     def _populate_audio_devices(self):
         """Populates available microphones."""
@@ -795,51 +929,79 @@ class SamMainWindow(QMainWindow):
             self.lbl_mic_diag_result.setStyleSheet("color: #ff7b72; font-weight: bold;")
 
     def _on_save_settings(self):
-        """Persists changes to config/settings.json."""
-        target_voice = "GEMINI_LIVE" if self.rb_voice_cloud.isChecked() else "LOCAL"
-        target_pipeline = "CLOUD" if target_voice == "GEMINI_LIVE" else "LOCAL"
-        target_llm = "CLOUD" if self.rb_llm_cloud.isChecked() else "LOCAL"
-
-        settings_path = os.path.join(CONFIG_DIR, "settings.json")
+        """Persists changes through ConfigManager."""
         try:
-            cfg = load_settings()
-            if "voice" not in cfg:
-                cfg["voice"] = {}
-            cfg["voice"]["engine"] = target_voice
-            cfg["voice"]["mode"] = target_voice
-            cfg["voice"]["pipeline"] = target_pipeline
+            # 1. Voice provider
+            target_voice = "SARVAM" if self.rb_voice_sarvam.isChecked() else "LOCAL"
+            self.config_manager.set_voice_provider(target_voice)
 
-            if "llm" not in cfg:
-                cfg["llm"] = {}
-            cfg["llm"]["engine"] = target_llm
-            cfg["llm"]["mode"] = target_llm
+            # 2. LLM provider
+            target_llm = self._get_selected_llm_provider()
+            self.config_manager.set_llm_provider(target_llm)
 
-            with open(settings_path, "w") as f:
-                json.dump(cfg, f, indent=2)
+            # 3. Model selection
+            sel_model = self.cb_model_selection.currentText().strip()
+            if sel_model:
+                self.config_manager.set_selected_model(sel_model, target_llm)
 
-            os.environ["SAM_VOICE_PIPELINE"] = target_pipeline
-            os.environ["SAM_VOICE_MODE"] = target_voice
-            os.environ["SAM_VOICE_ENGINE"] = target_voice
-            os.environ["SAM_LLM_MODE"] = target_llm
-            os.environ["SAM_LLM_ENGINE"] = target_llm
+            # 4. Fallback order
+            raw_fb = self.txt_fallback_order.text().strip()
+            fb_list = [x.strip().upper() for x in raw_fb.split(",") if x.strip()]
+            if fb_list:
+                self.config_manager.set_fallback_order(fb_list)
 
-            # Apply dynamic resource release or initialization
+            # 5. Wake-word settings
+            wake_phrase = self.txt_wake_phrase.text().strip() or "hey sam"
+            wake_threshold = float(self.spin_wake_threshold.value())
+            wake_response_text = self.txt_wake_response.text().strip() or "Yes?"
+            wake_response_enabled = self.chk_wake_response.isChecked()
+            listen_timeout = float(self.spin_listen_timeout.value())
+
+            self.config_manager.set_wakeword_settings(
+                phrase=wake_phrase,
+                threshold=wake_threshold,
+                response_text=wake_response_text,
+                response_enabled=wake_response_enabled
+            )
+            with self.config_manager._lock:
+                self.config_manager.settings.setdefault("wake_words", {})["listen_timeout_after_wake"] = listen_timeout
+
+            # 6. Conversation timeout
+            conv_timeout = float(self.spin_conv_timeout.value())
+            self.config_manager.set_conversation_timeout(conv_timeout)
+
+            # 7. TTS speed
+            tts_spd = float(self.spin_tts_speed.value())
+            with self.config_manager._lock:
+                self.config_manager.settings.setdefault("tts", {})["speed"] = tts_spd
+
+            # 8. Save all settings to disk
+            saved = self.config_manager.save_settings()
+            if not saved:
+                raise RuntimeError("ConfigManager.save_settings() returned False.")
+
+            # Dynamic resource release or initialization for local models
             try:
                 from core.local_model_engine import get_local_model_engine
                 engine = get_local_model_engine()
-                engine.switch_llm_mode(target_llm)
+                engine.switch_llm_mode(self.config_manager.settings["llm"]["mode"])
             except Exception as eng_exc:
                 logger.warning(f"[SETTINGS] Failed to dynamic switch LLM mode: {eng_exc}")
 
+            # Update UI labels
             self.lbl_sb_voice.setText(f"VOICE: {target_voice}")
             self.lbl_sb_llm.setText(f"LLM: {target_llm}")
-            self.lbl_cfg_llm.setText(f"• LLM Mode: {target_llm} (OpenRouter -> Gemini Fallback)")
-            self.lbl_cfg_voice.setText(f"• Voice Mode: {target_pipeline} ({'Gemini Live native audio' if target_pipeline == 'CLOUD' else 'Faster-Whisper + Kokoro'})")
-            self.lbl_cfg_models.setText(f"• Local Models: {'UNLOADED (RAM/GPU Reclaimed)' if target_llm == 'CLOUD' else 'READY'}")
-            self.lbl_save_status.setText(f"Configuration applied! Voice: {target_pipeline} | LLM: {target_llm}")
-            logger.info(f"[SETTINGS] Saved voice.pipeline={target_pipeline}, llm.mode={target_llm}")
+            self.lbl_cfg_llm.setText(f"• LLM Provider: {target_llm} | Model: {sel_model} | Fallback: {', '.join(fb_list)}")
+            self.lbl_cfg_voice.setText(f"• Voice Provider: {target_voice} ({'Sarvam AI STT/TTS' if target_voice == 'SARVAM' else 'Faster-Whisper + Kokoro'})")
+            self.lbl_cfg_models.setText(f"• Conversation Timeout: {conv_timeout:.1f}s | Wake Sensitivity: {wake_threshold:.2f}")
+
+            status_msg = f"✓ Settings saved via ConfigManager! Voice: {target_voice} | LLM: {target_llm} | Model: {sel_model}"
+            self.lbl_save_status.setText(status_msg)
+            self.lbl_save_status.setStyleSheet("color: #56d364; font-weight: bold; padding: 4px;")
+            logger.info(f"[SETTINGS] ConfigManager updated: voice={target_voice}, llm={target_llm}, model={sel_model}, timeout={conv_timeout}s")
         except Exception as exc:
-            self.lbl_save_status.setText(f"Failed to save settings: {exc}")
+            self.lbl_save_status.setText(f"✗ Failed to save settings: {exc}")
+            self.lbl_save_status.setStyleSheet("color: #ff7b72; font-weight: bold; padding: 4px;")
             logger.error(f"[SETTINGS] Error saving settings: {exc}")
 
     def _refresh_telemetry(self):
@@ -859,8 +1021,34 @@ class SamMainWindow(QMainWindow):
 
             self.lbl_val_disk.setText(f"{disk.percent:.0f}%")
             self.pb_disk.setValue(int(disk.percent))
+
+            # Reconcile mic status with AudioInputRuntime state
+            is_active = self.audio_ctrl.is_mic_active()
+            expected_mic = "ON" if is_active else "OFF"
+            curr_mic = self.cmd_input.get_mic_status()
+            if curr_mic not in ("RECEIVING", "NO_SIGNAL", "ERROR") and curr_mic != expected_mic:
+                self.cmd_input.set_mic_status(expected_mic)
         except Exception:
             pass
+
+    def _sync_microphone_state(self):
+        """Reconciles UI microphone status badge with real AudioInputRuntime state."""
+        try:
+            is_active = self.audio_ctrl.is_mic_active()
+            self.cmd_input.set_mic_status("ON" if is_active else "OFF")
+        except Exception as exc:
+            logger.debug(f"[UI] Error syncing microphone state: {exc}")
+
+    @Slot(bool)
+    def _on_toggle_mic(self, requested_state: bool = None):
+        """Toggles physical microphone streaming state via AudioInputRuntime and updates UI."""
+        try:
+            is_active = self.audio_ctrl.toggle_microphone()
+            status_str = "ON" if is_active else "OFF"
+            self.cmd_input.set_mic_status(status_str)
+            logger.info(f"[UI] Microphone toggle handled -> {status_str}")
+        except Exception as exc:
+            logger.error(f"[UI] Error toggling microphone: {exc}")
 
     # ── SIGNALS & EVENT HANDLING ─────────────────────────────────────────────
     def _bind_signals(self):
@@ -868,11 +1056,13 @@ class SamMainWindow(QMainWindow):
         self.cmd_input.sig_submit_text.connect(self._on_text_command)
         self.cmd_input.sig_start_ptt.connect(self.audio_ctrl.start_push_to_talk)
         self.cmd_input.sig_stop_ptt.connect(self.audio_ctrl.stop_push_to_talk)
+        self.cmd_input.sig_toggle_mic.connect(self._on_toggle_mic)
 
         # UIController Bridge -> Widgets
         self.ui_ctrl.sig_state_changed.connect(self._on_state_changed)
         self.ui_ctrl.sig_activity_logged.connect(self.activity_log.append_log)
         self.ui_ctrl.sig_audio_rms.connect(self.visualizer.set_amplitude)
+        self.ui_ctrl.sig_mic_status.connect(self.cmd_input.set_mic_status)
         self.ui_ctrl.sig_confirmation_requested.connect(self.confirmation_panel.display_request)
         self.ui_ctrl.sig_confirmation_resolved.connect(self.confirmation_panel.clear_request)
 

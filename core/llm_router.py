@@ -291,13 +291,10 @@ Return format:
 
 def _local_llm(text: str, fallback_count: int = 0) -> Any:
     """
-    Attempts intent resolution via on-device local models.
-    Prioritizes Tier 1 FAST LOCAL (Qwen3-1.7B-int4-ov) for rapid parsing.
-    Falls back to generate_plan() if fast model is not ready or if generate_plan was mocked in tests.
+    Attempts intent resolution via external local model endpoint.
     Raises LocalInferenceError on failure so caller can cascade to cloud.
     """
-    from core.local_model_engine import get_local_model_engine, LocalModelEngine
-    engine = get_local_model_engine()
+    from ai.providers.factory import get_provider
 
     # Build context-enriched user prompt
     context = ""
@@ -312,30 +309,17 @@ def _local_llm(text: str, fallback_count: int = 0) -> Any:
 
     user_prompt = f"{context}User input:\n{text}"
 
-    # Determine generation function:
-    is_plan_patched = (
-        hasattr(engine.generate_plan, "_mock_return_value")
-        or hasattr(engine.generate_plan, "_mock_side_effect")
-        or (getattr(engine.generate_plan, "__func__", None) is not LocalModelEngine.generate_plan)
-    )
-
-    if not is_plan_patched and engine.fast_runtime.is_available and engine.fast_runtime.state not in ("LOADING", "FAILED"):
-        gen_fn = engine.generate_fast
-    else:
-        gen_fn = engine.generate_plan
-
-    # Run generation with a timeout to avoid blocking the router.
-    future = _local_executor.submit(
-        gen_fn, user_prompt, _COMMAND_PARSER_SYSTEM_PROMPT
-    )
     try:
-        raw_response = future.result(timeout=_LOCAL_INFERENCE_TIMEOUT)
-    except FuturesTimeoutError:
-        future.cancel()
+        from core.local_model_engine import get_local_model_engine
+        engine = get_local_model_engine()
+        raw_response = engine.generate_plan(user_prompt, system_prompt=_COMMAND_PARSER_SYSTEM_PROMPT)
+    except Exception as exc:
+        if isinstance(exc, LocalInferenceError):
+            raise
         raise LocalInferenceError(
-            f"Local inference timed out after {_LOCAL_INFERENCE_TIMEOUT}s",
-            user_message="Local model took too long. Falling back to cloud.",
-        )
+            f"Local endpoint query failed: {exc}",
+            user_message="Local model unavailable. Falling back to cloud.",
+        ) from exc
 
     # Parse the response as JSON → IntentResult
     cleaned = _clean_json_text(raw_response)
@@ -355,18 +339,15 @@ def _local_llm(text: str, fallback_count: int = 0) -> Any:
 
 def switch_profile(profile_name: str) -> None:
     """
-    Active model is persistent on-device model architecture.
+    Profile check notification.
     """
-    from core.local_model_engine import get_local_model_engine
-    engine = get_local_model_engine()
-    logger.info(f"[llm_router] Profile check → 'Qwen3-1.7B-int4-ov' / 'Qwen2.5-VL-7B-int4'")
-    engine.switch_profile(profile_name)
+    logger.info(f"[llm_router] Profile requested: {profile_name}")
 
 
 def route_intent(text: str) -> Any:
     """
     Unified AI intent router.
-    Rule Engine (Deterministic) → Fast Local Model (Qwen3) / Heavy Local (Qwen2.5-VL) → Cloud Fallbacks (Gemini → OpenRouter) → Safe Response
+    Rule Engine (Deterministic) → External Local Model Endpoint → Cloud Fallbacks (Gemini → OpenRouter) → Safe Response
     """
     import ai
     global last_llm_sec
@@ -392,20 +373,20 @@ def route_intent(text: str) -> Any:
         except Exception:
             llm_mode = "LOCAL"
 
-        # 2. Local Model (on-device fast local / heavy local inference) - only when LLM mode is LOCAL
+        # 2. Local Model (external local endpoint) - only when LLM mode is LOCAL
         if llm_mode == "LOCAL":
             try:
-                from core.local_model_engine import get_local_model_engine
-                engine = get_local_model_engine()
-                if engine.fast_runtime.state not in ("LOADING", "FAILED") or engine.heavy_runtime.state not in ("LOADING", "FAILED"):
-                    logger.info(f"[llm_router] Attempting on-device local model inference for: '{text}'")
+                from ai.providers.factory import get_provider
+                local_prov = get_provider("local")
+                if local_prov.health():
+                    logger.info(f"[llm_router] Attempting external local model endpoint inference for: '{text}'")
                     res = _local_llm(text, fallback_count=0)
                     logger.info("[llm_router] ✓ Resolved via local model.")
                     return res
                 else:
-                    logger.info(f"[llm_router] Local models unavailable (Fast: {engine.fast_runtime.state}, Heavy: {engine.heavy_runtime.state}). Bypassing local inference.")
+                    logger.info("[llm_router] Local endpoint is currently offline. Bypassing local inference.")
             except (LocalInferenceError, Exception) as local_exc:
-                logger.warning(f"[llm_router] Local model engine failed/unavailable ({local_exc}). Cascading to AI Gateway...")
+                logger.warning(f"[llm_router] Local model failed/unavailable ({local_exc}). Cascading to AI Gateway...")
         else:
             logger.info(f"[llm_router] SAM_LLM_MODE is CLOUD. Directing to Cloud AI Gateway (OpenRouter -> Gemini).")
 

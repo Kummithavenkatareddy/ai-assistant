@@ -91,11 +91,22 @@ class TurnManager:
 
         if self._vad is not None and hasattr(self._vad, "process_chunk"):
             try:
-                vad_res = self._vad.process_chunk(chunk)
-                if vad_res and "start" in vad_res:
+                # Silero VAD requires exact chunks of 512 samples at 16kHz
+                speech_detected = False
+                for i in range(0, len(chunk), 512):
+                    sub = chunk[i:i + 512]
+                    if len(sub) == 512:
+                        vad_res = self._vad.process_chunk(sub)
+                    elif len(sub) > 0:
+                        vad_res = self._vad.process_chunk(np.pad(sub, (0, 512 - len(sub))))
+                    else:
+                        continue
+                    if vad_res and "start" in vad_res:
+                        speech_detected = True
+                    elif vad_res and "end" in vad_res:
+                        speech_detected = False
+                if speech_detected:
                     return True
-                if vad_res and "end" in vad_res:
-                    return False
             except Exception:
                 pass
 

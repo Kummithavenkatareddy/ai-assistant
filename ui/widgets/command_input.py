@@ -111,50 +111,60 @@ class CommandInputWidget(QWidget):
             self.sig_submit_text.emit(text)
             self.input_field.clear()
 
+    def get_mic_status(self) -> str:
+        """Returns the current mic status label string."""
+        return self._mic_status
+
     def set_mic_status(self, status: str):
         """Updates mic status badge to reflect live hardware state."""
-        self._mic_status = status.upper()
-        if not self._mic_enabled or self._mic_status == "OFF":
+        st = status.upper().strip()
+        self._mic_status = st
+
+        if st in ("ON", "READY", "ACTIVE", "RUNNING"):
+            self._mic_enabled = True
+            self.btn_mic_toggle.setText("MIC: ON")
+            self.btn_mic_toggle.setStyleSheet(
+                "QPushButton { background-color: #12301c; color: #3fb950; font-weight: bold; "
+                "border: 1px solid #238636; border-radius: 6px; padding: 10px 14px; font-size: 13px; }"
+                "QPushButton:hover { background-color: #1a4226; }"
+            )
+        elif st in ("OFF", "STOPPED", "MUTED", "DISABLED"):
+            self._mic_enabled = False
             self.btn_mic_toggle.setText("MIC: OFF")
             self.btn_mic_toggle.setStyleSheet(
                 "QPushButton { background-color: #21262d; color: #8b949e; font-weight: bold; "
                 "border: 1px solid #30363d; border-radius: 6px; padding: 10px 14px; font-size: 13px; }"
+                "QPushButton:hover { background-color: #30363d; }"
             )
-        elif self._mic_status == "INITIALIZING":
+        elif st in ("INITIALIZING", "INITIALISING"):
             self.btn_mic_toggle.setText("MIC: INITIALIZING")
             self.btn_mic_toggle.setStyleSheet(
                 "QPushButton { background-color: #21262d; color: #e3b341; font-weight: bold; "
                 "border: 1px solid #d29922; border-radius: 6px; padding: 10px 14px; font-size: 13px; }"
+                "QPushButton:hover { background-color: #2c2214; }"
             )
-        elif self._mic_status == "READY":
-            self.btn_mic_toggle.setText("MIC: READY")
-            self.btn_mic_toggle.setStyleSheet(
-                "QPushButton { background-color: #21262d; color: #58a6ff; font-weight: bold; "
-                "border: 1px solid #388bfd; border-radius: 6px; padding: 10px 14px; font-size: 13px; }"
-            )
-        elif self._mic_status == "RECEIVING":
+        elif st == "RECEIVING":
             self.btn_mic_toggle.setText("MIC: RECEIVING")
             self.btn_mic_toggle.setStyleSheet(
                 "QPushButton { background-color: #12301c; color: #3fb950; font-weight: bold; "
                 "border: 1px solid #238636; border-radius: 6px; padding: 10px 14px; font-size: 13px; }"
+                "QPushButton:hover { background-color: #1a4226; }"
             )
-        elif self._mic_status == "NO_SIGNAL":
+        elif st == "NO_SIGNAL":
             self.btn_mic_toggle.setText("MIC: NO SIGNAL")
             self.btn_mic_toggle.setStyleSheet(
                 "QPushButton { background-color: #2c2214; color: #d29922; font-weight: bold; "
                 "border: 1px solid #9e6a03; border-radius: 6px; padding: 10px 14px; font-size: 13px; }"
+                "QPushButton:hover { background-color: #382c18; }"
             )
-        elif self._mic_status == "ERROR":
+        elif st == "ERROR":
             self.btn_mic_toggle.setText("MIC: ERROR")
             self.btn_mic_toggle.setStyleSheet(
                 "QPushButton { background-color: #3d1418; color: #f85149; font-weight: bold; "
                 "border: 1px solid #da3633; border-radius: 6px; padding: 10px 14px; font-size: 13px; }"
+                "QPushButton:hover { background-color: #4a191e; }"
             )
 
     def _on_toggle_mic(self):
-        self._mic_enabled = not self._mic_enabled
-        if self._mic_enabled:
-            self.set_mic_status(self._mic_status if self._mic_status != "OFF" else "READY")
-        else:
-            self.set_mic_status("OFF")
-        self.sig_toggle_mic.emit(self._mic_enabled)
+        target_enabled = not (self._mic_status in ("ON", "READY", "ACTIVE", "RUNNING", "RECEIVING"))
+        self.sig_toggle_mic.emit(target_enabled)

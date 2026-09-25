@@ -5,6 +5,47 @@
     "wake_phrase": "hey sam",
     "startup_greeting": "Hey! Sam is online and ready. What are we working on?"
   },
+  "voice": {
+    "provider": "LOCAL",
+    "pipeline": "LOCAL",
+    "engine": "LOCAL",
+    "mode": "LOCAL",
+    "description": "Voice provider: 'LOCAL' (Faster-Whisper STT + Kokoro TTS) or 'SARVAM' (Sarvam AI STT + TTS)."
+  },
+  "llm": {
+    "provider": "LOCAL",
+    "mode": "LOCAL",
+    "engine": "LOCAL",
+    "model": "Qwen3-1.7B-int4-ov",
+    "fallback_order": [
+      "OPENROUTER",
+      "GEMINI"
+    ],
+    "providers": {
+      "openrouter": {
+        "enabled": true,
+        "type": "openai_compatible",
+        "endpoint": "https://openrouter.ai/api/v1",
+        "model": "qwen/qwen3.8-27b:free",
+        "timeout": 30.0
+      },
+      "gemini": {
+        "enabled": true,
+        "type": "gemini",
+        "endpoint": "https://generativelanguage.googleapis.com",
+        "model": "gemini-2.5-flash",
+        "timeout": 30.0
+      },
+      "local": {
+        "enabled": true,
+        "type": "openai_compatible",
+        "endpoint": "http://127.0.0.1:8000/v1",
+        "model": "Qwen3-1.7B-int4-ov",
+        "timeout": 30.0
+      }
+    },
+    "description": "LLM provider: 'LOCAL', 'OPENROUTER', or 'GEMINI'. Fallback order controls failover priority."
+  },
   "wake_words": {
     "phrase": "hey sam",
     "mode": "auto",
@@ -32,7 +73,20 @@
     "wake_response_enabled": true,
     "wake_response_text": "Yes?",
     "listen_timeout_after_wake": 8,
+    "conversation_mode_timeout": 10.0,
     "chunk_duration_ms": 80
+  },
+  "intentional_speech": {
+    "enabled": true,
+    "accept_threshold": 0.65,
+    "uncertain_threshold": 0.40,
+    "weight_active_session": 0.35,
+    "weight_waiting_for_user": 0.40,
+    "weight_explicit_addressing": 0.50,
+    "weight_command_likeness": 0.30,
+    "weight_follow_up": 0.30,
+    "weight_low_quality_penalty": -0.20,
+    "description": "Intentional speech gate: prevents ambient/casual speech from reaching the pipeline. Configurable signal weights and thresholds."
   },
   "stt": {
     "provider": "faster_whisper",
@@ -51,18 +105,5 @@
     "speed": 1.0,
     "lang": "en-us",
     "streaming": true
-  },
-  "voice": {
-    "provider": "LOCAL",
-    "engine": "LOCAL",
-    "mode": "LOCAL",
-    "gemini_live_model": "gemini-2.5-flash-native-audio-latest",
-    "description": "Voice provider: 'LOCAL' (Faster-Whisper STT + Kokoro TTS), 'GEMINI' (Gemini native realtime audio), or 'SARVAM'. Voice mode: 'streaming' or 'batch'.",
-    "pipeline": "LOCAL"
-  },
-  "llm": {
-    "engine": "LOCAL",
-    "description": "LLM engine: 'LOCAL' (Qwen3-1.7B primary, OpenRouter fallback, Gemini fallback) or 'CLOUD' (OpenRouter primary, Gemini fallback).",
-    "mode": "LOCAL"
   }
 }

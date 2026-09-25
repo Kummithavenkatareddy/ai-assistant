@@ -128,7 +128,7 @@ def get_voice_pipeline() -> str:
 
 def get_llm_provider() -> str:
     """
-    Returns authoritative active LLM provider ('LOCAL' or 'CLOUD').
+    Returns authoritative active LLM provider ('OPENROUTER', 'GEMINI', or 'LOCAL').
     Defaults strictly to 'LOCAL'.
     Completely independent of voice provider selection.
     Evaluates:
@@ -136,7 +136,6 @@ def get_llm_provider() -> str:
       2. SAM_LLM_MODE env var
       3. SAM_LLM_ENGINE env var
       4. settings.json llm.provider / llm.mode / llm.engine
-    Raises ValueError on invalid values.
     """
     val = os.getenv("SAM_LLM_PROVIDER")
     if not val:
@@ -148,19 +147,22 @@ def get_llm_provider() -> str:
         val = llm_cfg.get("provider") or llm_cfg.get("mode") or llm_cfg.get("engine", "LOCAL")
 
     val_str = str(val).strip().upper()
-    if val_str not in ("LOCAL", "CLOUD"):
-        raise ValueError(f"Invalid LLM provider/mode: '{val_str}'. Expected 'LOCAL' or 'CLOUD'.")
-    return val_str
+    if val_str in ("OPENROUTER", "GEMINI", "LOCAL"):
+        return val_str
+    if val_str == "CLOUD":
+        return "OPENROUTER"
+    return "LOCAL"
 
 
 def get_llm_mode() -> str:
-    """Backward-compatible alias for get_llm_provider."""
-    return get_llm_provider()
+    """Returns 'LOCAL' or 'CLOUD' for backward compatibility."""
+    prov = get_llm_provider()
+    return "LOCAL" if prov == "LOCAL" else "CLOUD"
 
 
 def get_llm_engine() -> str:
-    """Backward-compatible alias for get_llm_provider."""
-    return get_llm_provider()
+    """Backward-compatible alias for get_llm_mode."""
+    return get_llm_mode()
 
 
 def is_gemini_real_api_allowed() -> bool:
@@ -288,6 +290,82 @@ def get_wakeword_verifier_threshold() -> float:
             pass
     ww_cfg = load_settings().get("wake_words", {})
     return float(ww_cfg.get("verifier_threshold", 0.5))
+
+
+# ── External Local LLM Endpoint Configuration ──────────────────────────────
+
+def get_local_llm_endpoint() -> str:
+    """
+    Returns the HTTP base endpoint for external local model inference.
+    Order:
+      1. LOCAL_LLM_ENDPOINT env var
+      2. settings.json llm.providers.local.endpoint
+      3. Default: 'http://127.0.0.1:8000/v1'
+    """
+    env_val = os.getenv("LOCAL_LLM_ENDPOINT")
+    if env_val:
+        return env_val.strip().rstrip("/")
+    cfg = load_settings().get("llm", {}).get("providers", {}).get("local", {})
+    return cfg.get("endpoint", "http://127.0.0.1:8000/v1").rstrip("/")
+
+
+def get_local_llm_model() -> str:
+    """
+    Returns the default model identifier requested from the local endpoint.
+    Order:
+      1. LOCAL_LLM_MODEL env var
+      2. settings.json llm.providers.local.model
+      3. settings.json llm.model
+      4. Default: 'Qwen3-1.7B-int4-ov'
+    """
+    env_val = os.getenv("LOCAL_LLM_MODEL")
+    if env_val:
+        return env_val.strip()
+    llm_cfg = load_settings().get("llm", {})
+    local_cfg = llm_cfg.get("providers", {}).get("local", {})
+    return local_cfg.get("model") or llm_cfg.get("model", "Qwen3-1.7B-int4-ov")
+
+
+def get_local_llm_api_key() -> Optional[str]:
+    """
+    Returns optional API key for the local endpoint (if authenticated proxy used).
+    Default: None
+    """
+    env_val = os.getenv("LOCAL_LLM_API_KEY")
+    if env_val:
+        return env_val.strip()
+    return None
+
+
+def get_llm_providers_config() -> dict:
+    """
+    Returns the dictionary of configured LLM providers and their endpoint parameters.
+    """
+    cfg = load_settings().get("llm", {}).get("providers", {})
+    return {
+        "openrouter": {
+            "enabled": True,
+            "type": "openai_compatible",
+            "endpoint": os.getenv("OPENROUTER_BASE_URL", cfg.get("openrouter", {}).get("endpoint", "https://openrouter.ai/api/v1")),
+            "model": cfg.get("openrouter", {}).get("model", "qwen/qwen3.8-27b:free"),
+            "timeout": float(cfg.get("openrouter", {}).get("timeout", 30.0)),
+        },
+        "gemini": {
+            "enabled": True,
+            "type": "gemini",
+            "endpoint": cfg.get("gemini", {}).get("endpoint", "https://generativelanguage.googleapis.com"),
+            "model": cfg.get("gemini", {}).get("model", "gemini-2.5-flash"),
+            "timeout": float(cfg.get("gemini", {}).get("timeout", 30.0)),
+        },
+        "local": {
+            "enabled": True,
+            "type": "openai_compatible",
+            "endpoint": get_local_llm_endpoint(),
+            "model": get_local_llm_model(),
+            "timeout": float(cfg.get("local", {}).get("timeout", 30.0)),
+        },
+    }
+
 
 
 

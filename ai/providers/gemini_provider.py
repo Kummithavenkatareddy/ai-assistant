@@ -4,6 +4,23 @@ from PIL import Image
 from logs.logger import logger
 from ai.providers.base import BaseProvider
 
+# Guarded top-level import to prevent Python 3.14 cyclic GC access violation during lazy loading
+try:
+    import gc
+    _gc_active = gc.isenabled()
+    if _gc_active:
+        gc.disable()
+    from google import genai
+    from google.genai import types
+    from google.genai.errors import APIError
+    if _gc_active:
+        gc.enable()
+except Exception as _import_exc:
+    genai = None
+    types = None
+    APIError = Exception
+
+
 class GeminiProvider(BaseProvider):
     def __init__(self) -> None:
         self.models = ["gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash-lite", "gemini-2.0-flash"]
@@ -15,9 +32,14 @@ class GeminiProvider(BaseProvider):
         if not api_key:
             logger.error("[GeminiProvider] GEMINI_API_KEY not found in environment.")
             return
+        clean_key = api_key.strip().strip('"').strip("'")
+        if not clean_key:
+            logger.error("[GeminiProvider] Cleaned GEMINI_API_KEY is empty.")
+            return
         try:
-            from google import genai
-            self.client = genai.Client(api_key=api_key)
+            if genai is None:
+                raise RuntimeError("google-genai SDK not available or failed to import.")
+            self.client = genai.Client(api_key=clean_key)
             logger.info("[GeminiProvider] client initialized successfully.")
         except Exception as exc:
             logger.error(f"[GeminiProvider] Failed to initialize client: {exc}")
@@ -32,9 +54,6 @@ class GeminiProvider(BaseProvider):
     ) -> Dict[str, Any]:
         if not self.client:
             raise RuntimeError("Gemini client is not initialized. Check GEMINI_API_KEY.")
-
-        from google.genai import types
-        from google.genai.errors import APIError
 
         # Determine which model(s) to use
         models_to_try = [model] if model else self.models
@@ -115,7 +134,6 @@ class GeminiProvider(BaseProvider):
         if not self.client:
             raise RuntimeError("Gemini client is not initialized. Check GEMINI_API_KEY.")
 
-        from google.genai import types
         # Ensure image is in RGB format for Gemini API
         if hasattr(image_data, "mode") and image_data.mode in ("RGBA", "P"):
             image_data = image_data.convert("RGB")
@@ -197,10 +215,9 @@ class GeminiProvider(BaseProvider):
             raise exc
 
     def health(self) -> bool:
-        if not self.client:
+        if not self.client or types is None:
             return False
         try:
-            from google.genai import types
             # Check availability with a minimal query
             self.client.models.generate_content(
                 model=self.models[0],

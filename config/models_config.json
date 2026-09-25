@@ -1,31 +1,59 @@
 {
+  "providers": {
+    "LOCAL": {
+      "name": "Local On-Device Models",
+      "default_model": "Qwen3-1.7B-int4-ov",
+      "available_models": [
+        "Qwen3-1.7B-int4-ov",
+        "Qwen2.5-VL-7B-int4"
+      ],
+      "description": "On-device OpenVINO accelerated models"
+    },
+    "OPENROUTER": {
+      "name": "OpenRouter Cloud Gateway",
+      "default_model": "qwen/qwen3.8-27b:free",
+      "available_models": [
+        "qwen/qwen3.8-27b:free",
+        "nvidia/nemotron-3.5-lightning:free",
+        "liquid/lfm-2.5-2.6b:free",
+        "google/gemma-4-31b-it:free"
+      ],
+      "description": "OpenRouter API endpoint with free/commercial models pool"
+    },
+    "GEMINI": {
+      "name": "Google Gemini Cloud API",
+      "default_model": "gemini-2.5-flash",
+      "available_models": [
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-2.0-pro-exp",
+        "gemini-2.5-flash-native-audio-latest"
+      ],
+      "description": "Google Gemini API with multimodal and flash reasoning"
+    },
+    "SARVAM": {
+      "name": "Sarvam AI Voice Services",
+      "stt_model": "saaras:v1",
+      "tts_model": "bulbul:v1",
+      "available_models": [
+        "saaras:v1"
+      ],
+      "description": "Sarvam AI Indian language speech recognition and synthesis"
+    }
+  },
   "fast_local": {
     "provider": "local",
-    "runtime": "openvino",
+    "endpoint": "http://127.0.0.1:8000/v1",
     "model": "Qwen3-1.7B-int4-ov",
-    "path": "./models/qwen3-1.7b-int4-ov",
-    "device": "AUTO",
     "max_new_tokens": 512
   },
   "heavy_local": {
     "provider": "local",
-    "runtime": "openvino",
+    "endpoint": "http://127.0.0.1:8000/v1",
     "model": "Qwen2.5-VL-7B-int4",
-    "path": "./models/Qwen2.5-VL-7B-int4",
-    "device": "GPU",
     "max_new_tokens": 1024
   },
   "active_model": "Qwen2.5-VL-7B-int4",
-  "model_path": "./models/Qwen2.5-VL-7B-int4",
-  "device": "GPU",
-  "runtime": "openvino",
-  "fallback_enabled": true,
-  "memory_safety_headroom_gb": 4.0,
-  "model": {
-    "name": "Qwen2.5-VL-7B-int4",
-    "type": "unified",
-    "path": "./models/Qwen2.5-VL-7B-int4",
-    "min_vram_gb": 6.0,
-    "min_ram_gb": 10.0
-  }
+  "endpoint": "http://127.0.0.1:8000/v1",
+  "fallback_enabled": true
 }

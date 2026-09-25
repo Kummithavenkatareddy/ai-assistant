@@ -47,6 +47,77 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _record_and_transcribe_from_runtime(
+    timeout: int,
+    phrase_time_limit: int,
+    min_silence_ms: int = 800,
+    beam_size: int = 5,
+    is_quick: bool = False
+) -> str:
+    """
+    Consumes 16kHz mono audio frames from AudioInputRuntime without acquiring physical microphone lock.
+    """
+    import queue
+    import uuid
+    from voice_runtime.audio_input_runtime import get_audio_input_runtime
+    from voice_runtime.voice_session_manager import TurnManager
+    from voice_runtime.stt_provider import STTRouter
+
+    rt = get_audio_input_runtime()
+    frame_q = queue.Queue()
+    consumer_id = f"SpeechListener_{uuid.uuid4().hex[:6]}"
+    rt.add_consumer(consumer_id, lambda frame, rms: frame_q.put(frame))
+
+    turn_mgr = TurnManager(
+        min_silence_ms=min_silence_ms,
+        min_speech_duration_ms=250,
+        max_turn_duration_sec=float(phrase_time_limit),
+    )
+    turn_mgr.start_turn()
+
+    speech_chunks = []
+    start_time = time.time()
+    speech_detected = False
+
+    try:
+        emit_event("LISTENING", {"status": "recording"})
+        while True:
+            if cancel_listening_event.is_set():
+                break
+
+            try:
+                chunk = frame_q.get(timeout=0.1)
+            except queue.Empty:
+                if not speech_detected and (time.time() - start_time > timeout):
+                    logger.debug(f"[SpeechListener] Runtime timeout: no speech within {timeout}s")
+                    break
+                continue
+
+            status = turn_mgr.process_chunk(chunk)
+            if status in ("SPEAKING", "TURN_COMPLETE"):
+                if not speech_detected:
+                    speech_detected = True
+                    for pre in turn_mgr.get_pre_roll():
+                        speech_chunks.append(pre)
+                speech_chunks.append(chunk)
+
+            if status == "TURN_COMPLETE":
+                logger.debug("[SpeechListener] Turn complete from runtime frames.")
+                break
+
+            if not speech_detected and (time.time() - start_time > timeout):
+                break
+    finally:
+        rt.remove_consumer(consumer_id)
+        set_vad_active(False)
+
+    if not speech_chunks:
+        return ""
+
+    audio_data = np.concatenate(speech_chunks)
+    router = STTRouter()
+    return router.transcribe(audio_data)
+
 
 def _record_and_transcribe(
     timeout: int,
@@ -66,6 +137,18 @@ def _record_and_transcribe(
     reset_cancel_listening()
     set_vad_active(True)
     try:
+        # Check if AudioInputRuntime already owns the physical microphone stream
+        from speech.audio_lock import get_current_microphone_owner
+        if get_current_microphone_owner() == "AudioInputRuntime":
+            logger.info("[SpeechListener] AudioInputRuntime owns microphone. Consuming frames from stream without lock contention.")
+            return _record_and_transcribe_from_runtime(
+                timeout=timeout,
+                phrase_time_limit=phrase_time_limit,
+                min_silence_ms=min_silence_ms,
+                beam_size=beam_size,
+                is_quick=is_quick
+            )
+
         # 300ms Cooldown & Active TTS Guard before acquiring microphone stream
         try:
             from services.tts_service import get_tts_service

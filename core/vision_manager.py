@@ -132,31 +132,17 @@ class VisionManager:
         from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
         try:
-            from core.local_model_engine import get_local_model_engine
-            from core.exceptions import LocalInferenceError
+            from ai.providers.factory import get_provider
+            local_prov = get_provider("local")
+            res = local_prov.vision(prompt=prompt, image_data=image)
+            raw_text = res.get("text", "")
+            try:
+                result_dict = json.loads(raw_text)
+            except Exception:
+                result_dict = {"raw": raw_text}
         except Exception as exc:
-            logger.debug(f"[VisionManager] LocalModelEngine unavailable: {exc}")
+            logger.debug(f"[VisionManager] Local vision endpoint error: {exc}")
             return LocalVisionState.LOCAL_VISION_ERROR, None
-
-        try:
-            engine = get_local_model_engine()
-
-            # Run with a timeout to avoid stalling the vision pipeline.
-            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="local_vision") as pool:
-                future = pool.submit(engine.analyze_image, image, prompt)
-                try:
-                    result_dict = future.result(timeout=_LOCAL_VISION_TIMEOUT)
-                except FuturesTimeoutError:
-                    future.cancel()
-                    logger.warning(
-                        f"[VISION] Local vision timed out after {_LOCAL_VISION_TIMEOUT}s (LOCAL_VISION_TIMEOUT)."
-                    )
-                    return LocalVisionState.LOCAL_VISION_TIMEOUT, None
-
-            # If parsing failed inside the engine, result_dict has parse_error=True.
-            if not result_dict or result_dict.get("parse_error"):
-                logger.warning("[VISION] Local vision output was not parseable JSON (LOCAL_VISION_ERROR).")
-                return LocalVisionState.LOCAL_VISION_ERROR, None
 
             # Build VisualScene from the result dict.
             raw_json_text = json.dumps(result_dict)

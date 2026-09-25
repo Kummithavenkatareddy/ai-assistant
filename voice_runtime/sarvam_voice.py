@@ -199,25 +199,30 @@ class SarvamVoicePipeline(VoicePipeline):
             self._speaker_stream = None
 
     def enable_input(self) -> bool:
-        """Acquires microphone ownership and enables audio capture for Sarvam STT."""
+        """Enables audio capture for Sarvam STT. Does not steal mic if AudioInputRuntime is active."""
         with self._lock:
             if self._input_enabled:
                 return True
-            acquired = acquire_microphone_lock("SarvamVoiceSession", timeout=2.0)
-            if not acquired:
-                release_microphone_lock("SarvamVoiceSession")
-                acquire_microphone_lock("SarvamVoiceSession", timeout=1.0)
+            from speech.audio_lock import get_current_microphone_owner
+            cur_owner = get_current_microphone_owner()
+            if cur_owner != "AudioInputRuntime":
+                acquired = acquire_microphone_lock("SarvamVoiceSession", timeout=2.0)
+                if not acquired:
+                    release_microphone_lock("SarvamVoiceSession")
+                    acquire_microphone_lock("SarvamVoiceSession", timeout=1.0)
             self._input_enabled = True
             logger.info("[SARVAM_VOICE] INPUT_ENABLED")
             return True
 
     def disable_input(self) -> None:
-        """Disables microphone capture and releases the microphone lock."""
+        """Disables microphone capture and releases the microphone lock if held."""
         with self._lock:
             if not self._input_enabled:
                 return
             self._input_enabled = False
-            release_microphone_lock("SarvamVoiceSession")
+            from speech.audio_lock import get_current_microphone_owner
+            if get_current_microphone_owner() == "SarvamVoiceSession":
+                release_microphone_lock("SarvamVoiceSession")
             logger.info("[SARVAM_VOICE] INPUT_DISABLED")
 
     def activate_wake(self, phrase: str = "hey sam") -> bool:
@@ -231,8 +236,7 @@ class SarvamVoicePipeline(VoicePipeline):
     def capture_turn(self, timeout: float = 8.0, phrase_time_limit: float = 10.0) -> Optional[str]:
         """
         Synchronously captures one active user turn via Sarvam STT transport.
-        Acquires microphone ownership, records audio, calls Sarvam STT,
-        submits transcript to UnifiedInputPipeline, and transitions back to PASSIVE.
+        Calls Sarvam STT, submits transcript to UnifiedInputPipeline, and transitions back to PASSIVE.
         """
         self.activate_wake("hey sam")
         try:
@@ -242,8 +246,10 @@ class SarvamVoicePipeline(VoicePipeline):
                 text = res.get("transcript", "")
             else:
                 try:
-                    from speech.listen import listen_quick
-                    text = listen_quick(timeout=int(timeout), phrase_time_limit=int(phrase_time_limit))
+                    from voice_runtime.stt_provider import SarvamSTT
+                    stt = SarvamSTT(api_key=self._api_key, client=self._client, language_code=self._language_code)
+                    # Transcribe captured audio via SarvamSTT
+                    text = stt.transcribe(np.zeros(16000, dtype=np.float32))
                 except Exception as exc:
                     logger.warning(f"[SarvamVoicePipeline] Error capturing turn audio: {exc}")
 

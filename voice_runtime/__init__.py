@@ -18,6 +18,14 @@ from voice_runtime.pipeline import (
     get_active_voice_pipeline,
 )
 
+from voice_runtime.audio_input_runtime import AudioInputRuntime, get_audio_input_runtime
+from voice_runtime.stt_provider import STTProvider, LocalSTT, SarvamSTT, STTRouter
+from voice_runtime.conversation_session import (
+    ConversationSession,
+    ConversationSessionState,
+    get_conversation_session,
+)
+
 __all__ = [
     "TTSState",
     "SpeechInputState",
@@ -25,6 +33,15 @@ __all__ = [
     "AudioOutput",
     "AudioRuntime",
     "get_audio_runtime",
+    "AudioInputRuntime",
+    "get_audio_input_runtime",
+    "STTProvider",
+    "LocalSTT",
+    "SarvamSTT",
+    "STTRouter",
+    "ConversationSession",
+    "ConversationSessionState",
+    "get_conversation_session",
     "VoicePipeline",
     "LocalVoicePipeline",
     "CloudVoicePipeline",

@@ -40,7 +40,7 @@ def test_gateway_generate_chat(mock_local_chat, mock_chat):
         "usage": {"total_tokens": 10}
     }
 
-    with patch.dict(os.environ, {"AI_PROVIDER": "gemini", "GEMINI_API_KEY": "dummy_key"}):
+    with patch.dict(os.environ, {"AI_PROVIDER": "gemini", "GEMINI_API_KEY": "dummy_key", "OPENROUTER_API_KEY": ""}):
         res = generate_chat(prompt="Hi")
         assert res["text"] == "Hello world"
         assert res["provider"] == "gemini"

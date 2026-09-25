@@ -345,18 +345,19 @@ def generate_embeddings(
 
 def health_check() -> Dict[str, bool]:
     """
-    Runs health check across all supported providers and tiers:
+    Runs health check across all supported providers:
     fast_local, heavy_local, local, openrouter, gemini.
+    Probes external endpoints without in-process model loading.
     """
     results = {}
     try:
-        from core.local_model_engine import get_local_model_engine
-        engine = get_local_model_engine()
-        results["fast_local"] = bool(engine.fast_runtime.is_available and (engine.fast_runtime.state in ("READY", "IDLE")))
-        results["heavy_local"] = bool(engine.heavy_runtime.is_available and (engine.heavy_runtime.state in ("READY", "IDLE")))
-        results["local"] = bool(results["fast_local"] or results["heavy_local"])
+        p_local = get_provider("local")
+        is_healthy = bool(p_local.health())
+        results["local"] = is_healthy
+        results["fast_local"] = is_healthy
+        results["heavy_local"] = is_healthy
     except Exception as e:
-        logger.warning(f"[AI Gateway] Local model health check failed: {e}")
+        logger.debug(f"[AI Gateway] Local model health check probe: {e}")
         results["fast_local"] = False
         results["heavy_local"] = False
         results["local"] = False
@@ -364,10 +365,129 @@ def health_check() -> Dict[str, bool]:
     for name in ["openrouter", "gemini"]:
         try:
             p = get_provider(name)
-            results[name] = p.health()
+            results[name] = bool(p.health())
         except Exception as e:
-            logger.warning(f"[AI Gateway] Health check failed for provider {name}: {e}")
+            logger.debug(f"[AI Gateway] Health check probe failed for provider {name}: {e}")
             results[name] = False
     return results
+
+
+def get_provider_status(provider_name: str) -> Dict[str, Any]:
+    """
+    Returns explicit availability status and metadata for a provider without exposing secrets.
+    """
+    p_name = provider_name.lower().strip()
+    from ai.providers.adapters import ProviderStatus
+
+    if not is_provider_available(p_name):
+        return {
+            "provider": p_name,
+            "status": ProviderStatus.DEGRADED.value,
+            "reason": "Currently in cooldown",
+        }
+
+    try:
+        p = get_provider(p_name)
+        if hasattr(p, "get_status"):
+            st = p.get_status()
+            return {"provider": p_name, "status": st.value if hasattr(st, "value") else str(st)}
+        elif p.health():
+            return {"provider": p_name, "status": ProviderStatus.AVAILABLE.value}
+        else:
+            return {"provider": p_name, "status": ProviderStatus.UNAVAILABLE.value}
+    except Exception as exc:
+        return {"provider": p_name, "status": ProviderStatus.UNAVAILABLE.value, "error": str(exc)}
+
+
+def query_multiple_sync(
+    providers: List[str],
+    prompt: str,
+    system_instruction: Optional[str] = None,
+    temperature: float = 0.1,
+    **kwargs
+) -> List[Dict[str, Any]]:
+    """
+    Queries multiple providers concurrently using thread pool and returns all responses.
+    Allows side-by-side comparison across OpenRouter, Gemini, and Local endpoints.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from ai.providers.adapters import LLMResponse
+
+    results: List[Dict[str, Any]] = []
+
+    def _query_single(p_name: str) -> Dict[str, Any]:
+        t_start = time.time()
+        try:
+            active_provider = get_provider(p_name)
+            res = active_provider.chat(
+                prompt=prompt,
+                system_instruction=system_instruction,
+                temperature=temperature,
+                **kwargs
+            )
+            dur_ms = (time.time() - t_start) * 1000.0
+            return {
+                "provider": p_name,
+                "model": res.get("model", "unknown"),
+                "text": res.get("text", ""),
+                "latency_ms": dur_ms,
+                "success": True,
+                "error": None,
+                "usage": res.get("usage", {}),
+            }
+        except Exception as exc:
+            dur_ms = (time.time() - t_start) * 1000.0
+            return {
+                "provider": p_name,
+                "model": "unknown",
+                "text": "",
+                "latency_ms": dur_ms,
+                "success": False,
+                "error": str(exc),
+                "usage": {},
+            }
+
+    with ThreadPoolExecutor(max_workers=max(1, len(providers)), thread_name_prefix="gateway_multi") as pool:
+        futures = {pool.submit(_query_single, p): p for p in providers}
+        for future in as_completed(futures):
+            try:
+                results.append(future.result())
+            except Exception as exc:
+                p_err = futures[future]
+                results.append({
+                    "provider": p_err,
+                    "model": "unknown",
+                    "text": "",
+                    "latency_ms": 0.0,
+                    "success": False,
+                    "error": str(exc),
+                    "usage": {},
+                })
+
+    return results
+
+
+async def query_multiple(
+    providers: List[str],
+    prompt: str,
+    system_instruction: Optional[str] = None,
+    temperature: float = 0.1,
+    **kwargs
+) -> List[Dict[str, Any]]:
+    """
+    Asynchronous version of query_multiple executing concurrent provider requests.
+    """
+    import asyncio
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(
+        None,
+        query_multiple_sync,
+        providers,
+        prompt,
+        system_instruction,
+        temperature,
+        *kwargs.values()
+    )
+
 
 

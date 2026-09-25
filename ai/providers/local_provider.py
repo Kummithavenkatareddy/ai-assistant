@@ -1,14 +1,58 @@
+"""
+External Local AI Provider.
+
+Connects Sam to an external local-ai inference server via HTTP (OpenAI-compatible protocol).
+Does NOT load local model weights, does NOT initialize OpenVINO, does NOT touch model files.
+"""
+
+from __future__ import annotations
+
 import os
-import json
 from typing import Optional, Dict, Any, List
+
 from logs.logger import logger
 from ai.providers.base import BaseProvider
+from ai.providers.adapters import OpenAICompatibleAdapter, ProviderStatus, LLMResponse
+from config.settings import get_local_llm_endpoint, get_local_llm_model, get_local_llm_api_key
 from core.exceptions import LocalInferenceError
+
 
 class LocalProvider(BaseProvider):
     """
-    Offline-first Local AI Provider powered by in-process OpenVINO LocalModelEngine.
+    Client adapter communicating with the standalone external local-ai endpoint.
     """
+
+    def __init__(self, endpoint: Optional[str] = None, default_model: Optional[str] = None) -> None:
+        self.endpoint = endpoint or get_local_llm_endpoint()
+        self.default_model = default_model or get_local_llm_model()
+        self.api_key = get_local_llm_api_key()
+        self.adapter = OpenAICompatibleAdapter(
+            provider_name="local",
+            endpoint=self.endpoint,
+            default_model=self.default_model,
+            api_key=self.api_key,
+            timeout=float(os.getenv("LOCAL_INFERENCE_TIMEOUT_SEC", "30")),
+        )
+
+    def _refresh_adapter(self) -> None:
+        current_endpoint = get_local_llm_endpoint()
+        current_model = get_local_llm_model()
+        current_key = get_local_llm_api_key()
+        if (
+            current_endpoint != self.adapter.endpoint
+            or current_model != self.adapter.default_model
+            or current_key != self.adapter.api_key
+        ):
+            self.endpoint = current_endpoint
+            self.default_model = current_model
+            self.api_key = current_key
+            self.adapter = OpenAICompatibleAdapter(
+                provider_name="local",
+                endpoint=self.endpoint,
+                default_model=self.default_model,
+                api_key=self.api_key,
+                timeout=float(os.getenv("LOCAL_INFERENCE_TIMEOUT_SEC", "30")),
+            )
 
     def chat(
         self,
@@ -18,48 +62,33 @@ class LocalProvider(BaseProvider):
         model: Optional[str] = None,
         **kwargs
     ) -> Dict[str, Any]:
-        from core.local_model_engine import get_local_model_engine
-        engine = get_local_model_engine()
-        
-        tier = (kwargs.get("tier") or "").lower().strip()
-        requested_model = (model or "").lower().strip()
+        self._refresh_adapter()
+        target_model = model or self.default_model
 
-        # Route to heavy local tier if explicitly requested by tier or model name
-        if tier == "heavy" or "vl" in requested_model or "qwen2.5" in requested_model:
-            logger.info(f"[LocalProvider] Routing chat to HEAVY_LOCAL ({engine.heavy_runtime.model_name})...")
-            try:
-                plan_text = engine.generate_plan(prompt, system_prompt=system_instruction or "You are an AI assistant.")
-                return {
-                    "text": plan_text,
-                    "model": f"local:{engine.heavy_runtime.model_name}",
-                    "tier": "HEAVY_LOCAL",
-                    "usage": {
-                        "prompt_tokens": len(prompt) // 4,
-                        "completion_tokens": len(plan_text) // 4,
-                        "total_tokens": (len(prompt) + len(plan_text)) // 4
-                    }
-                }
-            except Exception as heavy_exc:
-                logger.warning(f"[LocalProvider] Heavy LocalModelEngine chat failed: {heavy_exc}")
-                raise LocalInferenceError(f"Heavy local chat failed: {heavy_exc}") from heavy_exc
+        logger.info(
+            f"[LocalProvider] Sending chat request to external endpoint: {self.endpoint} (model: {target_model})"
+        )
+        response: LLMResponse = self.adapter.chat(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            temperature=temperature,
+            model=target_model,
+            **kwargs
+        )
 
-        # Default for chat / classification: Tier 1 FAST LOCAL (Qwen3-1.7B-int4-ov)
-        logger.info(f"[LocalProvider] Routing chat to FAST_LOCAL ({engine.fast_runtime.model_name})...")
-        try:
-            resp_text = engine.generate_fast(prompt, system_prompt=system_instruction or "You are an AI assistant.")
-            return {
-                "text": resp_text,
-                "model": f"local:{engine.fast_runtime.model_name}",
-                "tier": "FAST_LOCAL",
-                "usage": {
-                    "prompt_tokens": len(prompt) // 4,
-                    "completion_tokens": len(resp_text) // 4,
-                    "total_tokens": (len(prompt) + len(resp_text)) // 4
-                }
-            }
-        except Exception as fast_exc:
-            logger.warning(f"[LocalProvider] Fast LocalModelEngine chat failed: {fast_exc}")
-            raise LocalInferenceError(f"Fast local chat failed: {fast_exc}") from fast_exc
+        if not response.success:
+            err_msg = response.error or "Unknown local endpoint error"
+            logger.warning(f"[LocalProvider] Local endpoint inference failed: {err_msg}")
+            raise LocalInferenceError(f"Local inference failed: {err_msg}")
+
+        return {
+            "text": response.response_text,
+            "model": f"local:{response.model}",
+            "tier": "LOCAL_ENDPOINT",
+            "usage": response.usage,
+            "latency_ms": response.latency_ms,
+            "endpoint": response.endpoint,
+        }
 
     def vision(
         self,
@@ -68,21 +97,32 @@ class LocalProvider(BaseProvider):
         model: Optional[str] = None,
         **kwargs
     ) -> Dict[str, Any]:
-        from core.local_model_engine import get_local_model_engine
-        engine = get_local_model_engine()
-        logger.info(f"[LocalProvider] Routing vision to HEAVY_LOCAL ({engine.heavy_runtime.model_name})...")
-        try:
-            res_dict = engine.analyze_image(image_data, prompt)
-            text_out = json.dumps(res_dict)
-            return {
-                "text": text_out,
-                "model": f"local-vl:{engine.heavy_runtime.model_name}",
-                "tier": "HEAVY_LOCAL",
-                "usage": {"prompt_tokens": 100, "completion_tokens": 100, "total_tokens": 200}
-            }
-        except Exception as local_exc:
-            logger.warning(f"[LocalProvider] LocalModelEngine vision failed: {local_exc}")
-            raise LocalInferenceError(f"Local provider vision failed: {local_exc}") from local_exc
+        self._refresh_adapter()
+        target_model = model or "Qwen2.5-VL-7B-int4"
+
+        logger.info(
+            f"[LocalProvider] Sending vision request to external endpoint: {self.endpoint} (model: {target_model})"
+        )
+        response: LLMResponse = self.adapter.vision(
+            prompt=prompt,
+            image_data=image_data,
+            model=target_model,
+            **kwargs
+        )
+
+        if not response.success:
+            err_msg = response.error or "Unknown local vision error"
+            logger.warning(f"[LocalProvider] Local vision inference failed: {err_msg}")
+            raise LocalInferenceError(f"Local vision failed: {err_msg}")
+
+        return {
+            "text": response.response_text,
+            "model": f"local-vl:{response.model}",
+            "tier": "LOCAL_ENDPOINT",
+            "usage": response.usage,
+            "latency_ms": response.latency_ms,
+            "endpoint": response.endpoint,
+        }
 
     def embeddings(
         self,
@@ -93,14 +133,15 @@ class LocalProvider(BaseProvider):
         raise NotImplementedError("Local embeddings not implemented; cascading to cloud embeddings.")
 
     def health(self) -> bool:
-        try:
-            from core.local_model_engine import get_local_model_engine
-            engine = get_local_model_engine()
-            return engine.fast_runtime.is_available or engine.heavy_runtime.is_available
-        except Exception:
-            return False
+        """Checks if the external local inference server is reachable."""
+        self._refresh_adapter()
+        status, _ = self.adapter.check_availability(timeout=1.5)
+        return status in (ProviderStatus.AVAILABLE, ProviderStatus.DEGRADED)
+
+    def get_status(self) -> ProviderStatus:
+        self._refresh_adapter()
+        status, _ = self.adapter.check_availability(timeout=1.5)
+        return status
 
     def available_models(self) -> List[str]:
-        return ["Qwen3-1.7B-int4-ov", "Qwen2.5-VL-7B-int4"]
-
-
+        return ["Qwen3-1.7B-int4-ov", "Qwen2.5-VL-7B-int4", "Qwen2.5-14B-Instruct-int4"]
