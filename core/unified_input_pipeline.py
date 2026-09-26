@@ -74,40 +74,75 @@ class UnifiedInputPipeline:
         except Exception:
             pass
 
-        # Interrupt check: If user says interrupt words ("stop", "cancel", "never mind"), cancel active speech immediately
-        lower_t = clean_text.lower()
-        if lower_t in ("stop", "cancel", "never mind", "abort", "quiet", "shut up", "be quiet"):
-            logger.info(f"[TTS][INTERRUPT_REQUESTED] source=unified_input_pipeline reason=interrupt_word_{lower_t} caller_thread={threading.current_thread().name}")
+        # Orchestrator is the single authoritative decision maker for user input
+        from core.orchestrator import get_orchestrator, OrchestrationDecisionType
+        orchestrator = get_orchestrator()
+        decision = orchestrator.process_turn(
+            text=clean_text,
+            source=norm_source,
+            request_id=req_id,
+            metadata=metadata
+        )
+
+        if decision.decision_type == OrchestrationDecisionType.NO_ACTION:
+            logger.warning(f"[UnifiedInputPipeline] Received empty input from source={norm_source}. Discarding.")
+            return req_id
+
+        if decision.decision_type == OrchestrationDecisionType.INTERRUPT_TASK:
+            logger.info(f"[TTS][INTERRUPT_REQUESTED] source=unified_input_pipeline reason={decision.reason}")
             from speech.speak import interrupt_speech
             interrupt_speech()
+            acceptance_dur_ms = (time.time() - t0) * 1000
+            emit_event("INPUT_ACCEPTED", {
+                "request_id": req_id,
+                "task_id": f"interrupt_{req_id}",
+                "source": norm_source,
+                "text": clean_text,
+                "status": "INTERRUPTED",
+                "latency_ms": acceptance_dur_ms
+            })
+            return req_id
 
-        # Check for active pending clarification before creating a new task
-        from core.pending_interaction import get_pending_interaction_manager
-        pim = get_pending_interaction_manager()
-        is_follow_up, pending, filled_slots = pim.try_resolve_follow_up(clean_text)
-        if is_follow_up and pending:
+        if decision.decision_type == OrchestrationDecisionType.CANCEL_TASK:
+            logger.info(f"[TTS][INTERRUPT_REQUESTED] source=unified_input_pipeline reason={decision.reason}")
+            from speech.speak import interrupt_speech
+            interrupt_speech()
+            if decision.target_goal_id:
+                from core.pending_interaction import get_pending_interaction_manager
+                get_pending_interaction_manager().cancel(decision.target_goal_id)
+            acceptance_dur_ms = (time.time() - t0) * 1000
+            emit_event("INPUT_ACCEPTED", {
+                "request_id": req_id,
+                "task_id": f"cancel_{req_id}",
+                "source": norm_source,
+                "text": clean_text,
+                "status": "CANCELLED",
+                "latency_ms": acceptance_dur_ms
+            })
+            return req_id
+
+        if decision.decision_type == OrchestrationDecisionType.CONTINUE_TASK:
             logger.info(
-                f"[UnifiedInputPipeline] Follow-up input resolved pending interaction for goal_id={pending.goal_id}. "
-                f"Resuming existing goal with filled_slots={filled_slots}."
+                f"[UnifiedInputPipeline] Resuming existing goal {decision.target_goal_id} with slots={decision.filled_slots}"
             )
             from core.executive_agent import get_executive_agent
             agent = get_executive_agent()
             resumed = agent.resume_goal_with_clarification(
-                goal_id=pending.goal_id,
-                filled_slots=filled_slots,
+                goal_id=decision.target_goal_id,
+                filled_slots=decision.filled_slots,
                 follow_up_text=clean_text
             )
             acceptance_dur_ms = (time.time() - t0) * 1000
             emit_event("INPUT_ACCEPTED", {
                 "request_id": req_id,
-                "task_id": pending.task_id or f"task_{pending.goal_id[:8]}",
-                "goal_id": pending.goal_id,
+                "task_id": decision.target_task_id or f"task_{decision.target_goal_id[:8]}",
+                "goal_id": decision.target_goal_id,
                 "source": norm_source,
                 "text": clean_text,
                 "status": "RESUMED",
                 "latency_ms": acceptance_dur_ms
             })
-            logger.info(f"[UnifiedInputPipeline] Resumed existing goal {pending.goal_id} in {acceptance_dur_ms:.1f}ms")
+            logger.info(f"[UnifiedInputPipeline] Resumed existing goal {decision.target_goal_id} in {acceptance_dur_ms:.1f}ms")
             return req_id
 
         mode = get_runtime_mode()
@@ -133,13 +168,39 @@ class UnifiedInputPipeline:
             logger.info(f"[UnifiedInputPipeline] Accepted {norm_source} command into V2 in {acceptance_dur_ms:.1f}ms")
             return req_id
 
-        # Mode LEGACY or SHADOW (or VOICE): Enqueue into legacy task scheduler
-        task = self._scheduler.create_task(
-            command=clean_text,
-            source=norm_source,
-            request_id=req_id,
-            metadata=metadata
-        )
+        # Mode LEGACY or SHADOW (or VOICE): Delegate execution to the authoritative route
+        task = None
+        if decision.execution_route.value == "DETERMINISTIC_COMMAND" and decision.delegate == "SamHarness":
+            try:
+                from core.harness import get_harness
+                harness = get_harness()
+                if harness.can_handle(clean_text):
+                    task = harness.handle_open_app(
+                        command=clean_text,
+                        source=norm_source,
+                        request_id=req_id,
+                        metadata=metadata
+                    )
+            except Exception as e:
+                logger.warning(f"[UnifiedInputPipeline] Harness execution error: {e}. Falling back to default scheduler.")
+                task = None
+
+        if task is None:
+            task_metadata = dict(metadata or {})
+            if decision.deterministic_response:
+                task_metadata["deterministic_response"] = decision.deterministic_response
+                task_metadata["harness_managed"] = True
+            task_metadata["execution_route"] = decision.execution_route.value
+            task_metadata["execution_mode"] = decision.execution_mode.value
+            task_metadata["delegate"] = decision.delegate
+
+            task = self._scheduler.create_task(
+                command=decision.command,
+                source=norm_source,
+                request_id=req_id,
+                metadata=task_metadata
+            )
+
 
         # In SHADOW mode for TEXT, run V2 dry-run asynchronously (zero duplicate side-effects)
         if norm_source == "TEXT" and mode == RuntimeMode.SHADOW:

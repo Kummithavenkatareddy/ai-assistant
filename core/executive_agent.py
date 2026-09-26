@@ -138,6 +138,20 @@ class ExecutiveAgent:
         ):
             goal.completion_event.set()
 
+        # Terminal state cleanup for pending interactions
+        if new_val in ("SUCCEEDED", "COMPLETED", GoalStatus.SUCCEEDED, GoalStatus.COMPLETED):
+            try:
+                from core.pending_interaction import get_pending_interaction_manager
+                get_pending_interaction_manager().resolve(goal.goal_id)
+            except Exception:
+                pass
+        elif new_val in ("CANCELLED", "FAILED", GoalStatus.CANCELLED, GoalStatus.FAILED):
+            try:
+                from core.pending_interaction import get_pending_interaction_manager
+                get_pending_interaction_manager().cancel(goal.goal_id)
+            except Exception:
+                pass
+
         logger.info(
             f"[GoalState] goal_id={goal.goal_id[:8]} "
             f"{old_status} -> {new_val} "
@@ -344,13 +358,21 @@ class ExecutiveAgent:
         self,
         goal_text: str,
         plan: Optional[List[Dict[str, Any]]] = None,
-        request_id: Optional[str] = None
+        request_id: Optional[str] = None,
+        deterministic_response: Optional[str] = None
     ) -> Goal:
         """Sets a new high-level goal, schedules it, and triggers asynchronous planning/execution."""
         parent_id = None
         dependencies = []
         
-        goal = Goal(goal_text, plan=plan, parent_id=parent_id, dependencies=dependencies, request_id=request_id)
+        goal = Goal(
+            goal_text,
+            plan=plan,
+            parent_id=parent_id,
+            dependencies=dependencies,
+            request_id=request_id,
+            deterministic_response=deterministic_response
+        )
         
         # Auto-detect required resources based on initial plan if available
         if plan:
@@ -885,8 +907,8 @@ Respond ONLY with a valid JSON object in the following format:
             get_event_bus().publish("goal_updated", goal.to_dict())
             get_event_bus().publish("task_started", {"goal_id": goal.goal_id, "task": tracking_task_str})
             
-            # Speak progress update if in mock/test environment
-            if type(assistant.speech).__name__ in ("MagicMock", "Mock"):
+            # Speak progress update if in mock/test environment and not a deterministic goal
+            if not getattr(goal, "deterministic_response", None) and type(assistant.speech).__name__ in ("MagicMock", "Mock"):
                 try:
                     self._generate_conversational_progress_update(tracking_task_str)
                 except Exception:
@@ -1101,9 +1123,13 @@ Respond ONLY with a valid JSON object in the following format:
             logger.debug(f"[FOREGROUND][GOAL] COMPLETED: '{goal.goal_text}'")
             get_event_bus().publish("goal_completed", goal.to_dict())
             get_event_bus().publish("ACTION_SUCCEEDED", auth_res)
-            from core.conversation_manager import get_conversation_manager
-            conv_mgr = get_conversation_manager()
-            spoken_response = conv_mgr.generate_execution_response(goal.goal_text, goal.execution_results, goal_status="COMPLETED")
+            if getattr(goal, "deterministic_response", None):
+                spoken_response = goal.deterministic_response
+                logger.info(f"[ExecutiveAgent] Using deterministic response: '{spoken_response}' (bypassing LLM)")
+            else:
+                from core.conversation_manager import get_conversation_manager
+                conv_mgr = get_conversation_manager()
+                spoken_response = conv_mgr.generate_execution_response(goal.goal_text, goal.execution_results, goal_status="COMPLETED")
             if spoken_response:
                 logger.info(f"[AGENT_RESPONSE] {spoken_response}")
                 try:

@@ -38,14 +38,11 @@
     },
     "OPENROUTER": {
       "name": "OpenRouter Cloud Gateway",
-      "default_model": "qwen/qwen3.8-27b:free",
+      "default_model": "openrouter/free",
       "available_models": [
-        "qwen/qwen3.8-27b:free",
-        "nvidia/nemotron-3.5-lightning:free",
-        "liquid/lfm-2.5-2.6b:free",
-        "google/gemma-4-31b-it:free"
+        "openrouter/free"
       ],
-      "description": "OpenRouter API endpoint with free/commercial models pool"
+      "description": "OpenRouter API endpoint with dynamic free models router"
     },
     "GEMINI": {
       "name": "Google Gemini Cloud API",

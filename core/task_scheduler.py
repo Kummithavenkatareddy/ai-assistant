@@ -384,7 +384,8 @@ class TaskScheduler:
         """Executes direct action plan steps awaiting terminal goal completion."""
         from core.executive_agent import get_executive_agent
         agent = get_executive_agent()
-        goal = agent.set_goal(task.command, plan=task.plan, request_id=task.request_id)
+        det_resp = task.metadata.get("deterministic_response") if hasattr(task, "metadata") and isinstance(task.metadata, dict) else None
+        goal = agent.set_goal(task.command, plan=task.plan, request_id=task.request_id, deterministic_response=det_resp)
         logger.debug(f"[TASK] GOAL_ACCEPTED task_id={task.task_id} goal_id={goal.goal_id} request_id={task.request_id}")
         self._await_goal_completion(task, goal)
 

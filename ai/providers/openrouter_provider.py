@@ -10,6 +10,7 @@ import json
 import time
 
 _model_cooldowns: Dict[str, float] = {}
+_unavailable_models: set = set()
 
 def set_model_cooldown(model_name: str, duration_seconds: float = 60.0) -> None:
     """Sets a temporary cooldown period for a specific model."""
@@ -18,15 +19,27 @@ def set_model_cooldown(model_name: str, duration_seconds: float = 60.0) -> None:
         f"[OpenRouterProvider] Model '{model_name}' cooldown set for {duration_seconds:.1f}s."
     )
 
+def mark_model_unavailable(model_name: str, reason: str = "HTTP 404 Not Found") -> None:
+    """Marks a model as unavailable for the current runtime session (e.g. obsolete/404)."""
+    _unavailable_models.add(model_name)
+    logger.warning(
+        f"[OpenRouterProvider] Model '{model_name}' marked unavailable for session. Reason: {reason}"
+    )
+
 def is_model_available(model_name: str) -> bool:
-    """Checks if a model is currently available (not in cooldown)."""
+    """Checks if a model is currently available (not unavailable and not in cooldown)."""
+    if model_name in _unavailable_models:
+        return False
     cooldown_until = _model_cooldowns.get(model_name, 0.0)
     return time.time() >= cooldown_until
 
+def reset_model_availability() -> None:
+    """Resets all model availability states (for testing and session recovery)."""
+    _unavailable_models.clear()
+    _model_cooldowns.clear()
+
 DEFAULT_FREE_CHAT_MODELS = [
-    "qwen/qwen3.8-27b:free",
-    "nvidia/nemotron-3.5-lightning:free",
-    "liquid/lfm-2.5-2.6b:free",
+    "openrouter/free",
 ]
 
 DEFAULT_FREE_VISION_MODELS = [
@@ -40,6 +53,15 @@ class OpenRouterProvider(BaseProvider):
         self.base_url = base.rstrip("/")
         raw_key = os.getenv("OPENROUTER_API_KEY", "")
         self.api_key = raw_key.strip().strip('"').strip("'") if raw_key else None
+        try:
+            from config.settings import get_openrouter_free_models_info
+            models, source = get_openrouter_free_models_info()
+            logger.info(
+                f"[OpenRouterProvider] Initialized with primary model='{models[0]}' "
+                f"candidates={models} (source: {source})"
+            )
+        except Exception:
+            logger.info(f"[OpenRouterProvider] Initialized with default candidates={DEFAULT_FREE_CHAT_MODELS}")
 
     def _get_headers(self) -> Dict[str, str]:
         raw_key = os.getenv("OPENROUTER_API_KEY", "")
@@ -74,9 +96,12 @@ class OpenRouterProvider(BaseProvider):
             except Exception:
                 candidate_models = list(DEFAULT_FREE_CHAT_MODELS)
 
-        # Filter out models currently in cooldown
+        # Filter out models currently in cooldown or marked unavailable (e.g. 404)
         available_models = [m for m in candidate_models if is_model_available(m)]
-        models_to_try = available_models if available_models else candidate_models
+        models_to_try = available_models
+        if not models_to_try:
+            logger.warning("[OpenRouterProvider] All candidate OpenRouter chat models are unavailable or in cooldown.")
+            raise RuntimeError("All candidate OpenRouter chat models are unavailable or in cooldown.")
 
         messages = []
         if system_instruction:
@@ -156,6 +181,8 @@ class OpenRouterProvider(BaseProvider):
                         }
                     else:
                         logger.warning(f"[OpenRouterProvider] Streaming returned empty response for {model_name}. Retrying non-streaming...")
+                except requests.exceptions.HTTPError:
+                    raise
                 except Exception as stream_err:
                     logger.debug(f"[OpenRouterProvider] Streaming error ({model_name}): {stream_err}. Falling back to standard...")
 
@@ -188,19 +215,17 @@ class OpenRouterProvider(BaseProvider):
                         f"[OpenRouterProvider] Model '{model_name}' rate limited (HTTP {status_code}). "
                         f"Placed in 60s cooldown."
                     )
-                    if i < len(models_to_try) - 1:
-                        logger.info(f"[OpenRouterProvider] Cascading to next free model '{models_to_try[i + 1]}'...")
-                        continue
-                    else:
-                        logger.warning("[OpenRouterProvider] All candidate OpenRouter free models exhausted.")
-                        raise http_err
-                if status_code == 404 and i < len(models_to_try) - 1:
-                    set_model_cooldown(model_name, 120.0)
+                    raise http_err
+                if status_code == 404:
+                    mark_model_unavailable(model_name, reason="HTTP 404 Not Found")
                     logger.warning(
-                        f"[OpenRouterProvider] Model '{model_name}' not found (HTTP 404). "
-                        f"Trying next fallback model '{models_to_try[i + 1]}'..."
+                        f"[OpenRouterProvider] Model '{model_name}' returned HTTP 404 Not Found. "
+                        f"Marked as unavailable for this session."
                     )
-                    continue
+                    if i < len(models_to_try) - 1:
+                        logger.info(f"[OpenRouterProvider] Cascading to next fallback model '{models_to_try[i + 1]}'...")
+                        continue
+                    raise http_err
                 raise
             except Exception as exc:
                 last_exc = exc
@@ -235,6 +260,13 @@ class OpenRouterProvider(BaseProvider):
             for m in DEFAULT_FREE_VISION_MODELS:
                 if m not in models_to_try:
                     models_to_try.append(m)
+
+        # Filter out models currently in cooldown or marked unavailable (e.g. 404)
+        available_models = [m for m in models_to_try if is_model_available(m)]
+        models_to_try = available_models
+        if not models_to_try:
+            logger.warning("[OpenRouterProvider] All candidate OpenRouter vision models are unavailable or in cooldown.")
+            raise RuntimeError("All candidate OpenRouter vision models are unavailable or in cooldown.")
 
         # Convert PIL Image to base64 Data URL
         buffered = io.BytesIO()
@@ -295,12 +327,16 @@ class OpenRouterProvider(BaseProvider):
                         "Aborting model cycle to trigger provider cooldown immediately."
                     )
                     raise http_err
-                if status_code == 404 and i < len(models_to_try) - 1:
+                if status_code == 404:
+                    mark_model_unavailable(model_name, reason="HTTP 404 Not Found")
                     logger.warning(
-                        f"[OpenRouterProvider] Vision model '{model_name}' not found (HTTP 404). "
-                        f"Trying next fallback model '{models_to_try[i + 1]}'..."
+                        f"[OpenRouterProvider] Vision model '{model_name}' returned HTTP 404 Not Found. "
+                        f"Marked as unavailable for this session."
                     )
-                    continue
+                    if i < len(models_to_try) - 1:
+                        logger.info(f"[OpenRouterProvider] Cascading to next fallback vision model '{models_to_try[i + 1]}'...")
+                        continue
+                    raise http_err
                 raise
             except Exception as exc:
                 last_exc = exc

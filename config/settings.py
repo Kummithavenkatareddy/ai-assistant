@@ -196,38 +196,45 @@ def get_gemini_live_model() -> str:
 
 
 DEFAULT_OPENROUTER_FREE_MODELS = [
-    "nex-agi/nex-n2.5-mini:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "google/gemini-2.0-flash-exp:free",
+    "openrouter/free",
 ]
 
 
-def get_openrouter_free_models() -> list[str]:
+def get_openrouter_free_models_info() -> tuple[list[str], str]:
     """
-    Returns the configurable ordered list of OpenRouter free models for CLOUD LLM mode.
-    Order:
-      1. OPENROUTER_FREE_MODELS env var (comma-separated)
+    Returns (models_list, source_description) resolving configuration precedence:
+      1. OPENROUTER_FREE_MODELS env var
       2. settings.json llm.openrouter_free_models or openrouter.free_models
-      3. Default fallback list
+      3. CHAT_MODEL env var (if explicitly set)
+      4. Default fallback list (DEFAULT_OPENROUTER_FREE_MODELS)
     """
     env_models = os.getenv("OPENROUTER_FREE_MODELS")
     if env_models:
         parsed = [m.strip().strip("'\"") for m in env_models.split(",") if m.strip()]
         if parsed:
-            return parsed
+            return parsed, "env:OPENROUTER_FREE_MODELS"
 
     cfg = load_settings()
     cfg_models = cfg.get("llm", {}).get("openrouter_free_models") or cfg.get("openrouter", {}).get("free_models")
     if isinstance(cfg_models, list) and cfg_models:
-        return [str(m).strip() for m in cfg_models if str(m).strip()]
+        return [str(m).strip() for m in cfg_models if str(m).strip()], "settings.json:llm.openrouter_free_models"
 
-    # Check if CHAT_MODEL is configured and free
     chat_model = os.getenv("CHAT_MODEL", "").strip().strip("'\"")
-    models = list(DEFAULT_OPENROUTER_FREE_MODELS)
-    if chat_model and chat_model not in models:
-        models.insert(0, chat_model)
+    if chat_model:
+        models = list(DEFAULT_OPENROUTER_FREE_MODELS)
+        if chat_model not in models:
+            models.insert(0, chat_model)
+        return models[:3], f"env:CHAT_MODEL ({chat_model})"
 
-    return models[:3]
+    return list(DEFAULT_OPENROUTER_FREE_MODELS), "default:DEFAULT_OPENROUTER_FREE_MODELS"
+
+
+def get_openrouter_free_models() -> list[str]:
+    """
+    Returns the configurable ordered list of OpenRouter free models for CLOUD LLM mode.
+    """
+    models, _ = get_openrouter_free_models_info()
+    return models
 
 
 def get_wakeword_mode() -> str:
@@ -382,7 +389,7 @@ def get_llm_providers_config() -> dict:
             "enabled": True,
             "type": "openai_compatible",
             "endpoint": os.getenv("OPENROUTER_BASE_URL", cfg.get("openrouter", {}).get("endpoint", "https://openrouter.ai/api/v1")),
-            "model": cfg.get("openrouter", {}).get("model", "qwen/qwen3.8-27b:free"),
+            "model": cfg.get("openrouter", {}).get("model", "openrouter/free"),
             "timeout": float(cfg.get("openrouter", {}).get("timeout", 30.0)),
         },
         "gemini": {

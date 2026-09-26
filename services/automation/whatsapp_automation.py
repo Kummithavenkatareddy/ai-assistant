@@ -379,7 +379,10 @@ class WhatsAppContactResolutionSession:
 
     def _get_candidates(self, query: str) -> Tuple[List[ContactIdentity], Dict[str, Any]]:
         if self.is_mock:
-            return self.automation._discover_candidates_mock(self.hwnd_or_root, query, target_type=self.target_type)
+            try:
+                return self.automation._discover_candidates_mock(self.hwnd_or_root, query, target_type=self.target_type)
+            except TypeError:
+                return self.automation._discover_candidates_mock(self.hwnd_or_root, query)
         else:
             return self.automation._discover_candidates_live(self.hwnd_or_root, query, target_type=self.target_type)
 

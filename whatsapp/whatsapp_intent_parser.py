@@ -176,23 +176,29 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
         # 9. "message <contact> <msg>"
         r"^message\s+(?!(?:this|that|the|a)\b)(?P<contact>[a-zA-Z0-9_+]+)\s+(?P<msg>.+)$",
         # 10. "tell <contact> (that|saying|to say) <msg>"
-        r"^tell\s+(?P<contact>.+?)\s+(?:(?:to\s+)?that|saying|to say)\s+(?P<msg>.+)$",
+        r"^tell\s+(?!(?:me|us|sam)\b)(?P<contact>.+?)\s+(?:(?:to\s+)?that|saying|to say)\s+(?P<msg>.+)$",
         # 11. "tell <contact> <msg>"
-        r"^tell\s+(?P<contact>[a-zA-Z0-9_+]+)\s+(?P<msg>.+)$",
+        r"^tell\s+(?!(?:me|us|sam)\b)(?P<contact>[a-zA-Z0-9_+]+)\s+(?P<msg>.+)$",
         # 12. "reply to <contact> (that|saying|:) <msg>"
         r"^reply\s+to\s+(?P<contact>.+?)\s+(?:(?:to\s+)?that|saying|with|:)?\s*(?P<msg>.+)$",
         # 13. "send <msg> to all (my) contacts / everyone / broadcast"
         r"^send\s+(?P<msg>.+?)\s+to\s+(?P<contact>all(?:\s+my)?\s+contacts|everyone|broadcast)$",
+        # 14. "send <contact> <msg> on/via whatsapp"
+        r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>[a-zA-Z0-9_+]+)\s+(?P<msg>.+?)\s+(?:on|via|through)\s+whatsapp$",
+        # 15. "send <contact> a (whatsapp) message" (waiting for message slot)
+        r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>[a-zA-Z0-9_+]+)\s+(?:a\s+|this\s+|the\s+)?(?:whatsapp\s+)?message$",
     ]
+
 
     for pat in patterns:
         m = re.match(pat, clean, re.IGNORECASE)
         if m:
             contact = m.group("contact").strip()
-            raw_msg = m.group("msg").strip()
+            raw_msg = (m.group("msg").strip()) if "msg" in m.groupdict() and m.group("msg") else ""
 
             # Normalization check
             norm_contact, err = validate_whatsapp_contact(contact, raw_text=clean, message=raw_msg)
+
             if err == "AMBIGUOUS_ACTION_ARGUMENTS":
                 return {
                     "action": "whatsapp_send",

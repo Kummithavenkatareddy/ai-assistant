@@ -1,0 +1,1062 @@
+"""
+Central Authoritative Orchestrator for Sam.
+
+Provides the single authoritative orchestration layer responsible for deciding
+what should happen with every normalized user input:
+- CONTINUE_TASK: Input fills missing slots / clarifies an active pending task.
+- NEW_TASK: Input starts a fresh deterministic command or scheduled goal.
+- INTERRUPT_TASK: User requested an immediate speech or execution abort.
+- CANCEL_TASK: User explicitly cancelled an active pending task.
+- CONVERSATION: Input is a conversational dialogue query.
+- CLARIFICATION_REQUIRED: Input is ambiguous and requires downstream clarification.
+- NO_ACTION: Empty or discarded input.
+
+The Orchestrator does NOT execute actions directly. It decides WHAT SHOULD HAPPEN
+and delegates execution cleanly to subordinate delegates (SamHarness, TaskScheduler, ExecutiveAgent).
+
+TASK OWNERSHIP INVARIANT:
+An active or pending task NEVER automatically captures the next user input.
+The Orchestrator deterministically evaluates:
+1. Cancellation / stop handling
+2. Task ownership evaluation (Does this input belong to the currently active task?)
+3. If owned -> continuation (only then perform slot filling)
+4. If not owned -> new task routing
+"""
+
+from __future__ import annotations
+
+import re
+import time
+import uuid
+import threading
+from enum import Enum
+from dataclasses import dataclass, field
+from typing import Optional, Dict, Any, List, Tuple
+
+from logs.logger import logger
+from core.fast_router import fast_classify_intent, normalize_addressing
+from core.task_context import TaskContext
+from core.workflow_state_machine import (
+    BaseWorkflowStateMachine,
+    WhatsAppWorkflowStateMachine,
+    SpotifyWorkflowStateMachine,
+    BrowserSearchWorkflowStateMachine,
+    WorkflowType,
+    InvalidWorkflowTransitionError,
+)
+
+
+class OrchestrationDecisionType(str, Enum):
+    NEW_TASK = "NEW_TASK"
+    CONTINUE_TASK = "CONTINUE_TASK"
+    INTERRUPT_TASK = "INTERRUPT_TASK"
+    CLARIFICATION_REQUIRED = "CLARIFICATION_REQUIRED"
+    CONVERSATION = "CONVERSATION"
+    CANCEL_TASK = "CANCEL_TASK"
+    NO_ACTION = "NO_ACTION"
+
+
+class ExecutionRoute(str, Enum):
+    """
+    Authoritative routing categories for execution delegation.
+    Guarantees that exactly one component handles execution.
+    """
+    DETERMINISTIC_COMMAND = "DETERMINISTIC_COMMAND"
+    APPLICATION_ACTION = "APPLICATION_ACTION"
+    COMPLEX_TASK = "COMPLEX_TASK"
+    WORKFLOW = "WORKFLOW"
+    CONVERSATION = "CONVERSATION"
+    CLARIFICATION_REQUIRED = "CLARIFICATION_REQUIRED"
+    TASK_CONTROL = "TASK_CONTROL"
+    UNSUPPORTED = "UNSUPPORTED"
+
+
+class ExecutionMode(str, Enum):
+    """
+    Execution strategy decided authoritatively by the Orchestrator:
+    - DIRECT: Single-step deterministic execution without a planning phase (goal -> execute -> verify -> complete)
+    - PLANNED: Multi-step workflow / plan requiring step sequencing (goal -> plan -> steps -> execute -> verify -> complete)
+    - CONVERSATIONAL: Dialogue / conversational response via ConversationManager
+    - CONTROL: Task cancellation / speech interruption
+    """
+    DIRECT = "DIRECT"
+    PLANNED = "PLANNED"
+    CONVERSATIONAL = "CONVERSATIONAL"
+    CONTROL = "CONTROL"
+
+
+class ActionVerificationStatus(str, Enum):
+    """Execution and verification outcome status recognized by the Orchestrator."""
+    ACTION_ACCEPTED = "ACTION_ACCEPTED"
+    ACTION_EXECUTED = "ACTION_EXECUTED"
+    ACTION_VERIFIED = "ACTION_VERIFIED"
+    ACTION_FAILED = "ACTION_FAILED"
+    ACTION_TIMED_OUT = "ACTION_TIMED_OUT"
+    ACTION_NEEDS_RETRY = "ACTION_NEEDS_RETRY"
+    ACTION_NEEDS_USER = "ACTION_NEEDS_USER"
+    ACTION_UNSUPPORTED = "ACTION_UNSUPPORTED"
+
+
+class RecoveryDecisionType(str, Enum):
+    """Deterministic recovery decision emitted by the Orchestrator after action evaluation."""
+    SUCCESS = "SUCCESS"
+    TRANSIENT_FAILURE = "TRANSIENT_FAILURE"
+    VERIFICATION_FAILURE = "VERIFICATION_FAILURE"
+    USER_REQUIRED = "USER_REQUIRED"
+    UNSUPPORTED = "UNSUPPORTED"
+    PERMANENT_FAILURE = "PERMANENT_FAILURE"
+
+
+@dataclass
+class ActionResultEvaluation:
+    """Evaluation of an action execution & verification outcome."""
+    status: ActionVerificationStatus
+    recovery_decision: RecoveryDecisionType
+    can_proceed: bool
+    reason: str = ""
+    retry_allowed: bool = False
+    details: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "status": self.status.value if hasattr(self.status, "value") else str(self.status),
+            "recovery_decision": self.recovery_decision.value if hasattr(self.recovery_decision, "value") else str(self.recovery_decision),
+            "can_proceed": self.can_proceed,
+            "reason": self.reason,
+            "retry_allowed": self.retry_allowed,
+            "details": self.details,
+        }
+
+
+@dataclass
+class OrchestrationDecision:
+    """Authoritative decision emitted by the central Orchestrator."""
+    decision_type: OrchestrationDecisionType
+    command: str
+    source: str = "TEXT"
+    request_id: str = ""
+    target_goal_id: Optional[str] = None
+    target_task_id: Optional[str] = None
+    filled_slots: Dict[str, Any] = field(default_factory=dict)
+    reason: str = ""
+    intent_type: str = "UNKNOWN"
+    classification: str = "ACTION"  # ACTION | CHAT | COMPLEX
+    execution_route: ExecutionRoute = ExecutionRoute.DETERMINISTIC_COMMAND
+    execution_mode: ExecutionMode = ExecutionMode.DIRECT
+    delegate: str = "SamHarness"  # SamHarness | ActionExecutor | TaskScheduler | ExecutiveAgent | ConversationManager | SystemControl | PendingInteractionManager
+    plan: List[Dict[str, Any]] = field(default_factory=list)
+    deterministic_response: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "decision_type": self.decision_type.value,
+            "command": self.command,
+            "source": self.source,
+            "request_id": self.request_id,
+            "target_goal_id": self.target_goal_id,
+            "target_task_id": self.target_task_id,
+            "filled_slots": self.filled_slots,
+            "reason": self.reason,
+            "intent_type": self.intent_type,
+            "classification": self.classification,
+            "execution_route": self.execution_route.value if hasattr(self.execution_route, "value") else str(self.execution_route),
+            "execution_mode": self.execution_mode.value if hasattr(self.execution_mode, "value") else str(self.execution_mode),
+            "delegate": self.delegate,
+            "plan": self.plan,
+            "deterministic_response": self.deterministic_response,
+            "metadata": self.metadata,
+        }
+
+
+
+
+def is_valid_contact_name(text: str) -> bool:
+    """
+    Validates whether an input string is a plausible person or entity contact name.
+    Rejects strings containing command verbs, conversational phrases, or non-name structures.
+    """
+    if not text:
+        return False
+    clean = text.strip().strip("\"'").rstrip(".!?")
+    if not clean:
+        return False
+    words = clean.split()
+    # Contact names are typically 1 to 4 words (e.g., "Rahul", "Suhas Naik", "Mom", "Dr. John")
+    if len(words) > 4:
+        return False
+    action_verbs = {
+        "open", "launch", "start", "play", "search", "close", "browse", "run",
+        "switch", "calculate", "show", "create", "delete", "give", "make", "find",
+        "set", "get", "turn", "read", "write", "check", "listen", "volume", "mute",
+        "lock", "shut", "quit", "exit", "help", "what", "where", "how", "why", "when"
+    }
+    lower_words = [w.lower().rstrip(".,!?") for w in words]
+    if any(w in action_verbs for w in lower_words):
+        return False
+    lower_full = clean.lower()
+    conversational_phrases = {
+        "i don't know", "never mind", "good one", "round out", "what's up",
+        "how are you", "nothing", "nothing much", "yes please", "no thanks"
+    }
+    if lower_full in conversational_phrases:
+        return False
+    # Only allow characters valid in person names
+    if not re.match(r"^[A-Za-z0-9\.\'\-\s]+$", clean):
+        return False
+    return True
+
+
+class Orchestrator:
+    """
+    Central Authoritative Orchestrator.
+    Single decision point for all normalized user inputs and task ownership.
+    """
+
+    def __init__(self, scheduler=None, harness=None, pending_manager=None) -> None:
+        self._scheduler = scheduler
+        self._harness = harness
+        self._pending_manager = pending_manager
+
+    def _get_harness(self):
+        if self._harness is None:
+            from core.harness import get_harness
+            self._harness = get_harness()
+        return self._harness
+
+    def _get_pending_manager(self):
+        if self._pending_manager is None:
+            from core.pending_interaction import get_pending_interaction_manager
+            self._pending_manager = get_pending_interaction_manager()
+        return self._pending_manager
+
+    # ------------------------------------------------------------------
+    # Persistent Task Context Management & Inspection
+    # ------------------------------------------------------------------
+    def get_active_task_context(self, session_id: Optional[str] = None) -> Optional[TaskContext]:
+        """
+        Authoritatively inspects and returns the active TaskContext.
+        Ensures no stale ownership or orphaned pending interactions exist.
+        """
+        pim = self._get_pending_manager()
+        active_pending = pim.get_active()
+        if not active_pending:
+            return None
+
+        # Filter by session_id if specified
+        if session_id and getattr(active_pending, "session_id", None) and active_pending.session_id != session_id:
+            return None
+
+        task_ctx = TaskContext.from_pending_interaction(active_pending)
+        if not task_ctx.is_valid:
+            logger.info(f"[Orchestrator] Active task context {task_ctx.task_id} is invalid or expired. Releasing ownership.")
+            pim.clear()
+            return None
+
+        return task_ctx
+
+    def inspect_active_task(
+        self,
+        task_context: Optional[TaskContext] = None,
+        session_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Authoritatively inspects the active task context and answers the 8 core orchestration questions:
+        1. What task is active?
+        2. What is it waiting for?
+        3. Does this input belong to it? (delegates to evaluate_task_ownership)
+        4. What execution route should continue?
+        5. Is the task still valid?
+        6. Can it be resumed?
+        7. Has ownership expired?
+        8. Should a new task supersede it? (delegates to should_supersede)
+        """
+        ctx = task_context or self.get_active_task_context(session_id=session_id)
+        if ctx is None:
+            return {
+                "active_task_id": None,
+                "task_type": None,
+                "current_state": "NONE",
+                "waiting_for": None,
+                "is_valid": False,
+                "can_resume": False,
+                "has_ownership_expired": False,
+                "execution_route": None,
+                "execution_mode": None,
+                "missing_slots": [],
+                "required_slots": [],
+                "session_id": session_id or "default_session",
+            }
+
+        return {
+            "active_task_id": ctx.task_id or ctx.goal_id,
+            "goal_id": ctx.goal_id,
+            "task_type": ctx.task_type or ctx.action,
+            "current_state": ctx.current_state,
+            "waiting_for": ctx.waiting_for or (ctx.missing_slots[0] if ctx.missing_slots else None),
+            "is_valid": ctx.is_valid,
+            "can_resume": ctx.can_resume,
+            "has_ownership_expired": ctx.is_expired,
+            "execution_route": ctx.execution_route or ExecutionRoute.WORKFLOW.value,
+            "execution_mode": ctx.execution_mode or ExecutionMode.PLANNED.value,
+            "missing_slots": list(ctx.missing_slots),
+            "required_slots": list(ctx.required_slots),
+            "session_id": ctx.session_id,
+            "created_at": ctx.created_at,
+            "last_activity": ctx.last_activity,
+            "expires_at": ctx.expires_at,
+        }
+
+    def should_supersede(
+        self,
+        new_input: str,
+        task_context: Optional[TaskContext] = None
+    ) -> Tuple[bool, str]:
+        """
+        Evaluates whether an incoming user input should supersede or bypass the active task context.
+        Returns:
+            (should_supersede: bool, reason: str)
+        """
+        ctx = task_context or self.get_active_task_context()
+        if ctx is None or not ctx.is_valid:
+            return True, "NO_VALID_ACTIVE_TASK"
+
+        clean = (new_input or "").strip()
+        lower = clean.lower().rstrip(".!?")
+
+        if lower in ("cancel", "abort", "never mind", "stop", "forget it", "quit", "exit"):
+            return True, "USER_CANCELLATION"
+
+        is_cmd, cmd_reason, _ = self.is_new_command(clean)
+        if is_cmd:
+            return True, f"NEW_COMMAND_{cmd_reason}"
+
+        # If it belongs as a continuation slot, do NOT supersede
+        belongs, _, match_reason = self.evaluate_task_ownership(clean, ctx)
+        if belongs:
+            return False, f"VALID_CONTINUATION_{match_reason}"
+
+        return True, "UNRELATED_INPUT"
+
+    def serialize_task_context(self, task_context: TaskContext) -> Dict[str, Any]:
+        """Serializes a TaskContext to a dict for persistence / recovery."""
+        return task_context.to_dict()
+
+    def deserialize_task_context(self, data: Dict[str, Any]) -> TaskContext:
+        """Deserializes a dict back into a TaskContext."""
+        return TaskContext.from_dict(data)
+
+    def restore_task_context(self, task_context: TaskContext) -> None:
+        """Restores an active task context into the active interaction manager."""
+        if not task_context.is_valid:
+            logger.warning(f"[Orchestrator] Refusing to restore expired or invalid task context {task_context.task_id}.")
+            return
+        pim = self._get_pending_manager()
+        pim.register(task_context.to_pending_interaction())
+        logger.info(f"[Orchestrator] Restored task context for {task_context.task_id} (goal_id={task_context.goal_id}).")
+
+    # ------------------------------------------------------------------
+    # Explicit Workflow Lifecycle Orchestration
+    # ------------------------------------------------------------------
+    def create_workflow(
+        self,
+        workflow_type: str | WorkflowType,
+        params: Optional[Dict[str, Any]] = None,
+        goal_id: Optional[str] = None,
+        session_id: str = "default_session",
+    ) -> BaseWorkflowStateMachine:
+        """
+        Authoritatively instantiates an explicit stateful workflow.
+        Registers its initial PendingInteraction if user interaction is needed.
+        """
+        p = dict(params or {})
+        g_id = goal_id or f"goal_{uuid.uuid4().hex[:8]}"
+        wf_type_str = workflow_type.value if hasattr(workflow_type, "value") else str(workflow_type).upper()
+
+        if wf_type_str in ("WHATSAPP", "WHATSAPP_SEND"):
+            wf = WhatsAppWorkflowStateMachine(
+                goal_id=g_id,
+                session_id=session_id,
+                contact=p.get("contact"),
+                message=p.get("message"),
+                require_confirmation=bool(p.get("require_confirmation", True)),
+            )
+        elif wf_type_str in ("SPOTIFY", "SPOTIFY_PLAY", "SPOTIFY_SEARCH"):
+            wf = SpotifyWorkflowStateMachine(
+                goal_id=g_id,
+                session_id=session_id,
+                query=p.get("query"),
+            )
+        elif wf_type_str in ("BROWSER", "BROWSER_SEARCH", "BROWSER_OPEN"):
+            wf = BrowserSearchWorkflowStateMachine(
+                goal_id=g_id,
+                session_id=session_id,
+                query=p.get("query"),
+                url=p.get("url"),
+            )
+        else:
+            wf = BaseWorkflowStateMachine(
+                goal_id=g_id,
+                session_id=session_id,
+                workflow_type=WorkflowType.GENERIC,
+                slots=p,
+            )
+
+        # If workflow started in an interaction-required state, register pending interaction
+        if wf.is_active and not wf.is_terminal and wf.prompt_question:
+            pim = self._get_pending_manager()
+            pim.register(wf.to_pending_interaction())
+
+        logger.info(f"[Orchestrator] Created workflow {wf.workflow_id} (type={wf_type_str}, state={wf.current_state}).")
+        return wf
+
+    def continue_workflow(
+        self,
+        workflow: BaseWorkflowStateMachine,
+        user_input: str
+    ) -> Dict[str, Any]:
+        """
+        Authoritatively feeds continuation input to an active workflow state machine.
+        Synchronizes the PendingInteractionManager representation.
+        """
+        if workflow.is_terminal:
+            return {"status": "TERMINAL", "message": f"Workflow {workflow.workflow_id} is already in terminal state {workflow.current_state}."}
+
+        res = workflow.process_input(user_input)
+        pim = self._get_pending_manager()
+
+        if workflow.is_terminal:
+            if workflow.current_state == "COMPLETED":
+                pim.resolve(workflow.goal_id)
+            else:
+                pim.cancel(workflow.goal_id)
+        elif workflow.prompt_question:
+            pim.register(workflow.to_pending_interaction())
+
+        return res
+
+    def interrupt_workflow(self, workflow: BaseWorkflowStateMachine) -> None:
+        """Interrupts an active workflow."""
+        workflow.interrupt()
+
+    def cancel_workflow(self, workflow: BaseWorkflowStateMachine) -> None:
+        """Cancels an active workflow and clears pending state."""
+        workflow.cancel()
+
+    def resume_workflow(self, workflow: BaseWorkflowStateMachine) -> None:
+        """Resumes an interrupted or paused workflow."""
+        workflow.resume()
+        if workflow.prompt_question and not workflow.is_terminal:
+            pim = self._get_pending_manager()
+            pim.register(workflow.to_pending_interaction())
+
+    def complete_workflow(
+        self,
+        workflow: BaseWorkflowStateMachine,
+        result: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Marks a workflow as completed."""
+        workflow.complete(result=result)
+
+    def fail_workflow(
+        self,
+        workflow: BaseWorkflowStateMachine,
+        error: str
+    ) -> None:
+        """Marks a workflow as failed."""
+        workflow.fail(error=error)
+
+    # ------------------------------------------------------------------
+    # Verification & Outcome Evaluation
+    # ------------------------------------------------------------------
+    def evaluate_action_result(
+        self,
+        action_result: Optional[Dict[str, Any]] = None,
+        retry_count: int = 0,
+        max_retries: int = 2
+    ) -> ActionResultEvaluation:
+        """
+        Authoritatively evaluates an action execution and verification outcome.
+        Decides whether execution succeeded, requires retry, needs user intervention, or failed permanently.
+        """
+        if action_result is None or not isinstance(action_result, dict):
+            return ActionResultEvaluation(
+                status=ActionVerificationStatus.ACTION_UNSUPPORTED,
+                recovery_decision=RecoveryDecisionType.UNSUPPORTED,
+                can_proceed=False,
+                reason="MISSING_ACTION_RESULT"
+            )
+
+        res_data = dict(action_result)
+        success = bool(res_data.get("success", False))
+        verified = res_data.get("verified")
+        verif_status = str(res_data.get("verification_status") or res_data.get("verification") or "").upper()
+        err_type = str(res_data.get("error_type") or res_data.get("status") or "").upper()
+        fail_reason = str(res_data.get("failure_reason") or res_data.get("error") or "")
+        recoverable = bool(res_data.get("recoverable", True))
+
+        # 1. User required state (missing slots, confirmation rejected, ambiguous contact)
+        if (
+            err_type in ("AMBIGUOUS_CONTACT", "UNKNOWN_CONTACT", "AMBIGUOUS_ACTION_ARGUMENTS", "WAITING_FOR_USER", "CONFIRMATION_REQUIRED", "USER_REQUIRED")
+            or verif_status in ("AMBIGUOUS_CONTACT", "UNKNOWN_CONTACT", "CONFIRMATION_REQUIRED")
+            or res_data.get("waiting_for") is not None
+        ):
+            return ActionResultEvaluation(
+                status=ActionVerificationStatus.ACTION_NEEDS_USER,
+                recovery_decision=RecoveryDecisionType.USER_REQUIRED,
+                can_proceed=False,
+                reason="USER_INTERVENTION_REQUIRED",
+                retry_allowed=False,
+                details=res_data
+            )
+
+        # 2. Timeout check
+        if err_type in ("TIMEOUT", "ACTION_TIMED_OUT") or "timeout" in fail_reason.lower():
+            if retry_count < max_retries and recoverable:
+                return ActionResultEvaluation(
+                    status=ActionVerificationStatus.ACTION_NEEDS_RETRY,
+                    recovery_decision=RecoveryDecisionType.TRANSIENT_FAILURE,
+                    can_proceed=False,
+                    reason="ACTION_TIMEOUT_RETRYABLE",
+                    retry_allowed=True,
+                    details=res_data
+                )
+            return ActionResultEvaluation(
+                status=ActionVerificationStatus.ACTION_TIMED_OUT,
+                recovery_decision=RecoveryDecisionType.PERMANENT_FAILURE,
+                can_proceed=False,
+                reason="ACTION_TIMEOUT_EXHAUSTED",
+                retry_allowed=False,
+                details=res_data
+            )
+
+        # 3. Explicit Verification Failure Check (e.g. action executed but window/chat not verified or not ready)
+        is_verif_failed = (
+            verified is False
+            or verif_status in ("FAILED", "DELIVERY_UNVERIFIED", "UNVERIFIED", "WINDOW_NOT_READY", "VERIFICATION_FAILURE", "WHATSAPP_NOT_RUNNING", "CHAT_NOT_VERIFIED")
+        )
+        if success and is_verif_failed:
+            if retry_count < max_retries and recoverable:
+                return ActionResultEvaluation(
+                    status=ActionVerificationStatus.ACTION_NEEDS_RETRY,
+                    recovery_decision=RecoveryDecisionType.VERIFICATION_FAILURE,
+                    can_proceed=False,
+                    reason=f"VERIFICATION_FAILED_{verif_status or 'UNVERIFIED'}",
+                    retry_allowed=True,
+                    details=res_data
+                )
+            return ActionResultEvaluation(
+                status=ActionVerificationStatus.ACTION_FAILED,
+                recovery_decision=RecoveryDecisionType.VERIFICATION_FAILURE,
+                can_proceed=False,
+                reason=f"VERIFICATION_FAILED_PERMANENT_{verif_status or 'UNVERIFIED'}",
+                retry_allowed=False,
+                details=res_data
+            )
+
+        # 4. Verified Success Check
+        is_verified_ok = (
+            verified is True
+            or verif_status in ("OK", "VERIFIED", "UNAVAILABLE", "")
+        )
+        if success and is_verified_ok:
+            return ActionResultEvaluation(
+                status=ActionVerificationStatus.ACTION_VERIFIED,
+                recovery_decision=RecoveryDecisionType.SUCCESS,
+                can_proceed=True,
+                reason="ACTION_VERIFIED_SUCCESS",
+                retry_allowed=False,
+                details=res_data
+            )
+
+        # 5. Execution Failure (Low-level action failed)
+        if not success:
+            if recoverable and retry_count < max_retries and err_type not in ("CAPABILITY_NOT_SUPPORTED", "USER_CANCELLED", "USER_REJECTED"):
+                return ActionResultEvaluation(
+                    status=ActionVerificationStatus.ACTION_NEEDS_RETRY,
+                    recovery_decision=RecoveryDecisionType.TRANSIENT_FAILURE,
+                    can_proceed=False,
+                    reason=f"TRANSIENT_FAILURE_{err_type or 'ERROR'}",
+                    retry_allowed=True,
+                    details=res_data
+                )
+            return ActionResultEvaluation(
+                status=ActionVerificationStatus.ACTION_FAILED,
+                recovery_decision=RecoveryDecisionType.PERMANENT_FAILURE,
+                can_proceed=False,
+                reason=f"PERMANENT_FAILURE_{err_type or fail_reason or 'FAILED'}",
+                retry_allowed=False,
+                details=res_data
+            )
+
+        return ActionResultEvaluation(
+            status=ActionVerificationStatus.ACTION_UNSUPPORTED,
+            recovery_decision=RecoveryDecisionType.UNSUPPORTED,
+            can_proceed=False,
+            reason="UNRECOGNIZED_ACTION_RESULT_STATE",
+            details=res_data
+        )
+
+
+    # ------------------------------------------------------------------
+    # Deterministic Task Ownership & Command Recognition
+    # ------------------------------------------------------------------
+    def is_new_command(self, input_text: str) -> Tuple[bool, str, Dict[str, Any]]:
+        """
+        Determines whether the input is an independent, newly triggered command
+        using deterministic FastRouter classification and command signals.
+
+        Returns:
+            (is_command, reason, classification_data)
+        """
+        if not input_text or not input_text.strip():
+            return False, "EMPTY_INPUT", {}
+
+        clean = normalize_addressing(input_text).strip()
+        lower = clean.lower().rstrip(".!?")
+
+        # 1. Deterministic FastRouter classification
+        fast_res = fast_classify_intent(clean)
+        intent_type = fast_res.get("intent_type", "unknown")
+
+        if intent_type in (
+            "open_app",
+            "spotify_compound_play",
+            "spotify_search",
+            "spotify_play",
+            "browser_open",
+            "system_action",
+        ):
+            return True, f"FAST_ROUTER_{intent_type.upper()}", fast_res
+
+        # If it's a fresh whatsapp command with contact or message specified
+        if intent_type == "whatsapp_send":
+            plan = fast_res.get("plan", [])
+            if plan and (plan[0].get("contact") or plan[0].get("message")):
+                return True, "FAST_ROUTER_WHATSAPP_SEND", fast_res
+
+        # Obvious CHAT query
+        if intent_type == "chat_query":
+            return True, "FAST_ROUTER_CHAT_QUERY", fast_res
+
+        # 2. Command action verb prefix patterns
+        cmd_prefix = re.match(r"^(?:open|launch|start|close|play|search\s+for|search|browse|run|switch\s+to|calculate)\s+\S+", lower)
+        if cmd_prefix:
+            return True, "COMMAND_VERB_PREFIX", fast_res
+
+        # 3. App chaining patterns (e.g. "open X and play Y")
+        if any(conn in lower for conn in (" and play ", " and search ", " and launch ", " and open ")):
+            return True, "COMPOUND_COMMAND_CHAIN", fast_res
+
+        return False, "NOT_A_COMMAND", fast_res
+
+    def evaluate_task_ownership(
+        self,
+        input_text: str,
+        task_context: Optional[Any] = None
+    ) -> Tuple[bool, Dict[str, Any], str]:
+        """
+        Authoritative Task Ownership Arbiter.
+        Determines if incoming user input belongs to an active/pending task
+        BEFORE any slot filling or resumption occurs.
+
+        Ordering:
+        1. Task expiration & lifecycle state check
+        2. Cancellation / abort check
+        3. Strong new-command check (overrides pending slot filling)
+        4. Slot / entity matching for expected input
+
+        Returns:
+            (belongs, filled_slots, decision_reason)
+        """
+        if task_context is None:
+            return False, {}, "NO_ACTIVE_TASK"
+
+        # Check expiration / terminal state
+        if getattr(task_context, "is_expired", False) or getattr(task_context, "resolved", False):
+            return False, {}, "TASK_EXPIRED_OR_RESOLVED"
+
+        status = getattr(task_context, "status", "") or getattr(task_context, "current_state", "")
+        if status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED"):
+            return False, {}, f"TASK_{status}"
+
+        clean = (input_text or "").strip()
+        lower = clean.lower().rstrip(".!?")
+
+        # 1. Cancellation / Abort Check
+        if lower in ("cancel", "abort", "never mind", "stop", "forget it", "no", "exit", "quit"):
+            return False, {}, "CANCEL"
+
+        # 2. Strong New Command Check (Overrides Pending Slot Filling)
+        is_cmd, cmd_reason, _ = self.is_new_command(clean)
+        if is_cmd:
+            return False, {}, f"NEW_COMMAND_{cmd_reason}"
+
+        # 3. Extract slots / entities for the active task
+        missing_slots = list(getattr(task_context, "missing_slots", []))
+        known_entities = dict(getattr(task_context, "known_entities", {}))
+        question = getattr(task_context, "question", "") or getattr(task_context, "prompt_question", "")
+        waiting_for = getattr(task_context, "waiting_for", "")
+
+        filled: Dict[str, Any] = {}
+
+        # 3a. Affirmative Confirmation Check (e.g. "Did you mean Suhas Naik?")
+        if lower in ("yes", "yeah", "yep", "sure", "correct", "right", "confirm", "send it", "ok", "okay"):
+            suggested = known_entities.get("suggested_contact")
+            if not suggested and question:
+                m_mean = re.search(r"Did you mean\s+([A-Za-z0-9_\s\.]+?)\??$", question, re.IGNORECASE)
+                if m_mean:
+                    suggested = m_mean.group(1).strip()
+            if suggested:
+                return True, {"contact": suggested}, "CONFIRMATION_SUGGESTED_CONTACT"
+            if "confirmation" in missing_slots or waiting_for == "confirmation":
+                return True, {"confirmed": True}, "CONFIRMATION_AFFIRMATIVE"
+
+        # 3b. Platform Slot Check
+        if "platform" in missing_slots or waiting_for == "platform":
+            platforms = {
+                "whatsapp": "whatsapp",
+                "slack": "slack",
+                "teams": "teams",
+                "telegram": "telegram",
+                "sms": "sms",
+                "email": "email",
+                "gmail": "email"
+            }
+            for kw, plat in platforms.items():
+                if kw in lower:
+                    filled["platform"] = plat
+                    break
+
+        # 3c. Message Slot with Explicit Keyword / Continuation Prefix
+        if "message" in missing_slots or waiting_for == "message":
+            msg = None
+            msg_patterns = [
+                r"^(?:i\s+want\s+to\s+say|saying\s+that|saying|tell\s+him|tell\s+her|tell\s+them|message|text)\s+(.+)$",
+                r"^(?:that|to\s+say)\s+(.+)$",
+            ]
+            for pat in msg_patterns:
+                m = re.search(pat, clean, re.IGNORECASE)
+                if m:
+                    msg = m.group(1).strip()
+                    break
+            if msg:
+                filled["message"] = msg.strip("\"'").strip()
+
+        # 3d. Contact Slot with Explicit Keyword / Continuation Prefix (e.g. "Send it to Rahul", "I want to send this to Rahul")
+        if ("contact" in missing_slots or waiting_for in ("contact", "contact_selection")) and "contact" not in filled:
+            contact_patterns = [
+                r"^(?:i\s+want\s+to\s+send\s+(?:it|this)?\s+to|send\s+(?:it|this)\s+to|send\s+to|send\s+message\s+to|send\s+it|send|to|contact)\s+([A-Za-z0-9_\s\.\'\-]+)$",
+            ]
+            for pat in contact_patterns:
+                m = re.search(pat, clean, re.IGNORECASE)
+                if m:
+                    cand = m.group(1).strip()
+                    if is_valid_contact_name(cand):
+                        filled["contact"] = cand
+                        break
+
+        # 3e. Contextual Slot Resumption based on what the question is explicitly asking
+        q_lower = question.lower()
+        is_asking_who = any(w in q_lower for w in ("who", "which contact", "which person", "recipient", "who would you like"))
+        is_asking_msg = any(w in q_lower for w in ("what message", "what do you want to say", "what should i say", "what to say", "what would you like to send", "what to send"))
+        is_asking_plat = any(w in q_lower for w in ("which platform", "what platform"))
+
+        # Contact slot from direct answer:
+        if ("contact" in missing_slots or waiting_for in ("contact", "contact_selection")) and "contact" not in filled:
+            if is_asking_who or ("contact" in missing_slots and not is_asking_msg and "contact" not in known_entities):
+                if is_valid_contact_name(clean):
+                    filled["contact"] = clean
+
+        # Message slot from direct answer:
+        if ("message" in missing_slots or waiting_for == "message") and "message" not in filled:
+            has_contact = bool(known_entities.get("contact") or (filled.get("contact") and not is_asking_who))
+            if is_asking_msg or (has_contact and not is_asking_who):
+                remaining = clean
+                for kw in ("on whatsapp", "via whatsapp", "through whatsapp", "using whatsapp", "whatsapp"):
+                    remaining = re.sub(r"\b" + kw + r"\b", "", remaining, flags=re.IGNORECASE).strip()
+                if remaining and not self.is_new_command(remaining)[0]:
+                    filled["message"] = remaining.strip("\"'").strip()
+
+        # 4. Final Decision
+        if filled:
+            return True, filled, "SLOT_MATCHED"
+
+        return False, {}, "NO_SLOT_MATCH"
+
+    # ------------------------------------------------------------------
+    # Authoritative Ingestion & Turn Processing
+    # ------------------------------------------------------------------
+    def process_turn(
+        self,
+        text: str,
+        source: str = "TEXT",
+        request_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None
+    ) -> OrchestrationDecision:
+        """
+        Authoritative entry point for processing every user turn.
+        
+        Ordering:
+        1. Empty / invalid input -> NO_ACTION
+        2. Speech / task interrupt keywords -> INTERRUPT_TASK / CANCEL_TASK
+        3. Task ownership evaluation on active PendingInteraction
+        4. If owned -> CONTINUE_TASK (only then perform slot filling)
+        5. If not owned -> Deterministic command classification (NEW_TASK / CONVERSATION)
+        """
+        clean_text = text.strip() if text else ""
+        req_id = request_id or f"req_{uuid.uuid4().hex[:8]}"
+        norm_source = (source or "TEXT").upper().strip()
+        turn_meta = dict(metadata or {})
+
+        # 1. Empty input check
+        if not clean_text:
+            return OrchestrationDecision(
+                decision_type=OrchestrationDecisionType.NO_ACTION,
+                execution_route=ExecutionRoute.UNSUPPORTED,
+                execution_mode=ExecutionMode.CONTROL,
+                delegate="None",
+                command="",
+                source=norm_source,
+                request_id=req_id,
+                reason="EMPTY_INPUT",
+                metadata=turn_meta
+            )
+
+        # 2. Immediate speech interrupt check
+        lower_t = clean_text.lower().rstrip(".!?")
+        if lower_t in ("stop", "cancel", "never mind", "abort", "quiet", "shut up", "be quiet"):
+            pim = self._get_pending_manager()
+            active_pending = pim.get_active()
+            if active_pending:
+                logger.info(f"[Orchestrator] Turn '{clean_text}' cancels active pending interaction for goal_id={active_pending.goal_id}.")
+                pim.cancel(active_pending.goal_id)
+                return OrchestrationDecision(
+                    decision_type=OrchestrationDecisionType.CANCEL_TASK,
+                    execution_route=ExecutionRoute.TASK_CONTROL,
+                    execution_mode=ExecutionMode.CONTROL,
+                    delegate="PendingInteractionManager",
+                    command=clean_text,
+                    source=norm_source,
+                    request_id=req_id,
+                    target_goal_id=active_pending.goal_id,
+                    reason=f"INTERRUPT_WORD_{lower_t}",
+                    metadata=turn_meta
+                )
+            return OrchestrationDecision(
+                decision_type=OrchestrationDecisionType.INTERRUPT_TASK,
+                execution_route=ExecutionRoute.TASK_CONTROL,
+                execution_mode=ExecutionMode.CONTROL,
+                delegate="SystemControl",
+                command=clean_text,
+                source=norm_source,
+                request_id=req_id,
+                reason=f"INTERRUPT_WORD_{lower_t}",
+                metadata=turn_meta
+            )
+
+        # 3. Subordinate PendingInteraction / Task Ownership arbitration
+        # The Orchestrator explicitly decides whether input belongs to the pending task BEFORE slot filling occurs.
+        pim = self._get_pending_manager()
+        active_pending = pim.get_active()
+        harness = self._get_harness()
+
+        if active_pending:
+            belongs, filled_slots, reason = self.evaluate_task_ownership(clean_text, active_pending)
+            if belongs and filled_slots:
+                logger.info(
+                    f"[Orchestrator] Input '{clean_text}' matched active pending interaction for "
+                    f"goal_id={active_pending.goal_id}: filled_slots={filled_slots} (reason={reason})"
+                )
+                return OrchestrationDecision(
+                    decision_type=OrchestrationDecisionType.CONTINUE_TASK,
+                    execution_route=ExecutionRoute.WORKFLOW,
+                    execution_mode=ExecutionMode.PLANNED,
+                    delegate="ExecutiveAgent",
+                    command=clean_text,
+                    source=norm_source,
+                    request_id=req_id,
+                    target_goal_id=active_pending.goal_id,
+                    target_task_id=active_pending.task_id or f"task_{active_pending.goal_id[:8]}",
+                    filled_slots=filled_slots,
+                    reason=f"SLOT_MATCHED_{reason}",
+                    metadata=turn_meta
+                )
+            elif reason == "CANCEL":
+                logger.info(f"[Orchestrator] User explicitly cancelled pending interaction for goal_id={active_pending.goal_id}.")
+                pim.cancel(active_pending.goal_id)
+                return OrchestrationDecision(
+                    decision_type=OrchestrationDecisionType.CANCEL_TASK,
+                    execution_route=ExecutionRoute.TASK_CONTROL,
+                    execution_mode=ExecutionMode.CONTROL,
+                    delegate="PendingInteractionManager",
+                    command=clean_text,
+                    source=norm_source,
+                    request_id=req_id,
+                    target_goal_id=active_pending.goal_id,
+                    reason="USER_CANCELLED_PENDING",
+                    metadata=turn_meta
+                )
+            else:
+                logger.info(
+                    f"[Orchestrator] Input '{clean_text}' does NOT belong to active goal {active_pending.goal_id} "
+                    f"(reason={reason}). Routing independently as a NEW_TASK without absorbing slots."
+                )
+
+        # 4. Intent Classification & Deterministic Routing (FastRouter & Harness Delegate)
+        clean_addressed = normalize_addressing(clean_text).strip()
+        fast_res = fast_classify_intent(clean_addressed)
+        classification = fast_res.get("classification", "ACTION")
+        intent_type = fast_res.get("intent_type", "unknown")
+        plan = fast_res.get("plan", [])
+
+        # Check if SamHarness can deterministically handle this command (e.g. open_app)
+        if harness.can_handle(clean_text):
+            ctx = harness.context(command=clean_text, metadata=turn_meta, source=norm_source, request_id=req_id)
+            intent_data = harness.intent(ctx)
+            plan_data = harness.plan(intent_data)
+            det_resp = plan_data.get("deterministic_response")
+            logger.info(
+                f"[SamHarness] Handling open_app for '{plan_data.get('display_name')}' "
+                f"(deterministic_response='{det_resp}')"
+            )
+            return OrchestrationDecision(
+                decision_type=OrchestrationDecisionType.NEW_TASK,
+                execution_route=ExecutionRoute.DETERMINISTIC_COMMAND,
+                execution_mode=ExecutionMode.DIRECT,
+                delegate="SamHarness",
+                command=clean_text,
+                source=norm_source,
+                request_id=req_id,
+                classification="ACTION",
+                intent_type="open_app",
+                plan=plan_data.get("plan", plan),
+                deterministic_response=det_resp,
+                reason="DETERMINISTIC_HARNESS_OPEN_APP",
+                metadata=turn_meta
+            )
+
+        # Check if FastRouter matched WhatsApp send workflow
+        if intent_type == "whatsapp_send":
+            logger.info(f"[Orchestrator] FastRouter matched WhatsApp workflow")
+            return OrchestrationDecision(
+                decision_type=OrchestrationDecisionType.NEW_TASK,
+                execution_route=ExecutionRoute.WORKFLOW,
+                execution_mode=ExecutionMode.PLANNED,
+                delegate="ExecutiveAgent",
+                command=clean_text,
+                source=norm_source,
+                request_id=req_id,
+                classification="ACTION",
+                intent_type=intent_type,
+                plan=plan,
+                reason="FAST_ROUTER_WHATSAPP_SEND",
+                metadata=turn_meta
+            )
+
+        # Check if FastRouter identified an ambiguous action requiring clarification
+        if intent_type == "clarification_needed":
+            q_text = fast_res.get("question") or "Who would you like to message?"
+            logger.info(f"[Orchestrator] Incomplete action requiring clarification: '{clean_text}'")
+            return OrchestrationDecision(
+                decision_type=OrchestrationDecisionType.CLARIFICATION_REQUIRED,
+                execution_route=ExecutionRoute.CLARIFICATION_REQUIRED,
+                execution_mode=ExecutionMode.PLANNED,
+                delegate="PendingInteractionManager",
+                command=clean_text,
+                source=norm_source,
+                request_id=req_id,
+                classification="ACTION",
+                intent_type=intent_type,
+                reason="MISSING_REQUIRED_ACTION_PARAMETERS",
+                deterministic_response=q_text,
+                metadata=turn_meta
+            )
+
+
+        # Check if FastRouter matched compound application actions requiring multi-step planning
+        if intent_type in ("spotify_compound_play", "browser_compound_search", "spotify_search"):
+            logger.info(f"[Orchestrator] FastRouter compound planned action matched: {intent_type}")
+            return OrchestrationDecision(
+                decision_type=OrchestrationDecisionType.NEW_TASK,
+                execution_route=ExecutionRoute.APPLICATION_ACTION,
+                execution_mode=ExecutionMode.PLANNED,
+                delegate="TaskScheduler",
+                command=clean_text,
+                source=norm_source,
+                request_id=req_id,
+                classification="ACTION",
+                intent_type=intent_type,
+                plan=plan,
+                reason=f"FAST_ROUTER_{intent_type.upper()}",
+                metadata=turn_meta
+            )
+
+        # Check if FastRouter matched single direct application actions
+        if intent_type in ("spotify_play", "browser_open", "system_action"):
+            logger.info(f"[Orchestrator] FastRouter direct single-step action matched: {intent_type}")
+            return OrchestrationDecision(
+                decision_type=OrchestrationDecisionType.NEW_TASK,
+                execution_route=ExecutionRoute.APPLICATION_ACTION,
+                execution_mode=ExecutionMode.DIRECT,
+                delegate="TaskScheduler",
+                command=clean_text,
+                source=norm_source,
+                request_id=req_id,
+                classification="ACTION",
+                intent_type=intent_type,
+                plan=plan,
+                reason=f"FAST_ROUTER_{intent_type.upper()}",
+                metadata=turn_meta
+            )
+
+        # Check if conversational CHAT query
+        if classification == "CHAT" or intent_type in ("chat_query", "empty"):
+            logger.info(f"[Orchestrator] Conversational query matched for: '{clean_text}'")
+            return OrchestrationDecision(
+                decision_type=OrchestrationDecisionType.CONVERSATION,
+                execution_route=ExecutionRoute.CONVERSATION,
+                execution_mode=ExecutionMode.CONVERSATIONAL,
+                delegate="ConversationManager",
+                command=clean_text,
+                source=norm_source,
+                request_id=req_id,
+                classification="CHAT",
+                intent_type=intent_type,
+                plan=[],
+                reason="CONVERSATIONAL_CHAT",
+                metadata=turn_meta
+            )
+
+        # Fallback to general / complex goal
+        logger.info(f"[Orchestrator] Complex / general task classified for: '{clean_text}'")
+        return OrchestrationDecision(
+            decision_type=OrchestrationDecisionType.NEW_TASK,
+            execution_route=ExecutionRoute.COMPLEX_TASK,
+            execution_mode=ExecutionMode.PLANNED,
+            delegate="ExecutiveAgent",
+            command=clean_text,
+            source=norm_source,
+            request_id=req_id,
+            classification="COMPLEX",
+            intent_type=intent_type,
+            plan=plan,
+            reason="COMPLEX_TASK",
+            metadata=turn_meta
+        )
+
+
+
+
+_orchestrator_instance: Optional[Orchestrator] = None
+_orchestrator_lock = threading.Lock()
+
+
+def get_orchestrator() -> Orchestrator:
+    """Singleton getter for the central Orchestrator."""
+    global _orchestrator_instance
+    if _orchestrator_instance is None:
+        with _orchestrator_lock:
+            if _orchestrator_instance is None:
+                _orchestrator_instance = Orchestrator()
+    return _orchestrator_instance

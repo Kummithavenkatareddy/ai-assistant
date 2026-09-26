@@ -12,11 +12,41 @@ OPEN_APPS = {
     "chrome": ["open chrome", "launch chrome", "start chrome", "open browser", "open google chrome"],
     "spotify": ["open spotify", "launch spotify", "start spotify", "play spotify"],
     "vscode": ["open vscode", "open visual studio code", "launch vscode", "open code"],
-    "notepad": ["open notepad", "launch notepad"],
-    "calculator": ["open calculator", "launch calculator"],
+    "notepad": ["open notepad", "launch notepad", "start notepad"],
+    "calculator": ["open calculator", "launch calculator", "start calculator", "open calc"],
     "whatsapp": ["open whatsapp", "launch whatsapp", "start whatsapp"],
-    "file_explorer": ["open explorer", "open file explorer", "open files"]
+    "file_explorer": ["open explorer", "open file explorer", "open files"],
+    "word": ["open word", "launch word", "start word", "open microsoft word", "open ms word", "open winword"],
+    "excel": ["open excel", "launch excel", "start excel", "open microsoft excel", "open ms excel"],
+    "powerpoint": ["open powerpoint", "launch powerpoint", "start powerpoint", "open ppt", "open microsoft powerpoint", "open ms powerpoint"],
+    "paint": ["open paint", "launch paint", "start paint", "open mspaint"]
 }
+
+
+def normalize_addressing(text: str) -> str:
+    """
+    Strips leading or trailing conversational addressing phrases (e.g. 'Hey Sam,', ', Sam')
+    while preserving the core command text.
+    """
+    if not text:
+        return ""
+    clean = text.strip()
+
+    # 1. Prefix addressing: e.g. "Hey Sam, open Word" or "Sam, open Word" or "Ok Sam open Word"
+    m_prefix = re.match(r'^(?:hey|hi|hello|ok|okay)?\s*\bsam\b[,:\s]+\s*', clean, re.IGNORECASE)
+    if m_prefix:
+        remainder = clean[m_prefix.end():].strip()
+        if remainder:
+            clean = remainder
+
+    # 2. Suffix addressing: e.g. "Open Word, Sam." or "Open Word, hey Sam" or "Open Word Sam"
+    m_suffix = re.search(r'[,:\s]+\s*(?:hey|hi|hello|ok|okay)?\s*\bsam\b[.!?]*$', clean, re.IGNORECASE)
+    if m_suffix:
+        prefix_part = clean[:m_suffix.start()].strip()
+        if prefix_part:
+            clean = prefix_part
+
+    return clean
 
 SYSTEM_ACTIONS = {
     "volume_up": ["volume up", "increase volume", "louder", "turn it up"],
@@ -62,14 +92,8 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
             "required_resources": []
         }
 
-    clean_text = text.lower().strip().rstrip(".!?")
-
-    # Strip optional wake phrase / addressing prefix if present with a command
-    m_prefix = re.match(r'^(?:hey|hi|hello|ok|okay)?\s*sam[,:\s]+\s*', clean_text, re.IGNORECASE)
-    if m_prefix:
-        prefix_stripped = clean_text[m_prefix.end():].strip()
-        if prefix_stripped:
-            clean_text = prefix_stripped
+    norm_text = normalize_addressing(text)
+    clean_text = norm_text.lower().strip().rstrip(".!?")
 
     # Strip conversational transition prefixes (e.g. "now", "please", "then", "just", "so", "next")
     m_trans = re.match(r'^(?:now|please|then|just|so|next)[,:\s]+\s*', clean_text, re.IGNORECASE)
@@ -77,6 +101,13 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
         trans_stripped = clean_text[m_trans.end():].strip()
         if trans_stripped:
             clean_text = trans_stripped
+
+    # Strip optional conversational polite suffixes (e.g. "please")
+    m_polite_suffix = re.search(r'[,:\s]+\s*please[.!?]*$', clean_text, re.IGNORECASE)
+    if m_polite_suffix:
+        suffix_stripped = clean_text[:m_polite_suffix.start()].strip()
+        if suffix_stripped:
+            clean_text = suffix_stripped
 
     # 1. WhatsApp Fast-Path
     try:
@@ -101,7 +132,25 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
     except Exception:
         pass
 
+    # 1.5 Ambiguous Message Action Fast-Path (requires contact clarification)
+    if clean_text in (
+        "send a message", "send message", "send whatsapp",
+        "send a whatsapp message", "send whatsapp message",
+        "send a text", "send text", "message someone"
+    ):
+        logger.info("[FastRouter] Ambiguous messaging request requiring contact clarification")
+        return {
+            "classification": "ACTION",
+            "intent_type": "clarification_needed",
+            "plan": [],
+            "response": "Who would you like to message?",
+            "question": "Who would you like to message?",
+            "missing_slots": ["contact", "message"],
+            "required_resources": ["whatsapp"]
+        }
+
     # 2. Browser Open / Website Fast-Path (e.g. "open youtube", "open github", "open chrome settings")
+
     for site_key, site_url in BROWSER_SITES.items():
         if clean_text in (f"open {site_key}", f"launch {site_key}", f"go to {site_key}", f"visit {site_key}", f"open {site_key} too"):
             logger.info(f"[FastRouter] Matched browser URL '{site_url}' for key '{site_key}'")
@@ -128,7 +177,29 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
             "required_resources": ["chrome_window", "DESKTOP_INPUT", "NETWORK"]
         }
 
+    # 2.2 Compound Browser Search (e.g. "open browser and search for quantum computing", "open chrome and search for X")
+    m_browser_compound = re.match(
+        r'^(?:open|launch|start)\s+(?:browser|chrome|google\s+chrome)\s+(?:and|then|\,)\s+search\s+(?:for\s+)?(.+)$',
+        clean_text,
+        re.IGNORECASE
+    )
+    if m_browser_compound:
+        b_query = m_browser_compound.group(1).strip()
+        logger.info(f"[FastRouter] Matched compound browser search for query='{b_query}'")
+        encoded_q = b_query.replace(" ", "+")
+        return {
+            "classification": "ACTION",
+            "intent_type": "browser_compound_search",
+            "plan": [
+                {"action": "open_app", "target": "chrome"},
+                {"action": "browser_open", "url": f"https://www.google.com/search?q={encoded_q}"}
+            ],
+            "response": f"Searching for {b_query} in browser.",
+            "required_resources": ["chrome_window", "DESKTOP_INPUT", "NETWORK"]
+        }
+
     # 2.5 Spotify Fast-Path & Compound Playback
+
     # Pattern A: "open/launch/start spotify and play/listen to <query>"
     m_spotify_compound = re.match(
         r'^(?:open|launch|start)\s+spotify\s+(?:and|then|\,)\s+(?:play|listen\s+to)\s+(.+)$',
@@ -227,7 +298,7 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
 
     # 3. Direct App Launch Fast-Path
     # Guard: do NOT match if text contains chaining connectors or extra action verbs
-    has_chaining = any(conn in clean_text for conn in (" and ", " then ", " followed by ", ","))
+    has_chaining = any(conn in clean_text for conn in (" and ", " then ", " followed by "))
     has_extra_verbs = any(re.search(r'\b' + verb + r'\b', clean_text) for verb in ("play", "search", "send", "message", "run"))
     if not (has_chaining or has_extra_verbs):
         for app_name, phrases in OPEN_APPS.items():
@@ -261,9 +332,10 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
         r"^(?:hi+|hello+|hey+|howdy|greetings|good\s+(?:morning|afternoon|evening|day|night)|how\s+are\s+you|what'?s\s+up|sup|who\s+are\s+you)\b",
         r"^(?:hi+|hello+|hey+)\s+sam\b",
         r"^sam\b",
-        r"^(?:what is|what are|who is|who are|explain|tell me about|how does|why is|why are)\b",
-        r"^(?:tell me a joke|give me a quote|thank you|thanks|nice to meet you)\b"
+        r"^(?:what is|what are|who is|who are|explain|tell me about|how does|why is|why are|what time|what day|what date|when is)\b",
+        r"^(?:tell me a joke|give me a quote|thank you|thanks|nice to meet you|i don't know|never mind)\b"
     ]
+
     for pattern in chat_patterns:
         if re.search(pattern, clean_text):
             logger.info(f"[FastRouter] Matched standard CHAT pattern: '{clean_text}'")

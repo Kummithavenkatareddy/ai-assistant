@@ -26,7 +26,7 @@
         "enabled": true,
         "type": "openai_compatible",
         "endpoint": "https://openrouter.ai/api/v1",
-        "model": "qwen/qwen3.8-27b:free",
+        "model": "openrouter/free",
         "timeout": 30.0
       },
       "gemini": {

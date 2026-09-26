@@ -1009,6 +1009,27 @@ class ConversationManager:
                 return f"Playing {q} on Spotify."
             return "Playing on Spotify."
 
+        # Deterministic response for open_app / launch_app actions
+        is_open_app = any(
+            isinstance(r, dict) and r.get("action") in ("open_app", "launch_app")
+            for r in execution_results
+        )
+        if is_open_app:
+            target_app = ""
+            for r in execution_results:
+                if isinstance(r, dict) and r.get("action") in ("open_app", "launch_app"):
+                    target_app = r.get("app") or r.get("target") or r.get("parameters", {}).get("app") or r.get("parameters", {}).get("target", "")
+                    if target_app:
+                        break
+            if not target_app:
+                m_app = re.search(r'\b(?:open|launch|start)\s+(.+)$', original_command, re.IGNORECASE)
+                if m_app:
+                    target_app = m_app.group(1).strip()
+            from core.harness.harness import format_app_display_name
+            display_name = format_app_display_name(target_app)
+            logger.info(f"[ConversationManager] Using deterministic open_app response: '{display_name} opened.'")
+            return f"{display_name} opened."
+
         logger.info("[TRACE] AI_OUTCOME_REQUEST")
         prompt = f"""You are Sam, the intelligent personal desktop AI assistant.
 Reddy gave the command: "{original_command}"
