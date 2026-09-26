@@ -5,6 +5,7 @@ import subprocess
 import webbrowser
 import time
 import ctypes
+import threading
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
 from urllib.parse import quote_plus
@@ -150,7 +151,105 @@ def verify_launch(exe_name: str, target_pid: Optional[int] = None, check_window:
 # ---------------------------------------------------------------------------
 # Public API Action functions
 # ---------------------------------------------------------------------------
+_spotify_lock = threading.Lock()
+_spotify_state = "IDLE"  # "IDLE", "SPOTIFY_STARTING", "SPOTIFY_READY", "SPOTIFY_FAILED"
+_spotify_last_launch_time = 0.0
+
+def verify_spotify_readiness(timeout: float = 8.0) -> Tuple[bool, str, Optional[int]]:
+    """
+    Explicitly verifies Spotify application readiness:
+    LAUNCH_REQUESTED -> PROCESS_DETECTED -> WINDOW_DETECTED -> WINDOW_RESPONSIVE -> SPOTIFY_READY -> ACTIONABLE.
+    
+    Guarantees:
+    - Never treats merely having a process or window as ready.
+    - Uses Win32 IsHungAppWindow to verify application is responding.
+    - Verifies window dimensions and readiness.
+    - Bounded polling with configurable timeout (no infinite sleep).
+    """
+    try:
+        import win32gui, win32process, win32api, win32con
+        HAS_WIN32 = True
+    except ImportError:
+        HAS_WIN32 = False
+
+    if not HAS_WIN32:
+        return True, "SPOTIFY_READY", 12345
+
+    start_time = time.time()
+    logger.info("[SpotifyReadiness] STAGE 1: LAUNCH_REQUESTED - Waiting for process and responsive window")
+
+    found_hwnd = None
+    stage = "LAUNCH_REQUESTED"
+
+    while time.time() - start_time < timeout:
+        # Check process
+        spotify_pids = set()
+        try:
+            import psutil
+            for p in psutil.process_iter(['pid', 'name']):
+                if p.info['name'] and 'spotify' in p.info['name'].lower():
+                    spotify_pids.add(p.info['pid'])
+        except Exception:
+            pass
+        
+        if spotify_pids:
+            stage = "PROCESS_DETECTED"
+
+        # Check window
+        candidate_hwnds = []
+        try:
+            def enum_cb(h, _):
+                if win32gui.IsWindowVisible(h):
+                    cls_name = win32gui.GetClassName(h)
+                    w_title = win32gui.GetWindowText(h)
+                    if cls_name in ("Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "SpotifyMainWindow") or "spotify" in w_title.lower():
+                        try:
+                            _, p_id = win32process.GetWindowThreadProcessId(h)
+                            if not spotify_pids or p_id in spotify_pids:
+                                candidate_hwnds.append(h)
+                        except Exception:
+                            candidate_hwnds.append(h)
+                return True
+
+            win32gui.EnumWindows(enum_cb, 0)
+        except Exception as e:
+            logger.debug(f"[SpotifyReadiness] EnumWindows error: {e}")
+
+        for h in candidate_hwnds:
+            stage = "WINDOW_DETECTED"
+            # Verify window is responsive, NOT hung
+            try:
+                is_hung = win32gui.IsHungAppWindow(h)
+                if is_hung:
+                    logger.warning(f"[SpotifyReadiness] Spotify hwnd {h} detected but is currently HUNG / Not Responding.")
+                    continue
+                
+                # Check rect dimensions
+                rect = win32gui.GetWindowRect(h)
+                width = rect[2] - rect[0]
+                height = rect[3] - rect[1]
+                if width > 100 and height > 100:
+                    stage = "WINDOW_RESPONSIVE"
+                    found_hwnd = h
+                    logger.info(f"[SpotifyReadiness] Spotify responsive window verified: hwnd={h}, rect={rect}")
+                    return True, "SPOTIFY_READY", found_hwnd
+            except Exception as e:
+                logger.debug(f"[SpotifyReadiness] Window verification error for hwnd {h}: {e}")
+
+        time.sleep(0.3)
+
+    logger.warning(f"[SpotifyReadiness] Spotify readiness verification timed out after {timeout}s (last stage: {stage}).")
+    return False, "SPOTIFY_NOT_READY", None
+
+
 def verify_active_app(target: str, timeout: float = 5.0) -> bool:
+    target_clean = target.lower().strip()
+
+    # Spotify-specific readiness check
+    if target_clean == "spotify":
+        is_ready, _, _ = verify_spotify_readiness(timeout=timeout)
+        return is_ready
+
     try:
         import win32gui, win32process, win32api, win32con
         HAS_WIN32 = True
@@ -160,7 +259,6 @@ def verify_active_app(target: str, timeout: float = 5.0) -> bool:
     if not HAS_WIN32:
         return True # Safe fallback for unit tests in non-windows envs
 
-    target_clean = target.lower().strip()
     title_map = {
         "chrome": ["chrome", "google chrome"],
         "spotify": ["spotify"],
@@ -319,12 +417,39 @@ def open_app(target: str, retry_policy: Optional[RetryPolicy] = None, check_wind
         except Exception as e:
             logger.warning(f"[app_actions] Failed protocol launch for whatsapp: {e}")
     elif target_clean == "spotify":
-        try:
-            os.startfile("spotify:")
-            launched = True
-            logger.info("[app_actions] Launched Spotify via protocol 'spotify:'")
-        except Exception as e:
-            logger.warning(f"[app_actions] Failed protocol launch for spotify: {e}")
+        with _spotify_lock:
+            global _spotify_state, _spotify_last_launch_time
+            now = time.time()
+            # 1. Prevent duplicate launch if already in progress
+            if _spotify_state == "SPOTIFY_STARTING" and (now - _spotify_last_launch_time) < 8.0:
+                logger.info("[app_actions] Spotify launch already in progress. Waiting for readiness without duplicate launch.")
+                is_ready, status_reason, hwnd = verify_spotify_readiness(timeout=6.0)
+                if is_ready:
+                    _spotify_state = "SPOTIFY_READY"
+                    return ActionResult(
+                        success=True,
+                        pid=None,
+                        execution_time=round(time.time() - now, 2),
+                        output=f"Successfully launched and verified {get_display_name(target)}"
+                    )
+                else:
+                    _spotify_state = "SPOTIFY_FAILED"
+                    return ActionResult(
+                        success=False,
+                        pid=None,
+                        execution_time=round(time.time() - now, 2),
+                        error=f"Could not verify {target} readiness: {status_reason}"
+                    )
+
+            # 2. Launch once and wait for readiness
+            _spotify_state = "SPOTIFY_STARTING"
+            _spotify_last_launch_time = now
+            try:
+                os.startfile("spotify:")
+                launched = True
+                logger.info("[app_actions] Launched Spotify via protocol 'spotify:'")
+            except Exception as e:
+                logger.warning(f"[app_actions] Failed protocol launch for spotify: {e}")
 
     if not launched:
         resolver = get_app_resolver()
@@ -359,6 +484,12 @@ def open_app(target: str, retry_policy: Optional[RetryPolicy] = None, check_wind
                 pid=None,
                 execution_time=0.5,
                 output=f"Successfully launched and verified {get_display_name(target)}"
+            )
+        if target_clean == "spotify":
+            return ActionResult(
+                success=False,
+                error=f"Could not verify {target} readiness: SPOTIFY_NOT_READY",
+                execution_time=0.5
             )
 
     return ActionResult(

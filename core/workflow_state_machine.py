@@ -26,6 +26,7 @@ The workflow state machine itself owns:
 import time
 import uuid
 from enum import Enum
+from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, List, Tuple, Set
 
 from logs.logger import logger
@@ -43,6 +44,38 @@ class WorkflowType(str, Enum):
     SPOTIFY = "SPOTIFY"
     BROWSER_SEARCH = "BROWSER_SEARCH"
     GENERIC = "GENERIC"
+
+
+class WorkflowOutcomeStatus(str, Enum):
+    """Normalized outcome status for workflow execution."""
+    SUCCESS = "SUCCESS"
+    RETRYABLE_FAILURE = "RETRYABLE_FAILURE"
+    VERIFICATION_FAILURE = "VERIFICATION_FAILURE"
+    USER_REQUIRED = "USER_REQUIRED"
+    CANCELLED = "CANCELLED"
+    TIMEOUT = "TIMEOUT"
+    PERMANENT_FAILURE = "PERMANENT_FAILURE"
+
+
+@dataclass
+class WorkflowOutcome:
+    """Normalized outcome exposed by the workflow engine to the Orchestrator."""
+    workflow_id: str
+    status: WorkflowOutcomeStatus
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+    reason: str = ""
+    history: List[Dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "workflow_id": self.workflow_id,
+            "status": self.status.value if hasattr(self.status, "value") else str(self.status),
+            "result": self.result,
+            "error": self.error,
+            "reason": self.reason,
+            "history": self.history,
+        }
 
 
 class BaseWorkflowStateMachine:
@@ -181,6 +214,58 @@ class BaseWorkflowStateMachine:
             expires_at=self.expires_at,
             status=self.current_state,
             resolved=self.is_terminal,
+        )
+
+    def get_outcome(self) -> WorkflowOutcome:
+        """Returns the normalized outcome of the workflow for the Orchestrator."""
+        if self.current_state == "COMPLETED":
+            return WorkflowOutcome(
+                workflow_id=self.workflow_id,
+                status=WorkflowOutcomeStatus.SUCCESS,
+                result=self.result,
+                reason="WORKFLOW_COMPLETED_SUCCESSFULLY",
+                history=list(self.history),
+            )
+        elif self.current_state == "CANCELLED":
+            return WorkflowOutcome(
+                workflow_id=self.workflow_id,
+                status=WorkflowOutcomeStatus.CANCELLED,
+                error=self.error,
+                reason="WORKFLOW_CANCELLED",
+                history=list(self.history),
+            )
+        elif self.current_state in ("WAITING_FOR_USER", "WAITING_FOR_CONTACT", "WAITING_FOR_MESSAGE", "WAITING_CONFIRMATION"):
+            return WorkflowOutcome(
+                workflow_id=self.workflow_id,
+                status=WorkflowOutcomeStatus.USER_REQUIRED,
+                reason=f"WAITING_FOR_{self.waiting_for or 'USER'}",
+                history=list(self.history),
+            )
+        elif self.current_state == "FAILED":
+            err_str = str(self.error or "")
+            if "VERIFICATION" in err_str or "DELIVERY_UNVERIFIED" in err_str or "NOT_READY" in err_str:
+                status = WorkflowOutcomeStatus.VERIFICATION_FAILURE
+            elif "TIMEOUT" in err_str:
+                status = WorkflowOutcomeStatus.TIMEOUT
+            elif "RETRY" in err_str:
+                status = WorkflowOutcomeStatus.RETRYABLE_FAILURE
+            else:
+                status = WorkflowOutcomeStatus.PERMANENT_FAILURE
+
+            return WorkflowOutcome(
+                workflow_id=self.workflow_id,
+                status=status,
+                error=self.error,
+                reason=f"WORKFLOW_FAILED_{status.value}",
+                history=list(self.history),
+            )
+
+        return WorkflowOutcome(
+            workflow_id=self.workflow_id,
+            status=WorkflowOutcomeStatus.PERMANENT_FAILURE,
+            error=self.error,
+            reason=f"WORKFLOW_STATE_{self.current_state}",
+            history=list(self.history),
         )
 
     def to_dict(self) -> Dict[str, Any]:

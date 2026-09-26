@@ -217,6 +217,56 @@ class Orchestrator:
         self._scheduler = scheduler
         self._harness = harness
         self._pending_manager = pending_manager
+        self._retryable_task: Optional[Dict[str, Any]] = None
+        self._retry_lock = threading.Lock()
+
+    def record_retryable_task(
+        self,
+        task_id: str,
+        goal_id: Optional[str] = None,
+        action: Any = None,
+        command: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+        plan: Optional[List[Any]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Records a failed retryable task for deterministic single-invocation retry."""
+        with self._retry_lock:
+            self._retryable_task = {
+                "task_id": task_id,
+                "goal_id": goal_id or task_id,
+                "action": action or "unknown",
+                "command": command or "",
+                "details": details or {},
+                "plan": plan or [],
+                "metadata": metadata or {},
+                "created_at": time.time(),
+                "retried": False,
+            }
+            logger.info(f"[Orchestrator] Recorded retryable task: id={task_id} goal_id={goal_id} action={action}")
+
+    def get_retryable_task(self) -> Optional[Dict[str, Any]]:
+        """Returns the active retryable task if unexpired and not already retried."""
+        with self._retry_lock:
+            if not self._retryable_task:
+                return None
+            if self._retryable_task.get("retried"):
+                return None
+            if time.time() - self._retryable_task.get("created_at", 0) > 300.0:
+                self._retryable_task = None
+                return None
+            return dict(self._retryable_task)
+
+    def mark_retryable_task_retried(self) -> None:
+        """Marks the active retryable task as retried to prevent duplicate retries."""
+        with self._retry_lock:
+            if self._retryable_task:
+                self._retryable_task["retried"] = True
+
+    def clear_retryable_task(self) -> None:
+        """Clears active retryable task state."""
+        with self._retry_lock:
+            self._retryable_task = None
 
     def _get_harness(self):
         if self._harness is None:
@@ -364,7 +414,8 @@ class Orchestrator:
         params: Optional[Dict[str, Any]] = None,
         goal_id: Optional[str] = None,
         session_id: str = "default_session",
-    ) -> BaseWorkflowStateMachine:
+        use_langgraph: bool = False,
+    ) -> Any:
         """
         Authoritatively instantiates an explicit stateful workflow.
         Registers its initial PendingInteraction if user interaction is needed.
@@ -374,13 +425,23 @@ class Orchestrator:
         wf_type_str = workflow_type.value if hasattr(workflow_type, "value") else str(workflow_type).upper()
 
         if wf_type_str in ("WHATSAPP", "WHATSAPP_SEND"):
-            wf = WhatsAppWorkflowStateMachine(
-                goal_id=g_id,
-                session_id=session_id,
-                contact=p.get("contact"),
-                message=p.get("message"),
-                require_confirmation=bool(p.get("require_confirmation", True)),
-            )
+            if use_langgraph or p.get("use_langgraph"):
+                from core.langgraph_workflow import LangGraphWhatsAppWorkflow
+                wf = LangGraphWhatsAppWorkflow(
+                    goal_id=g_id,
+                    session_id=session_id,
+                    contact=p.get("contact"),
+                    message=p.get("message"),
+                    require_confirmation=bool(p.get("require_confirmation", True)),
+                )
+            else:
+                wf = WhatsAppWorkflowStateMachine(
+                    goal_id=g_id,
+                    session_id=session_id,
+                    contact=p.get("contact"),
+                    message=p.get("message"),
+                    require_confirmation=bool(p.get("require_confirmation", True)),
+                )
         elif wf_type_str in ("SPOTIFY", "SPOTIFY_PLAY", "SPOTIFY_SEARCH"):
             wf = SpotifyWorkflowStateMachine(
                 goal_id=g_id,
@@ -473,7 +534,8 @@ class Orchestrator:
         self,
         action_result: Optional[Dict[str, Any]] = None,
         retry_count: int = 0,
-        max_retries: int = 2
+        max_retries: int = 2,
+        task_info: Optional[Dict[str, Any]] = None
     ) -> ActionResultEvaluation:
         """
         Authoritatively evaluates an action execution and verification outcome.
@@ -495,64 +557,79 @@ class Orchestrator:
         fail_reason = str(res_data.get("failure_reason") or res_data.get("error") or "")
         recoverable = bool(res_data.get("recoverable", True))
 
+        def _wrap(res: ActionResultEvaluation) -> ActionResultEvaluation:
+            if res.retry_allowed:
+                tid = res_data.get("task_id") or (task_info.get("task_id") if task_info else None) or "failed_task"
+                gid = res_data.get("goal_id") or (task_info.get("goal_id") if task_info else None) or "failed_goal"
+                pl = res_data.get("plan") or (task_info.get("plan") if task_info else None) or []
+                act = res_data.get("action") or (task_info.get("action") if task_info else None) or res_data
+                self.record_retryable_task(
+                    task_id=tid,
+                    goal_id=gid,
+                    plan=pl,
+                    action=act,
+                    metadata={"error": fail_reason, "verif_status": verif_status}
+                )
+            return res
+
         # 1. User required state (missing slots, confirmation rejected, ambiguous contact)
         if (
             err_type in ("AMBIGUOUS_CONTACT", "UNKNOWN_CONTACT", "AMBIGUOUS_ACTION_ARGUMENTS", "WAITING_FOR_USER", "CONFIRMATION_REQUIRED", "USER_REQUIRED")
             or verif_status in ("AMBIGUOUS_CONTACT", "UNKNOWN_CONTACT", "CONFIRMATION_REQUIRED")
             or res_data.get("waiting_for") is not None
         ):
-            return ActionResultEvaluation(
+            return _wrap(ActionResultEvaluation(
                 status=ActionVerificationStatus.ACTION_NEEDS_USER,
                 recovery_decision=RecoveryDecisionType.USER_REQUIRED,
                 can_proceed=False,
                 reason="USER_INTERVENTION_REQUIRED",
                 retry_allowed=False,
                 details=res_data
-            )
+            ))
 
         # 2. Timeout check
         if err_type in ("TIMEOUT", "ACTION_TIMED_OUT") or "timeout" in fail_reason.lower():
             if retry_count < max_retries and recoverable:
-                return ActionResultEvaluation(
+                return _wrap(ActionResultEvaluation(
                     status=ActionVerificationStatus.ACTION_NEEDS_RETRY,
                     recovery_decision=RecoveryDecisionType.TRANSIENT_FAILURE,
                     can_proceed=False,
                     reason="ACTION_TIMEOUT_RETRYABLE",
                     retry_allowed=True,
                     details=res_data
-                )
-            return ActionResultEvaluation(
+                ))
+            return _wrap(ActionResultEvaluation(
                 status=ActionVerificationStatus.ACTION_TIMED_OUT,
                 recovery_decision=RecoveryDecisionType.PERMANENT_FAILURE,
                 can_proceed=False,
                 reason="ACTION_TIMEOUT_EXHAUSTED",
                 retry_allowed=False,
                 details=res_data
-            )
+            ))
 
         # 3. Explicit Verification Failure Check (e.g. action executed but window/chat not verified or not ready)
         is_verif_failed = (
             verified is False
-            or verif_status in ("FAILED", "DELIVERY_UNVERIFIED", "UNVERIFIED", "WINDOW_NOT_READY", "VERIFICATION_FAILURE", "WHATSAPP_NOT_RUNNING", "CHAT_NOT_VERIFIED")
+            or verif_status in ("FAILED", "DELIVERY_UNVERIFIED", "UNVERIFIED", "WINDOW_NOT_READY", "VERIFICATION_FAILURE", "WHATSAPP_NOT_RUNNING", "CHAT_NOT_VERIFIED", "SPOTIFY_NOT_READY", "SPOTIFY_OPEN_FAILED")
         )
         if success and is_verif_failed:
             if retry_count < max_retries and recoverable:
-                return ActionResultEvaluation(
+                return _wrap(ActionResultEvaluation(
                     status=ActionVerificationStatus.ACTION_NEEDS_RETRY,
                     recovery_decision=RecoveryDecisionType.VERIFICATION_FAILURE,
                     can_proceed=False,
                     reason=f"VERIFICATION_FAILED_{verif_status or 'UNVERIFIED'}",
                     retry_allowed=True,
                     details=res_data
-                )
-            return ActionResultEvaluation(
+                ))
+            return _wrap(ActionResultEvaluation(
                 status=ActionVerificationStatus.ACTION_FAILED,
                 recovery_decision=RecoveryDecisionType.VERIFICATION_FAILURE,
                 can_proceed=False,
                 reason=f"VERIFICATION_FAILED_PERMANENT_{verif_status or 'UNVERIFIED'}",
                 retry_allowed=False,
                 details=res_data
-            )
+            ))
 
         # 4. Verified Success Check
         is_verified_ok = (
@@ -560,42 +637,42 @@ class Orchestrator:
             or verif_status in ("OK", "VERIFIED", "UNAVAILABLE", "")
         )
         if success and is_verified_ok:
-            return ActionResultEvaluation(
+            return _wrap(ActionResultEvaluation(
                 status=ActionVerificationStatus.ACTION_VERIFIED,
                 recovery_decision=RecoveryDecisionType.SUCCESS,
                 can_proceed=True,
                 reason="ACTION_VERIFIED_SUCCESS",
                 retry_allowed=False,
                 details=res_data
-            )
+            ))
 
         # 5. Execution Failure (Low-level action failed)
         if not success:
             if recoverable and retry_count < max_retries and err_type not in ("CAPABILITY_NOT_SUPPORTED", "USER_CANCELLED", "USER_REJECTED"):
-                return ActionResultEvaluation(
+                return _wrap(ActionResultEvaluation(
                     status=ActionVerificationStatus.ACTION_NEEDS_RETRY,
                     recovery_decision=RecoveryDecisionType.TRANSIENT_FAILURE,
                     can_proceed=False,
                     reason=f"TRANSIENT_FAILURE_{err_type or 'ERROR'}",
                     retry_allowed=True,
                     details=res_data
-                )
-            return ActionResultEvaluation(
+                ))
+            return _wrap(ActionResultEvaluation(
                 status=ActionVerificationStatus.ACTION_FAILED,
                 recovery_decision=RecoveryDecisionType.PERMANENT_FAILURE,
                 can_proceed=False,
                 reason=f"PERMANENT_FAILURE_{err_type or fail_reason or 'FAILED'}",
                 retry_allowed=False,
                 details=res_data
-            )
+            ))
 
-        return ActionResultEvaluation(
+        return _wrap(ActionResultEvaluation(
             status=ActionVerificationStatus.ACTION_UNSUPPORTED,
             recovery_decision=RecoveryDecisionType.UNSUPPORTED,
             can_proceed=False,
             reason="UNRECOGNIZED_ACTION_RESULT_STATE",
             details=res_data
-        )
+        ))
 
 
     # ------------------------------------------------------------------
@@ -653,18 +730,14 @@ class Orchestrator:
     def evaluate_task_ownership(
         self,
         input_text: str,
-        task_context: Optional[Any] = None
+        task_context: Optional[Any] = None,
+        base_date: Optional[datetime] = None
     ) -> Tuple[bool, Dict[str, Any], str]:
         """
         Authoritative Task Ownership Arbiter.
         Determines if incoming user input belongs to an active/pending task
         BEFORE any slot filling or resumption occurs.
-
-        Ordering:
-        1. Task expiration & lifecycle state check
-        2. Cancellation / abort check
-        3. Strong new-command check (overrides pending slot filling)
-        4. Slot / entity matching for expected input
+        Delegates to TaskOwnershipResolver for structured typing and semantic matching.
 
         Returns:
             (belongs, filled_slots, decision_reason)
@@ -680,107 +753,22 @@ class Orchestrator:
         if status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED"):
             return False, {}, f"TASK_{status}"
 
-        clean = (input_text or "").strip()
-        lower = clean.lower().rstrip(".!?")
+        from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+        resolver = get_task_ownership_resolver()
+        res = resolver.resolve_ownership(
+            input_text=input_text,
+            active_candidates=[task_context],
+            base_date=base_date
+        )
 
-        # 1. Cancellation / Abort Check
-        if lower in ("cancel", "abort", "never mind", "stop", "forget it", "no", "exit", "quit"):
+        if res.decision == OwnershipDecision.CONTINUE_TASK:
+            return True, res.filled_slots, res.reason
+        elif res.decision == OwnershipDecision.CANCEL_TASK:
             return False, {}, "CANCEL"
-
-        # 2. Strong New Command Check (Overrides Pending Slot Filling)
-        is_cmd, cmd_reason, _ = self.is_new_command(clean)
-        if is_cmd:
-            return False, {}, f"NEW_COMMAND_{cmd_reason}"
-
-        # 3. Extract slots / entities for the active task
-        missing_slots = list(getattr(task_context, "missing_slots", []))
-        known_entities = dict(getattr(task_context, "known_entities", {}))
-        question = getattr(task_context, "question", "") or getattr(task_context, "prompt_question", "")
-        waiting_for = getattr(task_context, "waiting_for", "")
-
-        filled: Dict[str, Any] = {}
-
-        # 3a. Affirmative Confirmation Check (e.g. "Did you mean Suhas Naik?")
-        if lower in ("yes", "yeah", "yep", "sure", "correct", "right", "confirm", "send it", "ok", "okay"):
-            suggested = known_entities.get("suggested_contact")
-            if not suggested and question:
-                m_mean = re.search(r"Did you mean\s+([A-Za-z0-9_\s\.]+?)\??$", question, re.IGNORECASE)
-                if m_mean:
-                    suggested = m_mean.group(1).strip()
-            if suggested:
-                return True, {"contact": suggested}, "CONFIRMATION_SUGGESTED_CONTACT"
-            if "confirmation" in missing_slots or waiting_for == "confirmation":
-                return True, {"confirmed": True}, "CONFIRMATION_AFFIRMATIVE"
-
-        # 3b. Platform Slot Check
-        if "platform" in missing_slots or waiting_for == "platform":
-            platforms = {
-                "whatsapp": "whatsapp",
-                "slack": "slack",
-                "teams": "teams",
-                "telegram": "telegram",
-                "sms": "sms",
-                "email": "email",
-                "gmail": "email"
-            }
-            for kw, plat in platforms.items():
-                if kw in lower:
-                    filled["platform"] = plat
-                    break
-
-        # 3c. Message Slot with Explicit Keyword / Continuation Prefix
-        if "message" in missing_slots or waiting_for == "message":
-            msg = None
-            msg_patterns = [
-                r"^(?:i\s+want\s+to\s+say|saying\s+that|saying|tell\s+him|tell\s+her|tell\s+them|message|text)\s+(.+)$",
-                r"^(?:that|to\s+say)\s+(.+)$",
-            ]
-            for pat in msg_patterns:
-                m = re.search(pat, clean, re.IGNORECASE)
-                if m:
-                    msg = m.group(1).strip()
-                    break
-            if msg:
-                filled["message"] = msg.strip("\"'").strip()
-
-        # 3d. Contact Slot with Explicit Keyword / Continuation Prefix (e.g. "Send it to Rahul", "I want to send this to Rahul")
-        if ("contact" in missing_slots or waiting_for in ("contact", "contact_selection")) and "contact" not in filled:
-            contact_patterns = [
-                r"^(?:i\s+want\s+to\s+send\s+(?:it|this)?\s+to|send\s+(?:it|this)\s+to|send\s+to|send\s+message\s+to|send\s+it|send|to|contact)\s+([A-Za-z0-9_\s\.\'\-]+)$",
-            ]
-            for pat in contact_patterns:
-                m = re.search(pat, clean, re.IGNORECASE)
-                if m:
-                    cand = m.group(1).strip()
-                    if is_valid_contact_name(cand):
-                        filled["contact"] = cand
-                        break
-
-        # 3e. Contextual Slot Resumption based on what the question is explicitly asking
-        q_lower = question.lower()
-        is_asking_who = any(w in q_lower for w in ("who", "which contact", "which person", "recipient", "who would you like"))
-        is_asking_msg = any(w in q_lower for w in ("what message", "what do you want to say", "what should i say", "what to say", "what would you like to send", "what to send"))
-        is_asking_plat = any(w in q_lower for w in ("which platform", "what platform"))
-
-        # Contact slot from direct answer:
-        if ("contact" in missing_slots or waiting_for in ("contact", "contact_selection")) and "contact" not in filled:
-            if is_asking_who or ("contact" in missing_slots and not is_asking_msg and "contact" not in known_entities):
-                if is_valid_contact_name(clean):
-                    filled["contact"] = clean
-
-        # Message slot from direct answer:
-        if ("message" in missing_slots or waiting_for == "message") and "message" not in filled:
-            has_contact = bool(known_entities.get("contact") or (filled.get("contact") and not is_asking_who))
-            if is_asking_msg or (has_contact and not is_asking_who):
-                remaining = clean
-                for kw in ("on whatsapp", "via whatsapp", "through whatsapp", "using whatsapp", "whatsapp"):
-                    remaining = re.sub(r"\b" + kw + r"\b", "", remaining, flags=re.IGNORECASE).strip()
-                if remaining and not self.is_new_command(remaining)[0]:
-                    filled["message"] = remaining.strip("\"'").strip()
-
-        # 4. Final Decision
-        if filled:
-            return True, filled, "SLOT_MATCHED"
+        elif res.decision == OwnershipDecision.NEW_TASK:
+            return False, {}, res.reason
+        elif res.decision == OwnershipDecision.CLARIFICATION_REQUIRED:
+            return False, {}, "CLARIFICATION_REQUIRED"
 
         return False, {}, "NO_SLOT_MATCH"
 
@@ -800,7 +788,7 @@ class Orchestrator:
         Ordering:
         1. Empty / invalid input -> NO_ACTION
         2. Speech / task interrupt keywords -> INTERRUPT_TASK / CANCEL_TASK
-        3. Task ownership evaluation on active PendingInteraction
+        3. Task ownership evaluation on active PendingInteraction & candidate tasks
         4. If owned -> CONTINUE_TASK (only then perform slot filling)
         5. If not owned -> Deterministic command classification (NEW_TASK / CONVERSATION)
         """
@@ -861,12 +849,26 @@ class Orchestrator:
         active_pending = pim.get_active()
         harness = self._get_harness()
 
+        active_candidates = []
         if active_pending:
-            belongs, filled_slots, reason = self.evaluate_task_ownership(clean_text, active_pending)
-            if belongs and filled_slots:
+            active_candidates.append(active_pending)
+
+        if active_candidates:
+            from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+            resolver = get_task_ownership_resolver()
+            res = resolver.resolve_ownership(
+                clean_text,
+                active_candidates,
+                session_id=turn_meta.get("session_id", "default_session"),
+                base_date=turn_meta.get("base_date")
+            )
+
+            if res.decision == OwnershipDecision.CONTINUE_TASK and res.filled_slots:
+                target_gid = res.target_goal_id or active_pending.goal_id
+                target_tid = res.target_task_id or active_pending.task_id or f"task_{target_gid[:8]}"
                 logger.info(
                     f"[Orchestrator] Input '{clean_text}' matched active pending interaction for "
-                    f"goal_id={active_pending.goal_id}: filled_slots={filled_slots} (reason={reason})"
+                    f"goal_id={target_gid}: filled_slots={res.filled_slots} (reason={res.reason})"
                 )
                 return OrchestrationDecision(
                     decision_type=OrchestrationDecisionType.CONTINUE_TASK,
@@ -876,15 +878,16 @@ class Orchestrator:
                     command=clean_text,
                     source=norm_source,
                     request_id=req_id,
-                    target_goal_id=active_pending.goal_id,
-                    target_task_id=active_pending.task_id or f"task_{active_pending.goal_id[:8]}",
-                    filled_slots=filled_slots,
-                    reason=f"SLOT_MATCHED_{reason}",
+                    target_goal_id=target_gid,
+                    target_task_id=target_tid,
+                    filled_slots=res.filled_slots,
+                    reason=f"SLOT_MATCHED_{res.reason}",
                     metadata=turn_meta
                 )
-            elif reason == "CANCEL":
-                logger.info(f"[Orchestrator] User explicitly cancelled pending interaction for goal_id={active_pending.goal_id}.")
-                pim.cancel(active_pending.goal_id)
+            elif res.decision == OwnershipDecision.CANCEL_TASK:
+                target_gid = res.target_goal_id or active_pending.goal_id
+                logger.info(f"[Orchestrator] User explicitly cancelled pending interaction for goal_id={target_gid}.")
+                pim.cancel(target_gid)
                 return OrchestrationDecision(
                     decision_type=OrchestrationDecisionType.CANCEL_TASK,
                     execution_route=ExecutionRoute.TASK_CONTROL,
@@ -893,14 +896,30 @@ class Orchestrator:
                     command=clean_text,
                     source=norm_source,
                     request_id=req_id,
-                    target_goal_id=active_pending.goal_id,
+                    target_goal_id=target_gid,
                     reason="USER_CANCELLED_PENDING",
+                    metadata=turn_meta
+                )
+            elif res.decision == OwnershipDecision.CLARIFICATION_REQUIRED:
+                q_text = res.clarification_question or "Which task did you mean to continue?"
+                return OrchestrationDecision(
+                    decision_type=OrchestrationDecisionType.CLARIFICATION_REQUIRED,
+                    execution_route=ExecutionRoute.CLARIFICATION_REQUIRED,
+                    execution_mode=ExecutionMode.PLANNED,
+                    delegate="PendingInteractionManager",
+                    command=clean_text,
+                    source=norm_source,
+                    request_id=req_id,
+                    classification="ACTION",
+                    intent_type="clarification_needed",
+                    reason="AMBIGUOUS_TASK_OWNERSHIP",
+                    deterministic_response=q_text,
                     metadata=turn_meta
                 )
             else:
                 logger.info(
                     f"[Orchestrator] Input '{clean_text}' does NOT belong to active goal {active_pending.goal_id} "
-                    f"(reason={reason}). Routing independently as a NEW_TASK without absorbing slots."
+                    f"(reason={res.reason}). Routing independently as a NEW_TASK without absorbing slots."
                 )
 
         # 4. Intent Classification & Deterministic Routing (FastRouter & Harness Delegate)
@@ -909,6 +928,48 @@ class Orchestrator:
         classification = fast_res.get("classification", "ACTION")
         intent_type = fast_res.get("intent_type", "unknown")
         plan = fast_res.get("plan", [])
+
+        # Check if user requested a retry of a previous failed task
+        if intent_type == "retry" or clean_addressed.lower() in ("retry", "retry that", "try again", "retry action", "retry task"):
+            retryable = self.get_retryable_task()
+            if retryable and not retryable.get("retried", False):
+                self.mark_retryable_task_retried()
+                target_gid = retryable.get("goal_id", "")
+                target_tid = retryable.get("task_id", "")
+                retry_plan = retryable.get("plan", [])
+                retry_act = retryable.get("action", {})
+                logger.info(f"[Orchestrator] RETRY_REQUEST: Retrying task {target_tid} (goal {target_gid})")
+                return OrchestrationDecision(
+                    decision_type=OrchestrationDecisionType.CONTINUE_TASK,
+                    execution_route=ExecutionRoute.WORKFLOW if len(retry_plan) > 1 else ExecutionRoute.APPLICATION_ACTION,
+                    execution_mode=ExecutionMode.PLANNED if len(retry_plan) > 1 else ExecutionMode.DIRECT,
+                    delegate="ExecutiveAgent" if len(retry_plan) > 1 else "ActionExecutor",
+                    command=clean_text,
+                    source=norm_source,
+                    request_id=req_id,
+                    target_goal_id=target_gid,
+                    target_task_id=target_tid,
+                    plan=retry_plan if retry_plan else ([retry_act] if retry_act else []),
+                    reason="RETRY_PREVIOUS_FAILED_TASK",
+                    metadata=dict(turn_meta, retry_task=retryable)
+                )
+            else:
+                logger.info("[Orchestrator] RETRY_REQUEST: No retryable task available.")
+                return OrchestrationDecision(
+                    decision_type=OrchestrationDecisionType.CONVERSATION,
+                    execution_route=ExecutionRoute.CONVERSATION,
+                    execution_mode=ExecutionMode.CONVERSATIONAL,
+                    delegate="ConversationManager",
+                    command=clean_text,
+                    source=norm_source,
+                    request_id=req_id,
+                    classification="CHAT",
+                    intent_type="retry",
+                    plan=[],
+                    deterministic_response="There is nothing available to retry.",
+                    reason="NO_RETRYABLE_TASK",
+                    metadata=turn_meta
+                )
 
         # Check if SamHarness can deterministically handle this command (e.g. open_app)
         if harness.can_handle(clean_text):
@@ -1010,9 +1071,10 @@ class Orchestrator:
                 metadata=turn_meta
             )
 
-        # Check if conversational CHAT query
-        if classification == "CHAT" or intent_type in ("chat_query", "empty"):
-            logger.info(f"[Orchestrator] Conversational query matched for: '{clean_text}'")
+        # Check if conversational CHAT query or generic acknowledgement
+        if classification == "CHAT" or intent_type in ("chat_query", "acknowledgement", "empty"):
+            det_response = fast_res.get("response") or ("Understood." if intent_type == "acknowledgement" else None)
+            logger.info(f"[Orchestrator] Conversational query matched for: '{clean_text}' (intent={intent_type})")
             return OrchestrationDecision(
                 decision_type=OrchestrationDecisionType.CONVERSATION,
                 execution_route=ExecutionRoute.CONVERSATION,
@@ -1024,7 +1086,8 @@ class Orchestrator:
                 classification="CHAT",
                 intent_type=intent_type,
                 plan=[],
-                reason="CONVERSATIONAL_CHAT",
+                deterministic_response=det_response,
+                reason="GENERIC_ACKNOWLEDGEMENT" if intent_type == "acknowledgement" else "CONVERSATIONAL_CHAT",
                 metadata=turn_meta
             )
 

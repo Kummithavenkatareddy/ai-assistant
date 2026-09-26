@@ -552,9 +552,9 @@ class ResolutionStatus(str, Enum):
             return True
         val = other.value if isinstance(other, Enum) else str(other)
         if val == "RESOLVED":
-            return self.value in ("EXACT", "RESOLVED")
+            return self.value in ("EXACT", "FUZZY_MATCH", "RESOLVED")
         if self.value == "RESOLVED":
-            return val in ("EXACT", "RESOLVED")
+            return val in ("EXACT", "FUZZY_MATCH", "RESOLVED")
         return self.value == val
 
 
@@ -843,26 +843,27 @@ class WhatsAppContactResolver:
                 confidence="LOW"
             )
 
-        # If the best match is only a fuzzy match, strictly require user clarification instead of auto-selecting
+        # If the best match is a fuzzy match, record candidate but require user confirmation
         if best_status == ResolutionStatus.FUZZY_MATCH:
             question = (
                 f"I couldn't find an exact match for '{requested_query}'. "
                 f"Did you mean {best_cand.display_name}?"
             )
-            logger.warning(
-                f"[WhatsAppResolver] Refusing automatic fuzzy substitution: requested='{requested_query}' "
-                f"vs fuzzy candidate='{best_cand.display_name}'. User confirmation required."
+            logger.info(
+                f"[WhatsAppResolver] Single dominant fuzzy match: requested='{requested_query}' "
+                f"vs candidate='{best_cand.display_name}'. User confirmation required."
             )
+            best_cand.identity_status = "FUZZY_CANDIDATE"
             return ContactResolutionResult(
-                status=ResolutionStatus.AMBIGUOUS,
+                status=ResolutionStatus.FUZZY_MATCH,
                 query=requested_query,
                 requested_query=requested_query,
-                selected_contact=None,
-                contact_name="",
-                normalized_name="",
+                selected_contact=best_cand,
+                contact_name=best_cand.display_name,
+                normalized_name=best_cand.normalized_name,
                 candidates=[(c, s) for c, s, _, _ in positive_candidates],
                 alternatives=alternatives,
-                match_reason=f"Fuzzy candidate '{best_cand.display_name}' requires explicit user confirmation",
+                match_reason=f"Fuzzy candidate '{best_cand.display_name}' requires explicit user confirmation: {best_reason}",
                 score=best_score,
                 confidence="MEDIUM",
                 clarification_question=question

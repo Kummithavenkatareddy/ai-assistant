@@ -1145,7 +1145,11 @@ class SamMainWindow(QMainWindow):
             return
         logger.info(f"[UI] Text command submitted: '{clean}'")
         self.activity_log.append_log("USER", clean)
-        self.cmd_ctrl.submit_command(clean)
+        try:
+            self.cmd_ctrl.submit_text_command(clean, metadata={"source": "TEXT_UI"})
+        except Exception as exc:
+            logger.error(f"[UI] Error executing text command '{clean}': {exc}", exc_info=True)
+            self.activity_log.append_log("ERROR", f"Command failed: {exc}")
 
     @Slot(dict)
     def _on_task_queued(self, task_data: dict):
@@ -1209,13 +1213,19 @@ class SamMainWindow(QMainWindow):
     def _on_confirm_yes(self, data: dict):
         logger.info(f"[UI] Confirmation granted by user: {data}")
         self.activity_log.append_log("CONFIRM", f"User approved action: {data.get('action', 'Confirmed')}")
-        self.cmd_ctrl.resolve_confirmation(confirmed=True, data=data)
+        try:
+            self.cmd_ctrl.resolve_confirmation(confirmed=True, data=data)
+        except Exception as exc:
+            logger.error(f"[UI] Error resolving confirmation (yes): {exc}", exc_info=True)
 
     @Slot(dict)
     def _on_confirm_no(self, data: dict):
         logger.info(f"[UI] Confirmation denied by user: {data}")
         self.activity_log.append_log("CONFIRM", f"User rejected action: {data.get('action', 'Denied')}")
-        self.cmd_ctrl.resolve_confirmation(confirmed=False, data=data)
+        try:
+            self.cmd_ctrl.resolve_confirmation(confirmed=False, data=data)
+        except Exception as exc:
+            logger.error(f"[UI] Error resolving confirmation (no): {exc}", exc_info=True)
 
     def _on_escape_pressed(self):
         logger.info("[UI] Escape pressed: triggering interruption.")

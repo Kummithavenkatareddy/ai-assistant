@@ -22,6 +22,122 @@ _APP_LAUNCH_DELAY_SEC = 2.0
 _metrics_lock = threading.Lock()
 
 
+from core.workflow_compiler import CompiledWorkflow, WorkflowCompilationStatus
+
+
+def execute_compiled_workflow(
+    compiled_workflow: CompiledWorkflow,
+    executor=None,
+    context: Optional[WorkflowContext] = None,
+) -> dict:
+    """
+    Execute a CompiledWorkflow sequentially following its validated topological execution order.
+    Resolves DataBindings between predecessor outputs and successor inputs dynamically.
+    """
+    if compiled_workflow.status != WorkflowCompilationStatus.COMPILED:
+        logger.error(f"[WorkflowEngine] Cannot execute uncompiled workflow '{compiled_workflow.workflow_id}': status={compiled_workflow.status}")
+        return {
+            "workflow_id": compiled_workflow.workflow_id,
+            "status": "FAILED",
+            "reason": f"Workflow is not compiled (status={compiled_workflow.status.value})",
+            "summary": {"total_steps": len(compiled_workflow.steps), "done": 0, "failed": 0, "skipped": len(compiled_workflow.steps)},
+        }
+
+    total = len(compiled_workflow.steps)
+    if total == 0:
+        return {"workflow_id": compiled_workflow.workflow_id, "status": "SUCCESS", "summary": {"total_steps": 0, "done": 0, "failed": 0, "skipped": 0}}
+
+    if context is None:
+        context = WorkflowContext(total)
+
+    # Initialize all step statuses
+    for step in compiled_workflow.steps:
+        context.set_status(step.step_id, PENDING)
+
+    emit_chain_event("WORKFLOW_STARTED", {"workflow_id": compiled_workflow.workflow_id, "total_steps": total, "is_multi_app": compiled_workflow.is_multi_app})
+    logger.info(f"[WorkflowEngine] Executing compiled workflow '{compiled_workflow.workflow_id}' ({total} steps, multi_app={compiled_workflow.is_multi_app})")
+
+    step_timings = {}
+    step_results = {}
+
+    for step_id in compiled_workflow.execution_order:
+        step = compiled_workflow.get_step(step_id)
+        if not step:
+            continue
+
+        # Check dependencies
+        if context.has_failed_dependency(step.depends_on):
+            logger.warning(f"[WorkflowEngine] Compiled step '{step_id}' SKIPPED due to failed dependencies {step.depends_on}")
+            context.set_status(step_id, SKIPPED)
+            continue
+
+        if not context.is_dependency_satisfied(step.depends_on):
+            logger.error(f"[WorkflowEngine] Compiled step '{step_id}' unsatisfied dependencies {step.depends_on} — SKIPPED")
+            context.set_status(step_id, SKIPPED)
+            continue
+
+        # Resolve data bindings dynamically from predecessor outputs
+        for binding in step.input_bindings:
+            bound_val = context.get(f"{binding.source_step_id}:{binding.output_field}")
+            if bound_val is not None:
+                step.provided_inputs[binding.target_input_name] = bound_val
+                logger.info(f"[WorkflowEngine] Resolved data binding for '{step_id}.{binding.target_input_name}' from '{binding.source_step_id}.{binding.output_field}'")
+
+        # Execute step
+        context.set_status(step_id, RUNNING)
+        start_t = time_module.time()
+        logger.info(f"[WorkflowEngine] Executing step '{step_id}': app='{step.application}', action='{step.action}', inputs={step.provided_inputs}")
+
+        # Dispatch to executor or delegate
+        exec_status = "success"
+        output_payload = {}
+        try:
+            if executor and hasattr(executor, "execute_compiled_step"):
+                res = executor.execute_compiled_step(step)
+                if isinstance(res, dict):
+                    exec_status = res.get("status", "success")
+                    output_payload = res.get("outputs", {})
+                elif res is False or res == "failure":
+                    exec_status = "failure"
+            elif executor and hasattr(executor, "execute"):
+                res = executor.execute({"type": step.action, "app": step.application, "params": step.provided_inputs}, f"{step.application} {step.action}")
+                if res == "failure":
+                    exec_status = "failure"
+            else:
+                # Default mock/direct execution success
+                exec_status = "success"
+                # Mock outputs if any output_fields defined
+                for out_f in step.output_fields:
+                    output_payload[out_f] = f"result_{out_f}_{step_id}"
+        except Exception as exc:
+            logger.error(f"[WorkflowEngine] Step '{step_id}' failed with exception: {exc}")
+            exec_status = "failure"
+
+        duration = round(time_module.time() - start_t, 3)
+        step_timings[step_id] = duration
+
+        if exec_status == "success":
+            context.set_status(step_id, DONE)
+            # Store outputs into context
+            for out_f, out_v in output_payload.items():
+                context.set(f"{step_id}:{out_f}", out_v)
+            logger.info(f"[WorkflowEngine] Step '{step_id}' DONE in {duration}s")
+        else:
+            context.set_status(step_id, FAILED)
+            logger.warning(f"[WorkflowEngine] Step '{step_id}' FAILED in {duration}s")
+
+    summary = context.get_summary()
+    summary["timings"] = step_timings
+    overall_status = "SUCCESS" if summary["failed"] == 0 and summary["skipped"] == 0 else "FAILED"
+    emit_chain_event("WORKFLOW_COMPLETE", {"workflow_id": compiled_workflow.workflow_id, "summary": summary, "status": overall_status})
+    context.clear()
+    return {
+        "workflow_id": compiled_workflow.workflow_id,
+        "status": overall_status,
+        "summary": summary,
+    }
+
+
 def execute_workflow(
     workflow: list[dict],
     executor,

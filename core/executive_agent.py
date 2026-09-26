@@ -422,6 +422,22 @@ class ExecutiveAgent:
 
     def _plan_goal_inner(self, goal: Goal) -> None:
         goal_text = goal.goal_text
+
+        # Safeguard: Generic acknowledgements or confirmations MUST NOT invent tasks from stale project context
+        norm_gt = goal_text.strip().lower().rstrip(".!?")
+        generic_acks = {
+            "okay", "ok", "okay fine", "ok fine", "fine", "yes", "alright", "all right",
+            "do it", "i'll do it", "ill do it", "go ahead", "proceed", "sure", "yep", "yeah",
+            "retry", "retry that", "try again"
+        }
+        if norm_gt in generic_acks:
+            logger.info(f"[ExecutiveAgent] Rejecting generic acknowledgement/retry '{goal_text}' from standalone planning.")
+            with goal.lock:
+                goal.reasoning_summary = "No active task requiring confirmation or retry."
+                goal.task_queue = []
+                goal.status = "COMPLETED"
+            get_event_bus().publish("goal_completed", goal.to_dict())
+            return
         
         # Check planner cache
         with self._lock:
@@ -1893,6 +1909,12 @@ Supported action names:
         return prompt
 
     def _replan_on_failure(self, goal: Goal, failed_task: str, execution_summary: dict) -> bool:
+        # Failure 4 safeguard: Spotify readiness failures must be handled deterministically, not via repeated LLM replan loops
+        fail_str = (str(failed_task) + " " + str(execution_summary)).lower()
+        if "spotify" in fail_str and any(k in fail_str for k in ("spotify_not_ready", "spotify_open_failed", "not responding", "desktop window")):
+            logger.warning(f"[ExecutiveAgent] Rejecting LLM replan loop for Spotify readiness failure on task '{failed_task}'.")
+            return False
+
         prompt = f"""You are the Executive Agent for sam, a desktop AI assistant.
 We are executing the goal: "{goal.goal_text}"
 We completed: {goal.completed_tasks}

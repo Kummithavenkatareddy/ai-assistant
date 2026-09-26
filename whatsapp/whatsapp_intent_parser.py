@@ -88,7 +88,7 @@ def normalize_message_text(msg: str) -> str:
 
     # Strip any leading grammatical separators that might have leaked
     text = re.sub(
-        r'^(?:(?:to\s+)?that|saying|to say|with|message\s+saying|this\s+message\s*:?|message\s*:?|:)\s+',
+        r'^(?:(?:to\s+)?that|saying(?:\s+that)?|and\s+say(?:ing)?(?:\s+that)?|and\s+tell\s+(?:him|her|them)(?:\s+that)?|to\s+say(?:\s+that)?|with|message\s+saying|this\s+message\s*:?|message\s*:?|:|,)\s*',
         '',
         msg.strip(),
         flags=re.IGNORECASE
@@ -134,9 +134,10 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
     - "tell Lingesaa I'll reach home in ten minutes"
     - "send Lingesaa this message: I'll reach home in ten minutes"
     - "send message to rishi that this is test message"
-    - "send message to rishi to that this is test message"
-    - "send a WhatsApp message to rishi saying hello"
-    - "whatsapp message to rishi: hello"
+    - "send message to Suhas Naik saying that I'm late"
+    - "send message to Suhas Naik"
+    - "send a message to Harshith saying I'm late"
+    - "send message to Rahul Kumar saying hello"
 
     Returns:
         dict: {"action": "whatsapp_send", "contact": str, "message": str, "recipient_type": str}
@@ -154,47 +155,64 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
     if not any(kw in lower for kw in send_keywords):
         return None
 
+    SEP = r"(?:saying(?:\s+that)?|and\s+say(?:ing)?(?:\s+that)?|and\s+tell\s+(?:him|her|them)(?:\s+that)?|to\s+say(?:\s+that)?|(?:to\s+)?that|with|:|,\s*)"
+
     patterns = [
-        # 1. "send (a) (whatsapp) message to <contact> (to) (that|saying|with|:|<empty>) <msg>"
-        r"^send\s+(?:a\s+)?(?:whatsapp\s+)?message\s+to\s+(?P<contact>.+?)\s+(?:(?:to\s+)?that|saying|with|:)\s+(?P<msg>.+)$",
+        # 1. "send (a) (whatsapp) message to <contact> <SEP> <msg>" (supports multi-word contact)
+        rf"^send\s+(?:a\s+)?(?:whatsapp\s+)?message\s+to\s+(?P<contact>.+?)\s+{SEP}\s*(?P<msg>.+)$",
         # 1b. "send (this|a) message to all (my) contacts / everyone / broadcast"
         r"^send\s+(?P<msg>(?:this\s+|a\s+)?(?:whatsapp\s+)?message)\s+to\s+(?P<contact>all(?:\s+my)?\s+contacts|everyone|broadcast)$",
-        # 2. "send (a) (whatsapp) message to <contact> <msg>" (no separator word)
-        r"^send\s+(?:a\s+)?(?:whatsapp\s+)?message\s+to\s+(?P<contact>[a-zA-Z0-9_+]+)\s+(?P<msg>.+)$",
-        # 3. "send <contact> (a|this) (whatsapp) message (saying|that|with|:) <msg>"
-        r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+(?:a\s+|this\s+|the\s+)?(?:whatsapp\s+)?message\s*(?:(?:to\s+)?that|saying|with|:)\s*(?P<msg>.+)$",
-        # 4. "send <contact> (a|this) (whatsapp) message <msg>"
-        r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+(?:a\s+|this\s+|the\s+)?(?:whatsapp\s+)?message\s+(?P<msg>.+)$",
-        # 5. "send (a) whatsapp to <contact> (to) (that|saying|with|:) <msg>"
-        r"^send\s+(?:a\s+)?whatsapp\s+(?:message\s+)?to\s+(?P<contact>.+?)\s+(?:(?:to\s+)?that|saying|with|:)\s+(?P<msg>.+)$",
-        # 6. "send whatsapp to <contact> <msg>"
-        r"^send\s+(?:a\s+)?whatsapp\s+(?:message\s+)?to\s+(?P<contact>[a-zA-Z0-9_+]+)\s+(?P<msg>.+)$",
-        # 7. "whatsapp (message) to <contact> (that|saying|:) <msg>"
-        r"^whatsapp\s+(?:message\s+)?to\s+(?P<contact>.+?)\s+(?:(?:to\s+)?that|saying|with|:)\s+(?P<msg>.+)$",
-        # 8. "message <contact> (that|saying|with|:) <msg>"
-        r"^message\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+(?:(?:to\s+)?that|saying|with|:)\s+(?P<msg>.+)$",
-        # 9. "message <contact> <msg>"
-        r"^message\s+(?!(?:this|that|the|a)\b)(?P<contact>[a-zA-Z0-9_+]+)\s+(?P<msg>.+)$",
-        # 10. "tell <contact> (that|saying|to say) <msg>"
-        r"^tell\s+(?!(?:me|us|sam)\b)(?P<contact>.+?)\s+(?:(?:to\s+)?that|saying|to say)\s+(?P<msg>.+)$",
-        # 11. "tell <contact> <msg>"
-        r"^tell\s+(?!(?:me|us|sam)\b)(?P<contact>[a-zA-Z0-9_+]+)\s+(?P<msg>.+)$",
-        # 12. "reply to <contact> (that|saying|:) <msg>"
-        r"^reply\s+to\s+(?P<contact>.+?)\s+(?:(?:to\s+)?that|saying|with|:)?\s*(?P<msg>.+)$",
+        # 1c. "send (a) (whatsapp) message to <contact>" (no message specified; entire remainder is contact)
+        r"^send\s+(?:a\s+)?(?:whatsapp\s+)?message\s+to\s+(?P<contact>[^,:]+)$",
+        # 3. "send <contact> (a|this) (whatsapp) message <SEP> <msg>"
+        rf"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+(?:a\s+|this\s+|the\s+)?(?:whatsapp\s+)?message\s*{SEP}\s*(?P<msg>.+)$",
+        # 5. "send (a) whatsapp to <contact> <SEP> <msg>"
+        rf"^send\s+(?:a\s+)?whatsapp\s+(?:message\s+)?to\s+(?P<contact>.+?)\s+{SEP}\s*(?P<msg>.+)$",
+        # 5b. "send (a) whatsapp to <contact>" (no message specified)
+        r"^send\s+(?:a\s+)?whatsapp\s+(?:message\s+)?to\s+(?P<contact>[^,:]+)$",
+        # 7. "whatsapp (message) to <contact> <SEP> <msg>"
+        rf"^whatsapp\s+(?:message\s+)?to\s+(?P<contact>.+?)\s+{SEP}\s*(?P<msg>.+)$",
+        # 7b. "whatsapp (message to) <contact>" (no message specified)
+        r"^whatsapp\s+(?:message\s+)?(?:to\s+)?(?P<contact>[^,:]+)$",
+        # 8. "message <contact> <SEP> <msg>"
+        rf"^message\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+{SEP}\s*(?P<msg>.+)$",
+        # 8b. "message <contact>" (no message specified)
+        r"^message\s+(?!(?:this|that|the|a)\b)(?P<contact>[^,:]+)$",
+        # 10. "tell <contact> <SEP> <msg>"
+        rf"^tell\s+(?!(?:me|us|sam)\b)(?P<contact>.+?)\s+{SEP}\s*(?P<msg>.+)$",
+        # 12. "reply to <contact> <SEP> <msg>"
+        rf"^reply\s+to\s+(?P<contact>.+?)\s+{SEP}\s*(?P<msg>.+)$",
         # 13. "send <msg> to all (my) contacts / everyone / broadcast"
         r"^send\s+(?P<msg>.+?)\s+to\s+(?P<contact>all(?:\s+my)?\s+contacts|everyone|broadcast)$",
         # 14. "send <contact> <msg> on/via whatsapp"
-        r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>[a-zA-Z0-9_+]+)\s+(?P<msg>.+?)\s+(?:on|via|through)\s+whatsapp$",
+        r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+(?P<msg>.+?)\s+(?:on|via|through)\s+whatsapp$",
         # 15. "send <contact> a (whatsapp) message" (waiting for message slot)
-        r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>[a-zA-Z0-9_+]+)\s+(?:a\s+|this\s+|the\s+)?(?:whatsapp\s+)?message$",
+        r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+(?:a\s+|this\s+|the\s+)?(?:whatsapp\s+)?message$",
     ]
-
 
     for pat in patterns:
         m = re.match(pat, clean, re.IGNORECASE)
         if m:
             contact = m.group("contact").strip()
             raw_msg = (m.group("msg").strip()) if "msg" in m.groupdict() and m.group("msg") else ""
+
+            # When there was no separator, check if contact has message words trailing
+            if not raw_msg and contact:
+                # Check if contact is multiple words and ends with message words
+                words = contact.split()
+                if len(words) > 2:
+                    # Check known contacts first
+                    try:
+                        from whatsapp.contacts import get_db
+                        db = get_db()
+                        for split_idx in range(len(words) - 1, 0, -1):
+                            cand_name = " ".join(words[:split_idx])
+                            if db.find_candidates(cand_name):
+                                contact = cand_name
+                                raw_msg = " ".join(words[split_idx:])
+                                break
+                    except Exception:
+                        pass
 
             # Normalization check
             norm_contact, err = validate_whatsapp_contact(contact, raw_text=clean, message=raw_msg)
@@ -239,7 +257,6 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
                 plan_item["is_bulk"] = True
             if is_group:
                 plan_item["is_group"] = True
-
             return plan_item
 
     return None

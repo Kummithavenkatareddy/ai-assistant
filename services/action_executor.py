@@ -931,7 +931,8 @@ class ActionExecutor:
                 nonlocal found_hwnd
                 cls_buff = ctypes.create_unicode_buffer(256)
                 user32.GetClassNameW(hwnd, cls_buff, 256)
-                if cls_buff.value == "Chrome_WidgetWin_1":
+                cls_val = cls_buff.value
+                if cls_val in ("Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "SpotifyMainWindow"):
                     pid = wintypes.DWORD()
                     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
                     try:
@@ -939,6 +940,11 @@ class ActionExecutor:
                     except Exception:
                         pname = ""
                     if "spotify" in pname:
+                        try:
+                            if user32.IsHungAppWindow(hwnd):
+                                return True
+                        except Exception:
+                            pass
                         found_hwnd = hwnd
                         return False
                 return True
@@ -991,23 +997,16 @@ class ActionExecutor:
 
         hwnd = self._get_spotify_hwnd()
         if not hwnd:
-            # Try to launch Spotify
-            try:
-                import subprocess
-                subprocess.run(["powershell", "-Command", "Start-Process shell:AppsFolder\\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"], check=False)
-            except Exception:
-                try:
-                    import os
-                    os.startfile("spotify:")
-                except Exception:
-                    pass
-            time.sleep(2.5)
-            hwnd = self._get_spotify_hwnd()
-            if not hwnd:
-                parameters["_error_type"] = "SPOTIFY_OPEN_FAILED"
-                parameters["_failure_reason"] = "Could not launch or detect Spotify Desktop window"
+            from actions.app_actions import verify_spotify_readiness
+            is_ready, reason, found_h = verify_spotify_readiness(timeout=4.0)
+            if is_ready and found_h:
+                hwnd = found_h
+            else:
+                err_type = "SPOTIFY_NOT_READY" if ("RESPONSIVE" in reason or "HUNG" in reason) else "SPOTIFY_OPEN_FAILED"
+                parameters["_error_type"] = err_type
+                parameters["_failure_reason"] = f"Spotify Desktop window is not ready or not responding: {reason}"
                 parameters["_verified"] = False
-                parameters["_verification_status"] = "FAILED"
+                parameters["_verification_status"] = err_type
                 return "failure"
 
         self._focus_spotify_window()
@@ -1090,11 +1089,17 @@ class ActionExecutor:
 
         hwnd = self._get_spotify_hwnd()
         if not hwnd:
-            parameters["_error_type"] = "SPOTIFY_OPEN_FAILED"
-            parameters["_failure_reason"] = "Spotify window is not open"
-            parameters["_verified"] = False
-            parameters["_verification_status"] = "FAILED"
-            return "failure"
+            from actions.app_actions import verify_spotify_readiness
+            is_ready, reason, found_h = verify_spotify_readiness(timeout=4.0)
+            if is_ready and found_h:
+                hwnd = found_h
+            else:
+                err_type = "SPOTIFY_NOT_READY" if ("RESPONSIVE" in reason or "HUNG" in reason) else "SPOTIFY_OPEN_FAILED"
+                parameters["_error_type"] = err_type
+                parameters["_failure_reason"] = f"Spotify window is not ready or not responding: {reason}"
+                parameters["_verified"] = False
+                parameters["_verification_status"] = err_type
+                return "failure"
 
         self._focus_spotify_window()
         time.sleep(0.3)

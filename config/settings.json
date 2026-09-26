@@ -111,9 +111,9 @@
   },
   "stt": {
     "provider": "faster_whisper",
-    "model": "base.en",
+    "model": "medium.en",
     "device": "cpu",
-    "compute_type": "int8",
+    "compute_type": "float16",
     "language": "en",
     "vad_filter": true,
     "beam_size": 2,

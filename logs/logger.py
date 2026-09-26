@@ -35,8 +35,25 @@ console_handler = logging.StreamHandler()
 console_handler.setLevel(logging.INFO)
 console_handler.setFormatter(formatter)
 
+class SafeRotatingFileHandler(RotatingFileHandler):
+    """
+    Windows-safe RotatingFileHandler that handles file lock contention during rollover.
+    On Windows, when another thread or process has an open handle to the log file,
+    os.rename() raises PermissionError [WinError 32]. SafeRotatingFileHandler safely catches
+    this and keeps logging rather than crashing or flooding stderr.
+    """
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except (PermissionError, OSError):
+            if self.stream is None or self.stream.closed:
+                try:
+                    self.stream = self._open()
+                except Exception:
+                    pass
+
 # Rotating File Handler - Logs DEBUG and above, rotating at 10MB
-file_handler = RotatingFileHandler(
+file_handler = SafeRotatingFileHandler(
     LOG_FILE, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
 )
 file_handler.setLevel(logging.DEBUG)
@@ -45,3 +62,4 @@ file_handler.setFormatter(formatter)
 # Add handlers to the logger
 logger.addHandler(console_handler)
 logger.addHandler(file_handler)
+

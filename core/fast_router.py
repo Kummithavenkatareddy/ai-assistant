@@ -326,6 +326,36 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
                     "required_resources": ["DESKTOP_INPUT"]
                 }
 
+    # 4.8 Retry Command Fast-Path
+    retry_phrases = ("retry", "try again", "retry that", "retry action", "please retry", "retry it")
+    if clean_text in retry_phrases:
+        logger.info(f"[FastRouter] Matched deterministic retry request: '{clean_text}'")
+        return {
+            "classification": "ACTION",
+            "intent_type": "retry",
+            "plan": [],
+            "response": "",
+            "required_resources": []
+        }
+
+    # 4.9 Generic Confirmation / Acknowledgement Fast-Path
+    ack_words = {
+        "ok", "okay", "fine", "yes", "yeah", "yep", "sure", "alright", "all",
+        "right", "do", "it", "i'll", "ill", "i", "will", "go", "ahead",
+        "proceed", "please", "sounds", "good", "affirmative", "correct", "thing"
+    }
+    clean_ack = re.sub(r'[,;]+', ' ', clean_text).strip()
+    ack_tokens = [w.strip() for w in clean_ack.split() if w.strip()]
+    if ack_tokens and all(tok in ack_words for tok in ack_tokens):
+        logger.info(f"[FastRouter] Matched generic acknowledgement: '{clean_text}'")
+        return {
+            "classification": "CHAT",
+            "intent_type": "acknowledgement",
+            "plan": [],
+            "response": "Understood.",
+            "required_resources": []
+        }
+
     # 5. Fast Chat Queries vs Complex Planning
     # Obvious greetings, conversational phrases, and questions without desktop manipulation are fast CHAT
     chat_patterns = [

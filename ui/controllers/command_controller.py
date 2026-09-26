@@ -27,14 +27,32 @@ class CommandController:
         if not clean_text:
             return ""
 
-        logger.info(f"[COMMAND_CONTROLLER] Submitting text command: \"{clean_text}\"")
-        req_id = self._pipeline.submit(source="TEXT", text=clean_text, metadata=metadata)
+        meta = dict(metadata or {})
+        source_id = meta.get("source", "TEXT_UI")
+        meta["source"] = source_id
+
+        logger.info(f"[COMMAND_CONTROLLER] Submitting text command: \"{clean_text}\" (source={source_id})")
+        req_id = self._pipeline.submit(source="TEXT", text=clean_text, metadata=meta)
         self._event_bus.publish(EventType.COMMAND_SUBMITTED.value, {
             "request_id": req_id,
             "text": clean_text,
-            "source": "TEXT",
+            "source": source_id,
+            "metadata": meta,
         })
         return req_id
+
+    def resolve_confirmation(self, confirmed: bool, data: Optional[Dict[str, Any]] = None) -> None:
+        """Resolves pending user confirmation through the authoritative ConfirmationManager."""
+        try:
+            from core.confirmation_manager import get_confirmation_manager
+            cm = get_confirmation_manager()
+            conf_data = data or {}
+            conf_id = conf_data.get("confirmation_id")
+            outcome = "CONFIRMED" if confirmed else "REJECTED"
+            logger.info(f"[COMMAND_CONTROLLER] Resolving confirmation id={conf_id} outcome={outcome}")
+            cm.resolve_explicit(outcome, reason=f"UI_BUTTON_{outcome}")
+        except Exception as exc:
+            logger.error(f"[COMMAND_CONTROLLER] Error resolving confirmation: {exc}", exc_info=True)
 
     def cancel_current_action(self) -> None:
         """Interrupts speech and cancels active task."""

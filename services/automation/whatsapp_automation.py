@@ -452,7 +452,7 @@ class WhatsAppContactResolutionSession:
                     return self.state, resolution, cand_map
 
                 if resolution.status.value in ("AMBIGUOUS", "FUZZY_MATCH"):
-                    if consecutive_stable_count >= 2 or self.is_mock:
+                    if consecutive_stable_count >= 2:
                         self.state = ContactResolutionSessionState.RESULTS_STABLE
                         self.state = ContactResolutionSessionState.AMBIGUOUS
                         logger.warning(f"[WHATSAPP][RESOLUTION]\nstatus=AMBIGUOUS match_type=NONE")
@@ -1193,12 +1193,18 @@ class WhatsAppAutomation:
                 )
         self.current_state = WhatsAppState.WHATSAPP_FOCUSED
 
-        # 2. Locate and Activate Search Control
+        # 2. Locate, Clear, and Activate Search Control
         search_activated = False
         if root is not None:
             search_box = self._find_control(root, ["EditControl", "SearchControl"], name_contains="search")
             if search_box:
                 search_box.SetFocus()
+                if hasattr(search_box, "Value"):
+                    search_box.Value = ""
+                elif hasattr(search_box, "value"):
+                    search_box.value = ""
+                if hasattr(search_box, "typed_text"):
+                    search_box.typed_text = ""
                 search_box.SendKeys(contact_name)
                 search_activated = True
             else:
@@ -1366,38 +1372,62 @@ class WhatsAppAutomation:
             self._open_candidate_live(hwnd, cand_pos)
 
         self.current_state = WhatsAppState.CONVERSATION_OPENED
-        time.sleep(0.4)
 
-        # Stage 3: Verify Conversation Identity
-        if root is not None:
-            header_title = self._get_active_chat_header_title(root)
-        else:
-            header_title = self._get_active_chat_title_live(hwnd)
+        # Stage 3: Verify Conversation Identity with Bounded Polling
+        header_title = ""
+        header_verified = False
+        max_attempts = 2
+
+        for attempt in range(max_attempts):
+            poll_deadline = time.time() + 2.0
+            while time.time() < poll_deadline:
+                if root is not None:
+                    header_title = self._get_active_chat_header_title(root)
+                else:
+                    header_title = self._get_active_chat_title_live(hwnd)
+
+                if header_title:
+                    is_match_sel, _ = check_recipient_integrity(
+                        requested_name=selected_identity.display_name,
+                        requested_phone=selected_identity.phone_number,
+                        actual_name=header_title
+                    )
+                    is_match_req, _ = check_recipient_integrity(
+                        requested_name=contact_name,
+                        requested_phone=requested_phone,
+                        actual_name=header_title
+                    )
+                    if is_match_sel and is_match_req:
+                        header_verified = True
+                        break
+                    else:
+                        cand_norm = selected_identity.normalized_name
+                        header_norm = normalize_name(header_title)
+                        req_norm = normalize_name(contact_name)
+                        if (cand_norm in header_norm or header_norm in cand_norm) and (req_norm in header_norm or header_norm in req_norm):
+                            header_verified = True
+                            break
+                        elif similarity_ratio(cand_norm, header_norm) >= 0.80 and similarity_ratio(req_norm, header_norm) >= 0.80:
+                            header_verified = True
+                            break
+                time.sleep(0.15)
+
+            if header_verified:
+                break
+
+            if attempt < max_attempts - 1:
+                logger.info(f"[WhatsAppAutomation] Chat header not yet verified ('{header_title}'). Retrying candidate navigation (attempt {attempt + 2}/{max_attempts}).")
+                if root is not None:
+                    cand_ctrl = candidate_map.get(selected_identity.display_name) or self._find_candidate_control_by_identity(root, selected_identity)
+                    if cand_ctrl:
+                        cand_ctrl.Click()
+                else:
+                    cand_pos = candidate_map.get(selected_identity.display_name)
+                    if cand_pos and cand_pos != (0, 0):
+                        self._open_candidate_live(hwnd, cand_pos)
+                time.sleep(0.25)
 
         logger.info(f"[WHATSAPP][IDENTITY]\nactive_chat_header='{header_title or ''}'")
-
-        header_verified = False
-        if header_title:
-            is_match_sel, _ = check_recipient_integrity(
-                requested_name=selected_identity.display_name,
-                requested_phone=selected_identity.phone_number,
-                actual_name=header_title
-            )
-            is_match_req, _ = check_recipient_integrity(
-                requested_name=contact_name,
-                requested_phone=requested_phone,
-                actual_name=header_title
-            )
-            if is_match_sel and is_match_req:
-                header_verified = True
-            else:
-                cand_norm = selected_identity.normalized_name
-                header_norm = normalize_name(header_title)
-                req_norm = normalize_name(contact_name)
-                if (cand_norm in header_norm or header_norm in cand_norm) and (req_norm in header_norm or header_norm in req_norm):
-                    header_verified = True
-                elif similarity_ratio(cand_norm, header_norm) >= 0.80 and similarity_ratio(req_norm, header_norm) >= 0.80:
-                    header_verified = True
 
         if not header_verified:
             logger.info(
@@ -1421,7 +1451,7 @@ class WhatsAppAutomation:
                 phone=mask_phone(selected_identity.phone_number or cached_phone),
                 verified=False,
                 verification_status="CHAT_NOT_VERIFIED",
-                verification_reason=f"Active chat header '{header_title}' did not match requested recipient '{contact_name}'.",
+                verification_reason=f"Active chat header '{header_title}' did not match requested recipient '{contact_name}'. Send strictly BLOCKED.",
                 failure_stage="UI_GROUNDING",
                 error="CHAT_HEADER_MISMATCH",
                 state=self.current_state.value
@@ -1747,12 +1777,17 @@ class WhatsAppAutomation:
         except Exception:
             pass
 
-        # Use keyboard controller to open search, clear, and enter query
+        # Use keyboard controller to normalize state, open search, clear, and enter query
         try:
             import pyautogui
             prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
             try:
                 pyautogui.FAILSAFE = False
+                # Normalize state by pressing Esc to clear existing search/filter
+                pyautogui.press('esc')
+                time.sleep(0.05)
+                pyautogui.press('esc')
+                time.sleep(0.05)
                 pyautogui.hotkey('ctrl', 'f')
                 time.sleep(0.15)
                 pyautogui.hotkey('ctrl', 'a')
@@ -1831,6 +1866,8 @@ class WhatsAppAutomation:
                 pyautogui.FAILSAFE = False
                 if pos and pos[0] > 0 and pos[1] > 0:
                     pyautogui.click(pos[0], pos[1])
+                    time.sleep(0.1)
+                    pyautogui.press('enter')
                 else:
                     pyautogui.press('down')
                     time.sleep(0.1)

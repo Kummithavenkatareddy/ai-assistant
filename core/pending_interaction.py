@@ -19,14 +19,29 @@ from logs.logger import logger
 class PendingInteraction:
     goal_id: str
     task_id: Optional[str] = None
+    workflow_id: Optional[str] = None
     request_id: Optional[str] = None
     session_id: str = "default_session"
     original_request: str = ""
+    objective: str = ""
     question: str = ""
     prompt_question: str = ""
     missing_slots: List[str] = field(default_factory=list)
     required_slots: List[str] = field(default_factory=list)
     known_entities: Dict[str, Any] = field(default_factory=dict)
+    
+    # Extended typed fields
+    required_inputs: List[str] = field(default_factory=list)
+    resolved_inputs: Dict[str, Any] = field(default_factory=dict)
+    missing_inputs: List[str] = field(default_factory=list)
+    expected_input_types: Dict[str, str] = field(default_factory=dict)
+    next_expected_input: Optional[str] = None
+    next_expected_action: Optional[str] = None
+    completion_criteria: str = ""
+    ownership_state: str = "WAITING_FOR_USER"
+    semantic_description: str = ""
+    workflow_type: str = "GENERIC"
+
     action: Optional[str] = None
     current_state: str = "WAITING_FOR_USER"
     current_step: Optional[str] = None
@@ -41,8 +56,42 @@ class PendingInteraction:
             self.prompt_question = self.question
         elif not self.question and self.prompt_question:
             self.question = self.prompt_question
+
+        if not self.objective and self.original_request:
+            self.objective = self.original_request
+        elif not self.original_request and self.objective:
+            self.original_request = self.objective
+
         if not self.required_slots and self.missing_slots:
             self.required_slots = list(self.missing_slots)
+
+        if not self.required_inputs and self.required_slots:
+            self.required_inputs = list(self.required_slots)
+        elif not self.required_slots and self.required_inputs:
+            self.required_slots = list(self.required_inputs)
+
+        if not self.missing_inputs and self.missing_slots:
+            self.missing_inputs = list(self.missing_slots)
+        elif not self.missing_slots and self.missing_inputs:
+            self.missing_slots = list(self.missing_inputs)
+
+        if not self.resolved_inputs and self.known_entities:
+            self.resolved_inputs = dict(self.known_entities)
+        elif not self.known_entities and self.resolved_inputs:
+            self.known_entities = dict(self.resolved_inputs)
+
+        if not self.next_expected_input and self.waiting_for:
+            self.next_expected_input = self.waiting_for
+        elif not self.waiting_for and self.next_expected_input:
+            self.waiting_for = self.next_expected_input
+
+        if not self.next_expected_input and self.missing_inputs:
+            self.next_expected_input = self.missing_inputs[0]
+
+        if not self.expected_input_types and self.missing_inputs:
+            from core.slot_types import SlotValidator
+            for slot_name in self.missing_inputs:
+                self.expected_input_types[slot_name] = SlotValidator.infer_slot_type(slot_name).value
 
     @property
     def is_expired(self) -> bool:
@@ -53,14 +102,26 @@ class PendingInteraction:
         return {
             "goal_id": self.goal_id,
             "task_id": self.task_id,
+            "workflow_id": self.workflow_id,
             "request_id": self.request_id,
             "session_id": self.session_id,
             "original_request": self.original_request,
+            "objective": self.objective,
             "question": self.question,
             "prompt_question": self.prompt_question,
             "missing_slots": list(self.missing_slots),
             "required_slots": list(self.required_slots),
             "known_entities": dict(self.known_entities),
+            "required_inputs": list(self.required_inputs),
+            "resolved_inputs": dict(self.resolved_inputs),
+            "missing_inputs": list(self.missing_inputs),
+            "expected_input_types": dict(self.expected_input_types),
+            "next_expected_input": self.next_expected_input,
+            "next_expected_action": self.next_expected_action,
+            "completion_criteria": self.completion_criteria,
+            "ownership_state": self.ownership_state,
+            "semantic_description": self.semantic_description,
+            "workflow_type": self.workflow_type,
             "action": self.action,
             "current_state": self.current_state,
             "current_step": self.current_step,
@@ -79,14 +140,26 @@ class PendingInteraction:
         return cls(
             goal_id=data.get("goal_id", "unknown"),
             task_id=data.get("task_id"),
+            workflow_id=data.get("workflow_id"),
             request_id=data.get("request_id"),
             session_id=data.get("session_id", "default_session"),
             original_request=data.get("original_request", ""),
+            objective=data.get("objective", data.get("original_request", "")),
             question=data.get("question", ""),
             prompt_question=data.get("prompt_question", ""),
             missing_slots=list(data.get("missing_slots", [])),
             required_slots=list(data.get("required_slots", [])),
             known_entities=dict(data.get("known_entities", {})),
+            required_inputs=list(data.get("required_inputs", data.get("required_slots", []))),
+            resolved_inputs=dict(data.get("resolved_inputs", data.get("known_entities", {}))),
+            missing_inputs=list(data.get("missing_inputs", data.get("missing_slots", []))),
+            expected_input_types=dict(data.get("expected_input_types", {})),
+            next_expected_input=data.get("next_expected_input", data.get("waiting_for")),
+            next_expected_action=data.get("next_expected_action"),
+            completion_criteria=data.get("completion_criteria", ""),
+            ownership_state=data.get("ownership_state", "WAITING_FOR_USER"),
+            semantic_description=data.get("semantic_description", ""),
+            workflow_type=data.get("workflow_type", "GENERIC"),
             action=data.get("action"),
             current_state=data.get("current_state", "WAITING_FOR_USER"),
             current_step=data.get("current_step"),
@@ -124,13 +197,18 @@ class PendingInteractionManager:
             return cls._instance
 
     def register(self, interaction: PendingInteraction) -> None:
-        """Registers a new pending clarification interaction."""
+        """Registers a new pending clarification interaction and indexes it semantically."""
         with self._lock:
             self._pending = interaction
             logger.info(
                 f"[PendingInteraction] Registered for goal_id={interaction.goal_id} "
                 f"missing_slots={interaction.missing_slots} question={interaction.question!r}"
             )
+        try:
+            from core.task_context_index import get_task_context_index
+            get_task_context_index().index_task(interaction)
+        except Exception as e:
+            logger.debug(f"[PendingInteraction] Indexing error (ignored): {e}")
 
     def get_active(self) -> Optional[PendingInteraction]:
         """Returns the active pending interaction if present and not expired or resolved."""
@@ -152,6 +230,11 @@ class PendingInteractionManager:
                 self._pending.current_state = "RESOLVED"
                 logger.info(f"[PendingInteraction] Resolved interaction for goal_id={goal_id}.")
                 self._pending = None
+        try:
+            from core.task_context_index import get_task_context_index
+            get_task_context_index().remove_task(goal_id)
+        except Exception:
+            pass
 
     def cancel(self, goal_id: str) -> None:
         """Cancels the pending interaction for goal_id."""
@@ -162,6 +245,11 @@ class PendingInteractionManager:
                 self._pending.current_state = "CANCELLED"
                 logger.info(f"[PendingInteraction] Cancelled interaction for goal_id={goal_id}.")
                 self._pending = None
+        try:
+            from core.task_context_index import get_task_context_index
+            get_task_context_index().remove_task(goal_id)
+        except Exception:
+            pass
 
     def on_session_end(self, session_id: Optional[str] = None) -> None:
         """Immediately releases ownership and clears active pending interactions on session termination."""
@@ -178,7 +266,6 @@ class PendingInteractionManager:
         """Clears any pending interaction."""
         with self._lock:
             self._pending = None
-
 
     def try_resolve_follow_up(self, input_text: str) -> Tuple[bool, Optional[PendingInteraction], Dict[str, Any]]:
         """
