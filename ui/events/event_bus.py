@@ -53,6 +53,23 @@ class UIEventBus:
             except Exception as e:
                 logger.error(f"[UIEventBus] Error dispatching '{event_type}': {e}", exc_info=True)
 
+        # Bridge forward to core EventBus if not already in bridge dispatch
+        try:
+            from core.event_bus import _bridge_local, get_event_bus
+            if not getattr(_bridge_local, "in_dispatch", False):
+                _bridge_local.in_dispatch = True
+                try:
+                    c_bus = get_event_bus()
+                    if c_bus is not None:
+                        raw_data = data.data if hasattr(data, "data") else data
+                        c_bus.publish(event_type, raw_data)
+                except Exception as bridge_exc:
+                    logger.debug(f"[UIEventBus] Bridge to core EventBus error: {bridge_exc}")
+                finally:
+                    _bridge_local.in_dispatch = False
+        except Exception:
+            pass
+
 
 _global_ui_bus: Optional[UIEventBus] = None
 _bus_init_lock = threading.Lock()
@@ -65,13 +82,4 @@ def get_ui_event_bus() -> UIEventBus:
         with _bus_init_lock:
             if _global_ui_bus is None:
                 _global_ui_bus = UIEventBus()
-                # Bridge with core event bus
-                try:
-                    from core.event_bus import get_event_bus
-                    core_bus = get_event_bus()
-                    def _bridge_from_core(etype: str, edata: Any):
-                        _global_ui_bus.publish(etype, edata)
-                    core_bus.subscribe("*", _bridge_from_core)
-                except Exception as e:
-                    logger.warning(f"[UIEventBus] Could not bridge core event bus: {e}")
     return _global_ui_bus

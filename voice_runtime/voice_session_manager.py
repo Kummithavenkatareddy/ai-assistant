@@ -47,20 +47,26 @@ class TurnManager:
 
     def __init__(
         self,
-        min_silence_ms: int = 600,
-        min_speech_duration_ms: int = 250,
-        max_turn_duration_sec: float = 10.0,
+        min_silence_ms: Optional[int] = None,
+        min_speech_duration_ms: Optional[int] = None,
+        max_turn_duration_sec: Optional[float] = None,
         vad_detector: Optional[Any] = None,
     ):
-        self.min_silence_ms = min_silence_ms
-        self.min_speech_duration_ms = min_speech_duration_ms
-        self.max_turn_duration_sec = max_turn_duration_sec
+        try:
+            from config.settings import load_settings
+            stt_cfg = load_settings().get("stt", {})
+        except Exception:
+            stt_cfg = {}
+
+        self.min_silence_ms = int(min_silence_ms if min_silence_ms is not None else stt_cfg.get("min_silence_ms", 800))
+        self.min_speech_duration_ms = int(min_speech_duration_ms if min_speech_duration_ms is not None else stt_cfg.get("min_speech_duration_ms", 250))
+        self.max_turn_duration_sec = float(max_turn_duration_sec if max_turn_duration_sec is not None else stt_cfg.get("max_turn_duration_sec", 10.0))
 
         self._vad = vad_detector
         if self._vad is None:
             try:
                 from speech.vad import SileroVADDetector
-                self._vad = SileroVADDetector(threshold=0.4, min_silence_duration_ms=min_silence_ms)
+                self._vad = SileroVADDetector(threshold=0.35, min_silence_duration_ms=self.min_silence_ms)
             except Exception as exc:
                 logger.debug(f"[TurnManager] SileroVAD initialization fallback: {exc}")
                 self._vad = None
@@ -70,7 +76,8 @@ class TurnManager:
         self._last_speech_time: Optional[float] = None
         self._turn_finalized = False
         self._pre_roll_chunks: List[np.ndarray] = []
-        self._max_pre_roll_chunks = 6  # ~0.5s pre-roll at 80ms chunks
+        self._max_pre_roll_chunks = 8  # ~0.64s pre-roll at 80ms chunks
+        self._vad_speech_active = False
         self._lock = threading.RLock()
 
     def start_turn(self) -> None:
@@ -81,6 +88,7 @@ class TurnManager:
             self._last_speech_time = None
             self._turn_finalized = False
             self._pre_roll_chunks.clear()
+            self._vad_speech_active = False
             if self._vad and hasattr(self._vad, "reset"):
                 self._vad.reset()
 
@@ -92,7 +100,6 @@ class TurnManager:
         if self._vad is not None and hasattr(self._vad, "process_chunk"):
             try:
                 # Silero VAD requires exact chunks of 512 samples at 16kHz
-                speech_detected = False
                 for i in range(0, len(chunk), 512):
                     sub = chunk[i:i + 512]
                     if len(sub) == 512:
@@ -102,18 +109,19 @@ class TurnManager:
                     else:
                         continue
                     if vad_res and "start" in vad_res:
-                        speech_detected = True
+                        self._vad_speech_active = True
                     elif vad_res and "end" in vad_res:
-                        speech_detected = False
-                if speech_detected:
-                    return True
-            except Exception:
-                pass
+                        self._vad_speech_active = False
 
-        # Energy fallback
+                if self._vad_speech_active:
+                    return True
+            except Exception as exc:
+                logger.debug(f"[TurnManager] SileroVAD chunk processing exception: {exc}")
+
+        # Sensitive energy fallback for quiet speech and laptop microphones
         rms = float(np.sqrt(np.mean(chunk ** 2))) if len(chunk) > 0 else 0.0
         peak = float(np.max(np.abs(chunk))) if len(chunk) > 0 else 0.0
-        return rms >= 0.015 and peak >= 0.040
+        return rms >= 0.008 or peak >= 0.025
 
     def process_chunk(self, chunk: np.ndarray, is_speech: Optional[bool] = None) -> str:
         """
@@ -183,6 +191,9 @@ class TurnManager:
             self._last_speech_time = None
             self._turn_finalized = False
             self._pre_roll_chunks.clear()
+            self._vad_speech_active = False
+            if self._vad and hasattr(self._vad, "reset"):
+                self._vad.reset()
 
 
 class VoiceSessionManager:

@@ -1,6 +1,6 @@
 """
 Fast Local Semantic Normalizer for WhatsApp voice utterances.
-Invokes Qwen3-1.7B-int4 OpenVINO via AI Gateway exclusively as a fallback
+Invokes Fast Local LLM via AI Gateway exclusively as a fallback
 when deterministic normalization cannot confidently parse or separate the command.
 """
 

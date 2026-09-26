@@ -66,6 +66,14 @@ class UnifiedInputPipeline:
         except Exception:
             pass
 
+        try:
+            from core.proactive_engine import get_proactive_engine
+            pe = get_proactive_engine()
+            if pe:
+                pe.has_user_interacted = True
+        except Exception:
+            pass
+
         # Interrupt check: If user says interrupt words ("stop", "cancel", "never mind"), cancel active speech immediately
         lower_t = clean_text.lower()
         if lower_t in ("stop", "cancel", "never mind", "abort", "quiet", "shut up", "be quiet"):

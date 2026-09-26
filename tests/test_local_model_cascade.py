@@ -186,22 +186,23 @@ def test_cloud_fallback_on_local_inference_error(clean_engine, mock_imports):
             with patch("core.local_model_engine.get_local_model_engine", return_value=engine):
                 # Set default provider to ollama (which triggers ollama -> gemini fallback)
                 with patch.dict("os.environ", {"AI_PROVIDER": "ollama"}):
-                    with patch("core.llm_router.ask_gemini") as mock_gemini:
-                        mock_gemini.return_value = {
-                            "action": "whatsapp_send",
-                            "contact": "Suhas",
-                            "message": "cloud message"
-                        }
-                        
-                        # Router call
-                        res = route_intent("Send message to Suhas")
-                        
-                        assert isinstance(res, IntentResult)
-                        assert res.action == "whatsapp_send"
-                        assert res.parameters["message"] == "cloud message"
-                        assert res.source == "gemini"
-                        assert res.fallback_count == 2
-                        mock_gemini.assert_called_once()
+                    with patch("ai.generate_chat", side_effect=Exception("AI Gateway offline")):
+                        with patch("core.llm_router.ask_gemini") as mock_gemini:
+                            mock_gemini.return_value = {
+                                "action": "whatsapp_send",
+                                "contact": "Suhas",
+                                "message": "cloud message"
+                            }
+                            
+                            # Router call
+                            res = route_intent("Send message to Suhas")
+                            
+                            assert isinstance(res, IntentResult)
+                            assert res.action == "whatsapp_send"
+                            assert res.parameters["message"] == "cloud message"
+                            assert res.source == "gemini"
+                            assert res.fallback_count == 2
+                            mock_gemini.assert_called_once()
 
 
 def test_cloud_fallback_on_openrouter(clean_engine, mock_imports):

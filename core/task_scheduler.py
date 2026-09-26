@@ -265,7 +265,15 @@ class TaskScheduler:
     def _execute_task_pipeline(self, task: Task) -> None:
         """Executes a single task with acquired resource locks and lifecycle events."""
         from core.request_context import task_scope
-        with task_scope(request_id=task.request_id, task_id=task.task_id, is_foreground=True):
+        with task_scope(
+            request_id=task.request_id,
+            task_id=task.task_id,
+            is_foreground=True,
+            source=task.source or "VOICE",
+            trigger="USER_COMMAND",
+            user_initiated=True,
+            reason=f"task_{task.classification.lower() if task.classification else 'command'}"
+        ):
             task.status = TaskStatus.EXECUTING
             task.started_at = time.time()
             logger.debug(f"[TASK] STARTED task_id={task.task_id} request_id={task.request_id} command='{task.command}'")

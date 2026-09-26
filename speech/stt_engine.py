@@ -83,7 +83,8 @@ class FasterWhisperSTT(SpeechToTextEngine):
         self.device = device or stt_cfg.get("device", "cpu")
         self.compute_type = compute_type or stt_cfg.get("compute_type", "int8")
         self.language = language or stt_cfg.get("language", "en")
-        self.beam_size = stt_cfg.get("beam_size", 1)
+        self.beam_size = stt_cfg.get("beam_size", 2)
+        self.initial_prompt = stt_cfg.get("initial_prompt", "Sam, open Spotify, play songs, Chrome, YouTube, search, Windows, start, pause, stop.")
 
         self._model = None
         self._model_lock = threading.Lock()
@@ -164,8 +165,9 @@ class FasterWhisperSTT(SpeechToTextEngine):
                 "condition_on_previous_text": condition_on_previous_text,
                 "temperature": temperature,
             }
-            if initial_prompt:
-                transcribe_kwargs["initial_prompt"] = initial_prompt
+            prompt_to_use = initial_prompt if initial_prompt is not None else self.initial_prompt
+            if prompt_to_use:
+                transcribe_kwargs["initial_prompt"] = prompt_to_use
 
             segments, info = self._model.transcribe(
                 audio_data,

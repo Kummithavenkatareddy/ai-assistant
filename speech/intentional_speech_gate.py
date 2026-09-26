@@ -57,6 +57,22 @@ class IntentionalSpeechResult:
     score: float
     reasons: List[str] = field(default_factory=list)
     transcript: str = ""
+    normalized_transcript: str = ""
+
+
+def strip_addressing_prefix(text: str) -> str:
+    """
+    Strips explicit Sam addressing prefixes ('hey sam', 'hi sam', 'ok sam', 'sam')
+    from the beginning of a user utterance, leaving only the underlying command.
+    """
+    if not text:
+        return ""
+    return re.sub(
+        r'^(?:(?:hey|hi|okay|ok)\s+sam|sam)\b[\s,.:!?-]*',
+        '',
+        text.strip(),
+        flags=re.IGNORECASE
+    ).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -70,8 +86,8 @@ class IntentionalSpeechConfig:
     accept_threshold: float = 0.65
     uncertain_threshold: float = 0.40
     # Signal weights
-    weight_active_session: float = 0.35
-    weight_waiting_for_user: float = 0.40
+    weight_active_session: float = 0.65
+    weight_waiting_for_user: float = 0.65
     weight_explicit_addressing: float = 0.50
     weight_command_likeness: float = 0.30
     weight_follow_up: float = 0.30
@@ -89,8 +105,8 @@ def load_intentional_speech_config() -> IntentionalSpeechConfig:
             enabled=cfg.get("enabled", True),
             accept_threshold=float(cfg.get("accept_threshold", 0.65)),
             uncertain_threshold=float(cfg.get("uncertain_threshold", 0.40)),
-            weight_active_session=float(cfg.get("weight_active_session", 0.35)),
-            weight_waiting_for_user=float(cfg.get("weight_waiting_for_user", 0.40)),
+            weight_active_session=float(cfg.get("weight_active_session", 0.65)),
+            weight_waiting_for_user=float(cfg.get("weight_waiting_for_user", 0.65)),
             weight_explicit_addressing=float(cfg.get("weight_explicit_addressing", 0.50)),
             weight_command_likeness=float(cfg.get("weight_command_likeness", 0.30)),
             weight_follow_up=float(cfg.get("weight_follow_up", 0.30)),
@@ -147,12 +163,14 @@ _FOLLOW_UP_PATTERNS = [
     re.compile(r"^(?:the\s+)?(?:next|previous|last|first|other|same)\s+(?:one|thing|option)\s*[.!?]?\s*$",
                re.IGNORECASE),
     re.compile(r"^(?:this|that)\s+one\s*[.!?]?\s*$", re.IGNORECASE),
+    re.compile(r"^(?:now|then|next|so)\s+(?:play|search|open|launch|start|show|find|do|try|give|tell)\b", re.IGNORECASE),
+    re.compile(r"^play\s+this(?:\s+one)?\b", re.IGNORECASE),
 ]
 
 # Casual / ambient speech patterns (not directed at assistant)
 _CASUAL_PATTERNS = [
     re.compile(r"^(?:hmm+|huh|uh+|um+|ah+|oh+|wow|ooh|oops|whoa)\s*[.!?,]*\s*$", re.IGNORECASE),
-    re.compile(r"^(?:that's\s+(?:interesting|nice|cool|great|fine|good|funny|weird|strange|okay))\s*[.!?]?\s*$",
+    re.compile(r"^(?:(?:hmm+|huh|uh+|um+|ah+|oh+|wow|ooh|oops|whoa)\s*[,.]?\s*)?(?:that's\s+(?:interesting|nice|cool|great|fine|good|funny|weird|strange|okay))\s*[.!?]?\s*$",
                re.IGNORECASE),
     re.compile(r"^(?:i\s+don'?t\s+know|i\s+guess|i\s+think\s+so|maybe|probably|perhaps|"
                r"let'?s\s+see|we'?ll\s+see|i\s+see|right|okay|alright)\s*[.!?]?\s*$",
@@ -297,6 +315,7 @@ class IntentionalSpeechGate:
             decision = SpeechDecision.DISCARD
             accepted = False
 
+        normalized = strip_addressing_prefix(clean)
         result = IntentionalSpeechResult(
             accepted=accepted,
             decision=decision,
@@ -304,6 +323,7 @@ class IntentionalSpeechGate:
             score=score,
             reasons=reasons,
             transcript=clean,
+            normalized_transcript=normalized if normalized else clean,
         )
 
         # --- Observability ---
@@ -324,16 +344,30 @@ class IntentionalSpeechGate:
     @staticmethod
     def _check_command_likeness(text: str) -> bool:
         """Check if transcript looks like a command or question."""
-        # Check original text
+        # 1. Check original text
         for pattern in _COMMAND_PATTERNS:
             if pattern.search(text):
                 return True
-        # Also check after stripping Sam addressing prefix
-        stripped = re.sub(r'^(?:hey\s+sam|hi\s+sam|okay?\s+sam|sam)\s*[,.:!]?\s*', '', text, flags=re.IGNORECASE).strip()
+        # 2. Check after stripping Sam addressing prefix
+        stripped = strip_addressing_prefix(text)
         if stripped and stripped != text:
             for pattern in _COMMAND_PATTERNS:
                 if pattern.search(stripped):
                     return True
+        # 3. Check after stripping conversational prefixes (now, please, then, just, so, etc.)
+        candidates = [text]
+        if stripped and stripped != text:
+            candidates.append(stripped)
+        conv_prefixes = re.compile(
+            r'^(?:now|please|then|just|so|also|next|and\s+now|can\s+you(?:\s+please)?|could\s+you(?:\s+please)?)\b[\s,.:!?-]*',
+            re.IGNORECASE
+        )
+        for c in candidates:
+            c_stripped = conv_prefixes.sub('', c).strip()
+            if c_stripped and c_stripped != c:
+                for pattern in _COMMAND_PATTERNS:
+                    if pattern.search(c_stripped):
+                        return True
         return False
 
     @staticmethod

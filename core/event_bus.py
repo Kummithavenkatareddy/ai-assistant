@@ -2,6 +2,8 @@ import threading
 from typing import Callable, Dict, List, Any, Optional
 from logs.logger import logger
 
+_bridge_local = threading.local()
+
 class EventBus:
     """Thread-safe central event bus for publishing and subscribing to goal lifecycle events."""
     
@@ -39,6 +41,19 @@ class EventBus:
                 cb(event_type, data)
             except Exception as e:
                 logger.error(f"[EventBus] Callback error during publish '{event_type}': {e}", exc_info=True)
+
+        # Bridge forward to UIEventBus if not already in bridge dispatch
+        if not getattr(_bridge_local, "in_dispatch", False):
+            _bridge_local.in_dispatch = True
+            try:
+                from ui.events.event_bus import get_ui_event_bus
+                ui_bus = get_ui_event_bus()
+                if ui_bus is not None:
+                    ui_bus.publish(event_type, data)
+            except Exception as bridge_exc:
+                logger.debug(f"[EventBus] Bridge to UIEventBus error: {bridge_exc}")
+            finally:
+                _bridge_local.in_dispatch = False
 
 _bus: Optional[EventBus] = None
 _bus_lock = threading.Lock()

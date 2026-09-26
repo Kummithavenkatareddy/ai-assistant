@@ -81,23 +81,25 @@ def _get_fallback_queue(
 
     if policy == RoutingPolicy.CLOUD_AGENT:
         if req == "gemini":
-            base_order = ["gemini", "openrouter"]
+            base_order = ["gemini", "openrouter", "openai"]
+        elif req == "openai":
+            base_order = ["openai", "openrouter", "gemini"]
         else:
-            base_order = ["openrouter", "gemini"]
+            base_order = ["openrouter", "gemini", "openai"]
     elif policy in (RoutingPolicy.FAST_LOCAL, RoutingPolicy.HEAVY_LOCAL):
         if req == "gemini":
-            base_order = ["gemini", "local", "openrouter"]
+            base_order = ["gemini", "local_1", "openrouter", "local_2"]
         elif req == "openrouter":
-            base_order = ["openrouter", "local", "gemini"]
+            base_order = ["openrouter", "local_1", "gemini", "local_2"]
         else:
-            base_order = ["local", "openrouter", "gemini"]
+            base_order = ["local_1", "local_2", "openrouter", "gemini"]
     elif policy == RoutingPolicy.LOCAL_VISION_AGENT:
         if req == "gemini":
-            base_order = ["gemini", "local", "openrouter"]
+            base_order = ["gemini", "local_1", "openrouter", "local_2"]
         elif req == "openrouter":
-            base_order = ["openrouter", "gemini", "local"]
+            base_order = ["openrouter", "gemini", "local_1", "local_2"]
         else:
-            base_order = ["local", "gemini", "openrouter"]
+            base_order = ["local_1", "local_2", "gemini", "openrouter"]
     elif policy == RoutingPolicy.EMBEDDING:
         if req == "openai":
             base_order = ["openai", "gemini", "openrouter"]
@@ -106,14 +108,18 @@ def _get_fallback_queue(
         else:
             base_order = ["gemini", "openai", "openrouter"]
     else:
-        # Fallback for unspecified policy
-        primary = (req or os.getenv("AI_PROVIDER", "openrouter")).lower().strip()
-        if primary in ("local", "offline", "ollama"):
-            base_order = ["local", "gemini", "openrouter"]
-        elif primary == "gemini":
-            base_order = ["gemini", "openrouter"]
-        else:
-            base_order = ["openrouter", "gemini"]
+        # Fallback for unspecified policy: canonical 5-provider fallback order
+        try:
+            from config.settings import get_llm_fallback_order
+            configured_order = get_llm_fallback_order()
+        except Exception:
+            configured_order = ["openrouter", "gemini", "openai", "local_1", "local_2"]
+        base_order = list(configured_order)
+        if req and req in base_order:
+            base_order.remove(req)
+            base_order.insert(0, req)
+        elif req:
+            base_order.insert(0, req)
 
     # Filter according to API key presence
     candidate_queue: List[str] = []
@@ -135,7 +141,7 @@ def _get_fallback_queue(
         return available_queue
 
     # If all candidates are currently in cooldown, attempt candidate_queue anyway
-    return candidate_queue or (["local"] if policy == RoutingPolicy.LOCAL_VISION_AGENT else ["openrouter"])
+    return candidate_queue or (["local_1"] if policy == RoutingPolicy.LOCAL_VISION_AGENT else ["openrouter"])
 
 
 def generate_chat(
@@ -163,11 +169,43 @@ def generate_chat(
     start_time = time.time()
     last_exc = None
 
+    from core.request_context import get_request_id, get_request_metadata, is_foreground, generate_request_id
+    latency_request_id = kwargs.get("request_id") or get_request_id() or generate_request_id("req" if is_foreground() else "bg")
+    is_bg = not is_foreground()
+    meta = get_request_metadata()
+
+    req_source = kwargs.get("source") or meta.get("source") or ("BACKGROUND" if is_bg else "VOICE")
+    req_trigger = kwargs.get("trigger") or meta.get("trigger") or ("BACKGROUND_TASK" if is_bg else "USER_COMMAND")
+    req_user_initiated = kwargs.get("user_initiated") if kwargs.get("user_initiated") is not None else (
+        meta.get("user_initiated") if meta.get("user_initiated") is not None else (not is_bg)
+    )
+    req_session_id = kwargs.get("session_id") or meta.get("session_id") or ""
+    req_reason = kwargs.get("reason") or meta.get("reason") or ""
+
+    # Diagnostic logging (Step 8)
+    logger.info(
+        f"[AI_GATEWAY] REQUEST_START source={req_source} request_id={latency_request_id} "
+        f"trigger={req_trigger} session_id={req_session_id} "
+        f"user_initiated={str(req_user_initiated).lower()} background={str(is_bg).lower()} "
+        f"reason=\"{req_reason}\""
+    )
+
+    # Hard Safety Boundary (Step 7): Disallow inference during startup restoration
+    if req_trigger == "STARTUP_RESTORE":
+        logger.warning(
+            f"[AI_GATEWAY] Blocked LLM inference during STARTUP_RESTORE: "
+            f"conversation restoration must not trigger inference. (request_id={latency_request_id})"
+        )
+        return {
+            "text": "",
+            "content": "",
+            "status": "blocked",
+            "reason": "blocked_during_startup_restore"
+        }
+
     for i, p_name in enumerate(fallback_queue):
         try:
             from core.latency_instrumentation import mark, mark_unavailable
-            from core.request_context import get_request_id
-            latency_request_id = get_request_id()
             mark(latency_request_id, "MODEL_REQUEST_START")
             active_provider = get_provider(p_name)
             res = active_provider.chat(
@@ -237,6 +275,37 @@ def generate_vision(
     fallback_queue = _get_fallback_queue(requested_provider=provider, policy=policy)
     start_time = time.time()
     last_exc = None
+
+    from core.request_context import get_request_id, get_request_metadata, is_foreground, generate_request_id
+    latency_request_id = kwargs.get("request_id") or get_request_id() or generate_request_id("req" if is_foreground() else "bg")
+    is_bg = not is_foreground()
+    meta = get_request_metadata()
+
+    req_source = kwargs.get("source") or meta.get("source") or ("BACKGROUND" if is_bg else "VOICE")
+    req_trigger = kwargs.get("trigger") or meta.get("trigger") or ("VISION_INSPECTION" if is_bg else "USER_COMMAND")
+    req_user_initiated = kwargs.get("user_initiated") if kwargs.get("user_initiated") is not None else (
+        meta.get("user_initiated") if meta.get("user_initiated") is not None else (not is_bg)
+    )
+    req_session_id = kwargs.get("session_id") or meta.get("session_id") or ""
+    req_reason = kwargs.get("reason") or meta.get("reason") or ""
+
+    logger.info(
+        f"[AI_GATEWAY] REQUEST_START source={req_source} request_id={latency_request_id} "
+        f"trigger={req_trigger} session_id={req_session_id} "
+        f"user_initiated={str(req_user_initiated).lower()} background={str(is_bg).lower()} "
+        f"reason=\"{req_reason}\""
+    )
+
+    if req_trigger == "STARTUP_RESTORE":
+        logger.warning(
+            f"[AI_GATEWAY] Blocked vision inference during STARTUP_RESTORE (request_id={latency_request_id})"
+        )
+        return {
+            "text": "",
+            "content": "",
+            "status": "blocked",
+            "reason": "blocked_during_startup_restore"
+        }
 
     for i, p_name in enumerate(fallback_queue):
         try:

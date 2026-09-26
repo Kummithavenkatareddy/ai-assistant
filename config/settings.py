@@ -34,6 +34,20 @@ def load_settings() -> dict:
     return {}
 
 
+def get_stt_provider() -> str:
+    """Returns configured STT provider (LOCAL, SARVAM, REMOTE_ENDPOINT)."""
+    env_p = os.getenv("STT_PROVIDER")
+    if env_p:
+        return env_p.strip().upper()
+    cfg_p = load_settings().get("stt", {}).get("provider", "LOCAL")
+    return str(cfg_p).strip().upper()
+
+
+def get_stt_model() -> str:
+    """Returns configured STT model size/name (e.g. base.en, tiny.en, small.en)."""
+    return os.getenv("STT_MODEL_SIZE") or load_settings().get("stt", {}).get("model", "base.en")
+
+
 def get_voice_mode() -> str:
     """
     Returns legacy voice chunking mode ('streaming' or 'batch').
@@ -147,11 +161,11 @@ def get_llm_provider() -> str:
         val = llm_cfg.get("provider") or llm_cfg.get("mode") or llm_cfg.get("engine", "LOCAL")
 
     val_str = str(val).strip().upper()
-    if val_str in ("OPENROUTER", "GEMINI", "LOCAL"):
+    if val_str in ("OPENROUTER", "GEMINI", "OPENAI", "LOCAL", "LOCAL_1", "LOCAL_2"):
         return val_str
     if val_str == "CLOUD":
         return "OPENROUTER"
-    return "LOCAL"
+    return "OPENROUTER"
 
 
 def get_llm_mode() -> str:
@@ -292,54 +306,75 @@ def get_wakeword_verifier_threshold() -> float:
     return float(ww_cfg.get("verifier_threshold", 0.5))
 
 
-# ── External Local LLM Endpoint Configuration ──────────────────────────────
+# ── External Local LLM Endpoint Configuration (local_1, local_2) ───────────
+# Sam is strictly an agent, not a model runtime. Connects to external HTTP endpoints.
 
-def get_local_llm_endpoint() -> str:
-    """
-    Returns the HTTP base endpoint for external local model inference.
-    Order:
-      1. LOCAL_LLM_ENDPOINT env var
-      2. settings.json llm.providers.local.endpoint
-      3. Default: 'http://127.0.0.1:8000/v1'
-    """
-    env_val = os.getenv("LOCAL_LLM_ENDPOINT")
+def get_local_endpoint_1() -> str:
+    """Returns external endpoint URL for local_1 (e.g. vLLM / external inference server)."""
+    env_val = os.getenv("LOCAL_1_ENDPOINT") or os.getenv("LOCAL_LLM_ENDPOINT")
     if env_val:
         return env_val.strip().rstrip("/")
-    cfg = load_settings().get("llm", {}).get("providers", {}).get("local", {})
+    cfg = load_settings().get("llm", {}).get("providers", {}).get("local_1", {})
     return cfg.get("endpoint", "http://127.0.0.1:8000/v1").rstrip("/")
 
 
-def get_local_llm_model() -> str:
-    """
-    Returns the default model identifier requested from the local endpoint.
-    Order:
-      1. LOCAL_LLM_MODEL env var
-      2. settings.json llm.providers.local.model
-      3. settings.json llm.model
-      4. Default: 'Qwen3-1.7B-int4-ov'
-    """
-    env_val = os.getenv("LOCAL_LLM_MODEL")
+def get_local_model_1() -> str:
+    """Returns default model name for local_1."""
+    env_val = os.getenv("LOCAL_1_MODEL") or os.getenv("LOCAL_LLM_MODEL")
     if env_val:
         return env_val.strip()
-    llm_cfg = load_settings().get("llm", {})
-    local_cfg = llm_cfg.get("providers", {}).get("local", {})
-    return local_cfg.get("model") or llm_cfg.get("model", "Qwen3-1.7B-int4-ov")
+    cfg = load_settings().get("llm", {}).get("providers", {}).get("local_1", {})
+    return cfg.get("model", "local_1_model")
+
+
+def get_local_endpoint_2() -> str:
+    """Returns external endpoint URL for local_2 (e.g. Ollama / LM Studio)."""
+    env_val = os.getenv("LOCAL_2_ENDPOINT")
+    if env_val:
+        return env_val.strip().rstrip("/")
+    cfg = load_settings().get("llm", {}).get("providers", {}).get("local_2", {})
+    return cfg.get("endpoint", "http://127.0.0.1:11434/v1").rstrip("/")
+
+
+def get_local_model_2() -> str:
+    """Returns default model name for local_2."""
+    env_val = os.getenv("LOCAL_2_MODEL")
+    if env_val:
+        return env_val.strip()
+    cfg = load_settings().get("llm", {}).get("providers", {}).get("local_2", {})
+    return cfg.get("model", "local_2_model")
+
+
+def get_local_llm_endpoint() -> str:
+    """Backward-compatible alias for local_1 endpoint."""
+    return get_local_endpoint_1()
+
+
+def get_local_llm_model() -> str:
+    """Backward-compatible alias for local_1 model."""
+    return get_local_model_1()
 
 
 def get_local_llm_api_key() -> Optional[str]:
-    """
-    Returns optional API key for the local endpoint (if authenticated proxy used).
-    Default: None
-    """
-    env_val = os.getenv("LOCAL_LLM_API_KEY")
+    """Returns optional API key for external local endpoint."""
+    env_val = os.getenv("LOCAL_LLM_API_KEY") or os.getenv("LOCAL_1_API_KEY")
     if env_val:
         return env_val.strip()
     return None
 
 
+def get_llm_fallback_order() -> List[str]:
+    """Returns configured fallback order of providers."""
+    order = load_settings().get("llm", {}).get("fallback_order")
+    if isinstance(order, list) and order:
+        return [str(p).lower().strip() for p in order]
+    return ["openrouter", "gemini", "openai", "local_1", "local_2"]
+
+
 def get_llm_providers_config() -> dict:
     """
     Returns the dictionary of configured LLM providers and their endpoint parameters.
+    Exactly 5 canonical external endpoints: openrouter, gemini, openai, local_1, local_2.
     """
     cfg = load_settings().get("llm", {}).get("providers", {})
     return {
@@ -357,14 +392,51 @@ def get_llm_providers_config() -> dict:
             "model": cfg.get("gemini", {}).get("model", "gemini-2.5-flash"),
             "timeout": float(cfg.get("gemini", {}).get("timeout", 30.0)),
         },
+        "openai": {
+            "enabled": True,
+            "type": "openai_compatible",
+            "endpoint": cfg.get("openai", {}).get("endpoint", "https://api.openai.com/v1"),
+            "model": cfg.get("openai", {}).get("model", "gpt-4o-mini"),
+            "timeout": float(cfg.get("openai", {}).get("timeout", 30.0)),
+        },
+        "local_1": {
+            "enabled": True,
+            "type": "openai_compatible",
+            "endpoint": get_local_endpoint_1(),
+            "model": get_local_model_1(),
+            "timeout": float(cfg.get("local_1", {}).get("timeout", 30.0)),
+        },
+        "local_2": {
+            "enabled": True,
+            "type": "openai_compatible",
+            "endpoint": get_local_endpoint_2(),
+            "model": get_local_model_2(),
+            "timeout": float(cfg.get("local_2", {}).get("timeout", 30.0)),
+        },
         "local": {
             "enabled": True,
             "type": "openai_compatible",
-            "endpoint": get_local_llm_endpoint(),
-            "model": get_local_llm_model(),
-            "timeout": float(cfg.get("local", {}).get("timeout", 30.0)),
+            "endpoint": get_local_endpoint_1(),
+            "model": get_local_model_1(),
+            "timeout": float(cfg.get("local_1", {}).get("timeout", 30.0)),
         },
     }
+
+
+def is_proactive_enabled() -> bool:
+    """Checks whether proactive engine features are enabled in settings."""
+    cfg = load_settings().get("proactive", {})
+    return bool(cfg.get("enabled", True))
+
+
+def is_proactive_startup_inference_allowed() -> bool:
+    """
+    Checks whether automatic LLM inference is permitted during startup.
+    Defaults to False to prevent unprompted LLM calls before user commands.
+    """
+    cfg = load_settings().get("proactive", {})
+    return bool(cfg.get("allow_startup_inference", False))
+
 
 
 

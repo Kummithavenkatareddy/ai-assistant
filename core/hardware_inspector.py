@@ -37,44 +37,23 @@ def get_memory_budget() -> dict:
     except Exception as exc:
         logger.debug(f"[HardwareInspector] CUDA check failed/unavailable: {exc}")
 
-    ov_devices = []
-    has_ov_gpu = False
-    try:
-        import openvino as ov
-        core = ov.Core()
-        ov_devices = [str(d) for d in core.available_devices]
-        has_ov_gpu = "GPU" in ov_devices
-    except Exception as exc:
-        logger.debug(f"[HardwareInspector] OpenVINO device check failed/unavailable: {exc}")
-
     return {
         "free_ram_gb": round(free_ram, 2),
         "free_vram_gb": round(free_vram, 2),
         "has_cuda": has_cuda,
-        "has_ov_gpu": has_ov_gpu,
-        "openvino_devices": ov_devices
+        "has_ov_gpu": False,
+        "openvino_devices": []
     }
 
 
 def get_gpu_stats() -> str:
     try:
-        import openvino.runtime as ov
-        core = ov.Core()
-        devices = core.available_devices
-        if "GPU" in devices:
-            device_name = core.get_property("GPU", "FULL_DEVICE_NAME")
-            return f"{device_name[:14]}"
+        import torch
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_name(0)[:14]
     except Exception:
-        try:
-            import openvino as ov
-            core = ov.Core()
-            devices = core.available_devices
-            if "GPU" in devices:
-                device_name = core.get_property("GPU", "FULL_DEVICE_NAME")
-                return f"{device_name[:14]}"
-        except Exception:
-            pass
-    return "Intel Arc"
+        pass
+    return "GPU"
 
 
 def get_system_telemetry() -> dict:

@@ -64,6 +64,20 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
 
     clean_text = text.lower().strip().rstrip(".!?")
 
+    # Strip optional wake phrase / addressing prefix if present with a command
+    m_prefix = re.match(r'^(?:hey|hi|hello|ok|okay)?\s*sam[,:\s]+\s*', clean_text, re.IGNORECASE)
+    if m_prefix:
+        prefix_stripped = clean_text[m_prefix.end():].strip()
+        if prefix_stripped:
+            clean_text = prefix_stripped
+
+    # Strip conversational transition prefixes (e.g. "now", "please", "then", "just", "so", "next")
+    m_trans = re.match(r'^(?:now|please|then|just|so|next)[,:\s]+\s*', clean_text, re.IGNORECASE)
+    if m_trans:
+        trans_stripped = clean_text[m_trans.end():].strip()
+        if trans_stripped:
+            clean_text = trans_stripped
+
     # 1. WhatsApp Fast-Path
     try:
         from whatsapp.whatsapp_intent_parser import parse_whatsapp_intent

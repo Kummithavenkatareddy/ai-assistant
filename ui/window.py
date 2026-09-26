@@ -681,32 +681,45 @@ class SamMainWindow(QMainWindow):
         s_layout.addWidget(self.rb_voice_local)
         s_layout.addWidget(self.rb_voice_sarvam)
 
-        # 2. LLM Provider Switcher (OPENROUTER / GEMINI / LOCAL)
-        s_layout.addWidget(QLabel("2. LLM REASONING PROVIDER:"))
-        current_llm = self.config_manager.get_llm_provider()
+        # 2. LLM Provider Switcher (5 Canonical External Endpoints)
+        s_layout.addWidget(QLabel("2. LLM REASONING PROVIDER (EXTERNAL HTTP ENDPOINTS):"))
+        current_llm = str(self.config_manager.get_llm_provider()).upper()
 
         self.btn_group_llm = QButtonGroup(self)
-        self.rb_llm_local = QRadioButton("LOCAL (External Local-AI Endpoint: http://127.0.0.1:8000/v1)")
-        self.rb_llm_openrouter = QRadioButton("OPENROUTER (Cloud Free Models Pool: DeepSeek, Llama, Qwen)")
-        self.rb_llm_gemini = QRadioButton("GEMINI (Google Gemini Cloud API: Flash & Pro)")
-        self.btn_group_llm.addButton(self.rb_llm_local, 1)
-        self.btn_group_llm.addButton(self.rb_llm_openrouter, 2)
-        self.btn_group_llm.addButton(self.rb_llm_gemini, 3)
+        self.rb_llm_openrouter = QRadioButton("OPENROUTER (External Endpoint: https://openrouter.ai/api/v1)")
+        self.rb_llm_gemini = QRadioButton("GEMINI (Google Cloud Endpoint: https://generativelanguage.googleapis.com)")
+        self.rb_llm_openai = QRadioButton("OPENAI (OpenAI Cloud Endpoint: https://api.openai.com/v1)")
+        self.rb_llm_local1 = QRadioButton("LOCAL 1 (External Endpoint: http://127.0.0.1:8000/v1)")
+        self.rb_llm_local2 = QRadioButton("LOCAL 2 (External Endpoint: http://127.0.0.1:11434/v1)")
 
-        if current_llm == "OPENROUTER":
-            self.rb_llm_openrouter.setChecked(True)
-        elif current_llm == "GEMINI":
+        self.btn_group_llm.addButton(self.rb_llm_openrouter, 1)
+        self.btn_group_llm.addButton(self.rb_llm_gemini, 2)
+        self.btn_group_llm.addButton(self.rb_llm_openai, 3)
+        self.btn_group_llm.addButton(self.rb_llm_local1, 4)
+        self.btn_group_llm.addButton(self.rb_llm_local2, 5)
+
+        if current_llm == "GEMINI":
             self.rb_llm_gemini.setChecked(True)
+        elif current_llm == "OPENAI":
+            self.rb_llm_openai.setChecked(True)
+        elif current_llm in ("LOCAL_1", "LOCAL"):
+            self.rb_llm_local1.setChecked(True)
+        elif current_llm == "LOCAL_2":
+            self.rb_llm_local2.setChecked(True)
         else:
-            self.rb_llm_local.setChecked(True)
+            self.rb_llm_openrouter.setChecked(True)
 
-        s_layout.addWidget(self.rb_llm_local)
         s_layout.addWidget(self.rb_llm_openrouter)
         s_layout.addWidget(self.rb_llm_gemini)
+        s_layout.addWidget(self.rb_llm_openai)
+        s_layout.addWidget(self.rb_llm_local1)
+        s_layout.addWidget(self.rb_llm_local2)
 
-        self.rb_llm_local.toggled.connect(self._on_llm_provider_changed)
         self.rb_llm_openrouter.toggled.connect(self._on_llm_provider_changed)
         self.rb_llm_gemini.toggled.connect(self._on_llm_provider_changed)
+        self.rb_llm_openai.toggled.connect(self._on_llm_provider_changed)
+        self.rb_llm_local1.toggled.connect(self._on_llm_provider_changed)
+        self.rb_llm_local2.toggled.connect(self._on_llm_provider_changed)
 
         # 3. Model Selection
         s_layout.addWidget(QLabel("3. MODEL SELECTION (ACTIVE PROVIDER):"))
@@ -790,6 +803,18 @@ class SamMainWindow(QMainWindow):
         self.spin_listen_timeout.setStyleSheet("background-color: #161b22; border: 1px solid #30363d; padding: 6px; border-radius: 4px; color: #f0f6fc;")
         listen_dur_col.addWidget(self.spin_listen_timeout)
         rt_grid.addLayout(listen_dur_col)
+
+        stt_model_col = QVBoxLayout()
+        stt_model_col.addWidget(QLabel("STT Whisper Model:"))
+        self.cb_stt_model = QComboBox()
+        self.cb_stt_model.addItems(["base.en", "tiny.en", "small.en", "medium.en"])
+        cur_stt_model = str(self.config_manager.settings.get("stt", {}).get("model", "base.en"))
+        idx_stt = self.cb_stt_model.findText(cur_stt_model)
+        if idx_stt >= 0:
+            self.cb_stt_model.setCurrentIndex(idx_stt)
+        self.cb_stt_model.setStyleSheet("background-color: #161b22; border: 1px solid #30363d; padding: 6px; border-radius: 4px; color: #f0f6fc;")
+        stt_model_col.addWidget(self.cb_stt_model)
+        rt_grid.addLayout(stt_model_col)
 
         s_layout.addLayout(rt_grid)
 
@@ -875,11 +900,15 @@ class SamMainWindow(QMainWindow):
 
     def _get_selected_llm_provider(self) -> str:
         """Returns the currently checked LLM provider string."""
-        if hasattr(self, "rb_llm_openrouter") and self.rb_llm_openrouter.isChecked():
-            return "OPENROUTER"
-        elif hasattr(self, "rb_llm_gemini") and self.rb_llm_gemini.isChecked():
+        if hasattr(self, "rb_llm_gemini") and self.rb_llm_gemini.isChecked():
             return "GEMINI"
-        return "LOCAL"
+        elif hasattr(self, "rb_llm_openai") and self.rb_llm_openai.isChecked():
+            return "OPENAI"
+        elif hasattr(self, "rb_llm_local1") and self.rb_llm_local1.isChecked():
+            return "LOCAL_1"
+        elif hasattr(self, "rb_llm_local2") and self.rb_llm_local2.isChecked():
+            return "LOCAL_2"
+        return "OPENROUTER"
 
     def _on_llm_provider_changed(self):
         """Updates available model choices based on selected LLM provider."""
@@ -975,18 +1004,17 @@ class SamMainWindow(QMainWindow):
             with self.config_manager._lock:
                 self.config_manager.settings.setdefault("tts", {})["speed"] = tts_spd
 
-            # 8. Save all settings to disk
+            # 8. STT Model
+            if hasattr(self, "cb_stt_model"):
+                stt_m = str(self.cb_stt_model.currentText()).strip()
+                if stt_m:
+                    with self.config_manager._lock:
+                        self.config_manager.settings.setdefault("stt", {})["model"] = stt_m
+
+            # 9. Save all settings to disk
             saved = self.config_manager.save_settings()
             if not saved:
                 raise RuntimeError("ConfigManager.save_settings() returned False.")
-
-            # Dynamic resource release or initialization for local models
-            try:
-                from core.local_model_engine import get_local_model_engine
-                engine = get_local_model_engine()
-                engine.switch_llm_mode(self.config_manager.settings["llm"]["mode"])
-            except Exception as eng_exc:
-                logger.warning(f"[SETTINGS] Failed to dynamic switch LLM mode: {eng_exc}")
 
             # Update UI labels
             self.lbl_sb_voice.setText(f"VOICE: {target_voice}")
@@ -1099,15 +1127,15 @@ class SamMainWindow(QMainWindow):
 
     @Slot(dict)
     def _on_user_event(self, event: dict):
-        event_type = event.get("type", "EVENT")
-        payload = event.get("payload", "")
-        if event_type == "SAM_RESPONSE":
-            self.activity_log.append_log("SAM", str(payload))
-            self.lbl_speech.setText(f'"{payload}"')
-        elif event_type == "USER_COMMAND" or event_type == "USER_TRANSCRIPT":
-            self.activity_log.append_log("USER", str(payload))
-        elif event_type == "TASK_PROGRESS":
-            self.activity_log.append_log("TASK", str(payload))
+        self.activity_log.handle_user_event(event)
+        event_type = str(event.get("type", "EVENT")).upper()
+        content = event.get("content") or event.get("payload") or event.get("text") or ""
+        if event_type in ("SAM_RESPONSE", "SAM_SPEAKING"):
+            if content:
+                self.lbl_speech.setText(f'"{content}"')
+        elif event_type in ("USER_COMMAND", "USER_TRANSCRIPT"):
+            if content and not event.get("content"):
+                self.activity_log.append_user_message(str(content))
 
     @Slot(str)
     def _on_text_command(self, text: str):

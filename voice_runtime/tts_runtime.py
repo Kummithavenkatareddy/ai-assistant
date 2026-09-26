@@ -336,7 +336,9 @@ class TTSRuntime:
                 in_frames = len(samples)
                 out_frames = int(in_frames * (48000 / sample_rate)) if sample_rate else in_frames
                 actual_dur_ms = (in_frames / float(sample_rate) * 1000.0) if sample_rate > 0 else 0.0
+                actual_dur_sec = actual_dur_ms / 1000.0
                 play_dur_ms = (out_frames / 48000.0 * 1000.0)
+                play_dur_sec = play_dur_ms / 1000.0
                 dur_ratio = (play_dur_ms / actual_dur_ms) if actual_dur_ms > 0 else 1.0
 
                 logger.debug(
@@ -345,6 +347,14 @@ class TTSRuntime:
                     f"text_length={len(text)}\n"
                     f"config_speed={self.config_speed:.2f}\n"
                     f"effective_speed={self.speed:.2f}\n"
+                    f"generated_sample_rate={sample_rate}\n"
+                    f"generated_channels=1\n"
+                    f"generated_duration_seconds={actual_dur_sec:.4f}\n"
+                    f"playback_sample_rate=48000\n"
+                    f"playback_channels=2\n"
+                    f"playback_duration_seconds={play_dur_sec:.4f}\n"
+                    f"resampling_from={sample_rate}Hz_1ch\n"
+                    f"resampling_to=48000Hz_2ch\n"
                     f"kokoro_input_sample_rate={sample_rate}\n"
                     f"kokoro_output_sample_rate={sample_rate}\n"
                     f"input_frames={in_frames}\n"
@@ -352,7 +362,6 @@ class TTSRuntime:
                     f"expected_duration_ms={actual_dur_ms:.2f}\n"
                     f"actual_pcm_duration_ms={actual_dur_ms:.2f}\n"
                     f"resample_applied=yes\n"
-                    f"playback_sample_rate=48000\n"
                     f"playback_duration_ms={play_dur_ms:.2f}\n"
                     f"duration_ratio={dur_ratio:.3f}"
                 )

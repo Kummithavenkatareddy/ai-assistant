@@ -376,15 +376,10 @@ def route_intent(text: str) -> Any:
         # 2. Local Model (external local endpoint) - only when LLM mode is LOCAL
         if llm_mode == "LOCAL":
             try:
-                from ai.providers.factory import get_provider
-                local_prov = get_provider("local")
-                if local_prov.health():
-                    logger.info(f"[llm_router] Attempting external local model endpoint inference for: '{text}'")
-                    res = _local_llm(text, fallback_count=0)
-                    logger.info("[llm_router] ✓ Resolved via local model.")
-                    return res
-                else:
-                    logger.info("[llm_router] Local endpoint is currently offline. Bypassing local inference.")
+                logger.info(f"[llm_router] Attempting external local model endpoint inference for: '{text}'")
+                res = _local_llm(text, fallback_count=0)
+                logger.info("[llm_router] ✓ Resolved via local model.")
+                return res
             except (LocalInferenceError, Exception) as local_exc:
                 logger.warning(f"[llm_router] Local model failed/unavailable ({local_exc}). Cascading to AI Gateway...")
         else:

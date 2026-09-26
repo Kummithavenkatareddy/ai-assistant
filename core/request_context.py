@@ -69,6 +69,35 @@ def set_foreground_active(active: bool) -> None:
             _active_foreground_count = max(0, _active_foreground_count - 1)
 
 
+def set_request_metadata(
+    source: Optional[str] = None,
+    trigger: Optional[str] = None,
+    user_initiated: Optional[bool] = None,
+    session_id: Optional[str] = None,
+    reason: Optional[str] = None,
+) -> None:
+    if source is not None:
+        _local.source = source
+    if trigger is not None:
+        _local.trigger = trigger
+    if user_initiated is not None:
+        _local.user_initiated = user_initiated
+    if session_id is not None:
+        _local.session_id = session_id
+    if reason is not None:
+        _local.reason = reason
+
+
+def get_request_metadata() -> dict:
+    return {
+        "source": getattr(_local, "source", None),
+        "trigger": getattr(_local, "trigger", None),
+        "user_initiated": getattr(_local, "user_initiated", None),
+        "session_id": getattr(_local, "session_id", None),
+        "reason": getattr(_local, "reason", None),
+    }
+
+
 @contextmanager
 def request_scope(request_id: Optional[str] = None):
     """Context manager to establish a request scope."""
@@ -87,22 +116,41 @@ def task_scope(
     request_id: Optional[str] = None,
     goal_id: Optional[str] = None,
     task_id: Optional[str] = None,
-    is_foreground: bool = True
+    is_foreground: bool = True,
+    source: Optional[str] = None,
+    trigger: Optional[str] = None,
+    user_initiated: Optional[bool] = None,
+    session_id: Optional[str] = None,
+    reason: Optional[str] = None,
 ):
-    """Context manager to establish a full task isolation scope."""
+    """Context manager to establish a full task isolation scope with diagnostic metadata."""
     old_req = get_request_id()
     old_goal = get_goal_id()
     old_task = get_task_id()
     old_fg = getattr(_local, "is_foreground", True)
+    old_meta = get_request_metadata()
 
     rid = request_id or old_req or generate_request_id("req" if is_foreground else "bg")
     gid = goal_id or old_goal or (generate_request_id("goal") if is_foreground else generate_request_id("bg_job"))
     tid = task_id or old_task or generate_request_id("task" if is_foreground else "bg_task")
 
+    new_source = source if source is not None else (old_meta.get("source") or ("VOICE" if is_foreground else "BACKGROUND"))
+    new_trigger = trigger if trigger is not None else (old_meta.get("trigger") or ("USER_COMMAND" if is_foreground else "BACKGROUND_TASK"))
+    new_user_init = user_initiated if user_initiated is not None else (old_meta.get("user_initiated") if old_meta.get("user_initiated") is not None else is_foreground)
+    new_session_id = session_id if session_id is not None else old_meta.get("session_id")
+    new_reason = reason if reason is not None else (old_meta.get("reason") or "")
+
     set_request_id(rid)
     set_goal_id(gid)
     set_task_id(tid)
     set_is_foreground(is_foreground)
+    set_request_metadata(
+        source=new_source,
+        trigger=new_trigger,
+        user_initiated=new_user_init,
+        session_id=new_session_id,
+        reason=new_reason,
+    )
 
     if is_foreground:
         set_foreground_active(True)
@@ -112,7 +160,12 @@ def task_scope(
             "request_id": rid,
             "goal_id": gid,
             "task_id": tid,
-            "is_foreground": is_foreground
+            "is_foreground": is_foreground,
+            "source": new_source,
+            "trigger": new_trigger,
+            "user_initiated": new_user_init,
+            "session_id": new_session_id,
+            "reason": new_reason,
         }
     finally:
         if is_foreground:
@@ -121,3 +174,8 @@ def task_scope(
         set_goal_id(old_goal)
         set_task_id(old_task)
         set_is_foreground(old_fg)
+        _local.source = old_meta.get("source")
+        _local.trigger = old_meta.get("trigger")
+        _local.user_initiated = old_meta.get("user_initiated")
+        _local.session_id = old_meta.get("session_id")
+        _local.reason = old_meta.get("reason")

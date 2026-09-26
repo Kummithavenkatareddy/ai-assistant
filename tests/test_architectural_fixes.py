@@ -6,7 +6,6 @@ TEST 3: Confirmation timeout cleanly handled, no automation timeout or fabricate
 TEST 4: Voice confirmation microphone transitions cleanly between wake word and speech listener
 TEST 5: Text confirmation bypasses unnecessary SpeechListener microphone acquisition
 TEST 6: Per-task execution timeout measures only actual automation time, pausing during WAITING_FOR_USER
-TEST 7: Exact OpenVINO model loading failure validation and cloud fallback behavior
 """
 
 import time
@@ -156,14 +155,14 @@ def test_scenario_4_voice_confirmation_clean_mic_transitions():
     """
     from wakeword.detector import WakeWordDetector
     
-    with patch("wakeword.detector.load_settings") as mock_settings:
+    with patch("wakeword.engine.load_settings") as mock_settings:
         mock_settings.return_value = {
             "wake_words": {
                 "models": {},
                 "keyword_fallback": {"enabled": True, "keywords": ["sam"]}
             }
         }
-        with patch("wakeword.detector.pyaudio.PyAudio") as mock_pa:
+        with patch("wakeword.engine.pyaudio.PyAudio") as mock_pa:
             detector = WakeWordDetector()
             
             # WakeWord starts active (unpaused)
@@ -232,25 +231,3 @@ def test_scenario_6_task_execution_timeout_measures_only_actual_automation():
         res = agent.execute_step({"action": "whatsapp_send", "contact": "Harshith", "message": "hi"}, goal=goal)
         assert res.get("success") is True
 
-
-def test_scenario_7_local_model_engine_missing_weights_validation(tmp_path):
-    """
-    TEST 7:
-    Verify that LocalModelEngine detects missing openvino_language_model.bin cleanly
-    and marks state as FAILED without unhandled PyTorch exceptions.
-    """
-    fake_model_dir = tmp_path / "Qwen2.5-VL-7B-int4"
-    fake_model_dir.mkdir()
-    (fake_model_dir / "config.json").write_text("{}")
-    (fake_model_dir / "openvino_language_model.xml").write_text("<xml></xml>")
-    # openvino_language_model.bin is intentionally omitted!
-
-    engine = LocalModelEngine()
-    engine._model_path = str(fake_model_dir)
-
-    with pytest.raises(LocalInferenceError) as exc_info:
-        engine.load_models()
-
-    assert "missing" in str(exc_info.value).lower() or "incomplete" in str(exc_info.value).lower()
-    assert engine.state.value == "FAILED"
-    assert engine._is_local_available is False

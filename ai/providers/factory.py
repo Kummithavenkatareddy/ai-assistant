@@ -17,8 +17,12 @@ def get_provider(provider_name: Optional[str] = None) -> BaseProvider:
         
     provider_name = provider_name.lower().strip()
     
-    if provider_name in ("local", "offline"):
-        return LocalProvider()
+    if provider_name in ("local", "local_1", "offline"):
+        from config.settings import get_local_endpoint_1, get_local_model_1
+        return LocalProvider(endpoint=get_local_endpoint_1(), default_model=get_local_model_1(), provider_name="local_1")
+    elif provider_name == "local_2":
+        from config.settings import get_local_endpoint_2, get_local_model_2
+        return LocalProvider(endpoint=get_local_endpoint_2(), default_model=get_local_model_2(), provider_name="local_2")
     elif provider_name == "ollama":
         return OllamaProvider()
     elif provider_name == "gemini":

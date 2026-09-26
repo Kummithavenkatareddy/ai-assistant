@@ -112,8 +112,9 @@ class ConfigManager:
         # 2. LLM Provider Validation
         llm_cfg = target.get("llm", {})
         llm_prov = str(llm_cfg.get("provider", llm_cfg.get("mode", "LOCAL"))).strip().upper()
-        if llm_prov not in ("LOCAL", "OPENROUTER", "GEMINI", "CLOUD"):
-            errors.append(f"Invalid LLM provider '{llm_prov}'. Must be 'OPENROUTER', 'GEMINI', or 'LOCAL'.")
+        VALID_LLM_PROVIDERS = ("LOCAL", "LOCAL_1", "LOCAL_2", "OPENROUTER", "GEMINI", "OPENAI", "CLOUD")
+        if llm_prov not in VALID_LLM_PROVIDERS:
+            errors.append(f"Invalid LLM provider '{llm_prov}'. Must be one of {VALID_LLM_PROVIDERS}.")
 
         # Fallback Order Validation
         fallback_order = llm_cfg.get("fallback_order", [])
@@ -121,7 +122,7 @@ class ConfigManager:
             errors.append("llm.fallback_order must be a list.")
         else:
             for item in fallback_order:
-                if str(item).strip().upper() not in ("LOCAL", "OPENROUTER", "GEMINI"):
+                if str(item).strip().upper() not in VALID_LLM_PROVIDERS:
                     errors.append(f"Invalid fallback order entry '{item}'.")
 
         # 3. Wake Words Validation
@@ -230,7 +231,7 @@ class ConfigManager:
 
     def set_fallback_order(self, order: List[str]) -> bool:
         """Updates fallback order and persists to disk."""
-        cleaned = [str(x).strip().upper() for x in order if str(x).strip().upper() in ("LOCAL", "OPENROUTER", "GEMINI")]
+        cleaned = [str(x).strip().upper() for x in order if str(x).strip().upper() in ("LOCAL", "LOCAL_1", "LOCAL_2", "OPENROUTER", "GEMINI", "OPENAI")]
         if not cleaned:
             logger.error("[ConfigManager] Fallback order cannot be empty.")
             return False
@@ -378,6 +379,9 @@ class ConfigManager:
                 "conversation_timeout": self.get_conversation_timeout(),
                 "tts_speed": self.settings.get("tts", {}).get("speed", 1.0),
                 "tts_voice": self.settings.get("tts", {}).get("voice", "af_heart"),
+                "stt_provider": self.settings.get("stt", {}).get("provider", "faster_whisper"),
+                "stt_model": self.settings.get("stt", {}).get("model", "base.en"),
+                "stt_beam_size": self.settings.get("stt", {}).get("beam_size", 2),
             }
 
     def update_safe_runtime_settings(self, updates: Dict[str, Any]) -> Tuple[bool, List[str]]:
@@ -430,6 +434,36 @@ class ConfigManager:
                     errors.append(f"TTS speed must be between 0.5 and 2.0, got {spd}.")
             except Exception as exc:
                 errors.append(f"Invalid tts_speed: {exc}")
+
+        if "stt_model" in updates:
+            clean_m = str(updates["stt_model"]).strip()
+            if clean_m:
+                with self._lock:
+                    if "stt" not in self.settings:
+                        self.settings["stt"] = {}
+                    self.settings["stt"]["model"] = clean_m
+                    self.save_settings()
+
+        if "stt_provider" in updates:
+            clean_p = str(updates["stt_provider"]).strip()
+            if clean_p:
+                with self._lock:
+                    if "stt" not in self.settings:
+                        self.settings["stt"] = {}
+                    self.settings["stt"]["provider"] = clean_p
+                    self.save_settings()
+
+        if "stt_beam_size" in updates:
+            try:
+                bs = int(updates["stt_beam_size"])
+                if 1 <= bs <= 5:
+                    with self._lock:
+                        if "stt" not in self.settings:
+                            self.settings["stt"] = {}
+                        self.settings["stt"]["beam_size"] = bs
+                        self.save_settings()
+            except Exception as exc:
+                errors.append(f"Invalid stt_beam_size: {exc}")
 
         return len(errors) == 0, errors
 

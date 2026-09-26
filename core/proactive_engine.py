@@ -15,8 +15,14 @@ class ProactiveEngine:
         self.interruption_threshold: float = 0.70
         self.last_proactive_suggestion: Optional[Dict[str, Any]] = None
         self.last_initiative_times: Dict[str, float] = {}
+        
+        now = time.time()
+        self.boot_time: float = now
         self.last_interruption_time: float = 0.0
         self.global_cooldown: float = 300.0  # 5 minutes
+        self.startup_grace_period: float = 300.0  # 5 minutes minimum grace period after boot
+        self._last_llm_attempt: float = now  # Initial 2-minute cooldown starts from boot
+        self.has_user_interacted: bool = False
         
         self.running: bool = False
         self._thread: Optional[threading.Thread] = None
@@ -24,6 +30,11 @@ class ProactiveEngine:
         self._stop_event = threading.Event()
         
         self._load_learning()
+
+        global _engine
+        with _engine_lock:
+            if _engine is None:
+                _engine = self
 
     def start(self) -> None:
         """Starts the proactive engine's background monitoring thread."""
@@ -134,6 +145,7 @@ class ProactiveEngine:
 
     def handle_user_input(self, text: str) -> None:
         """Checks if user input is positive or negative feedback to a recent suggestion."""
+        self.has_user_interacted = True
         with self._lock:
             sugg = self.last_proactive_suggestion
             if not sugg or sugg.get("status") != "PENDING":
@@ -246,12 +258,25 @@ class ProactiveEngine:
 
         # --- B. Non-urgent suggestions ---
         if self.can_interrupt():
-            # 1. VS Code Break reminder / long editing detection (deterministic heuristic check)
-            # If foreground app is code and active_file is open for long, check if we need to remind.
-            # (We will rely on the general LLM planner for context-rich advice below)
-            
-            # 2. General LLM-based proactivity query (throttled to once every 2 minutes)
-            if now - getattr(self, "_last_llm_attempt", 0.0) >= 120.0:
+            # 1. Check whether proactive system is enabled
+            from config.settings import is_proactive_enabled, is_proactive_startup_inference_allowed
+            if not is_proactive_enabled():
+                return
+
+            # 2. Check startup grace period: strictly disallow unprompted background LLM queries during boot
+            if (now - self.boot_time < self.startup_grace_period) and not is_proactive_startup_inference_allowed():
+                logger.debug(
+                    f"[ProactiveEngine] Within startup grace period ({now - self.boot_time:.1f}s < {self.startup_grace_period:.1f}s). Skipping proactive LLM check."
+                )
+                return
+
+            # 3. Require at least one accepted user interaction before autonomous proactivity triggers
+            if not self.has_user_interacted and not is_proactive_startup_inference_allowed():
+                logger.debug("[ProactiveEngine] No user interaction yet since startup. Waiting for user command.")
+                return
+
+            # 4. General LLM-based proactivity query (throttled to once every 2 minutes)
+            if now - self._last_llm_attempt >= 120.0:
                 self._last_llm_attempt = now
                 self._run_llm_proactivity_check(context, battery_str, network_status)
 
@@ -321,8 +346,22 @@ Respond ONLY with a JSON object in the following format:
         try:
             import ai
             from services.proactive_suggestion_engine import _clean_json_text
-            with task_scope(is_foreground=False) as bg_scope:
-                chat_res = ai.generate_chat(prompt=prompt, policy="cloud_agent", request_id=bg_scope["request_id"])
+            with task_scope(
+                is_foreground=False,
+                source="BACKGROUND",
+                trigger="PROACTIVE_TASK",
+                user_initiated=False,
+                reason="proactive_attention_evaluation"
+            ) as bg_scope:
+                chat_res = ai.generate_chat(
+                    prompt=prompt,
+                    policy="cloud_agent",
+                    request_id=bg_scope["request_id"],
+                    source="BACKGROUND",
+                    trigger="PROACTIVE_TASK",
+                    user_initiated=False,
+                    reason="proactive_attention_evaluation"
+                )
                 raw_res = chat_res.get("text", "")
             cleaned = _clean_json_text(raw_res)
             res = json.loads(cleaned)
@@ -448,5 +487,8 @@ def get_proactive_engine() -> ProactiveEngine:
         with _engine_lock:
             if _engine is None:
                 from services.assistant_manager import assistant
-                _engine = ProactiveEngine(assistant)
+                if getattr(assistant, "proactive_engine", None):
+                    _engine = assistant.proactive_engine
+                else:
+                    _engine = ProactiveEngine(assistant)
     return _engine

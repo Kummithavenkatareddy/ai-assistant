@@ -58,7 +58,7 @@ class UIController(QObject):
             # Extract data payload
             data = event_data.data if hasattr(event_data, "data") else (event_data if isinstance(event_data, dict) else {})
 
-            if event_type in (EventType.STATE_CHANGED.value, "system_state"):
+            if event_type in (EventType.STATE_CHANGED.value, "SESSION_STATE_CHANGED", "system_state"):
                 state = data.get("state", "IDLE")
                 self.sig_state_changed.emit(state, data)
 
@@ -69,9 +69,18 @@ class UIController(QObject):
 
             elif event_type.startswith("TTS_"):
                 self.sig_tts_state.emit(event_type, data)
+                if event_type in ("TTS_STARTED", "TTS_PLAYING"):
+                    self.sig_state_changed.emit("SPEAKING", data)
+                    text = data.get("text", "") or data.get("content", "")
+                    if text:
+                        self.sig_user_event.emit({
+                            "type": "SAM_RESPONSE",
+                            "content": text,
+                            "metadata": data
+                        })
 
-            elif event_type == EventType.MIC_LEVEL.value:
-                rms = float(data.get("rms", 0.0))
+            elif event_type in (EventType.MIC_LEVEL.value, "AUDIO_ACTIVITY"):
+                rms = float(data.get("rms", data.get("level", 0.0)))
                 self.sig_mic_level.emit(rms)
                 self.sig_audio_rms.emit(rms)
                 status = data.get("status")
@@ -158,8 +167,8 @@ class UIController(QObject):
             elif event_type == "USER_EVENT":
                 self.sig_user_event.emit(data)
 
-            elif event_type == "assistant_response":
-                content = data.get("content", "")
+            elif event_type in ("assistant_response", "SAM_RESPONSE"):
+                content = data.get("content", "") or data.get("text", "")
                 if content:
                     self.sig_user_event.emit({
                         "type": "SAM_RESPONSE",
@@ -168,10 +177,25 @@ class UIController(QObject):
                     })
                     self.sig_activity_logged.emit("SAM", content)
 
-            elif event_type == "user_transcript":
-                transcript = data.get("transcript", "") or data.get("text", "")
+            elif event_type in ("VOICE_TRANSCRIPT", "STT_COMPLETED", "user_transcript"):
+                transcript = data.get("text", "") or data.get("transcript", "") or data.get("normalized_text", "")
                 if transcript:
+                    self.sig_user_event.emit({
+                        "type": "USER_MESSAGE",
+                        "content": transcript,
+                        "metadata": data
+                    })
                     self.sig_activity_logged.emit("USER", transcript)
+
+            elif event_type == "USER_MESSAGE":
+                content = data.get("content", "") or data.get("text", "")
+                if content:
+                    self.sig_user_event.emit({
+                        "type": "USER_MESSAGE",
+                        "content": content,
+                        "metadata": data
+                    })
+                    self.sig_activity_logged.emit("USER", content)
 
         except RuntimeError:
             # Underlying C++ QObject deleted upon window closure

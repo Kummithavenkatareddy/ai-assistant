@@ -22,12 +22,18 @@ class LocalProvider(BaseProvider):
     Client adapter communicating with the standalone external local-ai endpoint.
     """
 
-    def __init__(self, endpoint: Optional[str] = None, default_model: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        endpoint: Optional[str] = None,
+        default_model: Optional[str] = None,
+        provider_name: str = "local"
+    ) -> None:
+        self.provider_name = provider_name
         self.endpoint = endpoint or get_local_llm_endpoint()
         self.default_model = default_model or get_local_llm_model()
         self.api_key = get_local_llm_api_key()
         self.adapter = OpenAICompatibleAdapter(
-            provider_name="local",
+            provider_name=self.provider_name,
             endpoint=self.endpoint,
             default_model=self.default_model,
             api_key=self.api_key,

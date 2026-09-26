@@ -1,13 +1,40 @@
 {
   "providers": {
     "LOCAL": {
-      "name": "Local On-Device Models",
-      "default_model": "Qwen3-1.7B-int4-ov",
+      "name": "Local AI Server (External)",
+      "default_model": "local_1_model",
       "available_models": [
-        "Qwen3-1.7B-int4-ov",
-        "Qwen2.5-VL-7B-int4"
+        "local_1_model",
+        "Qwen3-1.7B-int4-ov"
       ],
-      "description": "On-device OpenVINO accelerated models"
+      "description": "External HTTP inference server (OpenAI-compatible protocol)"
+    },
+    "LOCAL_1": {
+      "name": "Local 1 Server (External HTTP)",
+      "default_model": "local_1_model",
+      "available_models": [
+        "local_1_model",
+        "Qwen3-1.7B-int4-ov"
+      ],
+      "description": "External HTTP endpoint (e.g. vLLM / local server at :8000)"
+    },
+    "LOCAL_2": {
+      "name": "Local 2 Server (External HTTP)",
+      "default_model": "local_2_model",
+      "available_models": [
+        "local_2_model",
+        "llama-3.2-3b"
+      ],
+      "description": "External HTTP endpoint (e.g. Ollama / LM Studio at :11434)"
+    },
+    "OPENAI": {
+      "name": "OpenAI Cloud API",
+      "default_model": "gpt-4o-mini",
+      "available_models": [
+        "gpt-4o-mini",
+        "gpt-4o"
+      ],
+      "description": "OpenAI API endpoint"
     },
     "OPENROUTER": {
       "name": "OpenRouter Cloud Gateway",

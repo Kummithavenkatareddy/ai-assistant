@@ -13,13 +13,13 @@
     "description": "Voice provider: 'LOCAL' (Faster-Whisper STT + Kokoro TTS) or 'SARVAM' (Sarvam AI STT + TTS)."
   },
   "llm": {
-    "provider": "LOCAL",
-    "mode": "LOCAL",
-    "engine": "LOCAL",
-    "model": "Qwen3-1.7B-int4-ov",
+    "provider": "openrouter",
     "fallback_order": [
-      "OPENROUTER",
-      "GEMINI"
+      "openrouter",
+      "gemini",
+      "openai",
+      "local_1",
+      "local_2"
     ],
     "providers": {
       "openrouter": {
@@ -36,15 +36,36 @@
         "model": "gemini-2.5-flash",
         "timeout": 30.0
       },
+      "openai": {
+        "enabled": true,
+        "type": "openai_compatible",
+        "endpoint": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "timeout": 30.0
+      },
+      "local_1": {
+        "enabled": true,
+        "type": "openai_compatible",
+        "endpoint": "http://127.0.0.1:8000/v1",
+        "model": "local_1_model",
+        "timeout": 30.0
+      },
+      "local_2": {
+        "enabled": true,
+        "type": "openai_compatible",
+        "endpoint": "http://127.0.0.1:11434/v1",
+        "model": "local_2_model",
+        "timeout": 30.0
+      },
       "local": {
         "enabled": true,
         "type": "openai_compatible",
         "endpoint": "http://127.0.0.1:8000/v1",
-        "model": "Qwen3-1.7B-int4-ov",
+        "model": "local_1_model",
         "timeout": 30.0
       }
     },
-    "description": "LLM provider: 'LOCAL', 'OPENROUTER', or 'GEMINI'. Fallback order controls failover priority."
+    "description": "5 external LLM endpoints: openrouter, gemini, openai, local_1, local_2. Sam is an agent, not a model runtime."
   },
   "wake_words": {
     "phrase": "hey sam",
@@ -72,30 +93,34 @@
     "response_phrase": "Yes?",
     "wake_response_enabled": true,
     "wake_response_text": "Yes?",
-    "listen_timeout_after_wake": 8,
+    "listen_timeout_after_wake": 8.0,
     "conversation_mode_timeout": 10.0,
     "chunk_duration_ms": 80
   },
   "intentional_speech": {
     "enabled": true,
     "accept_threshold": 0.65,
-    "uncertain_threshold": 0.40,
-    "weight_active_session": 0.35,
-    "weight_waiting_for_user": 0.40,
-    "weight_explicit_addressing": 0.50,
-    "weight_command_likeness": 0.30,
-    "weight_follow_up": 0.30,
-    "weight_low_quality_penalty": -0.20,
+    "uncertain_threshold": 0.4,
+    "weight_active_session": 0.65,
+    "weight_waiting_for_user": 0.65,
+    "weight_explicit_addressing": 0.5,
+    "weight_command_likeness": 0.3,
+    "weight_follow_up": 0.3,
+    "weight_low_quality_penalty": -0.2,
     "description": "Intentional speech gate: prevents ambient/casual speech from reaching the pipeline. Configurable signal weights and thresholds."
   },
   "stt": {
     "provider": "faster_whisper",
-    "model": "tiny.en",
+    "model": "base.en",
     "device": "cpu",
     "compute_type": "int8",
     "language": "en",
     "vad_filter": true,
-    "beam_size": 1
+    "beam_size": 2,
+    "initial_prompt": "Sam, open Spotify, play songs, Chrome, YouTube, search, Windows, start, pause, stop.",
+    "min_silence_ms": 800,
+    "min_speech_duration_ms": 250,
+    "max_turn_duration_sec": 10.0
   },
   "tts": {
     "provider": "kokoro",
@@ -105,5 +130,11 @@
     "speed": 1.0,
     "lang": "en-us",
     "streaming": true
+  },
+  "proactive": {
+    "enabled": true,
+    "allow_startup_inference": false,
+    "startup_grace_period_sec": 300.0,
+    "description": "Proactive attention system settings. Startup inference is strictly disabled by default."
   }
 }

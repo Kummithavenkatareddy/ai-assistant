@@ -301,24 +301,32 @@ class ConversationManager:
 
     def load_state(self) -> None:
         """Loads conversation state from preferences database table."""
-        try:
-            from memory.memory_manager import get_memory
-            raw = get_memory().preferences.get("conversation_state")
-            if raw:
-                state = json.loads(raw)
-                self.conversation_id = state.get("conversation_id", self.conversation_id)
-                self.last_user_message = state.get("last_user_message", "")
-                self.last_assistant_message = state.get("last_assistant_message", "")
-                self.active_topic = state.get("active_topic", "General")
-                self.current_task = state.get("current_task", "None")
-                self.user_mood = state.get("user_mood", "neutral")
-                self.pending_question = state.get("pending_question", "None")
-                self.recent_actions = state.get("recent_actions", [])
-                self.conversation_summary = state.get("conversation_summary", "")
-                self.messages = state.get("messages", [])
-                logger.info(f"[ConversationManager] Loaded active conversation: {self.conversation_id}")
-        except Exception as e:
-            logger.error(f"[ConversationManager] Failed to load state: {e}")
+        from core.request_context import task_scope
+        with task_scope(
+            is_foreground=False,
+            source="SYSTEM",
+            trigger="STARTUP_RESTORE",
+            user_initiated=False,
+            reason="restoring_conversation_state"
+        ):
+            try:
+                from memory.memory_manager import get_memory
+                raw = get_memory().preferences.get("conversation_state")
+                if raw:
+                    state = json.loads(raw)
+                    self.conversation_id = state.get("conversation_id", self.conversation_id)
+                    self.last_user_message = state.get("last_user_message", "")
+                    self.last_assistant_message = state.get("last_assistant_message", "")
+                    self.active_topic = state.get("active_topic", "General")
+                    self.current_task = state.get("current_task", "None")
+                    self.user_mood = state.get("user_mood", "neutral")
+                    self.pending_question = state.get("pending_question", "None")
+                    self.recent_actions = state.get("recent_actions", [])
+                    self.conversation_summary = state.get("conversation_summary", "")
+                    self.messages = state.get("messages", [])
+                    logger.info(f"[ConversationManager] Loaded active conversation: {self.conversation_id}")
+            except Exception as e:
+                logger.error(f"[ConversationManager] Failed to load state: {e}")
 
     def save_state(self) -> None:
         """Saves conversation state to preferences database table."""

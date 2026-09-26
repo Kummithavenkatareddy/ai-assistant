@@ -16,18 +16,20 @@ def test_llm_router_rule_engine_bypass():
             mock_local.assert_not_called()
 
 def test_llm_router_local_model_success():
-    """Verify successful local OpenVINO model parsing and normalizations."""
-    with patch("core.llm_router._rule_engine.match", return_value=None):
-        with patch("core.llm_router._local_llm") as mock_local:
-            expected = IntentResult(action="open_app", target="chrome", source="local")
-            mock_local.return_value = expected
-            
-            res = route_intent("open chrome please")
-            assert isinstance(res, IntentResult)
-            assert res.action == "open_app"
-            assert res.target == "chrome"
-            assert res.source == "local"
-            mock_local.assert_called_once()
+    """Verify successful local endpoint model parsing and normalizations."""
+    with patch("core.llm_router._rule_engine.match", return_value=None), \
+         patch("config.settings.get_llm_engine", return_value="LOCAL"), \
+         patch("ai.providers.local_provider.LocalProvider.health", return_value=True), \
+         patch("core.llm_router._local_llm") as mock_local:
+        expected = IntentResult(action="open_app", target="chrome", source="local")
+        mock_local.return_value = expected
+        
+        res = route_intent("open chrome please")
+        assert isinstance(res, IntentResult)
+        assert res.action == "open_app"
+        assert res.target == "chrome"
+        assert res.source == "local"
+        mock_local.assert_called_once()
 
 def test_llm_router_local_failure_fallback_to_gateway():
     """Verify fallback to AI Gateway when local model engine fails."""
