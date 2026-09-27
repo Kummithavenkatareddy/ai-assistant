@@ -2,7 +2,7 @@
 Session and Context contracts for Sam V2.
 """
 
-from core.session.identifiers import (
+from contracts.execution_identity import (
     generate_session_id,
     generate_turn_id,
     generate_task_id,
@@ -14,9 +14,11 @@ from core.session.context import (
     SessionContext,
     TurnContext,
     TaskContext,
+    TaskExecutionContext,
     AgentReasoningContext,
 )
 from core.session.manager import SessionManager
+from core.session.contracts import StateDomain, CANONICAL_OWNERS, get_canonical_owner
 
 __all__ = [
     "generate_session_id",
@@ -28,7 +30,11 @@ __all__ = [
     "SessionContext",
     "TurnContext",
     "TaskContext",
+    "TaskExecutionContext",
     "AgentReasoningContext",
     "SessionManager",
+    "StateDomain",
+    "CANONICAL_OWNERS",
+    "get_canonical_owner",
 ]
 

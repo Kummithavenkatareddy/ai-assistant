@@ -161,10 +161,8 @@ def get_llm_provider() -> str:
         val = llm_cfg.get("provider") or llm_cfg.get("mode") or llm_cfg.get("engine", "LOCAL")
 
     val_str = str(val).strip().upper()
-    if val_str in ("OPENROUTER", "GEMINI", "OPENAI", "LOCAL", "LOCAL_1", "LOCAL_2"):
+    if val_str in ("OPENROUTER", "GEMINI", "OPENAI", "LOCAL", "LOCAL_1", "LOCAL_2", "CLOUD"):
         return val_str
-    if val_str == "CLOUD":
-        return "OPENROUTER"
     return "OPENROUTER"
 
 

@@ -93,7 +93,7 @@ class SystemMonitorWorker(QThread):
         # 4. Speech Subsystems (STT & TTS)
         stt_status = "READY"
         try:
-            import speech.stt_engine as stt_mod
+            import providers.stt.faster_whisper as stt_mod
             if getattr(stt_mod, "_stt_instance", None) is not None:
                 stt_status = stt_mod._stt_instance.health_check().get("status", "READY")
         except Exception:
@@ -101,7 +101,7 @@ class SystemMonitorWorker(QThread):
 
         tts_status = "READY"
         try:
-            from voice_runtime.tts_runtime import get_tts_runtime
+            from pipelines.voice.tts_runtime import get_tts_runtime
             runtime = get_tts_runtime()
             if runtime.is_speaking():
                 tts_status = "SPEAKING"

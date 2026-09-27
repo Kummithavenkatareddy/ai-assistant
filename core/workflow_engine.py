@@ -22,7 +22,7 @@ _APP_LAUNCH_DELAY_SEC = 2.0
 _metrics_lock = threading.Lock()
 
 
-from core.workflow_compiler import CompiledWorkflow, WorkflowCompilationStatus
+from workflows.base.compiler import CompiledWorkflow, WorkflowCompilationStatus
 
 
 def execute_compiled_workflow(
@@ -367,7 +367,7 @@ def _execute_single_step(step: dict, executor) -> str:
             return executor.execute(step["_resolved_result"], source_text)
 
         # 3. GEMINI_FALLBACK — resolve at execution time (single Gemini call)
-        from brain.planner import analyze_intent
+        from core.llm_router import route_intent as analyze_intent
         intent_result = analyze_intent(source_text)
         if intent_result:
             step["intent"] = intent_result

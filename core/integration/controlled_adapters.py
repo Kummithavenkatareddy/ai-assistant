@@ -10,11 +10,11 @@ from __future__ import annotations
 import time
 from typing import Dict, Any, Optional, List
 
-from core.results.action_result import ActionResult, ExecutionStatus, VerificationStatus
+from contracts.action_result import ActionResult, ExecutionStatus, VerificationStatus
 from core.session.context import TaskContext
 from core.cancellation.token import CancellationToken
-from tools.contracts.tool import BaseTool
-from tools.contracts.schemas import (
+from contracts.tool import BaseTool
+from contracts.schemas import (
     ToolSchema,
     ToolParameter,
     PermissionLevel,

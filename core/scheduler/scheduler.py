@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Set, Any, Callable
 from core.task_graph.task import Task
 from core.task_graph.task_graph import TaskGraph
 from core.task_graph.states import TaskStatus, TaskPriority
-from core.results.action_result import ActionResult, ExecutionStatus, VerificationStatus
+from contracts.action_result import ActionResult, ExecutionStatus, VerificationStatus
 from core.resources.resource_manager import ResourceManager
 from core.resources.resource import ResourceGrant, LockMode
 from core.resources.errors import ResourceTimeoutError, ResourceError
@@ -29,9 +29,9 @@ from core.scheduler.models import (
     GraphExecutionResult,
     WorkerStatus,
 )
-from tools.calling_layer.request import ToolCallRequest
-from tools.calling_layer.calling_layer import ToolCallingLayer
-from tools.builtins import create_default_tool_registry
+from execution.tools.request import ToolCallRequest
+from execution.tools.calling_layer import ToolCallingLayer
+from execution.tools.builtins import create_default_tool_registry
 from logs.logger import logger
 
 

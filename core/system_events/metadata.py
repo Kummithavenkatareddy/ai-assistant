@@ -5,7 +5,7 @@ Event metadata and correlation structures for Sam V2.
 from dataclasses import dataclass, field
 import time
 from typing import Dict, Any, Optional
-from core.session.identifiers import generate_correlation_id
+from contracts.execution_identity import generate_correlation_id
 
 
 @dataclass

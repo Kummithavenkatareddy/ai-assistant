@@ -39,8 +39,8 @@ import numpy as np
 # Ensure project root is in sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from wakeword.openwakeword_detector import OpenWakeWordDetector
-from wakeword.speaker_verifier import SpeakerWakeVerifier
+from providers.wakeword.openwakeword_provider import OpenWakeWordDetector
+from services.wakeword.speaker_verifier import SpeakerWakeVerifier
 
 
 def read_wav_16k_mono(filepath: str) -> np.ndarray:

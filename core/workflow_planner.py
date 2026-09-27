@@ -65,7 +65,7 @@ def _resolve_step(text: str) -> dict:
     Returns a partial step dict with type, params, and source_text.
     """
     from core.intent_router import route_intent
-    from brain.rule_engine import RuleEngine
+    from orchestration.fast_path.rule_engine import RuleEngine
 
     # 1. IntentRouter — fast direct matching
     direct = route_intent(text)

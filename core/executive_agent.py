@@ -52,7 +52,7 @@ def _query_ai_gateway(prompt: str) -> str:
     except Exception:
         pass
 
-    import ai
+    import providers.llm as ai
     from core.request_context import task_scope
     with task_scope(is_foreground=True):
         res = ai.generate_chat(prompt=prompt, policy="cloud_agent")
@@ -70,20 +70,29 @@ class ExecutiveAgent:
         self._planner_cache: Dict[str, Dict[str, Any]] = {}
         self._active_goal_threads: Dict[str, threading.Thread] = {}
         
-        # Resource locks
-        self.resource_locks = {
-            "DESKTOP_INPUT": threading.Lock(),
-            "NETWORK": threading.Lock(),
-            "CPU": threading.Lock(),
-            "MEMORY": threading.Lock(),
-            "AUDIO": threading.Lock(),
-            "VISION": threading.Lock()
-        }
+        # Resource locks - bridged to canonical TaskScheduler AuthoritativeResourceLock
+        try:
+            from core.task_scheduler import get_task_scheduler
+            sched = get_task_scheduler()
+            self.resource_locks = {
+                res: sched.get_resource_lock(res)
+                for res in ["DESKTOP_INPUT", "NETWORK", "CPU", "MEMORY", "AUDIO", "VISION", "CHROME_WINDOW", "WHATSAPP", "TTS", "AI_REASONING"]
+            }
+        except Exception:
+            self.resource_locks = {
+                "DESKTOP_INPUT": threading.RLock(),
+                "NETWORK": threading.RLock(),
+                "CPU": threading.RLock(),
+                "MEMORY": threading.RLock(),
+                "AUDIO": threading.RLock(),
+                "VISION": threading.RLock()
+            }
         
-        # Start the background scheduling loop thread
+        # Background scheduling loop: demoted/gated so TaskScheduler remains the sole canonical scheduler
+        self._scheduler_loop_enabled = False
         self.scheduler_thread = threading.Thread(target=self._scheduler_loop, daemon=True, name="GoalSchedulerThread")
         self.scheduler_thread.start()
-        logger.info("[ExecutiveAgent] OS Scheduler initialized.")
+        logger.info("[ExecutiveAgent] OS Scheduler initialized (canonical scheduling owned by TaskScheduler).")
 
     def register_planner_plugin(self, plugin: GoalPlannerPlugin) -> None:
         """Registers an executive agent planner plugin."""
@@ -579,7 +588,7 @@ Respond ONLY with a valid JSON object in the following format:
                     missing_slots = ["clarification"]
 
                 known_entities = {}
-                from whatsapp.whatsapp_intent_parser import parse_whatsapp_intent
+                from orchestration.fast_path.whatsapp_parser import parse_whatsapp_intent
                 wa_parsed = parse_whatsapp_intent(goal_text)
                 if wa_parsed and not wa_parsed.get("error"):
                     if wa_parsed.get("contact"):
@@ -847,7 +856,7 @@ Respond ONLY with a valid JSON object in the following format:
                         goal.execution_context.current_page = desktop_ctx.get("browser_url", "")
                 
                 # Fetch browser open tabs
-                from browser.browser_controller import BrowserController
+                from execution.drivers.browser.controller import BrowserController
                 open_tabs = []
                 try:
                     open_tabs = BrowserController.get().get_browser_pages_info()
@@ -1099,7 +1108,26 @@ Respond ONLY with a valid JSON object in the following format:
                     self._transition_goal_state(goal, GoalStatus.FAILED, "step_failed_replan_unsuccessful")
                     with goal.lock:
                         goal.current_step = None
+                    try:
+                        from core.orchestrator import get_orchestrator
+                        get_orchestrator().record_retryable_task(
+                            task_id=getattr(goal, "task_id", None) or f"task_{goal.goal_id[:8]}",
+                            goal_id=goal.goal_id,
+                            action=action_name,
+                            command=goal.goal_text,
+                            plan=goal.task_queue,
+                            metadata={"error": fail_reason or err_type, "summary": summary}
+                        )
+                    except Exception as re_err:
+                        logger.debug(f"[ExecutiveAgent] Could not record retryable task in orchestrator: {re_err}")
                     break
+                else:
+                    # In-flight recovery succeeded; clear any pending retry state to prevent double retry
+                    try:
+                        from core.orchestrator import get_orchestrator
+                        get_orchestrator().clear_retryable_task()
+                    except Exception:
+                        pass
                     
         with goal.lock:
             status = goal.status
@@ -1359,11 +1387,11 @@ Respond ONLY with a valid JSON object in the following format:
             success = self.focus_window_by_name(window_title_part)
             return {"success": success, "status": "COMPLETED" if success else "FAILED", "verification": f"Focused window matching {window_title_part}" if success else "Failed focus"}
         elif action_name == "browser_switch_tab":
-            from browser.browser_controller import BrowserController
+            from execution.drivers.browser.controller import BrowserController
             success = BrowserController.get().switch_to_tab(params.get("query", ""))
             return {"success": success, "status": "COMPLETED" if success else "FAILED"}
         elif action_name == "browser_new_tab":
-            from browser.browser_controller import BrowserController
+            from execution.drivers.browser.controller import BrowserController
             success = BrowserController.get().open_new_tab(params.get("url", ""))
             return {"success": success, "status": "COMPLETED" if success else "FAILED"}
         elif action_name == "run_workflow":
@@ -1485,7 +1513,7 @@ Respond ONLY with a valid JSON object in the following format:
             logger.info(f"[ExecutiveAgent] Tier 3 Vision Grounding attempt {vision_attempts}/{max_vision_attempts} for '{target}'...")
 
             try:
-                from vision.screen_capture import capture_entire_screen
+                from services.vision.screen_capture import capture_entire_screen
                 from core.local_model_engine import get_local_model_engine
 
                 capture = capture_entire_screen()
@@ -1514,7 +1542,7 @@ Respond ONLY with a valid JSON object in the following format:
                     vm.invalidate_cache()
                     matches = vm.find_best_match(target) if target else []
                     if matches:
-                        from vision.coordinate_mapper import CoordinateMapper
+                        from services.vision.coordinate_mapper import CoordinateMapper
                         cx, cy = CoordinateMapper.safe_click_point(matches[0].bounding_box)
                         target_coords = (cx, cy)
 
@@ -1648,7 +1676,7 @@ Respond ONLY with a valid JSON object in the following format:
                 res_contact = summary.get("contact") or ""
                 if req_contact and res_contact:
                     try:
-                        from services.automation.whatsapp_contact_resolver import check_recipient_integrity
+                        from execution.drivers.whatsapp.contact_resolver import check_recipient_integrity
                         is_match, _ = check_recipient_integrity(req_contact, None, res_contact)
                         if not is_match:
                             logger.error(
@@ -2183,6 +2211,9 @@ Respond ONLY with a valid JSON object:
     def _scheduler_loop(self) -> None:
         """Loop checking queues and starting pending goals that have satisfied dependencies."""
         while True:
+            if not getattr(self, "_scheduler_loop_enabled", False):
+                time.sleep(0.5)
+                continue
             try:
                 goals_to_start = []
                 with self._lock:

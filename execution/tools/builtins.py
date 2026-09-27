@@ -1,0 +1,80 @@
+"""
+Default Tool Registry factory for Sam V2.
+Migrated to execution/tools/builtins.py during Phase E7.
+Registers all implemented canonical automation adapters.
+"""
+
+from execution.tools.registry import ToolRegistry
+from execution.adapters.whatsapp import (
+    WhatsAppSearchContactTool,
+    WhatsAppSendMessageTool,
+)
+from execution.adapters.browser import (
+    BrowserOpenTool,
+    BrowserSearchTool,
+)
+from execution.adapters.terminal import TerminalExecuteTool
+from execution.adapters.files import (
+    FileListTool,
+    FileReadTool,
+    FileWriteTool,
+    FileDeleteTool,
+)
+from execution.adapters.spotify import SpotifyPlayTool, SpotifySearchTool
+from execution.adapters.vscode import (
+    VSCodeOpenWorkspaceTool,
+    VSCodeGetStatusTool,
+)
+from execution.adapters.antigravity import AntigravityStatusTool
+from execution.adapters.desktop import (
+    DesktopOpenAppTool,
+    DesktopWindowControlTool,
+    DesktopMediaControlTool,
+)
+
+
+def create_default_tool_registry() -> ToolRegistry:
+    """
+    Creates and populates a canonical ToolRegistry containing all standard V2 tool adapters.
+    """
+    registry = ToolRegistry()
+
+    # WhatsApp
+    registry.register(WhatsAppSearchContactTool())
+    registry.register(WhatsAppSendMessageTool())
+
+    # Browser
+    registry.register(BrowserOpenTool())
+    registry.register(BrowserSearchTool())
+
+    # Terminal
+    registry.register(TerminalExecuteTool())
+
+    # Files
+    registry.register(FileListTool())
+    registry.register(FileReadTool())
+    registry.register(FileWriteTool())
+    registry.register(FileDeleteTool())
+
+    # Spotify
+    registry.register(SpotifySearchTool())
+    registry.register(SpotifyPlayTool())
+
+    # VS Code
+    registry.register(VSCodeOpenWorkspaceTool())
+    registry.register(VSCodeGetStatusTool())
+
+    # Antigravity
+    registry.register(AntigravityStatusTool())
+
+    # Desktop
+    registry.register(DesktopOpenAppTool())
+    registry.register(DesktopWindowControlTool())
+    registry.register(DesktopMediaControlTool())
+
+    return registry
+
+
+build_default_registry = create_default_tool_registry
+
+__all__ = ["create_default_tool_registry", "build_default_registry"]

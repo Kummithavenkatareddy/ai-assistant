@@ -1,10 +1,15 @@
 """
 Task Context and Task Graph Node State Representations for Sam.
 
-Provides a unified, serializable TaskContext model representing the execution state,
-ownership parameters, required slots, and lifecycle of a goal or graph node.
+Provides a unified, serializable TaskContext model representing the orchestration state,
+ownership parameters, required slots, and conversational lifecycle of a goal or graph node.
 Prepares the orchestration layer for future stateful task graphs (e.g. LangGraph)
 while maintaining complete backwards-compatibility with existing Goal and PendingInteraction models.
+
+IMPORTANT ARCHITECTURAL BOUNDARY:
+This model represents the ORCHESTRATION / CONVERSATIONAL SLOT & OWNERSHIP context
+(multi-turn conversation slots, missing inputs, user prompts, task ownership).
+It is distinct from `core.session.context.TaskExecutionContext` (used for tool execution).
 """
 
 import time
@@ -323,3 +328,9 @@ class TaskContext:
             status=self.current_state,
             resolved=self.resolved,
         )
+
+
+# Semantic alias for explicit boundary typing:
+OrchestrationTaskContext = TaskContext
+
+__all__ = ["TaskContext", "OrchestrationTaskContext"]

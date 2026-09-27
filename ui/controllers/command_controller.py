@@ -56,5 +56,5 @@ class CommandController:
 
     def cancel_current_action(self) -> None:
         """Interrupts speech and cancels active task."""
-        from speech.speak import interrupt_speech
+        from services.voice.speak import interrupt_speech
         interrupt_speech()

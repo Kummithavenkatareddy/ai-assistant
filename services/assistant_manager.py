@@ -6,11 +6,11 @@ from services.config_manager import ConfigManager
 from services.wake_word_service import WakeWordService
 from services.speech_service import SpeechService
 from services.action_executor import ActionExecutor
-from brain.planner import analyze_intent
+from core.llm_router import route_intent as analyze_intent
 from memory.memory_manager import get_memory
 from core.events import emit_event
-from assistant.lifecycle_manager import LifecycleManager
-from wakeword.supervisor import WakeWordSupervisor
+from core.lifecycle_manager import LifecycleManager
+from services.wakeword.supervisor import WakeWordSupervisor
 from core.request_context import request_scope
 
 
@@ -221,7 +221,7 @@ class AssistantManager:
 
             # 2. Faster-Whisper STT Initialization & Readiness
             try:
-                from speech.stt_engine import get_stt_engine
+                from providers.stt.faster_whisper import get_stt_engine
                 stt_engine = get_stt_engine()
                 stt_engine.start()
                 logger.info("[STARTUP] STT_READY")
@@ -233,7 +233,7 @@ class AssistantManager:
             logger.info("[AUDIO] INITIALIZING")
             resolved_mic = None
             try:
-                from speech.audio_utils import AudioDeviceManager
+                from services.audio.audio_utils import AudioDeviceManager
                 resolved_mic = AudioDeviceManager.get_input_device(caller="AssistantManager.start", purpose="startup_initialization")
             except Exception as e:
                 logger.warning(f"[AssistantManager] Audio device query warning: {e}")
@@ -244,7 +244,7 @@ class AssistantManager:
             self.wake_word.start(audio_device=resolved_mic)
             logger.info("[STARTUP] WAKE_READY")
 
-            from voice_runtime.pipeline import create_voice_pipeline
+            from pipelines.voice.pipeline import create_voice_pipeline
             self.voice_pipeline = create_voice_pipeline("LOCAL")
             self.voice_pipeline.start()
         elif pipeline_type == "CLOUD":
@@ -254,7 +254,7 @@ class AssistantManager:
                 f"[VOICE] PIPELINE=CLOUD\n"
                 f"[VOICE] PROVIDER={voice_prov}"
             )
-            from voice_runtime.pipeline import create_voice_pipeline, CloudVoicePipelineError
+            from pipelines.voice.pipeline import create_voice_pipeline, CloudVoicePipelineError
             self.voice_pipeline = create_voice_pipeline(voice_prov)
             self.voice_pipeline.start()
 
@@ -262,7 +262,7 @@ class AssistantManager:
             logger.info("[AUDIO] INITIALIZING")
             resolved_mic = None
             try:
-                from speech.audio_utils import AudioDeviceManager
+                from services.audio.audio_utils import AudioDeviceManager
                 resolved_mic = AudioDeviceManager.get_input_device(caller="AssistantManager.start", purpose="startup_initialization")
             except Exception as e:
                 logger.warning(f"[AssistantManager] Audio device query warning: {e}")
@@ -274,8 +274,8 @@ class AssistantManager:
 
         # Initialize AudioInputRuntime (single physical mic owner) and ConversationSession
         try:
-            from voice_runtime.audio_input_runtime import get_audio_input_runtime
-            from voice_runtime.conversation_session import get_conversation_session
+            from services.audio.audio_input_runtime import get_audio_input_runtime
+            from services.voice.conversation_session import get_conversation_session
             self.audio_runtime = get_audio_input_runtime()
             self.audio_runtime.start()
 
@@ -428,7 +428,7 @@ class AssistantManager:
             return
 
         from core.unified_input_pipeline import get_unified_pipeline
-        from speech.speak import interrupt_speech
+        from services.voice.speak import interrupt_speech
 
         def stop_condition():
             return not self._running
@@ -442,7 +442,7 @@ class AssistantManager:
                 if not self._running:
                     break
 
-                from wakeword.engine import is_confirmed_wake_phrase
+                from services.wakeword.engine import is_confirmed_wake_phrase
                 if is_confirmed_wake_phrase(wake_word or "", "hey sam"):
                     # 2. WAKE_DETECTED
                     self.audio_state = "WAKE_DETECTED"
@@ -491,7 +491,7 @@ class AssistantManager:
                         logger.info(f"[VOICE] CLOUD_TURN_ENDED duration_ms={capture_dur_ms:.0f} text=\"{command_text or ''}\"")
                     elif voice_mode == "streaming":
                         logger.info("[VOICE] Executing active turn via Streaming VoiceSessionManager")
-                        from voice_runtime.voice_session_manager import get_voice_session_manager
+                        from services.voice.voice_session_manager import get_voice_session_manager
                         vsm = get_voice_session_manager()
                         vsm.confirm_wake("hey sam")
                         command_text = vsm.capture_turn(timeout=8.0, phrase_time_limit=10.0, min_silence_ms=600)
@@ -551,7 +551,7 @@ class AssistantManager:
         """Background Consumer Loop: Consumes UserInputEvents from UserInputQueue."""
         thread_name = threading.current_thread().name
         logger.info(f"[InputConsumer] Started thread={thread_name}")
-        from speech.input_event import get_input_queue
+        from services.audio.input_event import get_input_queue
         from services.interrupt_router import InterruptRouter
         from core.request_context import request_scope
 
@@ -621,7 +621,7 @@ class AssistantManager:
                                 continue
 
                         # 2.5 Transcript Quality Gate & Foreground execution protection
-                        from speech.transcript_quality_gate import TranscriptQualityGate
+                        from pipelines.voice.quality_gate import TranscriptQualityGate
                         conf_val = str(event.confidence).upper() if event.confidence else "HIGH"
                         is_valid, qg_reason = TranscriptQualityGate.evaluate(event.text, confidence=conf_val)
                         if not is_valid:
@@ -888,7 +888,7 @@ class AssistantManager:
         listening_sec = metrics.get("speech_capture_sec", 0.0)
         whisper_sec = metrics.get("whisper_sec", 0.0)
         
-        from speech.speech_worker import get_speech_worker
+        from services.audio.speech_worker import get_speech_worker
         tts_sec = getattr(get_speech_worker(), "last_tts_duration_sec", 0.0)
         
         total_sec = (wake_ms / 1000.0) + listening_sec + whisper_sec + llm_sec + tts_sec

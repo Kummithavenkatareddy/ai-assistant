@@ -949,7 +949,7 @@ class SamMainWindow(QMainWindow):
         """Runs offline microphone signal verification without contacting Gemini."""
         self.lbl_mic_diag_result.setText("Probing microphone signal... Please speak.")
         try:
-            from speech.audio_utils import AudioDeviceManager
+            from services.audio.audio_utils import AudioDeviceManager
             dev = AudioDeviceManager.diagnose_and_verify_microphone(prompt_user=False, probe_seconds=1.5)
             self.lbl_mic_diag_result.setText(f"✓ Microphone verified: {dev.name} ({dev.samplerate}Hz, {dev.channels}ch)")
             self.lbl_mic_diag_result.setStyleSheet("color: #56d364; font-weight: bold;")
@@ -1231,7 +1231,7 @@ class SamMainWindow(QMainWindow):
         logger.info("[UI] Escape pressed: triggering interruption.")
         self.activity_log.append_log("USER", "Interrupted (Escape)")
         try:
-            from speech.speak import interrupt_speech
+            from services.voice.speak import interrupt_speech
             interrupt_speech()
         except Exception:
             pass

@@ -18,7 +18,7 @@ from core.planner.interfaces import IPlanner
 from core.planner.schemas import PlannedTask, PlannerOutput
 from core.planner.validator import PlanValidator, PlanValidationError
 from core.session.context import SessionContext, TurnContext
-from tools.contracts.registry import ToolRegistry
+from execution.tools.registry import ToolRegistry
 from models.resource_manager.interfaces import IModelResourceManager
 from models.resource_manager.requests import ModelRequest, ModelRole, ModelPriority
 

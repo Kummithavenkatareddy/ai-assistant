@@ -10,9 +10,9 @@ from typing import Optional, List, Dict, Any
 
 from core.task_graph.states import TaskPriority, TaskStatus, is_legal_transition
 from core.task_graph.errors import InvalidStateTransitionError
-from core.session.identifiers import generate_task_id, generate_idempotency_key
+from contracts.execution_identity import generate_task_id, generate_idempotency_key
 from core.cancellation.token import CancellationToken
-from core.results.action_result import ActionResult
+from contracts.action_result import ActionResult
 
 
 @dataclass

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Any
-from core.results.action_result import ActionResult
+from contracts.action_result import ActionResult
 
 
 @dataclass

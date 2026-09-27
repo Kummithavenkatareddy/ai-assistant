@@ -161,7 +161,7 @@ def ask_ai_general(prompt: str) -> str:
     Queries active cloud provider via AI Gateway.
     Uses centralized gateway routing policy.
     """
-    import ai
+    import providers.llm as ai
     try:
         res = ai.generate_chat(prompt=prompt, policy="cloud_agent")
         return res["text"]

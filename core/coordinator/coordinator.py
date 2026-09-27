@@ -36,7 +36,7 @@ from core.task_graph.task_graph import TaskGraph
 from core.task_graph.states import TaskStatus
 from core.system_events.event import SystemEvent
 from core.system_events.event_types import SystemEventType
-from tools.contracts.registry import ToolRegistry
+from execution.tools.registry import ToolRegistry
 from models.resource_manager.interfaces import IModelResourceManager
 from models.resource_manager.requests import ModelRequest, ModelRole, ModelPriority
 

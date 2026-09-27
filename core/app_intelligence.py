@@ -15,7 +15,7 @@ APP_INTENTS = {
 class AppResolver:
     """Delegates application launching to os-level launchers."""
     def resolve_and_launch(self, app: str) -> bool:
-        from actions.app_actions import open_app
+        from execution.drivers.desktop.app_actions import open_app
         res = open_app(app)
         return res.success if hasattr(res, 'success') else res
 

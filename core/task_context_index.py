@@ -118,7 +118,7 @@ class TaskContextIndex:
 
         if generate_embed:
             try:
-                from ai.gateway import generate_embeddings
+                from providers.llm.gateway import generate_embeddings
                 res = generate_embeddings(semantic_text)
                 embedding = res.get("embedding", [])
             except Exception as e:
@@ -190,7 +190,7 @@ class TaskContextIndex:
         # 1. Vector cosine similarity if embedding is present
         if task_embed:
             try:
-                from ai.gateway import generate_embeddings
+                from providers.llm.gateway import generate_embeddings
                 q_res = generate_embeddings(clean_q)
                 q_embed = q_res.get("embedding", [])
                 if q_embed:
@@ -242,7 +242,7 @@ class TaskContextIndex:
             task_embed = entry.get("embedding", [])
             if task_embed:
                 try:
-                    from ai.gateway import generate_embeddings
+                    from providers.llm.gateway import generate_embeddings
                     q_res = generate_embeddings(query)
                     q_embed = q_res.get("embedding", [])
                     if q_embed:

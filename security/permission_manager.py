@@ -12,7 +12,7 @@ from enum import Enum, auto
 from dataclasses import dataclass
 
 from logs.logger import logger
-from actions import terminal_actions
+from execution.drivers.desktop import terminal_actions
 from core.intent_result import IntentResult
 
 

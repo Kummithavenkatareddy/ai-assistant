@@ -69,6 +69,13 @@ def set_foreground_active(active: bool) -> None:
             _active_foreground_count = max(0, _active_foreground_count - 1)
 
 
+def reset_foreground_active() -> None:
+    """Explicitly reset active foreground operation count to zero."""
+    global _active_foreground_count
+    with _fg_lock:
+        _active_foreground_count = 0
+
+
 def set_request_metadata(
     source: Optional[str] = None,
     trigger: Optional[str] = None,

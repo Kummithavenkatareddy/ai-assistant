@@ -18,27 +18,27 @@ from typing import Optional, List, Dict, Any, Tuple
 from PIL import Image
 
 from logs.logger import logger
-from vision.models import (
+from contracts.vision import (
     BoundingBox,
     DetectedElement,
     VisualScene,
     CaptureResult,
 )
-from vision.object_cache import ObjectCache
-from vision.screen_capture import (
+from services.vision.object_cache import ObjectCache
+from services.vision.screen_capture import (
     capture_entire_screen,
     capture_active_window,
     capture_region,
 )
-from vision.providers.base_provider import VisionProviderBase
-from vision.providers.gemini_provider import GeminiVisionProvider
-from vision.providers.ollama_provider import OllamaVisionProvider
+from providers.vision.base_provider import VisionProviderBase
+from providers.vision.gemini_provider import GeminiVisionProvider
+from providers.vision.ollama_provider import OllamaVisionProvider
 
 # New visual grounding imports
-from vision.ui_grounding import GroundedElement, ground_scene_elements
-from vision.scene_tracker import SceneTracker
-from vision.spatial_reasoner import SpatialReasoner
-from vision.ranking_engine import RankingEngine, resolve_ordinal_match
+from services.vision.ui_grounding import GroundedElement, ground_scene_elements
+from services.vision.scene_tracker import SceneTracker
+from services.vision.spatial_reasoner import SpatialReasoner
+from services.vision.ranking_engine import RankingEngine, resolve_ordinal_match
 
 from enum import Enum
 
@@ -132,7 +132,7 @@ class VisionManager:
         from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
         try:
-            from ai.providers.factory import get_provider
+            from providers.llm.factory import get_provider
             local_prov = get_provider("local")
             res = local_prov.vision(prompt=prompt, image_data=image)
             raw_text = res.get("text", "")

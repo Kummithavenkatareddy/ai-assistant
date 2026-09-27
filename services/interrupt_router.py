@@ -1,7 +1,7 @@
 import re
 from typing import Optional
 from logs.logger import logger
-from speech.speak import interrupt_speech
+from services.voice.speak import interrupt_speech
 
 
 INTERRUPT_PATTERNS = [

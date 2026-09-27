@@ -111,7 +111,7 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
 
     # 1. WhatsApp Fast-Path
     try:
-        from whatsapp.whatsapp_intent_parser import parse_whatsapp_intent
+        from orchestration.fast_path.whatsapp_parser import parse_whatsapp_intent
         wa_parsed = parse_whatsapp_intent(text)
         if wa_parsed and not wa_parsed.get("error"):
             contact_val = wa_parsed.get("contact", "")

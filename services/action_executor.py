@@ -6,9 +6,10 @@ from security.permission_manager import get_permission_manager, RiskLevel
 from services.speech_service import SpeechService
 from core.intent_result import IntentResult
 
-from actions import app_actions, terminal_actions, vision_actions
-from browser import browser_controller
-from whatsapp import sender as wa_sender
+from execution.drivers.desktop import app_actions, terminal_actions
+from services.vision import vision_actions
+from execution.drivers.browser import controller as browser_controller
+from execution.drivers.whatsapp import sender as wa_sender
 from memory.memory_manager import get_memory
 
 from core.models import ActionResult
@@ -24,7 +25,7 @@ class ActionExecutor:
         self._wake_word_service = wake_word_service
         self.permissions = get_permission_manager()
         from core.app_intelligence import AppIntelligence, AppResolver, APP_INTENTS
-        from actions.app_actions import _REGISTRY
+        from execution.drivers.desktop.app_actions import _REGISTRY
         self.app_intelligence = AppIntelligence(AppResolver(), _REGISTRY, APP_INTENTS)
         self.custom_handlers: Dict[str, Any] = {}
 
@@ -74,7 +75,7 @@ class ActionExecutor:
         """
         _CONFIDENCE_THRESHOLD = 0.65
         try:
-            from ai.providers.factory import get_provider
+            from providers.llm.factory import get_provider
             local_prov = get_provider("local")
             res = local_prov.vision(
                 prompt=(
@@ -215,7 +216,7 @@ class ActionExecutor:
                     error_type="AMBIGUOUS_ACTION_ARGUMENTS"
                 )
 
-            from whatsapp.whatsapp_intent_parser import normalize_whatsapp_contact
+            from orchestration.fast_path.whatsapp_parser import normalize_whatsapp_contact
             contact_name = normalize_whatsapp_contact(contact_name)
             parameters["contact"] = contact_name
 
@@ -351,6 +352,22 @@ class ActionExecutor:
                 metadata={"confirmation_id": pending.confirmation_id, "prompt": prompt_str}
             )
 
+        # 2.5 Shadow Mode Side-Effect Interception
+        from core.runtime_mode import RuntimeMode, get_runtime_mode
+        if get_runtime_mode() == RuntimeMode.SHADOW and action not in ("memory_recall", "screen_analyze", "describe_screen"):
+            duration = round(time.time() - start_time, 3)
+            return ActionExecutionResult(
+                success=True,
+                action=action,
+                execution_time=duration,
+                verification="[SHADOW_DRY_RUN] Simulated execution without side effects.",
+                failure_reason="",
+                status_string="success",
+                verified=True,
+                verification_status="OK",
+                metadata={"shadow_suppressed": True}
+            )
+
         # 3. Route to specific handlers
         try:
             status_str = self._route_action(action, parameters)
@@ -418,7 +435,7 @@ class ActionExecutor:
 
         elif action == "browser_open":
             url = parameters.get("url", "")
-            from browser.url_normalizer import normalize_url
+            from capabilities.browser.url_normalizer import normalize_url
             url = normalize_url(url)
             parameters["url"] = url
             logger.info(f"[FOREGROUND][ACTION] browser_open requested: url={url!r}")
@@ -450,10 +467,10 @@ class ActionExecutor:
         elif action == "browser_search":
             engine = parameters.get("engine", "google")
             query = parameters.get("query", "")
-            from services.browser.website_resolver import resolve_website
+            from capabilities.browser.website_resolver import resolve_website
             site_key, conf = resolve_website(engine)
             if conf >= 0.8 and site_key in ("youtube", "prime", "hotstar", "bookmyshow", "abhibus", "redbus"):
-                from services.browser.browser_intent import BrowserIntent
+                from capabilities.browser.intent import BrowserIntent
                 intent = BrowserIntent(
                     action="SEARCH",
                     site=site_key,
@@ -476,7 +493,7 @@ class ActionExecutor:
                 return "success" if ok else "failure"
 
         elif action in ("browser_intent", "website_search", "movie_search", "bus_search", "browser_play", "play_video", "github_repo_search", "browser_navigate_section"):
-            from services.browser.browser_intent import BrowserIntent
+            from capabilities.browser.intent import BrowserIntent
             site = parameters.get("site") or parameters.get("engine", "generic")
             if action == "movie_search":
                 intent_action = "SEARCH_MOVIE"
@@ -516,7 +533,7 @@ class ActionExecutor:
         elif action == "whatsapp_send":
             contact_name = parameters.get("contact", "") or parameters.get("target", "")
             message = parameters.get("message", "") or parameters.get("text", "")
-            from whatsapp.whatsapp_intent_parser import normalize_whatsapp_contact
+            from orchestration.fast_path.whatsapp_parser import normalize_whatsapp_contact
             contact_name = normalize_whatsapp_contact(contact_name)
             parameters["contact"] = contact_name
             is_bulk = parameters.get("is_bulk", False) or str(contact_name).lower().strip() in ("all", "all contacts", "all my contacts", "everyone", "broadcast")
@@ -529,7 +546,7 @@ class ActionExecutor:
                     parameters["recipient_type"] = parameters.get("recipient_type") or "NAME"
 
             logger.info(f"[ActionPipeline] WhatsApp execution payload: contact={contact_name} recipient_type={parameters.get('recipient_type')} message={message} phone={parameters.get('phone')}")
-            from automation.desktop_automation_router import ExecutionCoordinator, AutomationAction
+            from execution.drivers.desktop import ExecutionCoordinator, AutomationAction
             coordinator = ExecutionCoordinator()
             act = AutomationAction(
                 action_type="whatsapp_send",
@@ -602,7 +619,7 @@ class ActionExecutor:
             question = parameters.get("question", "What is on my screen?")
             try:
                 # Local-first: attempt on-device vision grounding
-                from vision.screen_capture import capture_entire_screen
+                from services.vision.screen_capture import capture_entire_screen
                 capture = capture_entire_screen()
                 local_result = self._try_local_vision_analysis(capture.image)
 
@@ -654,7 +671,7 @@ class ActionExecutor:
             question = parameters.get("question", "Describe everything visible on my screen.")
             try:
                 # Local-first: attempt on-device vision grounding
-                from vision.screen_capture import capture_entire_screen
+                from services.vision.screen_capture import capture_entire_screen
                 capture = capture_entire_screen()
                 local_result = self._try_local_vision_analysis(capture.image)
 
@@ -703,7 +720,7 @@ class ActionExecutor:
             question = parameters.get("question", "Summarize what is on my screen.")
             try:
                 # Local-first: attempt on-device vision grounding
-                from vision.screen_capture import capture_entire_screen
+                from services.vision.screen_capture import capture_entire_screen
                 capture = capture_entire_screen()
                 local_result = self._try_local_vision_analysis(capture.image)
 
@@ -745,7 +762,7 @@ class ActionExecutor:
             question = parameters.get("question", "Identify and explain any errors visible on my screen.")
             try:
                 # Local-first: attempt on-device vision grounding
-                from vision.screen_capture import capture_entire_screen
+                from services.vision.screen_capture import capture_entire_screen
                 capture = capture_entire_screen()
                 local_result = self._try_local_vision_analysis(capture.image)
 
@@ -833,7 +850,7 @@ class ActionExecutor:
             return "error"
 
     def _execute_click_with_recovery(self, parameters: dict) -> str:
-        from automation import AutomationAction, ExecutionCoordinator
+        from execution.drivers.desktop import AutomationAction, ExecutionCoordinator
         from core.exceptions import ElementNotFoundError
 
         target = parameters.get("target", "")
@@ -857,7 +874,7 @@ class ActionExecutor:
         return "success"
 
     def _execute_input_with_recovery(self, parameters: dict) -> str:
-        from automation import AutomationAction, ExecutionCoordinator
+        from execution.drivers.desktop import AutomationAction, ExecutionCoordinator
         from core.exceptions import ElementNotFoundError
 
         target = parameters.get("target", "")
@@ -892,7 +909,7 @@ class ActionExecutor:
         
         # Verify app open focus success
         if action_type == "open_app":
-            from actions.app_actions import verify_active_app
+            from execution.drivers.desktop.app_actions import verify_active_app
             return verify_active_app(target, timeout=2.0)
             
         elif action_type in ("click_element", "input_text"):
@@ -914,69 +931,14 @@ class ActionExecutor:
         return True
 
     def _get_spotify_hwnd(self) -> Optional[int]:
-        """Finds Spotify's primary Chrome_WidgetWin_1 window using ctypes desktop enumeration."""
-        try:
-            import ctypes
-            from ctypes import wintypes
-            import psutil
-
-            user32 = ctypes.windll.user32
-            h_desk = user32.OpenDesktopW("default", 0, False, 0x01FF)
-            if h_desk:
-                user32.SetThreadDesktop(h_desk)
-
-            found_hwnd = None
-
-            def enum_proc(hwnd, lparam):
-                nonlocal found_hwnd
-                cls_buff = ctypes.create_unicode_buffer(256)
-                user32.GetClassNameW(hwnd, cls_buff, 256)
-                cls_val = cls_buff.value
-                if cls_val in ("Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "SpotifyMainWindow"):
-                    pid = wintypes.DWORD()
-                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                    try:
-                        pname = psutil.Process(pid.value).name().lower()
-                    except Exception:
-                        pname = ""
-                    if "spotify" in pname:
-                        try:
-                            if user32.IsHungAppWindow(hwnd):
-                                return True
-                        except Exception:
-                            pass
-                        found_hwnd = hwnd
-                        return False
-                return True
-
-            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-            user32.EnumDesktopWindows.argtypes = [wintypes.HANDLE, WNDENUMPROC, wintypes.LPARAM]
-            user32.EnumDesktopWindows.restype = wintypes.BOOL
-
-            cb = WNDENUMPROC(enum_proc)
-            if h_desk:
-                user32.EnumDesktopWindows(h_desk, cb, 0)
-            else:
-                user32.EnumWindows(cb, 0)
-
-            return found_hwnd
-        except Exception as exc:
-            logger.debug(f"[ActionExecutor] Error in _get_spotify_hwnd: {exc}")
-            return None
+        """Finds Spotify's primary window via canonical SpotifyDriver."""
+        from execution.drivers.spotify.driver import SpotifyDriver
+        return SpotifyDriver.get_spotify_hwnd()
 
     def _focus_spotify_window(self) -> bool:
-        """Brings Spotify window to the foreground if present."""
-        try:
-            import ctypes
-            user32 = ctypes.windll.user32
-            hwnd = self._get_spotify_hwnd()
-            if hwnd:
-                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                user32.SetForegroundWindow(hwnd)
-                return True
-        except Exception as e:
-            logger.debug(f"[ActionExecutor] Could not focus Spotify window: {e}")
-        return False
+        """Brings Spotify window to the foreground via canonical SpotifyDriver."""
+        from execution.drivers.spotify.driver import SpotifyDriver
+        return SpotifyDriver.focus_spotify_window()
 
     def _execute_spotify_search(self, query: str, parameters: dict) -> str:
         """Searches Spotify via Ctrl+K and verifies search results render."""
@@ -997,7 +959,7 @@ class ActionExecutor:
 
         hwnd = self._get_spotify_hwnd()
         if not hwnd:
-            from actions.app_actions import verify_spotify_readiness
+            from execution.drivers.desktop.app_actions import verify_spotify_readiness
             is_ready, reason, found_h = verify_spotify_readiness(timeout=4.0)
             if is_ready and found_h:
                 hwnd = found_h
@@ -1089,7 +1051,7 @@ class ActionExecutor:
 
         hwnd = self._get_spotify_hwnd()
         if not hwnd:
-            from actions.app_actions import verify_spotify_readiness
+            from execution.drivers.desktop.app_actions import verify_spotify_readiness
             is_ready, reason, found_h = verify_spotify_readiness(timeout=4.0)
             if is_ready and found_h:
                 hwnd = found_h

@@ -5,8 +5,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import Any
 from logs.logger import logger
-from brain.rule_engine import RuleEngine
-from brain.gemini_client import ask_gemini, AIUnavailableException
+from orchestration.fast_path.rule_engine import RuleEngine
+from providers.llm.gemini_client import ask_gemini, AIUnavailableException
 from core.intent_result import IntentResult
 from core.exceptions import LocalInferenceError
 
@@ -294,7 +294,7 @@ def _local_llm(text: str, fallback_count: int = 0) -> Any:
     Attempts intent resolution via external local model endpoint.
     Raises LocalInferenceError on failure so caller can cascade to cloud.
     """
-    from ai.providers.factory import get_provider
+    from providers.llm.factory import get_provider
 
     # Build context-enriched user prompt
     context = ""
@@ -349,7 +349,7 @@ def route_intent(text: str) -> Any:
     Unified AI intent router.
     Rule Engine (Deterministic) → External Local Model Endpoint → Cloud Fallbacks (Gemini → OpenRouter) → Safe Response
     """
-    import ai
+    import providers.llm as ai
     global last_llm_sec
     start_time = time.time()
     try:

@@ -9,8 +9,8 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFrame, QGridLayout
 )
 from PySide6.QtCore import Qt, Signal
-from voice_runtime.audio_runtime import get_audio_runtime
-from voice_runtime.tts_runtime import get_tts_runtime
+from services.audio.audio_runtime import get_audio_runtime
+from pipelines.voice.tts_runtime import get_tts_runtime
 
 
 class AudioDiagnosticsWidget(QWidget):

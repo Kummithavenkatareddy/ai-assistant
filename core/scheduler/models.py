@@ -10,7 +10,7 @@ from typing import Optional, List, Dict, Any
 from core.task_graph.task_graph import TaskGraph
 from core.cancellation.token import CancellationToken
 from core.task_graph.states import TaskPriority
-from core.results.action_result import ActionResult
+from contracts.action_result import ActionResult
 
 
 @dataclass

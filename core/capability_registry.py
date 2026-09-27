@@ -42,6 +42,7 @@ class CapabilityActionSpec:
     requires_confirmation: bool = False
     is_critical: bool = True
     retry_policy: Dict[str, Any] = field(default_factory=lambda: {"max_retries": 1, "retry_delay": 1.0})
+    tool_name: Optional[str] = None  # Canonical ToolRegistry tool identifier
 
     def validate_inputs(self, provided_inputs: Dict[str, Any]) -> Tuple[bool, List[str]]:
         """Validate whether all required inputs are present."""
@@ -106,163 +107,22 @@ class CapabilityRegistry:
         """Register verified capabilities for known applications."""
         
         # -------------------------------------------------------------
-        # 1. SPOTIFY
+        # 1. SPOTIFY (canonical definition from capabilities.spotify)
         # -------------------------------------------------------------
-        spotify = ApplicationCapability(
-            app_name="spotify",
-            registration_type=ApplicationRegistrationType.REGISTERED_APPLICATION,
-            display_name="Spotify",
-            aliases=["spotify", "music", "spotify music"],
-        )
-        spotify.register_action(CapabilityActionSpec(
-            action_name="open",
-            description="Launch or focus Spotify application",
-            executor_delegate="SamHarness",
-            verification_strategy="process_window_check",
-        ))
-        spotify.register_action(CapabilityActionSpec(
-            action_name="verify_ready",
-            description="Verify Spotify UI is loaded and responsive",
-            executor_delegate="ActionExecutor",
-            verification_strategy="ui_ready_check",
-        ))
-        spotify.register_action(CapabilityActionSpec(
-            action_name="search",
-            description="Search for a track, album, or artist on Spotify",
-            required_inputs=["query"],
-            executor_delegate="ActionExecutor",
-            verification_strategy="ui_focus_check",
-        ))
-        spotify.register_action(CapabilityActionSpec(
-            action_name="play",
-            description="Play music or resume playback",
-            optional_inputs=["track", "query"],
-            executor_delegate="ActionExecutor",
-            verification_strategy="playback_state_check",
-        ))
-        spotify.register_action(CapabilityActionSpec(
-            action_name="pause",
-            description="Pause Spotify playback",
-            executor_delegate="ActionExecutor",
-            verification_strategy="playback_state_check",
-        ))
-        spotify.register_action(CapabilityActionSpec(
-            action_name="resume",
-            description="Resume Spotify playback",
-            executor_delegate="ActionExecutor",
-            verification_strategy="playback_state_check",
-        ))
-        spotify.register_action(CapabilityActionSpec(
-            action_name="verify_playback",
-            description="Verify Spotify is currently playing audio",
-            executor_delegate="ActionExecutor",
-            verification_strategy="playback_state_check",
-        ))
-        self.register_application(spotify)
+        from capabilities.spotify.capability import get_spotify_capability
+        self.register_application(get_spotify_capability())
 
         # -------------------------------------------------------------
-        # 2. WHATSAPP
+        # 2. WHATSAPP (canonical definition from capabilities.whatsapp)
         # -------------------------------------------------------------
-        whatsapp = ApplicationCapability(
-            app_name="whatsapp",
-            registration_type=ApplicationRegistrationType.REGISTERED_APPLICATION,
-            display_name="WhatsApp Desktop",
-            aliases=["whatsapp", "whats app", "wa"],
-        )
-        whatsapp.register_action(CapabilityActionSpec(
-            action_name="open",
-            description="Launch or focus WhatsApp",
-            executor_delegate="SamHarness",
-            verification_strategy="process_window_check",
-        ))
-        whatsapp.register_action(CapabilityActionSpec(
-            action_name="resolve_contact",
-            description="Resolve recipient contact in WhatsApp",
-            required_inputs=["recipient"],
-            output_fields=["contact_resolved", "phone_or_jid"],
-            executor_delegate="ActionExecutor",
-            verification_strategy="contact_resolution_check",
-        ))
-        whatsapp.register_action(CapabilityActionSpec(
-            action_name="compose_message",
-            description="Compose text message in WhatsApp chat",
-            required_inputs=["message"],
-            optional_inputs=["recipient"],
-            output_fields=["draft_ready"],
-            executor_delegate="ActionExecutor",
-            verification_strategy="chat_input_focused_check",
-        ))
-        whatsapp.register_action(CapabilityActionSpec(
-            action_name="request_confirmation",
-            description="Request explicit user confirmation before sending",
-            required_inputs=["recipient", "message"],
-            executor_delegate="ConfirmationManager",
-            verification_strategy="user_confirmation_check",
-            requires_confirmation=True,
-        ))
-        whatsapp.register_action(CapabilityActionSpec(
-            action_name="send_message",
-            description="Send composed message to WhatsApp recipient",
-            required_inputs=["recipient", "message"],
-            output_fields=["delivery_status"],
-            executor_delegate="ActionExecutor",
-            verification_strategy="delivery_status_check",
-            requires_confirmation=True,  # Safety Invariant: confirmation required
-        ))
-        whatsapp.register_action(CapabilityActionSpec(
-            action_name="verify_delivery",
-            description="Verify message sent and delivered in chat window",
-            required_inputs=["recipient"],
-            executor_delegate="ActionExecutor",
-            verification_strategy="delivery_status_check",
-        ))
-        self.register_application(whatsapp)
+        from capabilities.whatsapp.capability import get_whatsapp_capability
+        self.register_application(get_whatsapp_capability())
 
         # -------------------------------------------------------------
-        # 3. GOOGLE CHROME / BROWSER
+        # 3. GOOGLE CHROME / BROWSER (canonical definition from capabilities.browser)
         # -------------------------------------------------------------
-        chrome = ApplicationCapability(
-            app_name="chrome",
-            registration_type=ApplicationRegistrationType.REGISTERED_APPLICATION,
-            display_name="Google Chrome / Browser",
-            aliases=["chrome", "google chrome", "browser", "web browser", "edge", "msedge"],
-        )
-        chrome.register_action(CapabilityActionSpec(
-            action_name="open",
-            description="Launch or focus Google Chrome browser",
-            executor_delegate="SamHarness",
-            verification_strategy="process_window_check",
-        ))
-        chrome.register_action(CapabilityActionSpec(
-            action_name="search",
-            description="Search the web via browser engine",
-            required_inputs=["query"],
-            output_fields=["search_result", "search_url"],
-            executor_delegate="ActionExecutor",
-            verification_strategy="dom_result_check",
-        ))
-        chrome.register_action(CapabilityActionSpec(
-            action_name="navigate",
-            description="Navigate to a specific URL",
-            required_inputs=["url"],
-            executor_delegate="ActionExecutor",
-            verification_strategy="dom_result_check",
-        ))
-        chrome.register_action(CapabilityActionSpec(
-            action_name="extract_result",
-            description="Extract text/content from search results or page",
-            required_inputs=["query"],
-            output_fields=["extracted_text", "summary"],
-            executor_delegate="ActionExecutor",
-            verification_strategy="dom_result_check",
-        ))
-        chrome.register_action(CapabilityActionSpec(
-            action_name="close",
-            description="Close the browser window",
-            executor_delegate="SamHarness",
-            verification_strategy="process_closed_check",
-        ))
-        self.register_application(chrome)
+        from capabilities.browser.capability import get_browser_capability
+        self.register_application(get_browser_capability())
 
         # -------------------------------------------------------------
         # 4. MICROSOFT WORD

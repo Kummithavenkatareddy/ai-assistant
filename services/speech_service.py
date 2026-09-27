@@ -1,7 +1,7 @@
 import threading
 from typing import Optional
-from speech.speak import speak
-from speech.listen import listen, listen_quick, last_metrics
+from services.voice.speak import speak
+from services.voice.listen import listen, listen_quick, last_metrics
 from services.tts_service import get_tts_service
 
 class SpeechService:

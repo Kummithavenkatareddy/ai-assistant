@@ -130,21 +130,21 @@ def main() -> None:
         logger.info("[SAM_SHUTDOWN] STEP=2_STOP_WAKE_DETECTION")
         logger.info("[SAM_SHUTDOWN] STEP=3_STOP_MICROPHONE")
         try:
-            from voice_runtime.speech_input_runtime import get_speech_input_runtime
+            from pipelines.voice.speech_input_runtime import get_speech_input_runtime
             get_speech_input_runtime().shutdown()
         except Exception:
             pass
 
         logger.info("[SAM_SHUTDOWN] STEP=4_FINISH_STOP_TTS")
         try:
-            from voice_runtime.tts_runtime import get_tts_runtime
+            from pipelines.voice.tts_runtime import get_tts_runtime
             get_tts_runtime().shutdown()
         except Exception:
             pass
 
         logger.info("[SAM_SHUTDOWN] STEP=5_DRAIN_CLOSE_SPEAKER")
         try:
-            from voice_runtime.audio_runtime import get_audio_runtime
+            from services.audio.audio_runtime import get_audio_runtime
             get_audio_runtime().shutdown()
         except Exception:
             pass

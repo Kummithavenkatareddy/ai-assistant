@@ -38,7 +38,7 @@ Rules:
         active_provider = os.getenv("AI_PROVIDER", "").lower().strip()
         if active_provider:
             try:
-                import ai
+                import providers.llm as ai
                 logger.info(f"[GreetingEngine] Querying Gateway provider: {active_provider}...")
                 res = ai.generate_chat(
                     prompt=prompt,
@@ -55,7 +55,7 @@ Rules:
         # Fallback to Gemini if active provider was not Gemini and failed
         if not greeting and active_provider != "gemini":
             try:
-                import ai
+                import providers.llm as ai
                 logger.info("[GreetingEngine] Querying fallback provider: gemini...")
                 res = ai.generate_chat(
                     prompt=prompt,

@@ -8,11 +8,11 @@ and manages push-to-talk interactions via AudioRuntime and TTSRuntime.
 import threading
 from typing import Optional
 from logs.logger import logger
-from voice_runtime.audio_runtime import get_audio_runtime
-from voice_runtime.tts_runtime import get_tts_runtime
-from voice_runtime.speech_input_runtime import get_speech_input_runtime
-from voice_runtime.audio_input_runtime import get_audio_input_runtime
-from voice_runtime.runtime_state import AudioDeviceStatus
+from services.audio.audio_runtime import get_audio_runtime
+from pipelines.voice.tts_runtime import get_tts_runtime
+from pipelines.voice.speech_input_runtime import get_speech_input_runtime
+from services.audio.audio_input_runtime import get_audio_input_runtime
+from services.voice.runtime_state import AudioDeviceStatus
 
 
 class AudioController:

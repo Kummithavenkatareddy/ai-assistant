@@ -10,7 +10,7 @@ from typing import Dict, Any, Optional
 
 from core.system_events.event_types import SystemEventType
 from core.system_events.metadata import EventMetadata
-from core.session.identifiers import generate_correlation_id
+from contracts.execution_identity import generate_correlation_id
 
 
 @dataclass

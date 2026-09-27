@@ -1,4 +1,4 @@
-import ai
+import providers.llm as ai
 from logs.logger import logger
 
 def ask_ollama(prompt: str) -> str:

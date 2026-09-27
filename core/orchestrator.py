@@ -426,7 +426,7 @@ class Orchestrator:
 
         if wf_type_str in ("WHATSAPP", "WHATSAPP_SEND"):
             if use_langgraph or p.get("use_langgraph"):
-                from core.langgraph_workflow import LangGraphWhatsAppWorkflow
+                from workflows.whatsapp.langgraph_workflow import LangGraphWhatsAppWorkflow
                 wf = LangGraphWhatsAppWorkflow(
                     goal_id=g_id,
                     session_id=session_id,
@@ -435,6 +435,7 @@ class Orchestrator:
                     require_confirmation=bool(p.get("require_confirmation", True)),
                 )
             else:
+                from workflows.whatsapp.workflow import WhatsAppWorkflowStateMachine
                 wf = WhatsAppWorkflowStateMachine(
                     goal_id=g_id,
                     session_id=session_id,
@@ -951,7 +952,7 @@ class Orchestrator:
                     target_task_id=target_tid,
                     plan=retry_plan if retry_plan else ([retry_act] if retry_act else []),
                     reason="RETRY_PREVIOUS_FAILED_TASK",
-                    metadata=dict(turn_meta, retry_task=retryable)
+                    metadata=dict(turn_meta, retry_task=retryable, is_retry=True)
                 )
             else:
                 logger.info("[Orchestrator] RETRY_REQUEST: No retryable task available.")

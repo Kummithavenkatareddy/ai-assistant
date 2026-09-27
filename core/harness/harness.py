@@ -76,7 +76,14 @@ def is_valid_contact_name(text: str) -> bool:
 
 class SamHarness:
     """
-    Authoritative coordinator for user inputs, task ownership, and execution lifecycle.
+    Execution capability helper for deterministic application actions (e.g., open_app).
+
+    ARCHITECTURAL BOUNDARY (Phase A):
+    - SamHarness is strictly an execution capability and helper.
+    - SamHarness must NOT decide global task ownership.
+    - SamHarness must NOT decide whether a request is a new task.
+    - SamHarness must NOT independently classify arbitrary user intent.
+    - SamHarness must NOT bypass the central Orchestrator.
     """
 
     def __init__(self, scheduler=None) -> None:
@@ -88,12 +95,12 @@ class SamHarness:
         return self._scheduler
 
     # ------------------------------------------------------------------
-    # Task Ownership & Orchestration Decision Layer
+    # Task Ownership & Orchestration Decision Layer (Delegated)
     # ------------------------------------------------------------------
     def is_new_command(self, input_text: str) -> Tuple[bool, str, Dict[str, Any]]:
         """
-        Determines whether the input is an independent, newly triggered command.
-        Delegates to central Orchestrator.
+        [DEPRECATED DELEGATE] Task ownership authority belongs strictly to Orchestrator.
+        Delegates unconditionally to central Orchestrator.
         """
         from core.orchestrator import get_orchestrator
         return get_orchestrator().is_new_command(input_text)
@@ -104,9 +111,8 @@ class SamHarness:
         task_context: Optional[Any] = None
     ) -> Tuple[bool, Dict[str, Any], str]:
         """
-        Authoritative Orchestrator decision: Determines if new user input belongs
-        to an active pending task or should be routed independently.
-        Delegates to central Orchestrator.
+        [DEPRECATED DELEGATE] Task ownership authority belongs strictly to Orchestrator.
+        Delegates unconditionally to central Orchestrator.
         """
         from core.orchestrator import get_orchestrator
         return get_orchestrator().evaluate_task_ownership(input_text, task_context)
@@ -181,6 +187,9 @@ class SamHarness:
         task_metadata = dict(ctx.get("metadata", {}))
         task_metadata["deterministic_response"] = plan_data["deterministic_response"]
         task_metadata["harness_managed"] = True
+        task_metadata["execution_route"] = "DETERMINISTIC_COMMAND"
+        task_metadata["execution_mode"] = "DIRECT"
+        task_metadata["delegate"] = "SamHarness"
 
         task = self._get_scheduler().create_task(
             command=ctx["command"],

@@ -9,8 +9,8 @@ route cleanly through the single production TTS runtime.
 import threading
 from typing import Optional
 from logs.logger import logger
-from voice_runtime.tts_runtime import get_tts_runtime, TTSRuntime
-from voice_runtime.runtime_state import TTSState
+from pipelines.voice.tts_runtime import get_tts_runtime, TTSRuntime
+from services.voice.runtime_state import TTSState
 
 # Compatibility alias for legacy tests
 TTSWorkerThread = threading.Thread

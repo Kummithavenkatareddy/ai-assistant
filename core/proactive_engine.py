@@ -344,7 +344,7 @@ Respond ONLY with a JSON object in the following format:
 }}
 """
         try:
-            import ai
+            import providers.llm as ai
             from services.proactive_suggestion_engine import _clean_json_text
             with task_scope(
                 is_foreground=False,

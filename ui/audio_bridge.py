@@ -15,9 +15,9 @@ import scipy.signal
 from PySide6.QtCore import QObject, Signal
 from logs.logger import logger
 from core.events import emit_event
-from speech.audio_lock import acquire_microphone
-from speech.audio_utils import AudioDeviceManager
-from speech.stt_engine import get_stt_engine
+from services.audio.audio_lock import acquire_microphone
+from services.audio.audio_utils import AudioDeviceManager
+from providers.stt.faster_whisper import get_stt_engine
 from core.unified_input_pipeline import get_unified_pipeline
 
 

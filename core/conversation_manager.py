@@ -6,7 +6,7 @@ import time
 from typing import Optional, Dict, Any, List
 from logs.logger import logger
 from core.vision_interfaces import ContextInjector
-import ai
+import providers.llm as ai
 
 SYSTEM_PROMPT = """You are the Conversation Manager and Brain for Sam, an intelligent, personal desktop AI assistant.
 Your job is to analyze the user's input in the context of the conversation history, developer activities, and system memories, update the conversation state, and determine if the input is a conversational 'CHAT' or a desktop 'ACTION'.
@@ -58,6 +58,7 @@ PERSONALITY RULES:
 4. Sound like a capable assistant, not a debugging console.
    BAD: "I will attempt to...", "I failed...", "I am executing...", "Opening YouTube..."
    GOOD: "Done.", "I've opened Spotify.", "I've sent the message.", "I couldn't find that contact."
+5. MEMORY AND TASK AUTHORITY: The current user message and explicit task instructions ALWAYS take absolute precedence over background memories, historical preferences, or previous session summaries. Memories provide background context only and must NEVER override what the user explicitly requested right now.
 
 You must respond ONLY with a single valid JSON object following this format:
 {
@@ -112,8 +113,8 @@ def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
     Bypasses LLM planning & vision grounding for <100ms Tier 1 execution.
     """
     import re
-    from whatsapp.whatsapp_intent_parser import parse_whatsapp_intent
-    from browser.url_normalizer import normalize_url
+    from orchestration.fast_path.whatsapp_parser import parse_whatsapp_intent
+    from capabilities.browser.url_normalizer import normalize_url
 
     clean = text.strip().lower()
 
@@ -123,7 +124,7 @@ def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
         lower_t = text.lower()
         if any(kw in lower_t for kw in ("send", "message", "whatsapp", "tell")):
             try:
-                from whatsapp.whatsapp_semantic_normalizer import normalize_whatsapp_utterance_semantic
+                from orchestration.fast_path.whatsapp_normalizer import normalize_whatsapp_utterance_semantic
                 wa_parsed = normalize_whatsapp_utterance_semantic(text)
             except Exception as exc:
                 logger.debug(f"[ConversationManager] Semantic normalization skipped: {exc}")
@@ -200,7 +201,7 @@ def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
 
     # 3b. Structured Browser Intents (YouTube play, BookMyShow movie, Bus booking)
     try:
-        from services.browser.browser_intent import parse_browser_intent, BrowserAction
+        from capabilities.browser.intent import parse_browser_intent, BrowserAction
         b_intent = parse_browser_intent(clean)
         if b_intent:
             if b_intent.action == BrowserAction.PLAY.value:
@@ -275,6 +276,23 @@ def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
 
 
 
+def _sanitize_val_for_persistence(val: Any) -> Any:
+    """Sanitizes sensitive tokens, API keys, and credentials before persisting conversation state."""
+    if isinstance(val, str):
+        res = val
+        for key_env in ("OPENROUTER_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "SPOTIFY_CLIENT_SECRET", "ELEVENLABS_API_KEY", "PICOVOICE_ACCESS_KEY"):
+            k_val = os.getenv(key_env, "").strip("'\" \t\r\n")
+            if k_val and len(k_val) > 6 and k_val in res:
+                res = res.replace(k_val, f"{k_val[:3]}...{k_val[-3:]}")
+        res = re.sub(r'Bearer\s+[A-Za-z0-9\-._~+/]+=*', 'Bearer [REDACTED]', res)
+        return res
+    elif isinstance(val, dict):
+        return {k: _sanitize_val_for_persistence(v) for k, v in val.items()}
+    elif isinstance(val, list):
+        return [_sanitize_val_for_persistence(item) for item in val]
+    return val
+
+
 class ConversationManager:
     """Manages persistent session conversation, memory contextualization, and classification routing."""
 
@@ -333,15 +351,15 @@ class ConversationManager:
         try:
             state = {
                 "conversation_id": self.conversation_id,
-                "last_user_message": self.last_user_message,
-                "last_assistant_message": self.last_assistant_message,
-                "active_topic": self.active_topic,
-                "current_task": self.current_task,
+                "last_user_message": _sanitize_val_for_persistence(self.last_user_message),
+                "last_assistant_message": _sanitize_val_for_persistence(self.last_assistant_message),
+                "active_topic": _sanitize_val_for_persistence(self.active_topic),
+                "current_task": _sanitize_val_for_persistence(self.current_task),
                 "user_mood": self.user_mood,
-                "pending_question": self.pending_question,
-                "recent_actions": self.recent_actions,
-                "conversation_summary": self.conversation_summary,
-                "messages": self.messages
+                "pending_question": _sanitize_val_for_persistence(self.pending_question),
+                "recent_actions": _sanitize_val_for_persistence(self.recent_actions),
+                "conversation_summary": _sanitize_val_for_persistence(self.conversation_summary),
+                "messages": _sanitize_val_for_persistence(self.messages)
             }
             from memory.memory_manager import get_memory
             get_memory().preferences.set("conversation_state", json.dumps(state))
@@ -532,7 +550,7 @@ class ConversationManager:
         # Intercept visual candidate selections if there's a pending visual ambiguity check
         if self.visual_candidates:
             from core.vision_manager import get_vision_manager
-            from vision.ui_grounding import GroundedElement
+            from services.vision.ui_grounding import GroundedElement
             
             candidates = [GroundedElement.from_dict(d) for d in self.visual_candidates]
             match_idx = None
@@ -711,7 +729,7 @@ class ConversationManager:
 
         elif lower_text in ("try again", "retry", "retry task", "retry action"):
             try:
-                from browser.browser_automation_manager import BrowserAutomationManager
+                from execution.drivers.browser.automation_manager import BrowserAutomationManager
                 bam = BrowserAutomationManager.get()
                 handled, retry_msg, retry_res = bam.retry_last_task()
                 if handled:
@@ -824,8 +842,8 @@ class ConversationManager:
             plan = data.get("plan", [])
             
             if classification == "ACTION":
-                from browser.url_normalizer import normalize_url
-                from whatsapp.whatsapp_intent_parser import normalize_whatsapp_contact
+                from capabilities.browser.url_normalizer import normalize_url
+                from orchestration.fast_path.whatsapp_parser import normalize_whatsapp_contact
                 for item in plan:
                     if isinstance(item, dict):
                         if item.get("action") == "browser_open" and "url" in item:

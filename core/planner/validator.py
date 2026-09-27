@@ -20,7 +20,7 @@ from core.task_graph.errors import (
     DuplicateTaskError,
     TaskNotFoundError,
 )
-from tools.contracts.registry import ToolRegistry
+from execution.tools.registry import ToolRegistry
 
 logger = logging.getLogger("SAM.V2.PlanValidator")
 

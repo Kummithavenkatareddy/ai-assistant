@@ -59,7 +59,7 @@ class AssistantAdapter(IAssistant):
 
     def submit_voice(self, audio: np.ndarray, metadata: Optional[Dict[str, Any]] = None) -> str:
         # Transcribe through STT engine and submit text to pipeline
-        from speech.stt_engine import get_stt_engine
+        from providers.stt.faster_whisper import get_stt_engine
         from core.unified_input_pipeline import get_unified_pipeline
         stt = get_stt_engine()
         res = stt.transcribe(audio)
@@ -72,7 +72,7 @@ class AssistantAdapter(IAssistant):
         if scheduler and hasattr(scheduler, "cancel_task"):
             return scheduler.cancel_task(task_id)
         # Also interrupt speech if active
-        from speech.speak import interrupt_speech
+        from services.voice.speak import interrupt_speech
         interrupt_speech()
         return True
 

@@ -24,6 +24,17 @@ class UnifiedInputPipeline:
 
     def __init__(self):
         self._scheduler = get_task_scheduler()
+        self._active_requests: Dict[str, str] = {}
+        self._completed_requests: Dict[str, str] = {}
+        self._request_guard_lock = threading.Lock()
+
+    def _complete_request(self, req_id: str, clean_text: str) -> None:
+        with self._request_guard_lock:
+            self._active_requests.pop(req_id, None)
+            self._completed_requests[req_id] = clean_text
+            if len(self._completed_requests) > 1000:
+                oldest_k = next(iter(self._completed_requests))
+                self._completed_requests.pop(oldest_k, None)
 
     def submit(
         self,
@@ -45,8 +56,15 @@ class UnifiedInputPipeline:
         """
         t0 = time.time()
         clean_text = text.strip() if text else ""
-        req_id = f"req_{uuid.uuid4().hex[:8]}"
+        meta_dict = dict(metadata or {})
+        req_id = meta_dict.get("request_id") or f"req_{uuid.uuid4().hex[:8]}"
         norm_source = source.upper().strip()
+
+        with self._request_guard_lock:
+            if req_id in self._active_requests or (req_id in self._completed_requests and not meta_dict.get("is_retry")):
+                logger.warning(f"[UnifiedInputPipeline] Duplicate request_id='{req_id}' already active/completed. Rejecting duplicate ingestion.")
+                return req_id
+            self._active_requests[req_id] = clean_text
 
         logger.info(f"[REQUEST] User: {clean_text}")
         logger.debug(
@@ -58,6 +76,7 @@ class UnifiedInputPipeline:
 
         if not clean_text:
             logger.warning(f"[UnifiedInputPipeline] Received empty input from source={norm_source}. Discarding.")
+            self._complete_request(req_id, clean_text)
             return req_id
 
         try:
@@ -67,10 +86,9 @@ class UnifiedInputPipeline:
             pass
 
         try:
-            from core.proactive_engine import get_proactive_engine
-            pe = get_proactive_engine()
-            if pe:
-                pe.has_user_interacted = True
+            from core.proactive_engine import _engine
+            if _engine:
+                _engine.has_user_interacted = True
         except Exception:
             pass
 
@@ -86,11 +104,12 @@ class UnifiedInputPipeline:
 
         if decision.decision_type == OrchestrationDecisionType.NO_ACTION:
             logger.warning(f"[UnifiedInputPipeline] Received empty input from source={norm_source}. Discarding.")
+            self._complete_request(req_id, clean_text)
             return req_id
 
         if decision.decision_type == OrchestrationDecisionType.INTERRUPT_TASK:
             logger.info(f"[TTS][INTERRUPT_REQUESTED] source=unified_input_pipeline reason={decision.reason}")
-            from speech.speak import interrupt_speech
+            from services.voice.speak import interrupt_speech
             interrupt_speech()
             acceptance_dur_ms = (time.time() - t0) * 1000
             emit_event("INPUT_ACCEPTED", {
@@ -101,11 +120,12 @@ class UnifiedInputPipeline:
                 "status": "INTERRUPTED",
                 "latency_ms": acceptance_dur_ms
             })
+            self._complete_request(req_id, clean_text)
             return req_id
 
         if decision.decision_type == OrchestrationDecisionType.CANCEL_TASK:
             logger.info(f"[TTS][INTERRUPT_REQUESTED] source=unified_input_pipeline reason={decision.reason}")
-            from speech.speak import interrupt_speech
+            from services.voice.speak import interrupt_speech
             interrupt_speech()
             if decision.target_goal_id:
                 from core.pending_interaction import get_pending_interaction_manager
@@ -119,6 +139,7 @@ class UnifiedInputPipeline:
                 "status": "CANCELLED",
                 "latency_ms": acceptance_dur_ms
             })
+            self._complete_request(req_id, clean_text)
             return req_id
 
         if decision.decision_type == OrchestrationDecisionType.CONTINUE_TASK:
@@ -143,6 +164,7 @@ class UnifiedInputPipeline:
                 "latency_ms": acceptance_dur_ms
             })
             logger.info(f"[UnifiedInputPipeline] Resumed existing goal {decision.target_goal_id} in {acceptance_dur_ms:.1f}ms")
+            self._complete_request(req_id, clean_text)
             return req_id
 
         mode = get_runtime_mode()
@@ -166,6 +188,7 @@ class UnifiedInputPipeline:
                 "latency_ms": acceptance_dur_ms,
             })
             logger.info(f"[UnifiedInputPipeline] Accepted {norm_source} command into V2 in {acceptance_dur_ms:.1f}ms")
+            self._complete_request(req_id, clean_text)
             return req_id
 
         # Mode LEGACY or SHADOW (or VOICE): Delegate execution to the authoritative route
@@ -174,6 +197,8 @@ class UnifiedInputPipeline:
             try:
                 from core.harness import get_harness
                 harness = get_harness()
+                # Ensure harness uses the canonical pipeline scheduler instance
+                harness._scheduler = self._scheduler
                 if harness.can_handle(clean_text):
                     task = harness.handle_open_app(
                         command=clean_text,
@@ -201,7 +226,6 @@ class UnifiedInputPipeline:
                 metadata=task_metadata
             )
 
-
         # In SHADOW mode for TEXT, run V2 dry-run asynchronously (zero duplicate side-effects)
         if norm_source == "TEXT" and mode == RuntimeMode.SHADOW:
             threading.Thread(
@@ -213,6 +237,8 @@ class UnifiedInputPipeline:
             logger.info(f"[UnifiedInputPipeline] Enqueued parallel V2 SHADOW dry-run for req_id={req_id}")
 
         acceptance_dur_ms = (time.time() - t0) * 1000
+
+        self._complete_request(req_id, clean_text)
 
         # Emit INPUT_ACCEPTED event to all frontends
         emit_event("INPUT_ACCEPTED", {

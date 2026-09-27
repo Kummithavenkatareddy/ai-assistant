@@ -11,7 +11,7 @@ import logging
 import threading
 from typing import Dict, List, Optional, Any
 
-from core.session.identifiers import generate_session_id, generate_turn_id
+from contracts.execution_identity import generate_session_id, generate_turn_id
 from core.session.context import SessionContext, TurnContext
 
 logger = logging.getLogger("SAM.V2.SessionManager")

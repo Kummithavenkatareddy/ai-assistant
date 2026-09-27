@@ -158,7 +158,7 @@ def get_browser_details(hwnd, exe_name: str):
         
     if browser_url == "None" and "chrome" in exe_lower:
         try:
-            from services.automation.browser_controller import find_existing_browser_target
+            from execution.drivers.browser.deduplication import find_existing_browser_target
             info = find_existing_browser_target("")
             if info.get("tab_url"):
                 browser_url = info["tab_url"]
@@ -201,57 +201,9 @@ def get_explorer_folder(hwnd) -> str:
 
 
 def get_spotify_song() -> str:
-    """Returns the currently playing Spotify song title via window enumeration, or 'None'."""
-    try:
-        import ctypes
-        from ctypes import wintypes
-        import psutil
-
-        user32 = ctypes.windll.user32
-        h_desk = user32.OpenDesktopW("default", 0, False, 0x01FF)
-        if h_desk:
-            user32.SetThreadDesktop(h_desk)
-
-        results = []
-
-        def enum_proc(hwnd, lparam):
-            try:
-                length = user32.GetWindowTextLengthW(hwnd)
-                if length > 0:
-                    cls_buff = ctypes.create_unicode_buffer(256)
-                    user32.GetClassNameW(hwnd, cls_buff, 256)
-                    if cls_buff.value == "Chrome_WidgetWin_1":
-                        pid = wintypes.DWORD()
-                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                        try:
-                            pname = psutil.Process(pid.value).name().lower()
-                        except Exception:
-                            pname = ""
-                        if "spotify" in pname:
-                            buff = ctypes.create_unicode_buffer(length + 1)
-                            user32.GetWindowTextW(hwnd, buff, length + 1)
-                            title = buff.value.strip()
-                            if title and title not in ("Spotify", "Spotify Free", "Spotify Premium"):
-                                results.append(title)
-            except Exception:
-                pass
-            return True
-
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        user32.EnumDesktopWindows.argtypes = [wintypes.HANDLE, WNDENUMPROC, wintypes.LPARAM]
-        user32.EnumDesktopWindows.restype = wintypes.BOOL
-
-        cb = WNDENUMPROC(enum_proc)
-        if h_desk:
-            user32.EnumDesktopWindows(h_desk, cb, 0)
-        else:
-            user32.EnumWindows(cb, 0)
-
-        for r in results:
-            if r and r not in ["Spotify", "Spotify Free", "Spotify Premium"]:
-                return r
-    except Exception as exc:
-        logger.debug(f"[DesktopContextManager] Error checking Spotify song: {exc}")
+    """Returns the currently playing Spotify song title via canonical execution.verification.spotify."""
+    from execution.verification.spotify import get_spotify_song as _canonical_get
+    return _canonical_get()
 
     return "None"
 

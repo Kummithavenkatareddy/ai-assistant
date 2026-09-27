@@ -170,7 +170,7 @@ class FastLocalRuntime:
         self._is_available = True
 
     def generate(self, prompt: str, system_prompt: str = "") -> str:
-        from ai.providers.factory import get_provider
+        from providers.llm.factory import get_provider
         try:
             prov = get_provider("local")
             res = prov.chat(
@@ -223,7 +223,7 @@ class HeavyLocalRuntime:
         self._is_available = True
 
     def generate_plan(self, prompt: str, system_prompt: str = "") -> str:
-        from ai.providers.factory import get_provider
+        from providers.llm.factory import get_provider
         try:
             prov = get_provider("local")
             res = prov.chat(
@@ -238,7 +238,7 @@ class HeavyLocalRuntime:
             raise LocalInferenceError(f"Heavy local plan failed: {exc}") from exc
 
     def analyze_image(self, image: Any, prompt: str) -> Dict[str, Any]:
-        from ai.providers.factory import get_provider
+        from providers.llm.factory import get_provider
         try:
             prov = get_provider("local")
             res = prov.vision(prompt=prompt, image_data=image, model=self.model_name)

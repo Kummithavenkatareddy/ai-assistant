@@ -1,11 +1,25 @@
 import json
 import os
+import re
 import time
 import threading
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List
 from urllib.parse import urlparse
 from logs.logger import logger
+
+
+def _sanitize_text(text: str) -> str:
+    """Sanitizes API keys, Bearer tokens, and secrets from episodic text before recording."""
+    if not text or not isinstance(text, str):
+        return ""
+    res = text
+    for key_env in ("OPENROUTER_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "SPOTIFY_CLIENT_SECRET", "ELEVENLABS_API_KEY", "PICOVOICE_ACCESS_KEY"):
+        k_val = os.getenv(key_env, "").strip("'\" \t\r\n")
+        if k_val and len(k_val) > 6 and k_val in res:
+            res = res.replace(k_val, f"{k_val[:3]}...{k_val[-3:]}")
+    res = re.sub(r'Bearer\s+[A-Za-z0-9\-._~+/]+=*', 'Bearer [REDACTED]', res)
+    return res
 
 def cosine_similarity(a: List[float], b: List[float]) -> float:
     """Calculate the cosine similarity between two numeric vectors."""
@@ -128,9 +142,10 @@ class EpisodicMemoryManager:
 
     def log_command(self, command: str, action: str, result: str) -> None:
         """Logs an action executed by the assistant to the current episode."""
+        clean_command = _sanitize_text(command)
         with self._lock:
             self.current_episode.commands_run.append({
-                "command": command,
+                "command": clean_command,
                 "action": action,
                 "result": result,
                 "timestamp": datetime.now().strftime("%H:%M:%S")
@@ -138,10 +153,11 @@ class EpisodicMemoryManager:
 
     def log_conversation_message(self, role: str, content: str) -> None:
         """Logs chat interactions to the current episode and scans for contacts/people mentioned."""
+        clean_content = _sanitize_text(content)
         with self._lock:
             self.current_episode.conversations.append({
                 "role": role,
-                "content": content
+                "content": clean_content
             })
             
             # Simple heuristic to extract mentioned contacts/people
@@ -150,7 +166,7 @@ class EpisodicMemoryManager:
                 contacts = get_memory().contacts.all()
                 for c in contacts:
                     name = c.get("name", "")
-                    if name and name.lower() in content.lower():
+                    if name and name.lower() in clean_content.lower():
                         self.current_episode.people_mentioned.add(name)
             except Exception:
                 pass
@@ -261,7 +277,7 @@ Respond ONLY with a valid JSON object in the following format:
             if res.get("applications"):
                 text_to_embed += f" Applications: {', '.join(res.get('applications'))}."
                 
-            from ai.gateway import generate_embeddings
+            from providers.llm.gateway import generate_embeddings
             embed_res = generate_embeddings(text_to_embed)
             embedding = json.dumps(embed_res.get("embedding", []))
             
@@ -335,7 +351,7 @@ Respond ONLY with a valid JSON object in the following format:
             follow_up = res.get("follow_up", "")
             
             text_to_embed = f"Summary: {summary}. Topic: {topic}. Project: {project}."
-            from ai.gateway import generate_embeddings
+            from providers.llm.gateway import generate_embeddings
             embed_res = generate_embeddings(text_to_embed)
             embedding = json.dumps(embed_res.get("embedding", []))
             
@@ -367,7 +383,7 @@ Respond ONLY with a valid JSON object in the following format:
     def retrieve_relevant_memories(self, query: str, active_project: str = "global", limit: int = 5, threshold: float = 0.7) -> List[Dict[str, Any]]:
         """Performs local vector retrieval with cosine similarity on sqlite-stored embedding arrays."""
         try:
-            from ai.gateway import generate_embeddings
+            from providers.llm.gateway import generate_embeddings
             embed_res = generate_embeddings(query)
             query_embedding = embed_res.get("embedding", [])
         except Exception as e:

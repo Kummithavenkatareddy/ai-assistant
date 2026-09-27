@@ -58,9 +58,10 @@ class _DB:
 
     @contextmanager
     def conn(self):
-        c = sqlite3.connect(self.path)
+        c = sqlite3.connect(self.path, timeout=30.0)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA busy_timeout=30000")
         try:
             yield c
             c.commit()
@@ -743,14 +744,27 @@ class MemoryManagerV2(MemoryManager):
     # --- Working Memories API ---
     def add_working_memory(self, content: str, project_name: str = "global", importance: float = 5.0) -> bool:
         now = _now()
+        clean_content = content.strip()
         try:
             with self._db.conn() as c:
-                c.execute(
-                    "INSERT INTO working_memories (project_name, content, importance, frequency, is_pinned, created_at, updated_at) "
-                    "VALUES (?, ?, ?, 1, 0, ?, ?)",
-                    (project_name, content, importance, now, now)
-                )
-            logger.info(f"[MemoryV2] Saved working memory: '{content[:30]}...'")
+                existing = c.execute(
+                    "SELECT id, frequency, importance FROM working_memories WHERE project_name = ? AND content = ? COLLATE NOCASE",
+                    (project_name, clean_content)
+                ).fetchone()
+                if existing:
+                    new_freq = int(existing["frequency"]) + 1
+                    new_imp = max(float(existing["importance"]), float(importance))
+                    c.execute(
+                        "UPDATE working_memories SET frequency = ?, importance = ?, updated_at = ? WHERE id = ?",
+                        (new_freq, new_imp, now, existing["id"])
+                    )
+                else:
+                    c.execute(
+                        "INSERT INTO working_memories (project_name, content, importance, frequency, is_pinned, created_at, updated_at) "
+                        "VALUES (?, ?, ?, 1, 0, ?, ?)",
+                        (project_name, clean_content, importance, now, now)
+                    )
+            logger.info(f"[MemoryV2] Saved working memory: '{clean_content[:30]}...'")
             return True
         except Exception as e:
             logger.error(f"[MemoryV2] Failed to save working memory: {e}")
@@ -804,7 +818,13 @@ class MemoryManagerV2(MemoryManager):
             logger.error(f"[MemoryV2] Failed to fetch all working memories: {e}")
             return []
 
-    def get_ranked_memories(self, query_text: str = "", active_project: str = "global", limit: int = 10) -> list[dict]:
+    def get_ranked_memories(
+        self,
+        query_text: str = "",
+        active_project: str = "global",
+        limit: int = 10,
+        increment_frequency: bool = False,
+    ) -> list[dict]:
         try:
             with self._db.conn() as c:
                 rows = c.execute("SELECT * FROM working_memories").fetchall()
@@ -862,17 +882,18 @@ class MemoryManagerV2(MemoryManager):
             
         ranked.sort(key=lambda x: x["rank_score"], reverse=True)
         
-        # Increment frequency of top elements retrieved
+        # Only increment frequency when explicitly requested (retrieval is zero-side-effect by default)
         top_memories = ranked[:limit]
-        try:
-            with self._db.conn() as c:
-                for tm in top_memories:
-                    c.execute(
-                        "UPDATE working_memories SET frequency = frequency + 1 WHERE id = ?",
-                        (tm["id"],)
-                    )
-        except Exception as e:
-            logger.warning(f"[MemoryV2] Failed to increment retrieval frequency: {e}")
+        if increment_frequency:
+            try:
+                with self._db.conn() as c:
+                    for tm in top_memories:
+                        c.execute(
+                            "UPDATE working_memories SET frequency = frequency + 1 WHERE id = ?",
+                            (tm["id"],)
+                        )
+            except Exception as e:
+                logger.warning(f"[MemoryV2] Failed to increment retrieval frequency: {e}")
             
         return top_memories
 

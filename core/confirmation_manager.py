@@ -208,7 +208,7 @@ class ConfirmationManager:
             self._pending.resolved = True
             self._pending.event.set()
             try:
-                from speech.listen import cancel_listening
+                from services.voice.listen import cancel_listening
                 cancel_listening()
             except Exception:
                 pass
@@ -254,7 +254,7 @@ class ConfirmationManager:
             self._pending.resolved = True
             self._pending.event.set()
             try:
-                from speech.listen import cancel_listening
+                from services.voice.listen import cancel_listening
                 cancel_listening()
             except Exception:
                 pass

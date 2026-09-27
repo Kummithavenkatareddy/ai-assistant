@@ -11,7 +11,7 @@ Strictly separates:
 import time
 from dataclasses import dataclass, field
 from typing import Dict, Any, List, Optional
-from core.session.identifiers import generate_session_id, generate_turn_id, generate_task_id
+from contracts.execution_identity import generate_session_id, generate_turn_id, generate_task_id
 
 
 @dataclass
@@ -173,8 +173,14 @@ class TurnContext:
 @dataclass
 class TaskContext:
     """
-    Isolated context provided to a specific task worker and its tools.
-    Prevents unrelated tasks from polluting each other's context.
+    Isolated execution context provided to a specific task worker and its tools.
+    Prevents unrelated tasks from polluting each other's execution context.
+
+    IMPORTANT ARCHITECTURAL BOUNDARY:
+    This model represents the TOOL / TASK EXECUTION context (parameters, focused window,
+    prerequisite outputs, and step execution history).
+    It is distinct from `core.task_context.OrchestrationTaskContext` (which manages
+    multi-turn conversational slot ownership and user interaction boundaries).
     """
     task_id: str = field(default_factory=generate_task_id)
     session_id: str = "default_session"
@@ -186,6 +192,10 @@ class TaskContext:
     target_application: Optional[str] = None
     focused_window: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+# Semantic alias for explicit boundary typing:
+TaskExecutionContext = TaskContext
 
 
 @dataclass

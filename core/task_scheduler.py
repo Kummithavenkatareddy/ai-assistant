@@ -90,6 +90,59 @@ class Task:
         }
 
 
+class AuthoritativeResourceLock:
+    """
+    Authoritative resource lock that supports the standard threading.Lock interface
+    with context-aware reentrancy across task workers and goal executors.
+    """
+    def __init__(self, resource_name: str):
+        self.resource_name = resource_name
+        self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._current_owner: Optional[str] = None
+        self._acquire_count = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1.0) -> bool:
+        from core.request_context import get_task_id, get_request_id
+        owner = get_task_id() or get_request_id()
+        with self._state_lock:
+            if owner and self._current_owner == owner:
+                self._acquire_count += 1
+                return True
+
+        acquired = self._lock.acquire(blocking=blocking, timeout=timeout if timeout >= 0 else -1)
+        if acquired:
+            with self._state_lock:
+                self._current_owner = owner
+                self._acquire_count = 1
+        return acquired
+
+    def release(self) -> None:
+        from core.request_context import get_task_id, get_request_id
+        owner = get_task_id() or get_request_id()
+        with self._state_lock:
+            if owner and self._current_owner == owner and self._acquire_count > 1:
+                self._acquire_count -= 1
+                return
+            self._acquire_count = 0
+            self._current_owner = None
+
+        try:
+            self._lock.release()
+        except RuntimeError:
+            pass
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+
 class TaskScheduler:
     """
     Asynchronous, multi-worker scheduler managing concurrent execution
@@ -99,19 +152,20 @@ class TaskScheduler:
     def __init__(self, num_workers: int = 4):
         self._task_queue = queue.PriorityQueue()
         self._tasks: Dict[str, Task] = {}
+        self._requests_to_tasks: Dict[str, str] = {}
         self._tasks_lock = threading.Lock()
 
-        # Named resource locks
-        self._resource_locks: Dict[str, threading.Lock] = {
-            "DESKTOP_INPUT": threading.Lock(),
-            "CHROME_WINDOW": threading.Lock(),
-            "WHATSAPP": threading.Lock(),
-            "VISION": threading.Lock(),
-            "MEMORY": threading.Lock(),
-            "NETWORK": threading.Lock(),
-            "TTS": threading.Lock(),
-            "CPU": threading.Lock(),
-            "AI_REASONING": threading.Lock()
+        # Named authoritative resource locks
+        self._resource_locks: Dict[str, AuthoritativeResourceLock] = {
+            "DESKTOP_INPUT": AuthoritativeResourceLock("DESKTOP_INPUT"),
+            "CHROME_WINDOW": AuthoritativeResourceLock("CHROME_WINDOW"),
+            "WHATSAPP": AuthoritativeResourceLock("WHATSAPP"),
+            "VISION": AuthoritativeResourceLock("VISION"),
+            "MEMORY": AuthoritativeResourceLock("MEMORY"),
+            "NETWORK": AuthoritativeResourceLock("NETWORK"),
+            "TTS": AuthoritativeResourceLock("TTS"),
+            "CPU": AuthoritativeResourceLock("CPU"),
+            "AI_REASONING": AuthoritativeResourceLock("AI_REASONING")
         }
         self._resource_admin_lock = threading.Lock()
 
@@ -130,12 +184,12 @@ class TaskScheduler:
 
         logger.info(f"[TaskScheduler] Initialized with {num_workers} concurrent worker threads.")
 
-    def get_resource_lock(self, resource_name: str) -> threading.Lock:
-        """Retrieves or dynamically creates a named resource lock."""
+    def get_resource_lock(self, resource_name: str) -> AuthoritativeResourceLock:
+        """Retrieves or dynamically creates a named authoritative resource lock."""
         norm_name = resource_name.upper().strip()
         with self._resource_admin_lock:
             if norm_name not in self._resource_locks:
-                self._resource_locks[norm_name] = threading.Lock()
+                self._resource_locks[norm_name] = AuthoritativeResourceLock(norm_name)
             return self._resource_locks[norm_name]
 
     def create_task(
@@ -191,7 +245,18 @@ class TaskScheduler:
         mark(req_id, "INTENT_CLASSIFIED")
 
         with self._tasks_lock:
+            # Idempotency guard: return existing task if request_id already registered and not a retry
+            if not (metadata or {}).get("is_retry") and req_id in self._requests_to_tasks:
+                existing_task = self._tasks.get(self._requests_to_tasks[req_id])
+                if existing_task:
+                    logger.warning(
+                        f"[TaskScheduler] Duplicate request_id='{req_id}' detected. "
+                        f"Returning existing task_id='{existing_task.task_id}' status={existing_task.status}."
+                    )
+                    return existing_task
+
             self._tasks[task_id] = task
+            self._requests_to_tasks[req_id] = task_id
 
         logger.info(f"[UNDERSTANDING] intent={intent_type} command='{command}'")
         logger.debug(f"[TASK] CREATED task_id={task_id} request_id={req_id} command='{command}' source={source.upper()}")
@@ -377,7 +442,7 @@ class TaskScheduler:
             except Exception:
                 pass
 
-            from speech.speak import speak
+            from services.voice.speak import speak
             speak(response_text)
 
     def _handle_action_task(self, task: Task) -> None:

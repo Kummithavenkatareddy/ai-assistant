@@ -46,10 +46,10 @@ from core.scheduler.models import GraphExecutionResult
 from core.resources.resource_manager import ResourceManager
 from core.system_events.event import SystemEvent
 from core.system_events.event_types import SystemEventType
-from core.results.action_result import ActionResult
-from tools.contracts.registry import ToolRegistry
-from tools.calling_layer.calling_layer import ToolCallingLayer
-from tools.builtins import create_default_tool_registry
+from contracts.action_result import ActionResult
+from execution.tools.registry import ToolRegistry
+from execution.tools.calling_layer import ToolCallingLayer
+from execution.tools.builtins import create_default_tool_registry
 from models.resource_manager.interfaces import IModelResourceManager
 from models.resource_manager.manager import ModelResourceManager
 from models.resource_manager.policies import ModelResourcePolicyConfig, ModelConcurrencyPolicy

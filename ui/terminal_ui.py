@@ -140,7 +140,7 @@ class TerminalUI:
 
     def _print_status(self) -> None:
         """Prints live subsystem status report to console."""
-        from speech.audio_utils import AudioDeviceManager
+        from services.audio.audio_utils import AudioDeviceManager
         try:
             dev = AudioDeviceManager.get_input_device(caller="TerminalConsole.status", purpose="status_query")
             mic_info = f"{dev.name} (API: {dev.hostapi}, Idx: {dev.device_index}, Rate: {dev.samplerate}Hz)"
