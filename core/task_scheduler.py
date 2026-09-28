@@ -35,7 +35,9 @@ class TaskStatus(str, Enum):
     CLASSIFIED = "CLASSIFIED"
     PLANNING = "PLANNING"
     WAITING_FOR_CONFIRMATION = "WAITING_FOR_CONFIRMATION"
+    WAITING_FOR_DEPENDENCY = "WAITING_FOR_DEPENDENCY"
     READY = "READY"
+    ASSIGNED = "ASSIGNED"   # task has been claimed by an execution worker
     EXECUTING = "EXECUTING"
     VERIFYING = "VERIFYING"
     COMPLETED = "COMPLETED"
@@ -47,7 +49,7 @@ class TaskStatus(str, Enum):
 
 @dataclass
 class Task:
-    """Individual executable unit of work."""
+    """Individual executable unit of work with explicit ownership and lifecycle tracking."""
     task_id: str = field(default_factory=lambda: f"task_{uuid.uuid4().hex[:8]}")
     request_id: str = field(default_factory=lambda: f"req_{uuid.uuid4().hex[:8]}")
     source: str = "TEXT"  # VOICE | TEXT | SYSTEM | PROACTIVE
@@ -57,15 +59,34 @@ class Task:
     priority: TaskPriority = TaskPriority.USER_ACTION
     status: TaskStatus = TaskStatus.RECEIVED
     created_at: float = field(default_factory=time.time)
+    assigned_at: Optional[float] = None
     started_at: Optional[float] = None
     completed_at: Optional[float] = None
+    last_progress_at: Optional[float] = None
     cancellation_token: threading.Event = field(default_factory=threading.Event)
     required_resources: List[str] = field(default_factory=list)
     permission_level: str = "AUTO"
     plan: List[Dict[str, Any]] = field(default_factory=list)
+    dependencies: List[str] = field(default_factory=list)  # list of prerequisite task_ids
     result: Any = None
     error: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    # Phase B: explicit ownership fields
+    agent_id: Optional[str] = None       # Agent-01, Agent-02, Agent-03 that claimed this task
+    owner: Optional[str] = None          # worker instance / goal_id that claimed this task
+    goal_id: Optional[str] = None        # goal_id of the Goal that is executing this task
+    session_id: str = "default_session"
+    attempt_count: int = 0               # number of execution attempts (0 = not yet started)
+    current_action: Optional[str] = None # the specific action step currently executing
+    blocked_reason: Optional[str] = None # reason if waiting on dependency or resource
+
+    @property
+    def depends_on(self) -> List[str]:
+        return self.dependencies
+
+    @depends_on.setter
+    def depends_on(self, val: List[str]) -> None:
+        self.dependencies = val or []
 
     def __lt__(self, other: "Task") -> bool:
         if self.priority != other.priority:
@@ -83,10 +104,20 @@ class Task:
             "priority": self.priority.name,
             "status": self.status.value if isinstance(self.status, TaskStatus) else str(self.status),
             "created_at": self.created_at,
+            "assigned_at": self.assigned_at,
             "started_at": self.started_at,
             "completed_at": self.completed_at,
+            "last_progress_at": self.last_progress_at,
             "required_resources": self.required_resources,
-            "error": self.error
+            "dependencies": self.dependencies,
+            "error": self.error,
+            "agent_id": self.agent_id,
+            "owner": self.owner or self.agent_id,
+            "goal_id": self.goal_id,
+            "session_id": self.session_id,
+            "attempt_count": self.attempt_count,
+            "current_action": self.current_action,
+            "blocked_reason": self.blocked_reason,
         }
 
 
@@ -146,28 +177,35 @@ class AuthoritativeResourceLock:
 class TaskScheduler:
     """
     Asynchronous, multi-worker scheduler managing concurrent execution
-    and resource locking.
+    and resource locking through the Agent Pool.
     """
 
     def __init__(self, num_workers: int = 4):
         self._task_queue = queue.PriorityQueue()
         self._tasks: Dict[str, Task] = {}
         self._requests_to_tasks: Dict[str, str] = {}
-        self._tasks_lock = threading.Lock()
+        self._tasks_lock = threading.RLock()
 
         # Named authoritative resource locks
         self._resource_locks: Dict[str, AuthoritativeResourceLock] = {
             "DESKTOP_INPUT": AuthoritativeResourceLock("DESKTOP_INPUT"),
             "CHROME_WINDOW": AuthoritativeResourceLock("CHROME_WINDOW"),
             "WHATSAPP": AuthoritativeResourceLock("WHATSAPP"),
+            "SPOTIFY": AuthoritativeResourceLock("SPOTIFY"),
+            "BROWSER": AuthoritativeResourceLock("BROWSER"),
             "VISION": AuthoritativeResourceLock("VISION"),
             "MEMORY": AuthoritativeResourceLock("MEMORY"),
             "NETWORK": AuthoritativeResourceLock("NETWORK"),
             "TTS": AuthoritativeResourceLock("TTS"),
             "CPU": AuthoritativeResourceLock("CPU"),
+            "LLM": AuthoritativeResourceLock("LLM"),
             "AI_REASONING": AuthoritativeResourceLock("AI_REASONING")
         }
         self._resource_admin_lock = threading.Lock()
+
+        # Agent Pool integration
+        from core.agent_pool import get_agent_pool
+        self._agent_pool = get_agent_pool()
 
         self._running = True
         self._workers: List[threading.Thread] = []
@@ -182,7 +220,7 @@ class TaskScheduler:
             t.start()
             self._workers.append(t)
 
-        logger.info(f"[TaskScheduler] Initialized with {num_workers} concurrent worker threads.")
+        logger.info(f"[TaskScheduler] Initialized with AgentPool integration and {num_workers} scheduler threads.")
 
     def get_resource_lock(self, resource_name: str) -> AuthoritativeResourceLock:
         """Retrieves or dynamically creates a named authoritative resource lock."""
@@ -192,13 +230,84 @@ class TaskScheduler:
                 self._resource_locks[norm_name] = AuthoritativeResourceLock(norm_name)
             return self._resource_locks[norm_name]
 
+    def is_task_runnable(self, task: Task) -> bool:
+        """
+        Determines whether a task's dependencies have completed successfully.
+        If a prerequisite task has failed, cascades failure to this task.
+        """
+        if task.status not in (TaskStatus.QUEUED, TaskStatus.WAITING_FOR_DEPENDENCY, TaskStatus.READY, TaskStatus.RECEIVED):
+            return False
+
+        if not task.dependencies:
+            return True
+
+        with self._tasks_lock:
+            for dep_id in task.dependencies:
+                dep_task = self._tasks.get(dep_id)
+                if dep_task is None:
+                    # Prerequisite not registered yet
+                    task.status = TaskStatus.WAITING_FOR_DEPENDENCY
+                    task.blocked_reason = f"Waiting for prerequisite {dep_id}"
+                    return False
+
+                if dep_task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED):
+                    task.status = TaskStatus.FAILED
+                    task.error = f"Prerequisite task '{dep_id}' {dep_task.status.value.lower()}"
+                    task.completed_at = time.time()
+                    task.blocked_reason = task.error
+                    logger.warning(f"[TaskScheduler] Task {task.task_id} blocked and failed: {task.error}")
+                    emit_event("TASK_FAILED", task.to_dict())
+                    return False
+
+                if dep_task.status != TaskStatus.COMPLETED:
+                    task.status = TaskStatus.WAITING_FOR_DEPENDENCY
+                    task.blocked_reason = f"Waiting for prerequisite {dep_id} (status={dep_task.status.value})"
+                    return False
+
+        task.blocked_reason = None
+        return True
+
+    def dispatch_next_queued_task(self) -> Optional[Any]:
+        """
+        Scans registered tasks for the next eligible runnable task and dispatches
+        to an idle worker in the AgentPool.
+        """
+        with self._tasks_lock:
+            # Sort tasks by priority and creation time
+            candidate_tasks = sorted(
+                [
+                    t for t in self._tasks.values()
+                    if t.status in (TaskStatus.QUEUED, TaskStatus.WAITING_FOR_DEPENDENCY, TaskStatus.READY, TaskStatus.RECEIVED)
+                    and not t.cancellation_token.is_set()
+                ],
+                key=lambda t: (t.priority.value, t.created_at)
+            )
+
+            for task in candidate_tasks:
+                if self.is_task_runnable(task):
+                    assigned_worker = self._agent_pool.assign_and_dispatch(task, self)
+                    if assigned_worker is not None:
+                        logger.debug(
+                            f"[TaskScheduler] Dispatched task_id={task.task_id} to worker {assigned_worker.agent_id}"
+                        )
+                        return assigned_worker
+
+        return None
+
     def create_task(
         self,
         command: str,
         source: str = "TEXT",
         request_id: Optional[str] = None,
         priority: Optional[TaskPriority] = None,
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        dependencies: Optional[List[str]] = None,
+        depends_on: Optional[List[str]] = None,
+        # Pre-classified values from Orchestrator (avoids redundant re-classification)
+        pre_classified_intent: Optional[str] = None,
+        pre_classified_plan: Optional[List[Dict[str, Any]]] = None,
+        pre_classified_resources: Optional[List[str]] = None,
+        pre_classified_classification: Optional[str] = None,
     ) -> Task:
         """
         Creates, classifies, registers, and enqueues a new task immediately.
@@ -207,21 +316,32 @@ class TaskScheduler:
         req_id = request_id or f"req_{uuid.uuid4().hex[:8]}"
         task_id = f"task_{uuid.uuid4().hex[:8]}"
 
-        # Fast classification
-        t_class_0 = time.time()
-        fast_res = fast_classify_intent(command)
-        class_dur_ms = (time.time() - t_class_0) * 1000
-
-        classification = fast_res.get("classification", "ACTION")
-        intent_type = fast_res.get("intent_type", "unknown")
-        req_resources = fast_res.get("required_resources", [])
-        plan = fast_res.get("plan", [])
+        # Accept pre-classified values from Orchestrator if provided.
+        if pre_classified_intent is not None:
+            classification = pre_classified_classification or "ACTION"
+            intent_type = pre_classified_intent
+            req_resources = pre_classified_resources or []
+            plan = pre_classified_plan or []
+            class_dur_ms = 0.0
+        else:
+            # Fast classification fallback
+            t_class_0 = time.time()
+            fast_res = fast_classify_intent(command)
+            class_dur_ms = (time.time() - t_class_0) * 1000
+            classification = fast_res.get("classification", "ACTION")
+            intent_type = fast_res.get("intent_type", "unknown")
+            req_resources = fast_res.get("required_resources", [])
+            plan = fast_res.get("plan", [])
 
         if priority is None:
             if classification == "CHAT":
                 priority = TaskPriority.CHAT_GENERATION
             else:
                 priority = TaskPriority.USER_ACTION
+
+        deps = list(dependencies or depends_on or [])
+        meta = dict(metadata or {})
+        initial_status = TaskStatus.WAITING_FOR_DEPENDENCY if deps else TaskStatus.QUEUED
 
         task = Task(
             task_id=task_id,
@@ -231,10 +351,12 @@ class TaskScheduler:
             intent=intent_type,
             classification=classification,
             priority=priority,
-            status=TaskStatus.QUEUED,
+            status=initial_status,
             required_resources=req_resources,
             plan=plan,
-            metadata=metadata or {}
+            dependencies=deps,
+            metadata=meta,
+            session_id=meta.get("session_id", "default_session"),
         )
 
         from core.latency_instrumentation import mark
@@ -263,13 +385,16 @@ class TaskScheduler:
         logger.debug(
             f"[TASK] task_id={task_id} request_id={req_id} "
             f"intent={intent_type} classification={classification} "
-            f"priority={priority.name} status=QUEUED (classified in {class_dur_ms:.1f}ms)"
+            f"priority={priority.name} status={task.status.value} (classified in {class_dur_ms:.1f}ms)"
         )
 
         self._task_queue.put(task)
 
         # Emit task queued event
         emit_event("TASK_QUEUED", task.to_dict())
+
+        # Attempt immediate dispatch if a worker is free and task is runnable
+        self.dispatch_next_queued_task()
 
         return task
 
@@ -281,7 +406,15 @@ class TaskScheduler:
         with self._tasks_lock:
             return [
                 t for t in self._tasks.values()
-                if t.status in (TaskStatus.QUEUED, TaskStatus.PLANNING, TaskStatus.READY, TaskStatus.EXECUTING, TaskStatus.VERIFYING)
+                if t.status in (
+                    TaskStatus.QUEUED,
+                    TaskStatus.WAITING_FOR_DEPENDENCY,
+                    TaskStatus.PLANNING,
+                    TaskStatus.READY,
+                    TaskStatus.ASSIGNED,
+                    TaskStatus.EXECUTING,
+                    TaskStatus.VERIFYING
+                )
             ]
 
     def cancel_task(self, task_id: str, reason: str = "User cancelled") -> bool:
@@ -293,12 +426,14 @@ class TaskScheduler:
                 task.cancellation_token.set()
                 task.completed_at = time.time()
                 logger.info(f"[TaskScheduler] Cancelled task_id={task_id} reason='{reason}'")
+                self._agent_pool.cancel_task(task_id, reason=reason)
                 emit_event("TASK_CANCELLED", task.to_dict())
                 return True
         return False
 
     def cancel_all(self, reason: str = "Cancel all") -> None:
         with self._tasks_lock:
+            self._agent_pool.cancel_all(reason=reason)
             for task in self._tasks.values():
                 if task.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
                     task.status = TaskStatus.CANCELLED
@@ -308,21 +443,11 @@ class TaskScheduler:
                     emit_event("TASK_CANCELLED", task.to_dict())
 
     def _worker_loop(self) -> None:
-        """Worker loop executing scheduled tasks concurrently."""
+        """Worker loop continuously checking for runnable queued tasks."""
         while self._running:
             try:
-                try:
-                    task: Task = self._task_queue.get(timeout=0.2)
-                except queue.Empty:
-                    continue
-
-                if task.cancellation_token.is_set() or task.status == TaskStatus.CANCELLED:
-                    self._task_queue.task_done()
-                    continue
-
-                self._execute_task_pipeline(task)
-                self._task_queue.task_done()
-
+                self.dispatch_next_queued_task()
+                time.sleep(0.05)
             except Exception as exc:
                 logger.error(f"[TaskSchedulerWorker] Worker error: {exc}", exc_info=True)
                 time.sleep(0.1)
@@ -356,12 +481,19 @@ class TaskScheduler:
             try:
                 for res_name, rlock in locks_to_acquire:
                     t_lock_0 = time.time()
+                    logger.debug(f"[RESOURCE_REQUESTED] task_id={task.task_id} resource='{res_name}'")
+                    emit_event("RESOURCE_REQUESTED", {"task_id": task.task_id, "resource": res_name, "request_id": task.request_id})
                     rlock.acquire()
-                    acquired.append(rlock)
+                    acquired.append((res_name, rlock))  # store tuples for clean release logging
                     lock_wait_ms = (time.time() - t_lock_0) * 1000
                     if lock_wait_ms > 10:
-                        logger.debug(f"[ResourceLock] task_id={task.task_id} acquired resource='{res_name}' after {lock_wait_ms:.1f}ms wait.")
+                        logger.info(f"[RESOURCE_WAITING] task_id={task.task_id} resource='{res_name}' waited {lock_wait_ms:.1f}ms")
+                        emit_event("RESOURCE_WAITING", {"task_id": task.task_id, "resource": res_name, "wait_ms": lock_wait_ms, "request_id": task.request_id})
+                    else:
+                        logger.debug(f"[RESOURCE_GRANTED] task_id={task.task_id} resource='{res_name}' in {lock_wait_ms:.2f}ms")
+                    emit_event("RESOURCE_GRANTED", {"task_id": task.task_id, "resource": res_name, "wait_ms": lock_wait_ms, "request_id": task.request_id})
 
+                task.last_progress_at = time.time()
                 # Run actual task dispatch
                 self._dispatch_task_execution(task)
 
@@ -405,9 +537,11 @@ class TaskScheduler:
 
             finally:
                 # Release all acquired resource locks in reverse order
-                for rlock in reversed(acquired):
+                for res_name, rlock in reversed(acquired):
                     try:
                         rlock.release()
+                        logger.debug(f"[RESOURCE_RELEASED] task_id={task.task_id} resource='{res_name}'")
+                        emit_event("RESOURCE_RELEASED", {"task_id": task.task_id, "resource": res_name, "request_id": task.request_id})
                     except RuntimeError:
                         pass
 
@@ -451,7 +585,22 @@ class TaskScheduler:
         agent = get_executive_agent()
         det_resp = task.metadata.get("deterministic_response") if hasattr(task, "metadata") and isinstance(task.metadata, dict) else None
         goal = agent.set_goal(task.command, plan=task.plan, request_id=task.request_id, deterministic_response=det_resp)
-        logger.debug(f"[TASK] GOAL_ACCEPTED task_id={task.task_id} goal_id={goal.goal_id} request_id={task.request_id}")
+        # Explicit task claim: record goal_id and owner on the task
+        task.goal_id = goal.goal_id
+        task.owner = f"goal_executor_{goal.goal_id[:8]}"
+        task.attempt_count += 1
+        task.last_progress_at = time.time()
+        logger.info(
+            f"[TASK_ASSIGNED] task_id={task.task_id} goal_id={goal.goal_id} "
+            f"owner={task.owner} request_id={task.request_id}"
+        )
+        emit_event("TASK_ASSIGNED", {
+            "task_id": task.task_id,
+            "goal_id": goal.goal_id,
+            "owner": task.owner,
+            "request_id": task.request_id,
+            "attempt": task.attempt_count,
+        })
         self._await_goal_completion(task, goal)
 
     def _handle_complex_task(self, task: Task) -> None:
@@ -459,7 +608,21 @@ class TaskScheduler:
         from core.executive_agent import get_executive_agent
         agent = get_executive_agent()
         goal = agent.set_goal(task.command, plan=task.plan, request_id=task.request_id)
-        logger.debug(f"[TASK] GOAL_ACCEPTED task_id={task.task_id} goal_id={goal.goal_id} request_id={task.request_id}")
+        task.goal_id = goal.goal_id
+        task.owner = f"goal_executor_{goal.goal_id[:8]}"
+        task.attempt_count += 1
+        task.last_progress_at = time.time()
+        logger.info(
+            f"[TASK_ASSIGNED] task_id={task.task_id} goal_id={goal.goal_id} "
+            f"owner={task.owner} request_id={task.request_id} (complex)"
+        )
+        emit_event("TASK_ASSIGNED", {
+            "task_id": task.task_id,
+            "goal_id": goal.goal_id,
+            "owner": task.owner,
+            "request_id": task.request_id,
+            "attempt": task.attempt_count,
+        })
         self._await_goal_completion(task, goal)
 
     def _await_goal_completion(self, task: Task, goal: Any, timeout: float = 120.0) -> None:

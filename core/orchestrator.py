@@ -1132,7 +1132,76 @@ class Orchestrator:
             metadata=turn_meta
         )
 
+    def decompose_compound_command(self, command: str) -> List[Dict[str, Any]]:
+        """
+        Decomposes compound multi-task user utterances (e.g. 'Open Spotify and play songs, then send Rahul a WhatsApp message saying I am late')
+        into structured subtask definitions with explicit dependency relationships.
+        """
+        clean = normalize_addressing(command).strip()
+        lower = clean.lower()
 
+        # Check for explicit sequential / parallel chaining connectors
+        splitters = [
+            (" and then ", True),
+            (", then ", True),
+            (" then ", True),
+            (" followed by ", True),
+            (" after that ", True),
+        ]
+
+        parts = None
+        is_sequential = True
+        for sep, seq in splitters:
+            if sep in lower:
+                idx = lower.find(sep)
+                part1 = clean[:idx].strip()
+                part2 = clean[idx + len(sep):].strip()
+                if part1 and part2:
+                    parts = [part1, part2]
+                    is_sequential = seq
+                    break
+
+        # If not matched by sequential connectors, check for independent " and " if it's two distinct commands
+        if not parts and " and " in lower:
+            # Exclude known single-app compound idioms (e.g. 'open X and play Y', 'open X and search Y')
+            if not any(lower.startswith(prefix) for prefix in ("open spotify and play", "launch spotify and play", "open chrome and search", "open browser and search")):
+                idx = lower.find(" and ")
+                part1 = clean[:idx].strip()
+                part2 = clean[idx + 5:].strip()
+                if part1 and part2:
+                    parts = [part1, part2]
+                    is_sequential = False
+
+        if not parts:
+            # Single task
+            fast_res = fast_classify_intent(clean)
+            return [{
+                "command": clean,
+                "intent_type": fast_res.get("intent_type", "unknown"),
+                "classification": fast_res.get("classification", "ACTION"),
+                "required_resources": fast_res.get("required_resources", []),
+                "plan": fast_res.get("plan", []),
+                "dependencies": [],
+            }]
+
+        subtasks = []
+        prev_task_temp_id = None
+        for i, part in enumerate(parts):
+            fast_res = fast_classify_intent(part)
+            deps = [prev_task_temp_id] if (is_sequential and prev_task_temp_id) else []
+            temp_id = f"subtask_{i+1}"
+            subtasks.append({
+                "subtask_id": temp_id,
+                "command": part,
+                "intent_type": fast_res.get("intent_type", "unknown"),
+                "classification": fast_res.get("classification", "ACTION"),
+                "required_resources": fast_res.get("required_resources", []),
+                "plan": fast_res.get("plan", []),
+                "dependencies": deps,
+            })
+            prev_task_temp_id = temp_id
+
+        return subtasks
 
 
 _orchestrator_instance: Optional[Orchestrator] = None
@@ -1147,3 +1216,4 @@ def get_orchestrator() -> Orchestrator:
             if _orchestrator_instance is None:
                 _orchestrator_instance = Orchestrator()
     return _orchestrator_instance
+

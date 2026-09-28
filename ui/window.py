@@ -344,41 +344,42 @@ class SamMainWindow(QMainWindow):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(12)
 
-        header_card = QFrame()
-        header_card.setProperty("class", "card")
-        h_layout = QHBoxLayout(header_card)
-        self.lbl_agent_summary = QLabel("LOGICAL AGENTS & ROLES (COORDINATOR ARCHITECTURE)")
-        self.lbl_agent_summary.setStyleSheet("color: #58a6ff; font-weight: bold; font-size: 13px; letter-spacing: 1px;")
-        h_layout.addWidget(self.lbl_agent_summary)
-        h_layout.addStretch()
-        layout.addWidget(header_card)
+        # ── SECTION 1: SYSTEM ROLES ──
+        roles_header = QFrame()
+        roles_header.setProperty("class", "card")
+        rh_layout = QHBoxLayout(roles_header)
+        lbl_roles_title = QLabel("SYSTEM ROLES (LOGICAL SUBSYSTEMS)")
+        lbl_roles_title.setStyleSheet("color: #58a6ff; font-weight: bold; font-size: 13px; letter-spacing: 1px;")
+        rh_layout.addWidget(lbl_roles_title)
+        rh_layout.addStretch()
+        layout.addWidget(roles_header)
 
-        # Roles Grid: Coordinator, Planner, Executor, Verifier, Memory, Proactive
+        # System Roles Grid: Orchestrator, Task Scheduler, Planner, Verifier, Memory, Proactive
         roles_grid = QHBoxLayout()
-        roles_grid.setSpacing(10)
+        roles_grid.setSpacing(8)
 
-        roles = [
-            ("COORDINATOR", "High-level goal decomposition & routing", "#58a6ff"),
-            ("PLANNER", "TaskGraph / DAG construction", "#bc8cff"),
-            ("EXECUTOR", "ToolCallingLayer capability dispatch", "#56d364"),
-            ("VERIFIER", "Pre/Post-execution state validation", "#e3b341"),
+        system_roles = [
+            ("ORCHESTRATOR", "Task routing & planning authority", "#58a6ff"),
+            ("TASK SCHEDULER", "Resource locks & queue authority", "#79c0ff"),
+            ("PLANNER", "TaskGraph / DAG decomposition", "#bc8cff"),
+            ("VERIFIER", "Pre/Post-execution validation", "#e3b341"),
             ("MEMORY", "Episodic & semantic recall", "#39c5bb"),
-            ("PROACTIVE", "Context-aware desktop suggestions", "#ff7b72"),
+            ("PROACTIVE", "Context-aware suggestions", "#ff7b72"),
         ]
 
         self.agent_role_cards = {}
-        for role_name, desc, color in roles:
+        for role_name, desc, color in system_roles:
             card = QFrame()
             card.setProperty("class", "card")
             l = QVBoxLayout(card)
             lbl_title = QLabel(role_name)
-            lbl_title.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 12px; letter-spacing: 1px;")
+            lbl_title.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 11px; letter-spacing: 1px;")
             lbl_desc = QLabel(desc)
             lbl_desc.setWordWrap(True)
             lbl_desc.setStyleSheet("color: #8b949e; font-size: 10px;")
-            lbl_st = QLabel("Status: IDLE")
+            lbl_st = QLabel("Status: READY")
             lbl_st.setStyleSheet("color: #56d364; font-size: 11px; font-weight: bold;")
-            lbl_task = QLabel("Task: None")
+            lbl_task = QLabel("Role: System Subsystem")
             lbl_task.setStyleSheet("color: #8b949e; font-size: 10px;")
 
             l.addWidget(lbl_title)
@@ -390,26 +391,86 @@ class SamMainWindow(QMainWindow):
 
         layout.addLayout(roles_grid)
 
-        # Agents Detail Table
+        # ── SECTION 2: AGENT POOL WORKERS ──
+        pool_header = QFrame()
+        pool_header.setProperty("class", "card")
+        ph_layout = QHBoxLayout(pool_header)
+        lbl_pool_title = QLabel("AGENT POOL (AUTONOMOUS TASK WORKERS)")
+        lbl_pool_title.setStyleSheet("color: #56d364; font-weight: bold; font-size: 13px; letter-spacing: 1px;")
+        ph_layout.addWidget(lbl_pool_title)
+        ph_layout.addStretch()
+        self.lbl_agent_pool_status = QLabel("0 / 3 ACTIVE")
+        self.lbl_agent_pool_status.setStyleSheet("color: #56d364; font-weight: bold; font-size: 12px; background: rgba(86, 211, 100, 0.15); padding: 3px 8px; border-radius: 4px;")
+        ph_layout.addWidget(self.lbl_agent_pool_status)
+        layout.addWidget(pool_header)
+
+        # Worker Cards Grid: Agent-01, Agent-02, Agent-03
+        worker_grid = QHBoxLayout()
+        worker_grid.setSpacing(10)
+
+        workers = [
+            ("Agent-01", "#58a6ff"),
+            ("Agent-02", "#bc8cff"),
+            ("Agent-03", "#39c5bb"),
+        ]
+
+        self.agent_worker_cards = {}
+        for agent_id, color in workers:
+            card = QFrame()
+            card.setProperty("class", "card")
+            l = QVBoxLayout(card)
+            lbl_wtitle = QLabel(agent_id)
+            lbl_wtitle.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 13px; letter-spacing: 1px;")
+            lbl_wstate = QLabel("State: IDLE")
+            lbl_wstate.setStyleSheet("color: #56d364; font-size: 11px; font-weight: bold;")
+            lbl_wtask = QLabel("Task: None")
+            lbl_wtask.setStyleSheet("color: #c9d1d9; font-size: 10px;")
+            lbl_waction = QLabel("Action: None")
+            lbl_waction.setStyleSheet("color: #8b949e; font-size: 10px;")
+            lbl_wres = QLabel("Resource: None | LLM: NONE")
+            lbl_wres.setStyleSheet("color: #8b949e; font-size: 10px;")
+            lbl_wdur = QLabel("Duration: 0.0s")
+            lbl_wdur.setStyleSheet("color: #79c0ff; font-size: 10px;")
+
+            l.addWidget(lbl_wtitle)
+            l.addWidget(lbl_wstate)
+            l.addWidget(lbl_wtask)
+            l.addWidget(lbl_waction)
+            l.addWidget(lbl_wres)
+            l.addWidget(lbl_wdur)
+            worker_grid.addWidget(card)
+            self.agent_worker_cards[agent_id] = {
+                "state": lbl_wstate,
+                "task": lbl_wtask,
+                "action": lbl_waction,
+                "resource": lbl_wres,
+                "duration": lbl_wdur,
+            }
+
+        layout.addLayout(worker_grid)
+
+        # ── SECTION 3: WORKER TABLE & QUEUED TASKS ──
         lbl_tbl_header = QLabel("ACTIVE AGENT INSTANCES & EXECUTIONS")
-        lbl_tbl_header.setStyleSheet("color: #8b949e; font-weight: bold; font-size: 11px; margin-top: 8px;")
+        lbl_tbl_header.setStyleSheet("color: #8b949e; font-weight: bold; font-size: 11px; margin-top: 4px;")
         layout.addWidget(lbl_tbl_header)
 
-        self.tbl_agents = QTableWidget(6, 5)
-        self.tbl_agents.setHorizontalHeaderLabels(["ROLE", "STATUS", "CURRENT TASK", "ACTIVE ACTION", "DURATION"])
+        self.tbl_agents = QTableWidget(3, 7)
+        self.tbl_agents.setHorizontalHeaderLabels(["AGENT ID", "STATE", "TASK", "ACTION", "RESOURCE", "LLM", "DURATION"])
         self.tbl_agents.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.tbl_agents.verticalHeader().setVisible(False)
 
         self._agent_role_rows = {}
-        for row, (role_name, _, _) in enumerate(roles):
-            self._agent_role_rows[role_name] = row
-            self.tbl_agents.setItem(row, 0, QTableWidgetItem(role_name))
+        for row, (agent_id, _) in enumerate(workers):
+            self._agent_role_rows[agent_id] = row
+            self.tbl_agents.setItem(row, 0, QTableWidgetItem(agent_id))
             item_st = QTableWidgetItem("IDLE")
             item_st.setForeground(QColor("#8b949e"))
             self.tbl_agents.setItem(row, 1, item_st)
             self.tbl_agents.setItem(row, 2, QTableWidgetItem("None"))
             self.tbl_agents.setItem(row, 3, QTableWidgetItem("None"))
-            self.tbl_agents.setItem(row, 4, QTableWidgetItem("0.0s"))
+            self.tbl_agents.setItem(row, 4, QTableWidgetItem("None"))
+            self.tbl_agents.setItem(row, 5, QTableWidgetItem("NONE"))
+            self.tbl_agents.setItem(row, 6, QTableWidgetItem("0.0s"))
 
         layout.addWidget(self.tbl_agents, stretch=1)
         return page
@@ -1116,30 +1177,61 @@ class SamMainWindow(QMainWindow):
 
     @Slot(str, dict)
     def _on_agent_state_updated(self, role: str, data: dict):
-        """Updates agent role cards and detail table with authoritative backend states."""
-        norm_role = role.upper().strip()
-        st = str(data.get("status", "IDLE")).upper()
-        task_str = str(data.get("task", "None"))
-        action_str = str(data.get("action", data.get("details", "None")))
-        duration_str = str(data.get("duration", "0.0s"))
+        """Updates agent role cards, worker cards, and detail table with authoritative backend states."""
+        norm_role = role.strip()
+        role_upper = norm_role.upper()
+        agent_id = str(data.get("agent_id", norm_role))
+        st = str(data.get("state", data.get("status", "IDLE"))).upper()
+        task_str = str(data.get("task", data.get("current_command", "None")))
+        action_str = str(data.get("action", data.get("current_action", "None")))
+        resource_str = str(data.get("resource", data.get("current_resource", "None")))
+        llm_str = str(data.get("llm", data.get("llm_in_use", "NONE")))
+        duration_s = data.get("duration_s", data.get("duration", 0.0))
+        duration_str = f"{float(duration_s):.1f}s" if isinstance(duration_s, (int, float)) else str(duration_s)
 
-        if hasattr(self, "agent_role_cards") and norm_role in self.agent_role_cards:
-            lbl_st = self.agent_role_cards[norm_role]["status"]
-            lbl_task = self.agent_role_cards[norm_role]["task"]
+        # 1. Update System Role Cards
+        if hasattr(self, "agent_role_cards") and role_upper in self.agent_role_cards:
+            lbl_st = self.agent_role_cards[role_upper]["status"]
+            lbl_task = self.agent_role_cards[role_upper]["task"]
             lbl_st.setText(f"Status: {st}")
-            st_color = "#56d364" if st in ("IDLE", "COMPLETED", "ROUTED") else ("#00e5ff" if st in ("EVALUATING", "PLANNING", "EXECUTING", "VERIFYING", "ACTIVE") else "#ff7b72")
+            st_color = "#56d364" if st in ("IDLE", "COMPLETED", "ROUTED", "READY") else ("#00e5ff" if st in ("EVALUATING", "PLANNING", "EXECUTING", "VERIFYING", "ACTIVE") else "#ff7b72")
             lbl_st.setStyleSheet(f"color: {st_color}; font-size: 11px; font-weight: bold;")
             lbl_task.setText(f"Task: {task_str[:40]}")
 
-        if hasattr(self, "tbl_agents") and hasattr(self, "_agent_role_rows") and norm_role in self._agent_role_rows:
-            row = self._agent_role_rows[norm_role]
-            item_st = QTableWidgetItem(st)
-            st_color = "#56d364" if st in ("IDLE", "COMPLETED", "ROUTED") else ("#00e5ff" if st in ("EVALUATING", "PLANNING", "EXECUTING", "VERIFYING", "ACTIVE") else "#ff7b72")
-            item_st.setForeground(QColor(st_color))
-            self.tbl_agents.setItem(row, 1, item_st)
-            self.tbl_agents.setItem(row, 2, QTableWidgetItem(task_str[:50]))
-            self.tbl_agents.setItem(row, 3, QTableWidgetItem(action_str[:50]))
-            self.tbl_agents.setItem(row, 4, QTableWidgetItem(duration_str))
+        # 2. Update Agent Worker Cards (Agent-01, Agent-02, Agent-03)
+        for wid, cards in getattr(self, "agent_worker_cards", {}).items():
+            if wid.lower() == agent_id.lower() or wid.lower() == norm_role.lower():
+                cards["state"].setText(f"State: {st}")
+                st_color = "#56d364" if st in ("IDLE", "COMPLETED") else ("#00e5ff" if st in ("REASONING", "EXECUTING", "VERIFYING", "READY_TO_EXECUTE") else ("#e3b341" if "WAITING" in st else "#ff7b72"))
+                cards["state"].setStyleSheet(f"color: {st_color}; font-size: 11px; font-weight: bold;")
+                cards["task"].setText(f"Task: {task_str[:35]}")
+                cards["action"].setText(f"Action: {action_str[:35]}")
+                cards["resource"].setText(f"Resource: {resource_str} | LLM: {llm_str}")
+                cards["duration"].setText(f"Duration: {duration_str}")
+
+        # 3. Update Agent Pool Active Count Badge
+        if hasattr(self, "lbl_agent_pool_status") and hasattr(self, "agent_worker_cards"):
+            active_count = 0
+            for wid, cards in self.agent_worker_cards.items():
+                w_state = cards["state"].text()
+                if "IDLE" not in w_state and "COMPLETED" not in w_state and "CANCELLED" not in w_state and "FAILED" not in w_state:
+                    active_count += 1
+            self.lbl_agent_pool_status.setText(f"{active_count} / 3 ACTIVE")
+
+        # 4. Update Detail Table
+        if hasattr(self, "tbl_agents") and hasattr(self, "_agent_role_rows"):
+            for wid, row in self._agent_role_rows.items():
+                if wid.lower() == agent_id.lower() or wid.lower() == norm_role.lower():
+                    item_st = QTableWidgetItem(st)
+                    st_color = "#56d364" if st in ("IDLE", "COMPLETED") else ("#00e5ff" if st in ("REASONING", "EXECUTING", "VERIFYING", "READY_TO_EXECUTE") else ("#e3b341" if "WAITING" in st else "#ff7b72"))
+                    item_st.setForeground(QColor(st_color))
+                    self.tbl_agents.setItem(row, 1, item_st)
+                    self.tbl_agents.setItem(row, 2, QTableWidgetItem(task_str[:40]))
+                    self.tbl_agents.setItem(row, 3, QTableWidgetItem(action_str[:30]))
+                    self.tbl_agents.setItem(row, 4, QTableWidgetItem(resource_str[:20]))
+                    self.tbl_agents.setItem(row, 5, QTableWidgetItem(llm_str))
+                    self.tbl_agents.setItem(row, 6, QTableWidgetItem(duration_str))
+
 
     @Slot(str, dict)
     def _on_state_changed(self, state: str, extra: dict):

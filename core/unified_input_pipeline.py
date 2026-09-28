@@ -219,11 +219,17 @@ class UnifiedInputPipeline:
             task_metadata["execution_mode"] = decision.execution_mode.value
             task_metadata["delegate"] = decision.delegate
 
+            # Pass the Orchestrator's pre-classified values to avoid redundant re-classification.
+            # The Orchestrator already called fast_classify_intent() in process_turn().
             task = self._scheduler.create_task(
                 command=decision.command,
                 source=norm_source,
                 request_id=req_id,
-                metadata=task_metadata
+                metadata=task_metadata,
+                pre_classified_intent=decision.intent_type,
+                pre_classified_plan=list(decision.plan) if decision.plan else None,
+                pre_classified_resources=list(decision.metadata.get("required_resources", [])) if decision.metadata else None,
+                pre_classified_classification=decision.classification,
             )
 
         # In SHADOW mode for TEXT, run V2 dry-run asynchronously (zero duplicate side-effects)

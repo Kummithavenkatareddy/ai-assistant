@@ -829,12 +829,12 @@ Respond ONLY with a valid JSON object in the following format:
         from core.vision_manager import get_vision_manager
         
         logger.debug(f"[GoalExecutor] Started thread for Goal '{goal.goal_text}' (ID: {goal.goal_id})")
-        
-        # Enforce desktop resource locking so queued goals wait for DESKTOP_INPUT to be released
-        logger.debug(f"[GoalExecutor] Goal '{goal.goal_text}' waiting for DESKTOP_INPUT lock to be released...")
-        with self.resource_locks["DESKTOP_INPUT"]:
-            logger.debug(f"[GoalExecutor] DESKTOP_INPUT lock is released. Starting loop.")
-        
+
+        # NOTE: No DESKTOP_INPUT pre-acquisition here.
+        # Serialization is handled per-action via get_required_resources_for_action()
+        # inside the execution loop. A goal-level pre-acquire was a bug that caused
+        # tasks to appear stuck in EXECUTING while waiting for the lock holder.
+
         vision_mgr = get_vision_manager()
         
         while True:
@@ -984,14 +984,20 @@ Respond ONLY with a valid JSON object in the following format:
 
             acquired_locks = []
             for res_name in sorted(required_resources):
-                lock = self.resource_locks[res_name]
-                lock.acquire()
-                acquired_locks.append(lock)
+                lock = self.resource_locks.get(res_name)
+                if lock is None:
+                    lock = self.resource_locks.setdefault(res_name, self.resource_locks.get("DESKTOP_INPUT"))
+                if lock:
+                    logger.debug(f"[RESOURCE_REQUESTED] goal_id={goal.goal_id} action='{action_name}' resource='{res_name}'")
+                    lock.acquire()
+                    acquired_locks.append((res_name, lock))
+                    logger.debug(f"[RESOURCE_GRANTED] goal_id={goal.goal_id} action='{action_name}' resource='{res_name}'") 
 
             success = False
             summary = {}
             step_res = {}
             try:
+                logger.info(f"[ACTION_STARTED] goal_id={goal.goal_id} action='{action_name}' task='{tracking_task_str}' request_id={getattr(goal, 'request_id', '')}")
                 logger.info(f"[TASK_START] {action_name} task='{tracking_task_str}'")
                 try:
                     from core.user_event_stream import emit_user_event
@@ -1035,10 +1041,11 @@ Respond ONLY with a valid JSON object in the following format:
                 with goal.lock:
                     goal.execution_results.append(summary)
             finally:
-                for lock in reversed(acquired_locks):
+                for res_name, lock in reversed(acquired_locks):
                     lock.release()
+                    logger.debug(f"[RESOURCE_RELEASED] goal_id={goal.goal_id} action='{action_name}' resource='{res_name}'")
                 if acquired_locks:
-                    logger.debug(f"[GoalExecutor] Released locks: {[r for r in sorted(required_resources)]}")
+                    logger.debug(f"[GoalExecutor] Released locks: {[r for r, _ in acquired_locks]}")
 
             step_status = step_res.get("status") or step_res.get("status_string")
             is_waiting = (
@@ -1053,7 +1060,10 @@ Respond ONLY with a valid JSON object in the following format:
 
             if success:
                 verif_msg = summary.get("verification_status") or summary.get("verification") or "OK"
+                logger.info(f"[VERIFICATION_STARTED] goal_id={goal.goal_id} action='{action_name}' task='{tracking_task_str}'")
                 logger.info(f"[VERIFICATION] status={verif_msg}")
+                logger.info(f"[VERIFICATION_COMPLETED] goal_id={goal.goal_id} action='{action_name}' status={verif_msg}")
+                logger.info(f"[ACTION_COMPLETED] goal_id={goal.goal_id} action='{action_name}' success=True verif={verif_msg}")
                 logger.info(f"[TASK_COMPLETED] {action_name} task='{tracking_task_str}'")
                 logger.debug(f"[FOREGROUND][ACTION] {action_name} succeeded: '{tracking_task_str}'")
                 logger.debug(f"[FOREGROUND][VERIFY] {action_name} verification status: {verif_msg}")
@@ -1084,6 +1094,7 @@ Respond ONLY with a valid JSON object in the following format:
                 err_type = str(summary.get("error_type") or summary.get("metadata", {}).get("error") or "")
                 fail_reason = str(summary.get("failure_reason") or "")
                 logger.info(f"[TASK_FAILED] {action_name} task='{tracking_task_str}' reason={fail_reason or err_type}")
+                logger.info(f"[ACTION_COMPLETED] goal_id={goal.goal_id} action='{action_name}' success=False reason={fail_reason or err_type}")
                 try:
                     from core.user_event_stream import emit_user_event
                     emit_user_event("TASK_FAILED", tracking_task_str, {"action": action_name, "reason": fail_reason or err_type, "goal_id": goal.goal_id})
@@ -1829,15 +1840,21 @@ Respond ONLY with a valid JSON object in the following format:
         finally:
             # Always release locks — this is the ONLY place they are released in
             # the tail-callback path.
-            for lock in reversed(acquired_locks):
+            for item in reversed(acquired_locks):
                 try:
-                    lock.release()
+                    if isinstance(item, tuple):
+                        res_name, lock = item
+                        lock.release()
+                        logger.debug(f"[TailCallback][RESOURCE_RELEASED] goal='{goal.goal_text}' resource='{res_name}'")
+                    else:
+                        item.release()  # backwards compat: bare lock object
                 except RuntimeError:
                     pass  # already released
             if acquired_locks:
                 logger.debug(f"[TailCallback] Released locks for goal '{goal.goal_text}'.")
             # Check if there's a next pending goal to schedule
             self._process_next_pending_goal()
+
 
 
     def _get_next_action(self, goal: Goal, ui_state: Dict[str, Any]) -> Tuple[Dict[str, Any], Any]:
