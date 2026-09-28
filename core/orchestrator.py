@@ -1042,7 +1042,38 @@ class Orchestrator:
         # Check if FastRouter identified an ambiguous action requiring clarification
         if intent_type == "clarification_needed":
             q_text = fast_res.get("question") or "Who would you like to message?"
-            logger.info(f"[Orchestrator] Incomplete action requiring clarification: '{clean_text}'")
+            missing_slots = fast_res.get("missing_slots", ["message"])
+            known_entities = fast_res.get("known_entities", {})
+            logger.info(
+                f"[WHATSAPP_SLOTS]\n"
+                f"recipient_slot='{known_entities.get('contact', '')}'\n"
+                f"message_slot='{known_entities.get('message', '')}'\n"
+                f"missing_slots={missing_slots}\n"
+                f"workflow_state=WAITING_FOR_USER"
+            )
+            logger.info(f"[Orchestrator] Incomplete action requiring clarification: '{clean_text}' (missing_slots={missing_slots})")
+
+            # Register PendingInteraction so subsequent user utterance resumes this exact task/session context
+            pim = self._get_pending_manager()
+            g_id = f"goal_{uuid.uuid4().hex[:8]}"
+            t_id = f"task_{uuid.uuid4().hex[:8]}"
+            from core.pending_interaction import PendingInteraction
+            pending_obj = PendingInteraction(
+                goal_id=g_id,
+                task_id=t_id,
+                request_id=req_id,
+                question=q_text,
+                prompt_question=q_text,
+                missing_slots=list(missing_slots),
+                missing_inputs=list(missing_slots),
+                known_entities=dict(known_entities),
+                resolved_inputs=dict(known_entities),
+                next_expected_input=missing_slots[0] if missing_slots else None,
+                session_id=turn_meta.get("session_id", "default_session"),
+                created_at=time.time()
+            )
+            pim.register(pending_obj)
+
             return OrchestrationDecision(
                 decision_type=OrchestrationDecisionType.CLARIFICATION_REQUIRED,
                 execution_route=ExecutionRoute.CLARIFICATION_REQUIRED,
@@ -1051,11 +1082,13 @@ class Orchestrator:
                 command=clean_text,
                 source=norm_source,
                 request_id=req_id,
+                target_goal_id=g_id,
+                target_task_id=t_id,
                 classification="ACTION",
                 intent_type=intent_type,
                 reason="MISSING_REQUIRED_ACTION_PARAMETERS",
                 deterministic_response=q_text,
-                metadata=turn_meta
+                metadata=dict(turn_meta, missing_slots=missing_slots, known_entities=known_entities)
             )
 
 

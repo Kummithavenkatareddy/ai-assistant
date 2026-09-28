@@ -261,10 +261,39 @@ def focus_existing_window(target: str) -> bool:
         import win32gui, win32con, win32process, win32api
         found_hwnds = []
 
+        spotify_pids = set()
+        if target_clean == "spotify":
+            try:
+                import psutil
+                for p in psutil.process_iter(['pid', 'name']):
+                    if p.info['name'] and 'spotify' in p.info['name'].lower():
+                        spotify_pids.add(p.info['pid'])
+            except Exception:
+                pass
+
         def enum_cb(hwnd, lparam):
-            if win32gui.IsWindowVisible(hwnd):
+            if win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
                 title = win32gui.GetWindowText(hwnd).lower()
-                if any(st in title for st in search_titles):
+                cls_name = win32gui.GetClassName(hwnd)
+                try:
+                    _, p_id = win32process.GetWindowThreadProcessId(hwnd)
+                except Exception:
+                    p_id = 0
+
+                is_match = any(st in title for st in search_titles)
+                if target_clean == "spotify" and not is_match:
+                    if (spotify_pids and p_id in spotify_pids) or cls_name in ("Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "SpotifyMainWindow"):
+                        is_hung = False
+                        try:
+                            import ctypes
+                            if hasattr(ctypes, "windll") and hasattr(ctypes.windll, "user32"):
+                                is_hung = bool(ctypes.windll.user32.IsHungAppWindow(hwnd))
+                        except Exception:
+                            is_hung = False
+                        if not is_hung:
+                            is_match = True
+
+                if is_match:
                     found_hwnds.append(hwnd)
             return True
 

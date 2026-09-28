@@ -116,6 +116,18 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
         if wa_parsed and not wa_parsed.get("error"):
             contact_val = wa_parsed.get("contact", "")
             message_val = wa_parsed.get("message", "")
+            if contact_val and not message_val:
+                logger.info(f"[FastRouter] Matched WhatsApp intent to '{contact_val}' missing message slot -> clarification_needed")
+                return {
+                    "classification": "ACTION",
+                    "intent_type": "clarification_needed",
+                    "plan": [],
+                    "response": f"What message should I send to {contact_val}?",
+                    "question": f"What message should I send to {contact_val}?",
+                    "missing_slots": ["message"],
+                    "known_entities": {"contact": contact_val, "recipient_type": wa_parsed.get("recipient_type", "NAME")},
+                    "required_resources": ["whatsapp"]
+                }
             logger.info(f"[FastRouter] Matched WhatsApp intent to '{contact_val}'")
             return {
                 "classification": "ACTION",

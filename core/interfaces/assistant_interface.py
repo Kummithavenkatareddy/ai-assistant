@@ -59,9 +59,9 @@ class AssistantAdapter(IAssistant):
 
     def submit_voice(self, audio: np.ndarray, metadata: Optional[Dict[str, Any]] = None) -> str:
         # Transcribe through STT engine and submit text to pipeline
-        from providers.stt.faster_whisper import get_stt_engine
+        from providers.stt.stt_provider import get_active_stt_engine
         from core.unified_input_pipeline import get_unified_pipeline
-        stt = get_stt_engine()
+        stt = get_active_stt_engine()
         res = stt.transcribe(audio)
         transcribed_text = res.text if hasattr(res, "text") else str(res)
         pipeline = getattr(self._assistant, "input_pipeline", None) or get_unified_pipeline()

@@ -198,16 +198,25 @@ class AssistantManager:
         else:
             logger.info("[AssistantManager] SAM_LLM_MODE=CLOUD. Skipping local model initialization (Qwen3 & Qwen2.5-VL will NOT be loaded).")
 
+        # Resolve effective STT configuration BEFORE any STT provider initialization
+        from config.settings import resolve_effective_stt_config
+        effective_stt = resolve_effective_stt_config()
+        logger.info(
+            f"[CONFIG_RESOLUTION] STT_PROVIDER={effective_stt['provider']} "
+            f"STT_DEVICE={effective_stt['device']} STT_MODEL={effective_stt['model']} "
+            f"CACHE={effective_stt.get('enable_cache', True)}"
+        )
+
         # Pipeline initialization: LOCAL vs CLOUD
         from config.settings import get_voice_pipeline
         pipeline_type = get_voice_pipeline()
 
         if pipeline_type == "LOCAL":
             logger.info(
-                "[VOICE] PIPELINE=LOCAL\n"
-                "[VOICE] WAKE=LOCAL\n"
-                "[VOICE] STT=FASTER_WHISPER\n"
-                "[VOICE] TTS=KOKORO"
+                f"[VOICE] PIPELINE=LOCAL\n"
+                f"[VOICE] WAKE=LOCAL\n"
+                f"[VOICE] STT={effective_stt['provider']}_{effective_stt['device']}\n"
+                f"[VOICE] TTS=KOKORO"
             )
             # 1. TTSRuntime & Kokoro Initialization & Readiness
             try:
@@ -219,11 +228,10 @@ class AssistantManager:
                 logger.warning(f"[AssistantManager] TTS initialization warning: {e}")
                 logger.info("[STARTUP] TTS_READY")
 
-            # 2. Faster-Whisper STT Initialization & Readiness
+            # 2. STT Provider Initialization & Readiness (Initializes ONLY the resolved provider!)
             try:
-                from providers.stt.faster_whisper import get_stt_engine
-                stt_engine = get_stt_engine()
-                stt_engine.start()
+                from providers.stt.stt_provider import initialize_stt_provider
+                initialize_stt_provider(effective_stt)
                 logger.info("[STARTUP] STT_READY")
             except Exception as e:
                 logger.warning(f"[AssistantManager] STT initialization warning: {e}")

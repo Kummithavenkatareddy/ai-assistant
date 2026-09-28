@@ -29,29 +29,33 @@ def get_spotify_song() -> str:
 def verify_spotify_readiness(timeout: float = 8.0) -> Tuple[bool, str, Optional[int]]:
     """
     Explicitly verifies Spotify application readiness:
-    LAUNCH_REQUESTED -> PROCESS_DETECTED -> WINDOW_DETECTED -> WINDOW_RESPONSIVE -> SPOTIFY_READY -> ACTIONABLE.
+    NOT_STARTED -> PROCESS_DETECTED -> WINDOW_DETECTED -> WINDOW_RESPONSIVE -> READY / FAILED.
     
     Guarantees:
     - Never treats merely having a process or window as ready.
     - Uses Win32 IsHungAppWindow to verify application is responding.
+    - Restores window if iconic/minimized.
     - Verifies window dimensions and readiness.
+    - Emits structured [SPOTIFY_READINESS] observability logs.
     - Bounded polling with configurable timeout (no infinite sleep).
     Returns: (is_ready, status_reason, hwnd)
     """
     try:
-        import win32gui, win32process
+        import win32gui, win32process, win32con
         HAS_WIN32 = True
     except ImportError:
         HAS_WIN32 = False
 
     if not HAS_WIN32:
-        return True, "SPOTIFY_READY", 12345
+        return True, "READY", 12345
 
     start_time = time.time()
-    logger.info("[SpotifyVerification] STAGE 1: LAUNCH_REQUESTED - Waiting for process and responsive window")
-
     found_hwnd = None
-    stage = "LAUNCH_REQUESTED"
+    stage = "NOT_STARTED"
+    process_detected = False
+    window_detected = False
+    responsive = False
+    focused = False
 
     while time.time() - start_time < timeout:
         spotify_pids = set()
@@ -64,21 +68,25 @@ def verify_spotify_readiness(timeout: float = 8.0) -> Tuple[bool, str, Optional[
             pass
 
         if spotify_pids:
+            process_detected = True
             stage = "PROCESS_DETECTED"
 
         candidate_hwnds = []
         try:
             def enum_cb(h, _):
-                if win32gui.IsWindowVisible(h):
-                    cls_name = win32gui.GetClassName(h)
-                    w_title = win32gui.GetWindowText(h)
-                    if cls_name in ("Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "SpotifyMainWindow") or "spotify" in w_title.lower():
-                        try:
-                            _, p_id = win32process.GetWindowThreadProcessId(h)
-                            if not spotify_pids or p_id in spotify_pids:
-                                candidate_hwnds.append(h)
-                        except Exception:
-                            candidate_hwnds.append(h)
+                cls_name = win32gui.GetClassName(h)
+                w_title = win32gui.GetWindowText(h)
+                try:
+                    _, p_id = win32process.GetWindowThreadProcessId(h)
+                except Exception:
+                    p_id = 0
+
+                is_spotify_pid = bool(spotify_pids and p_id in spotify_pids)
+                is_spotify_class = cls_name in ("Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "SpotifyMainWindow")
+                is_spotify_title = "spotify" in w_title.lower() or " - " in w_title
+
+                if (is_spotify_pid or is_spotify_class or is_spotify_title) and (win32gui.IsWindowVisible(h) or win32gui.IsIconic(h)):
+                    candidate_hwnds.append(h)
                 return True
 
             win32gui.EnumWindows(enum_cb, 0)
@@ -86,28 +94,71 @@ def verify_spotify_readiness(timeout: float = 8.0) -> Tuple[bool, str, Optional[
             logger.debug(f"[SpotifyVerification] EnumWindows error: {exc}")
 
         for h in candidate_hwnds:
+            window_detected = True
             stage = "WINDOW_DETECTED"
             try:
-                is_hung = win32gui.IsHungAppWindow(h)
+                # If window is iconic/minimized, restore it so it becomes usable
+                if win32gui.IsIconic(h):
+                    win32gui.ShowWindow(h, win32con.SW_RESTORE)
+                    time.sleep(0.1)
+
+                # Check if app is hung/unresponsive
+                is_hung = False
+                try:
+                    import ctypes
+                    if hasattr(ctypes, "windll") and hasattr(ctypes.windll, "user32"):
+                        is_hung = bool(ctypes.windll.user32.IsHungAppWindow(h))
+                except Exception:
+                    is_hung = False
+
                 if is_hung:
                     logger.warning(f"[SpotifyVerification] Spotify hwnd {h} detected but is currently HUNG / Not Responding.")
                     continue
 
+                responsive = True
                 rect = win32gui.GetWindowRect(h)
                 width = rect[2] - rect[0]
                 height = rect[3] - rect[1]
-                if width > 100 and height > 100:
-                    stage = "WINDOW_RESPONSIVE"
+
+                # Top-level main application window check
+                if width > 200 and height > 200:
+                    stage = "READY"
                     found_hwnd = h
-                    logger.info(f"[SpotifyVerification] Spotify responsive window verified: hwnd={h}, rect={rect}")
-                    return True, "SPOTIFY_READY", found_hwnd
+                    fore_hwnd = win32gui.GetForegroundWindow()
+                    focused = (fore_hwnd == h)
+                    dur = time.time() - start_time
+
+                    logger.info(
+                        f"[SPOTIFY_READINESS]\n"
+                        f"process_detected={process_detected}\n"
+                        f"window_detected={window_detected}\n"
+                        f"window_handle={found_hwnd}\n"
+                        f"focused={focused}\n"
+                        f"responsive={responsive}\n"
+                        f"ready=True\n"
+                        f"verification_duration={dur:.2f}\n"
+                        f"failure_stage=None"
+                    )
+                    return True, "READY", found_hwnd
             except Exception as exc:
                 logger.debug(f"[SpotifyVerification] Window verification error for hwnd {h}: {exc}")
 
-        time.sleep(0.3)
+        time.sleep(0.25)
 
-    logger.warning(f"[SpotifyVerification] Timed out waiting for Spotify readiness. Final stage reached: {stage}")
-    return False, f"TIMEOUT_{stage}", found_hwnd
+    dur = time.time() - start_time
+    failure_stage = stage
+    logger.warning(
+        f"[SPOTIFY_READINESS]\n"
+        f"process_detected={process_detected}\n"
+        f"window_detected={window_detected}\n"
+        f"window_handle={found_hwnd}\n"
+        f"focused={focused}\n"
+        f"responsive={responsive}\n"
+        f"ready=False\n"
+        f"verification_duration={dur:.2f}\n"
+        f"failure_stage={failure_stage}"
+    )
+    return False, f"FAILED_{failure_stage}", found_hwnd
 
 
 def verify_spotify_playback(

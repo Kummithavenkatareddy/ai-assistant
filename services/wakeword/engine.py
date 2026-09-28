@@ -775,8 +775,8 @@ class SamWakeWordEngine(WakeWordEngine):
 
             candidate_dur_ms = (len(audio_arr) / float(SAMPLE_RATE)) * 1000.0
             t0 = time.time()
-            from providers.stt.faster_whisper import get_stt_engine
-            stt = get_stt_engine()
+            from providers.stt.stt_provider import get_active_stt_engine
+            stt = get_active_stt_engine()
             res = stt.transcribe(
                 norm_audio,
                 language="en",

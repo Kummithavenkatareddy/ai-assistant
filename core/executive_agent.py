@@ -674,8 +674,25 @@ Respond ONLY with a valid JSON object in the following format:
         with self._lock:
             goal = self.goals.get(goal_id)
             if not goal:
-                logger.warning(f"[ExecutiveAgent] Cannot resume: goal_id={goal_id} not found.")
-                return False
+                from core.pending_interaction import get_pending_interaction_manager
+                pim = get_pending_interaction_manager()
+                pending = pim.get_active()
+                if pending and (pending.goal_id == goal_id or not goal_id):
+                    # Synthesize/restore goal from pending interaction
+                    contact_name = pending.known_entities.get("contact", "")
+                    msg_text = filled_slots.get("message") or follow_up_text
+                    goal = Goal(
+                        goal_text=f"Send WhatsApp message to {contact_name}",
+                        plan=[{"action": "whatsapp_send", "contact": contact_name, "message": msg_text}],
+                        request_id=f"req_{goal_id[:8]}",
+                        status="RUNNING"
+                    )
+                    goal.goal_id = goal_id or pending.goal_id
+                    self.goals[goal.goal_id] = goal
+                    logger.info(f"[ExecutiveAgent] Restored goal {goal.goal_id} from pending interaction for {contact_name}")
+                else:
+                    logger.warning(f"[ExecutiveAgent] Cannot resume: goal_id={goal_id} not found.")
+                    return False
 
         from core.pending_interaction import get_pending_interaction_manager
         pim = get_pending_interaction_manager()
@@ -1323,12 +1340,22 @@ Respond ONLY with a valid JSON object in the following format:
         worker_thread = threading.Thread(target=_worker, daemon=True, name="StepExecWorkerThread")
         worker_thread.start()
 
-        # Actions that may legitimately take longer than the 10s supervisor timeout.
-        # For these, instead of returning FAILED, we hand off to a TailCallback thread
-        # that waits for the real result.
-        LONG_RUNNING_ACTIONS = {"whatsapp_send"}
+        # Actions that may legitimately take longer than the generic supervisor timeout
+        # (e.g. heavy application startup, readiness verification, WhatsApp send)
+        LONG_RUNNING_ACTIONS = {
+            "whatsapp_send", "open_app", "launch_app",
+            "spotify_compound_play", "spotify_play", "spotify_search",
+            "browser_compound_search"
+        }
 
-        max_automation_timeout = 10.0
+        # Generous timeout for app launch / readiness verification to avoid racing driver verification
+        act_check = ""
+        if isinstance(task, dict):
+            act_check = task.get("action", "").lower().strip()
+        elif isinstance(task, str):
+            act_check = task.split()[0].lower().strip() if task else ""
+
+        max_automation_timeout = 15.0 if act_check in ("open_app", "launch_app", "spotify_compound_play", "spotify_search", "spotify_play", "whatsapp_send") else 10.0
         elapsed_automation = 0.0
 
         while worker_thread.is_alive():
@@ -1623,12 +1650,18 @@ Respond ONLY with a valid JSON object in the following format:
                 self._planner_cache.pop(goal.goal_text, None)
 
         target_name = "element"
+        action_name = ""
         if isinstance(task, dict):
             target_name = task.get("target") or task.get("parameters", {}).get("target") or task.get("action", "element")
+            action_name = task.get("action", "")
         elif isinstance(task, str):
             target_name = task or "element"
+            action_name = task.split()[0] if task else ""
 
-        question = f"I couldn't locate the {target_name} on screen. Could you bring it into view?"
+        if action_name in ("open_app", "launch_app", "spotify_compound_play", "spotify_search", "spotify_play") or target_name.lower() in ("spotify", "whatsapp", "chrome"):
+            question = f"Could not verify {target_name} readiness: {reason}. Please ensure the application is running and responsive."
+        else:
+            question = f"I couldn't locate the {target_name} on screen. Could you bring it into view?"
 
         if goal:
             with goal.lock:

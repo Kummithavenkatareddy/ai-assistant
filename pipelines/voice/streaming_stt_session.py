@@ -91,8 +91,8 @@ class StreamingSTTEngine:
         if self._stt_engine is not None:
             return self._stt_engine
         try:
-            from providers.stt.faster_whisper import get_stt_engine
-            self._stt_engine = get_stt_engine()
+            from providers.stt.stt_provider import get_active_stt_engine
+            self._stt_engine = get_active_stt_engine()
         except Exception as exc:
             logger.warning(f"[StreamingSTT] Could not load production STT engine: {exc}")
         return self._stt_engine

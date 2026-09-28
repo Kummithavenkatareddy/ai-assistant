@@ -109,16 +109,37 @@ _APP_ALIAS_MAP = {
 
 def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
     """
-    Deterministic fast-path matcher for simple app/browser commands.
+    Deterministic fast-path matcher for simple app/browser/media commands.
     Bypasses LLM planning & vision grounding for <100ms Tier 1 execution.
     """
     import re
+
+    # 0. Primary: Consult deterministic FastRouter for compound Spotify, browser, WhatsApp, and system actions
+    try:
+        from core.fast_router import fast_classify_intent
+        fast_res = fast_classify_intent(text)
+        if fast_res.get("classification") == "ACTION" and fast_res.get("plan"):
+            intent_type = fast_res.get("intent_type", "")
+            if intent_type in (
+                "spotify_compound_play", "spotify_search", "spotify_play",
+                "whatsapp_send", "browser_open", "browser_compound_search",
+                "open_app", "system_action", "media_control"
+            ):
+                logger.info(f"[ConversationManager] Matched deterministic FastRouter action: {intent_type} (bypassing LLM)")
+                return {
+                    "classification": "ACTION",
+                    "response": fast_res.get("response", "On it."),
+                    "plan": fast_res.get("plan", [])
+                }
+    except Exception as exc:
+        logger.debug(f"[ConversationManager] FastRouter evaluation error: {exc}")
+
     from orchestration.fast_path.whatsapp_parser import parse_whatsapp_intent
     from capabilities.browser.url_normalizer import normalize_url
 
     clean = text.strip().lower()
 
-    # 0. WhatsApp send fast-path matching via deterministic WhatsAppIntentParser
+    # 0.5. WhatsApp send fast-path matching via deterministic WhatsAppIntentParser
     wa_parsed = parse_whatsapp_intent(text)
     if not wa_parsed:
         lower_t = text.lower()

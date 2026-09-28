@@ -65,9 +65,9 @@ class LocalSTT(STTProvider):
             engine = self._get_engine()
             from config.settings import load_settings
             stt_cfg = load_settings().get("stt", {})
-            beam_size = stt_cfg.get("beam_size", 2)
+            beam_size = stt_cfg.get("beam_size", 3)
             language = stt_cfg.get("language", "en")
-            initial_prompt = stt_cfg.get("initial_prompt", "Sam, open Spotify, play songs, Chrome, YouTube, search, Windows, start, pause, stop.")
+            initial_prompt = stt_cfg.get("initial_prompt", "Sam, open Spotify, play songs, Chrome, YouTube, search, Windows, start, pause, stop, WhatsApp, message.")
 
             res = engine.transcribe(
                 norm_audio,
@@ -77,6 +77,9 @@ class LocalSTT(STTProvider):
                 condition_on_previous_text=False,
                 temperature=0.0,
             )
+            if hasattr(res, "is_valid") and not res.is_valid:
+                logger.info(f"[LocalSTT] Rejected invalid transcript: status={getattr(res, 'status', 'UNKNOWN')} reason={getattr(res, 'rejection_reason', 'REJECTED')}")
+                return ""
             text = res.text.strip() if hasattr(res, "text") else str(res).strip()
             return text
         except Exception as exc:
@@ -238,20 +241,89 @@ class RemoteEndpointSTT(STTProvider):
         return self._local_fallback.transcribe(audio, sample_rate)
 
 
+class OpenVINOSTT(STTProvider):
+    """Local STT using OpenVINO GenAI Whisper Large-v3 on NPU/GPU/CPU with fallback to LocalSTT."""
+
+    @property
+    def provider_name(self) -> str:
+        dev = getattr(self._engine, "active_device", self._device or "NPU") if self._engine else (self._device or "NPU")
+        return f"OpenVINO Whisper ({dev})"
+
+    def __init__(self, device: Optional[str] = None):
+        self._engine = None
+        self._device = device
+        self._local_fallback = LocalSTT()
+
+    def _get_engine(self):
+        if self._engine is None:
+            try:
+                from providers.stt.openvino_whisper import get_openvino_stt_engine
+                self._engine = get_openvino_stt_engine(device=self._device)
+            except Exception as exc:
+                logger.warning(f"[OpenVINOSTT] Failed to get OpenVINO STT engine: {exc}")
+                self._engine = None
+        return self._engine
+
+    def transcribe(self, audio: np.ndarray, sample_rate: int = 16000) -> str:
+        if audio is None or len(audio) == 0:
+            return ""
+        try:
+            # Ensure float32 in range [-1.0, 1.0]
+            if audio.dtype in (np.int16, np.int32):
+                float_audio = audio.astype(np.float32) / 32768.0
+            else:
+                float_audio = audio.astype(np.float32)
+
+            from services.audio.audio_utils import normalize_audio
+            norm_audio = normalize_audio(float_audio, target_peak=0.9, max_gain=3.0)
+
+            engine = self._get_engine()
+            if engine is None:
+                logger.info("[OpenVINOSTT] OpenVINO unavailable, using LocalSTT fallback.")
+                return self._local_fallback.transcribe(audio, sample_rate)
+
+            from config.settings import load_settings
+            stt_cfg = load_settings().get("stt", {}) if isinstance(load_settings(), dict) else {}
+            beam_size = stt_cfg.get("beam_size", 1)
+            language = stt_cfg.get("language", "en")
+            initial_prompt = stt_cfg.get("initial_prompt", "Sam, open Spotify, play songs, Chrome, YouTube, search, Windows, start, pause, stop, WhatsApp, message.")
+
+            res = engine.transcribe(
+                norm_audio,
+                beam_size=beam_size,
+                language=language,
+                initial_prompt=initial_prompt,
+                condition_on_previous_text=False,
+                temperature=0.0,
+            )
+            if hasattr(res, "is_valid") and not res.is_valid:
+                logger.info(f"[OpenVINOSTT] Rejected invalid transcript: status={getattr(res, 'status', 'UNKNOWN')} reason={getattr(res, 'rejection_reason', 'REJECTED')}")
+                return ""
+            text = res.text.strip() if hasattr(res, "text") else str(res).strip()
+            return text
+        except Exception as exc:
+            logger.error(f"[OpenVINOSTT] Transcription error: {exc}. Falling back to LocalSTT.")
+            return self._local_fallback.transcribe(audio, sample_rate)
+
+
 class STTRouter:
-    """Selects and routes to configured STTProvider (Local, Sarvam, or Remote Endpoint)."""
+    """Selects and routes to configured STTProvider (OpenVINO, Local, Sarvam, or Remote Endpoint)."""
 
     _providers: dict[str, STTProvider] = {}
 
     @classmethod
-    def get_provider(cls, provider_name: Optional[str] = None) -> STTProvider:
+    def get_provider(cls, provider_name: Optional[str] = None, effective_config: Optional[dict] = None) -> STTProvider:
+        if effective_config is None:
+            from config.settings import resolve_effective_stt_config
+            effective_cfg = resolve_effective_stt_config()
+        else:
+            effective_cfg = effective_config
+
         if not provider_name:
-            try:
-                from config.settings import load_settings
-                provider_name = load_settings().get("stt", {}).get("provider")
-            except Exception:
-                pass
-        name = (provider_name or get_voice_provider()).strip().upper()
+            name = effective_cfg.get("provider", "OPENVINO").strip().upper()
+        else:
+            name = provider_name.strip().upper()
+
         if name in ("SARVAM", "SARVAM_STT"):
             if "SARVAM" not in cls._providers:
                 cls._providers["SARVAM"] = SarvamSTT()
@@ -260,6 +332,16 @@ class STTRouter:
             if "REMOTE_ENDPOINT" not in cls._providers:
                 cls._providers["REMOTE_ENDPOINT"] = RemoteEndpointSTT()
             return cls._providers["REMOTE_ENDPOINT"]
+        elif name in ("OPENVINO", "OPENVINO_NPU", "OPENVINO_GPU", "OPENVINO_CPU", "NPU", "INTEL_NPU"):
+            dev = effective_cfg.get("device", "NPU")
+            if "GPU" in name:
+                dev = "GPU"
+            elif "CPU" in name:
+                dev = "CPU"
+            cache_key = f"OPENVINO_{dev}"
+            if cache_key not in cls._providers:
+                cls._providers[cache_key] = OpenVINOSTT(device=dev)
+            return cls._providers[cache_key]
         else:
             if "LOCAL" not in cls._providers:
                 cls._providers["LOCAL"] = LocalSTT()
@@ -269,3 +351,77 @@ class STTRouter:
     def reset(cls) -> None:
         """Clears cached provider instances."""
         cls._providers.clear()
+
+
+def initialize_stt_provider(effective_config: Optional[dict] = None) -> STTProvider:
+    """
+    Initializes ONLY the single resolved STT provider according to effective configuration.
+    Does NOT initialize unused fallback models in advance.
+    """
+    if effective_config is None:
+        from config.settings import resolve_effective_stt_config
+        effective_config = resolve_effective_stt_config()
+
+    provider_type = effective_config.get("provider", "OPENVINO")
+    device = effective_config.get("device", "NPU")
+    model = effective_config.get("model", "large-v3")
+
+    logger.info(
+        f"[STT_INITIALIZE] provider={provider_type} device={device} model={model} "
+        f"cache={effective_config.get('enable_cache', True)}"
+    )
+
+    if provider_type == "OPENVINO":
+        from providers.stt.openvino_whisper import get_openvino_stt_engine
+        engine = get_openvino_stt_engine(
+            model_path=effective_config.get("openvino_model_path"),
+            device=device,
+            language=effective_config.get("language", "en"),
+            cache_dir=effective_config.get("openvino_cache_dir"),
+            enable_cache=effective_config.get("enable_cache", True),
+        )
+        engine.start()
+        provider = STTRouter.get_provider("OPENVINO_" + device, effective_config=effective_config)
+        return provider
+    elif provider_type == "FASTER_WHISPER":
+        from providers.stt.faster_whisper import get_stt_engine
+        engine = get_stt_engine()
+        engine.start()
+        provider = STTRouter.get_provider("LOCAL", effective_config=effective_config)
+        return provider
+    elif provider_type == "SARVAM":
+        provider = STTRouter.get_provider("SARVAM", effective_config=effective_config)
+        return provider
+    elif provider_type == "REMOTE_ENDPOINT":
+        provider = STTRouter.get_provider("REMOTE_ENDPOINT", effective_config=effective_config)
+        return provider
+    else:
+        provider = STTRouter.get_provider("LOCAL", effective_config=effective_config)
+        return provider
+
+
+def get_active_stt_engine() -> Any:
+    """
+    Returns the active low-level SpeechToTextEngine (OpenVINOWhisperSTT or FasterWhisperSTT)
+    matching the resolved effective runtime configuration.
+    """
+    from config.settings import resolve_effective_stt_config
+    cfg = resolve_effective_stt_config()
+    if cfg.get("provider") == "OPENVINO":
+        from providers.stt.openvino_whisper import get_openvino_stt_engine
+        return get_openvino_stt_engine(
+            model_path=cfg.get("openvino_model_path"),
+            device=cfg.get("device", "NPU"),
+            language=cfg.get("language", "en"),
+            cache_dir=cfg.get("openvino_cache_dir"),
+            enable_cache=cfg.get("enable_cache", True),
+        )
+    else:
+        from providers.stt.faster_whisper import get_stt_engine
+        return get_stt_engine(
+            model_size=cfg.get("model", "large-v3"),
+            device=cfg.get("device", "cpu"),
+            compute_type=cfg.get("compute_type", "int8"),
+            language=cfg.get("language", "en"),
+        )
+

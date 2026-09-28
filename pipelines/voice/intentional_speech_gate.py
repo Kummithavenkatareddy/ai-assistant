@@ -86,8 +86,8 @@ class IntentionalSpeechConfig:
     accept_threshold: float = 0.65
     uncertain_threshold: float = 0.40
     # Signal weights
-    weight_active_session: float = 0.65
-    weight_waiting_for_user: float = 0.65
+    weight_active_session: float = 0.40
+    weight_waiting_for_user: float = 0.45
     weight_explicit_addressing: float = 0.50
     weight_command_likeness: float = 0.30
     weight_follow_up: float = 0.30
@@ -105,8 +105,8 @@ def load_intentional_speech_config() -> IntentionalSpeechConfig:
             enabled=cfg.get("enabled", True),
             accept_threshold=float(cfg.get("accept_threshold", 0.65)),
             uncertain_threshold=float(cfg.get("uncertain_threshold", 0.40)),
-            weight_active_session=float(cfg.get("weight_active_session", 0.65)),
-            weight_waiting_for_user=float(cfg.get("weight_waiting_for_user", 0.65)),
+            weight_active_session=float(cfg.get("weight_active_session", 0.40)),
+            weight_waiting_for_user=float(cfg.get("weight_waiting_for_user", 0.45)),
             weight_explicit_addressing=float(cfg.get("weight_explicit_addressing", 0.50)),
             weight_command_likeness=float(cfg.get("weight_command_likeness", 0.30)),
             weight_follow_up=float(cfg.get("weight_follow_up", 0.30)),

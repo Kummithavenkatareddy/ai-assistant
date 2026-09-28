@@ -17,7 +17,7 @@ from logs.logger import logger
 from core.events import emit_event
 from services.audio.audio_lock import acquire_microphone
 from services.audio.audio_utils import AudioDeviceManager
-from providers.stt.faster_whisper import get_stt_engine
+from providers.stt.stt_provider import get_active_stt_engine
 from core.unified_input_pipeline import get_unified_pipeline
 
 
@@ -189,7 +189,7 @@ class PushToTalkController(QObject):
                 return
 
             logger.info(f"[PushToTalk] Transcribing {len(arr) / TARGET_RATE:.2f}s of audio...")
-            stt_engine = get_stt_engine()
+            stt_engine = get_active_stt_engine()
             stt_res = stt_engine.transcribe(arr)
             text = (stt_res.text if hasattr(stt_res, "text") else str(stt_res)).strip()
 

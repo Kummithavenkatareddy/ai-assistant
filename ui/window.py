@@ -867,8 +867,8 @@ class SamMainWindow(QMainWindow):
         stt_model_col = QVBoxLayout()
         stt_model_col.addWidget(QLabel("STT Whisper Model:"))
         self.cb_stt_model = QComboBox()
-        self.cb_stt_model.addItems(["base.en", "tiny.en", "small.en", "medium.en"])
-        cur_stt_model = str(self.config_manager.settings.get("stt", {}).get("model", "base.en"))
+        self.cb_stt_model.addItems(["large-v3", "medium.en", "small.en", "base.en", "tiny.en"])
+        cur_stt_model = str(self.config_manager.settings.get("stt", {}).get("model", "large-v3"))
         idx_stt = self.cb_stt_model.findText(cur_stt_model)
         if idx_stt >= 0:
             self.cb_stt_model.setCurrentIndex(idx_stt)

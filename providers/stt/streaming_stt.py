@@ -84,8 +84,8 @@ class StreamingSTTEngine:
         if self._stt_backend is not None:
             return self._stt_backend
         try:
-            from providers.stt.faster_whisper import get_stt_engine
-            self._stt_backend = get_stt_engine()
+            from providers.stt.stt_provider import get_active_stt_engine
+            self._stt_backend = get_active_stt_engine()
         except Exception as exc:
             logger.warning(f"[StreamingSTT] Could not resolve STT engine backend: {exc}")
         return self._stt_backend
@@ -148,6 +148,8 @@ class StreamingSTTEngine:
             try:
                 # Fast decoding with beam_size=1 for partial hypothesis
                 res = backend.transcribe(full_audio, cancellation_token=self._cancellation_token, beam_size=1)
+                if hasattr(res, "is_valid") and not res.is_valid:
+                    return None
                 partial_text = res.text.strip() if hasattr(res, "text") else str(res).strip()
             except Exception as exc:
                 logger.debug(f"[StreamingSTT] Partial transcription notice: {exc}")
@@ -204,7 +206,14 @@ class StreamingSTTEngine:
             if backend is not None and hasattr(backend, "transcribe"):
                 try:
                     res = backend.transcribe(full_audio, cancellation_token=self._cancellation_token)
-                    final_text = res.text.strip() if hasattr(res, "text") else str(res).strip()
+                    if hasattr(res, "is_valid") and not res.is_valid:
+                        logger.info(
+                            f"[StreamingSTT] Final transcript rejected: status={getattr(res, 'status', 'UNKNOWN')} "
+                            f"reason={getattr(res, 'rejection_reason', 'REJECTED')}"
+                        )
+                        final_text = ""
+                    else:
+                        final_text = res.text.strip() if hasattr(res, "text") else str(res).strip()
                     confidence = getattr(res, "confidence", "HIGH")
                 except Exception as exc:
                     logger.error(f"[StreamingSTT] Final transcription error: {exc}", exc_info=True)

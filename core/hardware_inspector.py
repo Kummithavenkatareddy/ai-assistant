@@ -33,16 +33,28 @@ def get_memory_budget() -> dict:
             has_cuda = True
             # Get free and total memory from CUDA device 0
             free_bytes, _ = torch.cuda.mem_get_info()
-            free_vram = free_bytes / (1024 ** 3)
     except Exception as exc:
         logger.debug(f"[HardwareInspector] CUDA check failed/unavailable: {exc}")
+
+    has_ov_gpu = False
+    has_ov_npu = False
+    ov_devices = []
+    try:
+        import openvino as ov
+        core = ov.Core()
+        ov_devices = list(core.available_devices)
+        has_ov_gpu = "GPU" in ov_devices
+        has_ov_npu = "NPU" in ov_devices
+    except Exception as exc:
+        logger.debug(f"[HardwareInspector] OpenVINO check failed/unavailable: {exc}")
 
     return {
         "free_ram_gb": round(free_ram, 2),
         "free_vram_gb": round(free_vram, 2),
         "has_cuda": has_cuda,
-        "has_ov_gpu": False,
-        "openvino_devices": []
+        "has_ov_gpu": has_ov_gpu,
+        "has_ov_npu": has_ov_npu,
+        "openvino_devices": ov_devices
     }
 
 

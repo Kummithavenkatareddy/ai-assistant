@@ -111,14 +111,19 @@ class TestConversationSessionLifecycle:
         session._set_state(ConversationSessionState.PROCESSING)
         session._active_request_id = "req_current_123"
 
-        # Stale task event with old request_id
-        session._on_task_finished("TASK_COMPLETED", {"request_id": "req_old_999"})
-        # Should NOT transition out of processing because request_id is mismatched
-        assert session.state == ConversationSessionState.PROCESSING
+        with patch("services.tts_service.get_tts_service") as mock_tts:
+            mock_inst = MagicMock()
+            mock_inst.is_speaking_or_queued.return_value = False
+            mock_tts.return_value = mock_inst
 
-        # Matching task event
-        session._on_task_finished("TASK_COMPLETED", {"request_id": "req_current_123"})
-        assert session.state == ConversationSessionState.WAITING_FOR_USER
+            # Stale task event with old request_id
+            session._on_task_finished("TASK_COMPLETED", {"request_id": "req_old_999"})
+            # Should NOT transition out of processing because request_id is mismatched
+            assert session.state == ConversationSessionState.PROCESSING
+
+            # Matching task event
+            session._on_task_finished("TASK_COMPLETED", {"request_id": "req_current_123"})
+            assert session.state == ConversationSessionState.WAITING_FOR_USER
 
 
 class TestIntentionalSpeechGate:

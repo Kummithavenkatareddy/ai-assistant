@@ -11,7 +11,7 @@ LOG_DIR = os.path.join(BASE_DIR, 'logs')
 CONFIG_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Whisper & STT configuration
-WHISPER_MODEL_SIZE = os.getenv("STT_MODEL_SIZE", "tiny.en")
+WHISPER_MODEL_SIZE = os.getenv("STT_MODEL_SIZE", "large-v3")
 STT_PROVIDER = os.getenv("STT_PROVIDER", "faster_whisper")
 
 # TTS configuration
@@ -34,18 +34,206 @@ def load_settings() -> dict:
     return {}
 
 
+def detect_stt_hardware() -> dict:
+    """
+    Detects physical host hardware devices available for STT inference.
+    Returns:
+        dict with keys:
+            openvino_available: bool
+            openvino_devices: list[str] (e.g. ['CPU', 'GPU', 'NPU'])
+            has_npu: bool
+            has_gpu: bool
+            has_cpu: bool
+            cuda_available: bool
+    """
+    ov_avail = False
+    ov_devs = []
+    try:
+        import openvino as ov
+        core = ov.Core()
+        ov_devs = list(core.available_devices)
+        ov_avail = True
+    except Exception:
+        pass
+
+    has_npu = "NPU" in ov_devs
+    has_gpu = "GPU" in ov_devs
+    has_cpu = "CPU" in ov_devs
+
+    has_cuda = False
+    try:
+        import torch
+        has_cuda = torch.cuda.is_available()
+    except Exception:
+        pass
+
+    return {
+        "openvino_available": ov_avail,
+        "openvino_devices": ov_devs,
+        "has_npu": has_npu,
+        "has_gpu": has_gpu,
+        "has_cpu": has_cpu,
+        "cuda_available": has_cuda,
+    }
+
+
+def resolve_effective_stt_config(settings_dict: dict = None) -> dict:
+    """
+    Authoritative resolution of effective STT runtime configuration.
+    MUST be called BEFORE any STT provider or model instance is loaded.
+    
+    Evaluates:
+      1. Environment variables (STT_PROVIDER, STT_DEVICE, STT_MODEL)
+      2. settings.json "stt" dictionary
+      3. Hardware detection if provider or device is "AUTO"
+      
+    Returns a normalized, validated dictionary:
+      {
+         "provider": "OPENVINO" | "FASTER_WHISPER" | "SARVAM" | "REMOTE_ENDPOINT",
+         "device": "NPU" | "GPU" | "CPU" | "CLOUD" | "REMOTE",
+         "model": "large-v3",
+         "openvino_model_path": "...",
+         "openvino_cache_dir": "...",
+         "enable_cache": bool,
+         "fallback_devices": ["GPU", "CPU"],
+         "fallback_to_cpu": bool,
+         "compute_type": "int8",
+         "beam_size": int,
+         "language": "en",
+         ...
+      }
+    """
+    if settings_dict is None:
+        settings_dict = load_settings()
+    
+    stt_cfg = settings_dict.get("stt", {}) if isinstance(settings_dict, dict) else {}
+    
+    raw_provider = os.getenv("SAM_STT_PROVIDER") or os.getenv("STT_PROVIDER") or stt_cfg.get("provider", "openvino")
+    raw_provider = str(raw_provider).strip().upper()
+    
+    raw_device = os.getenv("SAM_STT_DEVICE") or os.getenv("STT_DEVICE") or stt_cfg.get("device", "NPU")
+    raw_device = str(raw_device).strip().upper()
+    
+    model = (
+        os.getenv("SAM_STT_MODEL")
+        or os.getenv("STT_MODEL_SIZE")
+        or os.getenv("STT_MODEL")
+        or stt_cfg.get("model", "large-v3")
+    )
+    
+    # 1. Hardware resolution if AUTO is requested
+    hw = detect_stt_hardware()
+    ov_devs = hw.get("openvino_devices", [])
+    ov_avail = hw.get("openvino_available", False) or len(ov_devs) > 0
+    has_npu = hw.get("has_npu", False) or "NPU" in ov_devs
+    has_gpu = hw.get("has_gpu", False) or "GPU" in ov_devs
+    has_cpu = hw.get("has_cpu", False) or "CPU" in ov_devs
+    
+    if raw_provider in ("AUTO", "DETECT"):
+        if ov_avail and has_npu:
+            effective_provider = "OPENVINO"
+            effective_device = "NPU"
+        elif ov_avail and has_gpu:
+            effective_provider = "OPENVINO"
+            effective_device = "GPU"
+        elif ov_avail and has_cpu:
+            effective_provider = "OPENVINO"
+            effective_device = "CPU"
+        else:
+            effective_provider = "FASTER_WHISPER"
+            effective_device = "CPU"
+    else:
+        # Normalize provider name
+        if raw_provider in ("OPENVINO", "OPENVINO_GENAI", "OPENVINO_NPU", "OPENVINO_GPU", "OPENVINO_CPU"):
+            effective_provider = "OPENVINO"
+            if "GPU" in raw_provider:
+                effective_device = "GPU"
+            elif "CPU" in raw_provider:
+                effective_device = "CPU"
+            elif raw_device in ("AUTO", "NPU", "GPU", "CPU"):
+                if raw_device == "AUTO":
+                    if ov_avail and has_npu:
+                        effective_device = "NPU"
+                    elif ov_avail and has_gpu:
+                        effective_device = "GPU"
+                    else:
+                        effective_provider = "FASTER_WHISPER"
+                        effective_device = "cpu"
+                else:
+                    effective_device = raw_device
+            else:
+                effective_device = "NPU"
+        elif raw_provider in ("FASTER_WHISPER", "FASTERWHISPER", "LOCAL", "CTYPE2", "CTRANSLATE2"):
+            effective_provider = "FASTER_WHISPER"
+            effective_device = "CPU"
+        elif raw_provider in ("SARVAM", "SARVAM_STT"):
+            effective_provider = "SARVAM"
+            effective_device = "CLOUD"
+        elif raw_provider in ("REMOTE_ENDPOINT", "REMOTE", "ENDPOINT", "OPENAI"):
+            effective_provider = "REMOTE_ENDPOINT"
+            effective_device = "REMOTE"
+        else:
+            effective_provider = "OPENVINO" if ov_avail else "FASTER_WHISPER"
+            effective_device = "NPU" if has_npu else "CPU"
+
+    # Resolve paths & options
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    default_ov_model = os.path.join(project_root, "models", "stt", "openvino-whisper-large-v3-int8")
+    default_cache = os.path.join(project_root, "models", "cache", "openvino")
+
+    ov_model_path = (
+        os.getenv("SAM_OPENVINO_MODEL_PATH")
+        or os.getenv("OPENVINO_MODEL_PATH")
+        or stt_cfg.get("openvino_model_path", default_ov_model)
+    )
+    ov_cache_dir = (
+        os.getenv("SAM_STT_CACHE_DIR")
+        or os.getenv("OPENVINO_CACHE_DIR")
+        or stt_cfg.get("openvino_cache_dir", default_cache)
+    )
+    
+    enable_cache_env = os.getenv("SAM_STT_ENABLE_CACHE") or os.getenv("STT_ENABLE_CACHE")
+    if enable_cache_env is not None:
+        enable_cache_val = enable_cache_env.strip().lower() in ("true", "1", "yes")
+    else:
+        enable_cache_val = bool(stt_cfg.get("enable_cache", True))
+
+    resolved = {
+        "provider": effective_provider,
+        "device": effective_device,
+        "model": str(model).strip(),
+        "openvino_model_path": ov_model_path,
+        "openvino_cache_dir": ov_cache_dir,
+        "enable_cache": enable_cache_val,
+        "fallback_devices": stt_cfg.get("fallback_devices", ["GPU", "CPU"]),
+        "fallback_to_cpu": bool(stt_cfg.get("fallback_to_cpu", True)),
+        "compute_type": stt_cfg.get("compute_type", "int8"),
+        "beam_size": int(stt_cfg.get("beam_size", 3)),
+        "language": stt_cfg.get("language", "en"),
+        "vad_filter": bool(stt_cfg.get("vad_filter", True)),
+        "no_speech_threshold": float(stt_cfg.get("no_speech_threshold", 0.6)),
+        "log_prob_threshold": float(stt_cfg.get("log_prob_threshold", -1.0)),
+        "compression_ratio_threshold": float(stt_cfg.get("compression_ratio_threshold", 2.4)),
+        "initial_prompt": stt_cfg.get(
+            "initial_prompt",
+            "Sam, open Spotify, play songs, Chrome, YouTube, search, Windows, start, pause, stop, WhatsApp, message."
+        ),
+        "min_silence_ms": int(stt_cfg.get("min_silence_ms", 800)),
+        "min_speech_duration_ms": int(stt_cfg.get("min_speech_duration_ms", 250)),
+        "max_turn_duration_sec": float(stt_cfg.get("max_turn_duration_sec", 10.0)),
+    }
+    return resolved
+
+
 def get_stt_provider() -> str:
-    """Returns configured STT provider (LOCAL, SARVAM, REMOTE_ENDPOINT)."""
-    env_p = os.getenv("STT_PROVIDER")
-    if env_p:
-        return env_p.strip().upper()
-    cfg_p = load_settings().get("stt", {}).get("provider", "LOCAL")
-    return str(cfg_p).strip().upper()
+    """Returns resolved effective STT provider (OPENVINO, FASTER_WHISPER, SARVAM, REMOTE_ENDPOINT)."""
+    return resolve_effective_stt_config().get("provider", "OPENVINO")
 
 
 def get_stt_model() -> str:
-    """Returns configured STT model size/name (e.g. base.en, tiny.en, small.en)."""
-    return os.getenv("STT_MODEL_SIZE") or load_settings().get("stt", {}).get("model", "base.en")
+    """Returns configured STT model size/name (defaults to large-v3)."""
+    return resolve_effective_stt_config().get("model", "large-v3")
+
 
 
 def get_voice_mode() -> str:

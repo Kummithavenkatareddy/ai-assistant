@@ -30,11 +30,11 @@ def cancel_listening():
 def reset_cancel_listening():
     cancel_listening_event.clear()
 
-from providers.stt.faster_whisper import get_stt_engine
+from providers.stt.stt_provider import get_active_stt_engine
 
 def get_whisper_model():
-    """Lazily load the Whisper Model via STT engine."""
-    engine = get_stt_engine()
+    """Lazily load the Whisper Model via active STT engine."""
+    engine = get_active_stt_engine()
     engine.start()
     return getattr(engine, "_model", None)
 

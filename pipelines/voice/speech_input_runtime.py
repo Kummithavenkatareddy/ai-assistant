@@ -126,8 +126,8 @@ class SpeechInputRuntime:
             audio_data = np.concatenate(frames)
             logger.info(f"[SPEECH_INPUT] Transcribing {len(audio_data)} samples ({len(audio_data)/16000.0:.2f}s)...")
 
-            from providers.stt.faster_whisper import get_stt_engine
-            stt = get_stt_engine()
+            from providers.stt.stt_provider import get_active_stt_engine
+            stt = get_active_stt_engine()
             res = stt.transcribe(audio_data)
             text = res.text.strip() if hasattr(res, "text") else str(res).strip()
 

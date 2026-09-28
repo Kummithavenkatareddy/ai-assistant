@@ -30,8 +30,11 @@ Thumbs.db
 
 # Large models and local state
 models/
+cache/
 *.bin
 *.xml
+*.blob
+*.cl_cache
 debug_calls.txt
 
 # Databases

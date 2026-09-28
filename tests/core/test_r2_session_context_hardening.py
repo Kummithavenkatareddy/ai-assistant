@@ -367,11 +367,16 @@ class TestRequiredBehaviorScenarios:
         session._set_state(ConversationSessionState.PROCESSING)
         session._active_request_id = "req_new_2026"
 
-        # Stale completion from older request
-        session._on_task_finished("TASK_COMPLETED", {"request_id": "req_old_1999"})
-        # Should remain in PROCESSING because req_id was mismatched
-        assert session.state == ConversationSessionState.PROCESSING
+        with patch("services.tts_service.get_tts_service") as mock_tts:
+            mock_inst = MagicMock()
+            mock_inst.is_speaking_or_queued.return_value = False
+            mock_tts.return_value = mock_inst
 
-        # Matching completion event
-        session._on_task_finished("TASK_COMPLETED", {"request_id": "req_new_2026"})
-        assert session.state == ConversationSessionState.WAITING_FOR_USER
+            # Stale completion from older request
+            session._on_task_finished("TASK_COMPLETED", {"request_id": "req_old_1999"})
+            # Should remain in PROCESSING because req_id was mismatched
+            assert session.state == ConversationSessionState.PROCESSING
+
+            # Matching completion event
+            session._on_task_finished("TASK_COMPLETED", {"request_id": "req_new_2026"})
+            assert session.state == ConversationSessionState.WAITING_FOR_USER
