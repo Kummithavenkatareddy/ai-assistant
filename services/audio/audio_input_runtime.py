@@ -21,10 +21,8 @@ from logs.logger import logger
 from services.audio.audio_lock import acquire_microphone_lock, release_microphone_lock, get_current_microphone_owner
 from services.audio.audio_utils import AudioDeviceManager, validate_audio_device
 
-try:
-    import pyaudio
-except ImportError:
-    pyaudio = None
+from services.audio.pyaudio_compat import pyaudio
+from core.events import emit_event
 
 
 class AudioInputRuntime:
@@ -173,6 +171,7 @@ class AudioInputRuntime:
                 from ui.events.event_bus import get_ui_event_bus
                 from ui.events.events import EventType
                 get_ui_event_bus().publish(EventType.MIC_LEVEL.value, {"rms": 0.0, "status": "ON"})
+                emit_event("MIC_STATUS_CHANGED", {"status": "ON", "streaming": True})
             except Exception:
                 pass
 
@@ -228,11 +227,21 @@ class AudioInputRuntime:
         with self._lock:
             if not self._running:
                 return
-
             self._running = False
+
+        # Wait for the background capture thread to exit its read loop BEFORE closing stream
+        if self._capture_thread and self._capture_thread.is_alive():
+            if threading.current_thread() != self._capture_thread:
+                self._capture_thread.join(timeout=1.5)
+            self._capture_thread = None
+
+        with self._lock:
             if self._stream is not None:
                 try:
                     self._stream.stop_stream()
+                except Exception:
+                    pass
+                try:
                     self._stream.close()
                 except Exception:
                     pass
@@ -245,13 +254,9 @@ class AudioInputRuntime:
                 from ui.events.event_bus import get_ui_event_bus
                 from ui.events.events import EventType
                 get_ui_event_bus().publish(EventType.MIC_LEVEL.value, {"rms": 0.0, "status": "OFF"})
+                emit_event("MIC_STATUS_CHANGED", {"status": "OFF", "streaming": False})
             except Exception:
                 pass
-
-        if self._capture_thread and self._capture_thread.is_alive():
-            if threading.current_thread() != self._capture_thread:
-                self._capture_thread.join(timeout=1.0)
-            self._capture_thread = None
 
 
 _global_audio_input_runtime: Optional[AudioInputRuntime] = None

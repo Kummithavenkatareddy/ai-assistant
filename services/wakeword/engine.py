@@ -16,10 +16,7 @@ from typing import Optional, Dict, Any, List
 
 import numpy as np
 import scipy.signal
-try:
-    import pyaudio
-except ImportError:
-    pyaudio = None
+from services.audio.pyaudio_compat import pyaudio
 import speech_recognition as sr
 
 from logs.logger import logger
@@ -335,28 +332,106 @@ class SamWakeWordEngine(WakeWordEngine):
         return self._is_active
 
     def process_audio(self, audio_data: np.ndarray) -> Optional[str]:
-        """Processes audio array for neural inference if active."""
+        """Processes audio array for neural inference if active, with fallback keyword support."""
         if self.custom_detector is not None and self.custom_detector.is_running:
             res = self.custom_detector.feed_audio(audio_data)
             if res and res.get("status") == "WAKE_CONFIRMED":
                 self._on_detected("hey sam", float(res.get("score", 1.0)))
                 return "hey sam"
             return None
+
+        # Fallback keyword checking when custom neural detector is not loaded
+        with self._kw_lock:
+            if self._detected_keyword:
+                detected = self._detected_keyword
+                self._detected_keyword = None
+                self._on_detected(detected, 1.0)
+                return detected
+
+        if self.active_detector_type == "keyword_fallback" and self._fallback_enabled:
+            if audio_data.dtype in (np.float32, np.float64):
+                f_chunk = audio_data.astype(np.float32)
+            else:
+                f_chunk = audio_data.astype(np.float32) / 32768.0
+
+            if not hasattr(self, "_fb_rolling_buffer"):
+                self._fb_rolling_buffer = []
+                self._t_last_fb_check = 0.0
+
+            self._fb_rolling_buffer.append(f_chunk)
+            if len(self._fb_rolling_buffer) > int(2000 / CHUNK_MS):
+                self._fb_rolling_buffer.pop(0)
+
+            now = time.time()
+            if len(self._fb_rolling_buffer) >= int(800 / CHUNK_MS) and (now - self._t_last_fb_check >= 0.8):
+                window_audio = np.concatenate(self._fb_rolling_buffer)
+                window_rms = float(np.sqrt(np.mean(window_audio ** 2)))
+                if window_rms >= 0.008:
+                    with self._kw_lock:
+                        if not self._fallback_checking:
+                            self._fallback_checking = True
+                            self._t_last_fb_check = now
+                            threading.Thread(
+                                target=self._run_keyword_check_async,
+                                args=(np.array(window_audio, copy=True),),
+                                daemon=True,
+                                name="WakeWordKeywordCheckStreamThread",
+                            ).start()
+
         return None
 
     def wait_for_wake_word(self, should_stop=None) -> Optional[str]:
         """
         Continuous passive monitoring loop. Returns detected wake phrase when heard.
         """
-        if pyaudio is None:
-            logger.error("[WakeWord] PyAudio is not installed.")
-            return None
-
         self._running = True
         while not self._pause_event.is_set():
             if should_stop and should_stop():
                 return None
             time.sleep(0.05)
+
+        # 1. Single Microphone Owner: if AudioInputRuntime is streaming, consume from it directly
+        try:
+            from services.audio.audio_input_runtime import get_audio_input_runtime
+            air = get_audio_input_runtime()
+            if air and air.is_streaming():
+                import queue
+                frame_q = queue.Queue(maxsize=100)
+                def _ww_consumer(chunk_f32, rms):
+                    try:
+                        frame_q.put_nowait((chunk_f32, rms))
+                    except queue.Full:
+                        pass
+                air.add_consumer("SamWakeWordEngineQueue", _ww_consumer)
+                try:
+                    while self._running:
+                        if should_stop and should_stop():
+                            return None
+                        if not self._pause_event.is_set():
+                            return None
+                        with self._kw_lock:
+                            if self._detected_keyword:
+                                detected = self._detected_keyword
+                                self._detected_keyword = None
+                                self._on_detected(detected, 1.0)
+                                return detected
+                        try:
+                            chunk_f32, rms = frame_q.get(timeout=0.1)
+                        except queue.Empty:
+                            continue
+                        int16_chunk = np.clip(chunk_f32 * 32768.0, -32768, 32767).astype(np.int16)
+                        matched = self.process_audio(int16_chunk)
+                        if matched:
+                            return matched
+                finally:
+                    air.remove_consumer("SamWakeWordEngineQueue")
+                return None
+        except Exception as air_exc:
+            logger.debug(f"[WakeWord] AudioInputRuntime consumer fallback: {air_exc}")
+
+        if pyaudio is None:
+            logger.error("[WakeWord] PyAudio is not installed.")
+            return None
 
         with acquire_microphone("SamWakeWordEngine"):
             from services.audio.audio_utils import AudioDeviceManager, validate_audio_device

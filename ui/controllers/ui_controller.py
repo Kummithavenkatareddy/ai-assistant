@@ -22,6 +22,7 @@ class UIController(QObject):
     sig_mic_status = Signal(str)
     sig_activity_log = Signal(str, str, str)  # (level, message, timestamp)
     sig_activity_logged = Signal(str, str)    # (source/tag, message)
+    sig_agent_state = Signal(str, dict)       # (role, data)
     sig_task_updated = Signal(str, dict)
     sig_task_queued = Signal(dict)
     sig_task_started = Signal(dict)
@@ -59,7 +60,9 @@ class UIController(QObject):
             data = event_data.data if hasattr(event_data, "data") else (event_data if isinstance(event_data, dict) else {})
 
             if event_type in (EventType.STATE_CHANGED.value, "SESSION_STATE_CHANGED", "system_state"):
-                state = data.get("state", "IDLE")
+                inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+                raw_st = data.get("state", "IDLE")
+                state = inner.get("state") if (raw_st in ("SESSION_STATE_CHANGED", "STATE") and "state" in inner) else raw_st
                 self.sig_state_changed.emit(state, data)
 
             elif event_type == EventType.COMMAND_SUBMITTED.value:
@@ -196,6 +199,11 @@ class UIController(QObject):
                         "metadata": data
                     })
                     self.sig_activity_logged.emit("USER", content)
+
+            elif event_type in (EventType.AGENT_STATE.value, "AGENT_STATE", "state:AGENT_STATE"):
+                payload = data.get("data", data) if isinstance(data, dict) and "data" in data and isinstance(data.get("data"), dict) else data
+                role = str(payload.get("role", "COORDINATOR")).upper()
+                self.sig_agent_state.emit(role, payload)
 
         except RuntimeError:
             # Underlying C++ QObject deleted upon window closure

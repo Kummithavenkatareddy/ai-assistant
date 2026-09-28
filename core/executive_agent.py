@@ -431,6 +431,14 @@ class ExecutiveAgent:
 
     def _plan_goal_inner(self, goal: Goal) -> None:
         goal_text = goal.goal_text
+        from core.events import emit_event
+
+        emit_event("AGENT_STATE", {
+            "role": "PLANNER",
+            "status": "PLANNING",
+            "task": goal_text,
+            "goal_id": goal.goal_id,
+        })
 
         # Safeguard: Generic acknowledgements or confirmations MUST NOT invent tasks from stale project context
         norm_gt = goal_text.strip().lower().rstrip(".!?")
@@ -445,6 +453,12 @@ class ExecutiveAgent:
                 goal.reasoning_summary = "No active task requiring confirmation or retry."
                 goal.task_queue = []
                 goal.status = "COMPLETED"
+            emit_event("AGENT_STATE", {
+                "role": "PLANNER",
+                "status": "IDLE",
+                "task": "No active task",
+                "goal_id": goal.goal_id,
+            })
             get_event_bus().publish("goal_completed", goal.to_dict())
             return
         
@@ -787,10 +801,25 @@ Respond ONLY with a valid JSON object in the following format:
 
     def _execute_goal_loop(self, goal: Goal) -> None:
         from core.request_context import task_scope
+        from core.events import emit_event
+
+        emit_event("AGENT_STATE", {
+            "role": "EXECUTOR",
+            "status": "EXECUTING",
+            "task": goal.goal_text,
+            "goal_id": goal.goal_id,
+        })
+
         with task_scope(request_id=getattr(goal, "request_id", None), goal_id=goal.goal_id, is_foreground=True):
             try:
                 self._execute_goal_loop_inner(goal)
             finally:
+                emit_event("AGENT_STATE", {
+                    "role": "EXECUTOR",
+                    "status": "IDLE",
+                    "task": f"Goal {getattr(goal, 'status', 'COMPLETED')}",
+                    "goal_id": goal.goal_id,
+                })
                 with self._lock:
                     self._active_goal_threads.pop(goal.goal_id, None)
 

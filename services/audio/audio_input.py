@@ -14,10 +14,7 @@ from logs.logger import logger
 from services.audio.audio_lock import acquire_microphone, audio_device_lock
 from services.voice.runtime_state import AudioDeviceStatus
 
-try:
-    import pyaudio
-except ImportError:
-    pyaudio = None
+from services.audio.pyaudio_compat import pyaudio
 
 
 class AudioInput:
@@ -108,7 +105,7 @@ class AudioInput:
         return self._device_info
 
     def start(self, frame_callback: Optional[Callable[[np.ndarray, float], None]] = None) -> bool:
-        """Starts streaming microphone capture in a background thread."""
+        """Starts streaming microphone capture via canonical AudioInputRuntime."""
         with self._lock:
             if self._is_active:
                 return True
@@ -116,74 +113,37 @@ class AudioInput:
             self._stop_event.clear()
             self._is_active = True
 
-        self._capture_thread = threading.Thread(
-            target=self._capture_loop,
-            args=(frame_callback,),
-            name="AudioInputCaptureThread",
-            daemon=True,
-        )
-        self._capture_thread.start()
+        from services.audio.audio_input_runtime import get_audio_input_runtime
+        air = get_audio_input_runtime()
+        if not air.is_streaming():
+            air.start()
+
+        if frame_callback:
+            air.add_consumer("AudioInput", frame_callback)
+
         bus = self._get_bus()
         if bus:
-            bus.publish("LISTENING_STARTED", {"device": self._device_info.name})
+            bus.publish("LISTENING_STARTED", {"device": self._device_info.name if self._device_info else "Default"})
         return True
 
-    def _capture_loop(self, frame_callback: Optional[Callable[[np.ndarray, float], None]] = None) -> None:
-        """Microphone capture thread loop."""
-        try:
-            with acquire_microphone("AudioInput", timeout=3.0):
-                stream = self._pa.open(
-                    format=pyaudio.paInt16,
-                    channels=1,
-                    rate=self.sample_rate,
-                    input=True,
-                    input_device_index=self._device_info.device_index,
-                    frames_per_buffer=self.chunk_size,
-                )
-                with self._lock:
-                    self._stream = stream
-
-                logger.debug(f"[AUDIO_INPUT] Microphone stream opened on device={self._device_info.device_index}")
-
-                while not self._stop_event.is_set():
-                    try:
-                        raw_data = stream.read(self.chunk_size, exception_on_overflow=False)
-                        samples = np.frombuffer(raw_data, dtype=np.int16).astype(np.float32) / 32768.0
-                        rms = float(np.sqrt(np.mean(samples ** 2))) if len(samples) > 0 else 0.0
-
-                        if frame_callback:
-                            frame_callback(samples, rms)
-                    except Exception as loop_err:
-                        if not self._stop_event.is_set():
-                            logger.warning(f"[AUDIO_INPUT] Read error: {loop_err}")
-                        break
-
-        except TimeoutError:
-            logger.warning("[AUDIO_INPUT] Could not acquire microphone lock; another component is capturing.")
-        except Exception as e:
-            logger.error(f"[AUDIO_INPUT] Stream capture error: {e}", exc_info=True)
-        finally:
-            with self._lock:
-                self._is_active = False
-                if self._stream is not None:
-                    try:
-                        self._stream.stop_stream()
-                        self._stream.close()
-                    except Exception:
-                        pass
-                    self._stream = None
-            bus = self._get_bus()
-            if bus:
-                bus.publish("LISTENING_STOPPED", {})
-            logger.debug("[AUDIO_INPUT] Microphone stream stopped.")
-
     def stop(self) -> None:
-        """Stops microphone capture."""
+        """Stops microphone consumer subscription."""
         with self._lock:
+            if not self._is_active:
+                return
+            self._is_active = False
             self._stop_event.set()
-        if self._capture_thread and self._capture_thread.is_alive():
-            if threading.current_thread() != self._capture_thread:
-                self._capture_thread.join(timeout=1.0)
+
+        from services.audio.audio_input_runtime import get_audio_input_runtime
+        try:
+            get_audio_input_runtime().remove_consumer("AudioInput")
+        except Exception:
+            pass
+
+        bus = self._get_bus()
+        if bus:
+            bus.publish("LISTENING_STOPPED", {})
+        logger.debug("[AUDIO_INPUT] Microphone consumer unsubscribed.")
 
     def shutdown(self) -> None:
         """Shuts down audio input and releases resources."""

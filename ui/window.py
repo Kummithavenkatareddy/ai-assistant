@@ -53,10 +53,7 @@ from ui.widgets.command_input import CommandInputWidget
 from ui.widgets.activity_log import ActivityLogWidget
 from ui.widgets.confirmation_panel import ConfirmationPanelWidget
 
-try:
-    import pyaudio
-except ImportError:
-    pyaudio = None
+from services.audio.pyaudio_compat import pyaudio
 
 
 class SamMainWindow(QMainWindow):
@@ -403,7 +400,9 @@ class SamMainWindow(QMainWindow):
         self.tbl_agents.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.tbl_agents.verticalHeader().setVisible(False)
 
+        self._agent_role_rows = {}
         for row, (role_name, _, _) in enumerate(roles):
+            self._agent_role_rows[role_name] = row
             self.tbl_agents.setItem(row, 0, QTableWidgetItem(role_name))
             item_st = QTableWidgetItem("IDLE")
             item_st.setForeground(QColor("#8b949e"))
@@ -1103,6 +1102,9 @@ class SamMainWindow(QMainWindow):
         self.ui_ctrl.sig_task_completed.connect(self._on_task_completed)
         self.ui_ctrl.sig_task_failed.connect(self._on_task_failed)
 
+        # Agent Role Lifecycle Signals
+        self.ui_ctrl.sig_agent_state.connect(self._on_agent_state_updated)
+
         # Confirmation panel actions
         self.confirmation_panel.sig_confirmed.connect(self._on_confirm_yes)
         self.confirmation_panel.sig_denied.connect(self._on_confirm_no)
@@ -1111,6 +1113,33 @@ class SamMainWindow(QMainWindow):
         # Esc cancels active task or speech
         shortcut_esc = QShortcut(QKeySequence(Qt.Key_Escape), self)
         shortcut_esc.activated.connect(self._on_escape_pressed)
+
+    @Slot(str, dict)
+    def _on_agent_state_updated(self, role: str, data: dict):
+        """Updates agent role cards and detail table with authoritative backend states."""
+        norm_role = role.upper().strip()
+        st = str(data.get("status", "IDLE")).upper()
+        task_str = str(data.get("task", "None"))
+        action_str = str(data.get("action", data.get("details", "None")))
+        duration_str = str(data.get("duration", "0.0s"))
+
+        if hasattr(self, "agent_role_cards") and norm_role in self.agent_role_cards:
+            lbl_st = self.agent_role_cards[norm_role]["status"]
+            lbl_task = self.agent_role_cards[norm_role]["task"]
+            lbl_st.setText(f"Status: {st}")
+            st_color = "#56d364" if st in ("IDLE", "COMPLETED", "ROUTED") else ("#00e5ff" if st in ("EVALUATING", "PLANNING", "EXECUTING", "VERIFYING", "ACTIVE") else "#ff7b72")
+            lbl_st.setStyleSheet(f"color: {st_color}; font-size: 11px; font-weight: bold;")
+            lbl_task.setText(f"Task: {task_str[:40]}")
+
+        if hasattr(self, "tbl_agents") and hasattr(self, "_agent_role_rows") and norm_role in self._agent_role_rows:
+            row = self._agent_role_rows[norm_role]
+            item_st = QTableWidgetItem(st)
+            st_color = "#56d364" if st in ("IDLE", "COMPLETED", "ROUTED") else ("#00e5ff" if st in ("EVALUATING", "PLANNING", "EXECUTING", "VERIFYING", "ACTIVE") else "#ff7b72")
+            item_st.setForeground(QColor(st_color))
+            self.tbl_agents.setItem(row, 1, item_st)
+            self.tbl_agents.setItem(row, 2, QTableWidgetItem(task_str[:50]))
+            self.tbl_agents.setItem(row, 3, QTableWidgetItem(action_str[:50]))
+            self.tbl_agents.setItem(row, 4, QTableWidgetItem(duration_str))
 
     @Slot(str, dict)
     def _on_state_changed(self, state: str, extra: dict):

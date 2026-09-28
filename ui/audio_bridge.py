@@ -108,13 +108,40 @@ class PushToTalkController(QObject):
         self.recording_started.emit()
         self.event_bridge.log_activity("VOICE", "Push-to-talk active: listening...")
 
-        # Spawn non-blocking background capture thread
-        self._record_thread = threading.Thread(
-            target=self._capture_audio_worker,
-            daemon=True,
-            name="PushToTalkCaptureThread"
-        )
-        self._record_thread.start()
+    def _on_ptt_frame(self, frame: np.ndarray, rms: float) -> None:
+        """Frame subscriber callback from AudioInputRuntime."""
+        if self._is_recording:
+            self._captured_chunks.append(frame.copy())
+            scaled_amp = min(1.0, float(rms) * 4.5)
+            self.event_bridge.audio_rms_updated.emit(scaled_amp)
+
+    def start_push_to_talk(self) -> None:
+        """Starts Push-To-Talk capture by subscribing to AudioInputRuntime (mouse down / Ctrl+Space down)."""
+        if self._is_recording:
+            return
+
+        self._is_recording = True
+        self._stop_record_event.clear()
+        self._captured_chunks = []
+
+        # Pause wake-word background detector to prevent conflicts
+        if self.mic_enabled and self.assistant and hasattr(self.assistant, "wake_word") and hasattr(self.assistant.wake_word, "engine"):
+            try:
+                self.assistant.wake_word.engine.pause()
+            except Exception as e:
+                logger.debug(f"[PushToTalk] Pause wake word error: {e}")
+
+        # Update UI state to LISTENING
+        emit_event("LISTENING", {"status": "recording", "source": "PUSH_TO_TALK"})
+        self.status_changed.emit("listening")
+        self.recording_started.emit()
+        self.event_bridge.log_activity("VOICE", "Push-to-talk active: listening...")
+
+        from services.audio.audio_input_runtime import get_audio_input_runtime
+        air = get_audio_input_runtime()
+        if not air.is_streaming():
+            air.start()
+        air.add_consumer("PushToTalk", self._on_ptt_frame)
 
     def stop_push_to_talk(self) -> None:
         """Stops Push-To-Talk capture and triggers background STT (mouse up / Ctrl+Space up)."""
@@ -123,6 +150,13 @@ class PushToTalkController(QObject):
 
         self._is_recording = False
         self._stop_record_event.set()
+
+        from services.audio.audio_input_runtime import get_audio_input_runtime
+        try:
+            get_audio_input_runtime().remove_consumer("PushToTalk")
+        except Exception:
+            pass
+
         self.status_changed.emit("STT processing")
         self.recording_finished.emit()
         emit_event("THINKING", {"status": "transcribing"})
@@ -134,58 +168,6 @@ class PushToTalkController(QObject):
             name="PushToTalkSTTWorker"
         ).start()
 
-    def _capture_audio_worker(self) -> None:
-        """Background audio capture loop acquiring microphone stream via single canonical AudioDeviceManager."""
-        try:
-            with acquire_microphone("PushToTalkListener", timeout=5.0):
-                pa = AudioDeviceManager.get_pyaudio()
-                if pa is None:
-                    logger.error("[PushToTalk] PyAudio unavailable.")
-                    self.error_occurred.emit("PyAudio unavailable")
-                    return
-
-                dev_meta = AudioDeviceManager.get_input_device(caller="PushToTalk", purpose="push_to_talk")
-                device_idx = dev_meta.device_index
-                native_rate = dev_meta.samplerate
-                native_channels = dev_meta.channels
-
-                CHUNK = max(int(native_rate * 0.032), 512)
-                import pyaudio
-                stream = pa.open(
-                    format=pyaudio.paInt16,
-                    channels=native_channels,
-                    rate=native_rate,
-                    input=True,
-                    input_device_index=device_idx,
-                    frames_per_buffer=CHUNK
-                )
-
-                try:
-                    while not self._stop_record_event.is_set():
-                        raw_data = stream.read(CHUNK, exception_on_overflow=False)
-                        self._captured_chunks.append(raw_data)
-
-                        # Calculate RMS amplitude for real-time visualizer waveform
-                        samples = np.frombuffer(raw_data, dtype=np.int16).astype(np.float32) / 32768.0
-                        if native_channels >= 2 and len(samples) % native_channels == 0:
-                            samples = samples.reshape(-1, native_channels).mean(axis=1)
-
-                        rms = float(np.sqrt(np.mean(samples ** 2)))
-                        # Scale rms up slightly for better visual feedback (clamp 0.0-1.0)
-                        scaled_amp = min(1.0, rms * 4.5)
-                        self.event_bridge.audio_rms_updated.emit(scaled_amp)
-
-                finally:
-                    try:
-                        stream.stop_stream()
-                        stream.close()
-                    except Exception:
-                        pass
-
-        except Exception as exc:
-            logger.error(f"[PushToTalk] Audio capture error: {exc}", exc_info=True)
-            self.error_occurred.emit(f"Microphone error: {exc}")
-
     def _process_recorded_audio_worker(self) -> None:
         """Transcribes captured audio frames with FasterWhisperSTT and submits to UnifiedInputPipeline."""
         try:
@@ -195,24 +177,9 @@ class PushToTalkController(QObject):
                 self.status_changed.emit("microphone connected")
                 return
 
-            raw_bytes = b"".join(self._captured_chunks)
-            dev_meta = self._device_info or AudioDeviceManager.get_input_device(caller="PushToTalk.process", purpose="process")
-            native_rate = dev_meta.samplerate
-            native_channels = dev_meta.channels
+            # Combine 16kHz mono float32 frames
+            arr = np.concatenate(self._captured_chunks)
             TARGET_RATE = 16000
-
-            # Convert to numpy array
-            arr = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-
-            # Convert multi-channel to mono
-            if native_channels >= 2 and len(arr) % native_channels == 0:
-                arr = arr.reshape(-1, native_channels).mean(axis=1)
-
-            # Resample to 16kHz
-            if native_rate != TARGET_RATE and len(arr) > 0:
-                target_len = int(len(arr) * TARGET_RATE / native_rate)
-                if target_len > 0:
-                    arr = scipy.signal.resample(arr, target_len).astype(np.float32)
 
             # Minimum audio length check (e.g. at least 0.3s of audio)
             if len(arr) < int(TARGET_RATE * 0.3):

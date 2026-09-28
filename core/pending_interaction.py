@@ -180,14 +180,14 @@ class PendingInteraction:
 
 
 class PendingInteractionManager:
-    """Thread-safe singleton managing conversational clarification states."""
+    """Thread-safe singleton managing conversational clarification states per session."""
 
     _instance: Optional["PendingInteractionManager"] = None
     _class_lock = threading.Lock()
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._pending: Optional[PendingInteraction] = None
+        self._pending_by_session: Dict[str, PendingInteraction] = {}
 
     @classmethod
     def get_instance(cls) -> "PendingInteractionManager":
@@ -196,12 +196,18 @@ class PendingInteractionManager:
                 cls._instance = cls()
             return cls._instance
 
+    @property
+    def _pending(self) -> Optional[PendingInteraction]:
+        """Backward-compatible property returning the most recent active pending interaction."""
+        return self.get_active()
+
     def register(self, interaction: PendingInteraction) -> None:
         """Registers a new pending clarification interaction and indexes it semantically."""
+        sid = interaction.session_id or "default_session"
         with self._lock:
-            self._pending = interaction
+            self._pending_by_session[sid] = interaction
             logger.info(
-                f"[PendingInteraction] Registered for goal_id={interaction.goal_id} "
+                f"[PendingInteraction] Registered for session_id={sid} goal_id={interaction.goal_id} "
                 f"missing_slots={interaction.missing_slots} question={interaction.question!r}"
             )
         try:
@@ -210,41 +216,60 @@ class PendingInteractionManager:
         except Exception as e:
             logger.debug(f"[PendingInteraction] Indexing error (ignored): {e}")
 
-    def get_active(self) -> Optional[PendingInteraction]:
-        """Returns the active pending interaction if present and not expired or resolved."""
+    def get_active(self, session_id: Optional[str] = None) -> Optional[PendingInteraction]:
+        """Returns the active pending interaction for the given session if present and not expired or resolved."""
         with self._lock:
-            if self._pending is None:
+            if session_id:
+                pending = self._pending_by_session.get(session_id)
+                if pending is None:
+                    return None
+                if pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED"):
+                    logger.debug(f"[PendingInteraction] Active interaction for goal_id={pending.goal_id} in session={session_id} is terminal/expired.")
+                    self._pending_by_session.pop(session_id, None)
+                    return None
+                return pending
+            else:
+                active_list = list(self._pending_by_session.values())
+                if not active_list:
+                    return None
+                active_list.sort(key=lambda p: p.created_at, reverse=True)
+                for pending in active_list:
+                    if not (pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED")):
+                        return pending
+                    else:
+                        self._pending_by_session.pop(pending.session_id, None)
                 return None
-            if self._pending.is_expired or self._pending.resolved or self._pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED"):
-                logger.debug(f"[PendingInteraction] Active interaction for goal_id={self._pending.goal_id} is in terminal/expired state.")
-                self._pending = None
-                return None
-            return self._pending
 
-    def resolve(self, goal_id: str) -> None:
+    def resolve(self, goal_id: str, session_id: Optional[str] = None) -> None:
         """Marks the pending interaction for goal_id as resolved."""
         with self._lock:
-            if self._pending and self._pending.goal_id == goal_id:
-                self._pending.resolved = True
-                self._pending.status = "RESOLVED"
-                self._pending.current_state = "RESOLVED"
-                logger.info(f"[PendingInteraction] Resolved interaction for goal_id={goal_id}.")
-                self._pending = None
+            sessions_to_check = [session_id] if session_id and session_id in self._pending_by_session else list(self._pending_by_session.keys())
+            for sid in sessions_to_check:
+                pending = self._pending_by_session.get(sid)
+                if pending and pending.goal_id == goal_id:
+                    pending.resolved = True
+                    pending.status = "RESOLVED"
+                    pending.current_state = "RESOLVED"
+                    logger.info(f"[PendingInteraction] Resolved interaction for session={sid} goal_id={goal_id}.")
+                    self._pending_by_session.pop(sid, None)
         try:
             from core.task_context_index import get_task_context_index
             get_task_context_index().remove_task(goal_id)
         except Exception:
             pass
 
-    def cancel(self, goal_id: str) -> None:
+    def cancel(self, goal_id: str, session_id: Optional[str] = None) -> None:
         """Cancels the pending interaction for goal_id."""
         with self._lock:
-            if self._pending and self._pending.goal_id == goal_id:
-                self._pending.resolved = True
-                self._pending.status = "CANCELLED"
-                self._pending.current_state = "CANCELLED"
-                logger.info(f"[PendingInteraction] Cancelled interaction for goal_id={goal_id}.")
-                self._pending = None
+            sessions_to_check = [session_id] if session_id and session_id in self._pending_by_session else list(self._pending_by_session.keys())
+            for sid in sessions_to_check:
+                pending = self._pending_by_session.get(sid)
+                if pending and pending.goal_id == goal_id:
+                    pending.resolved = True
+                    pending.status = "CANCELLED"
+                    pending.current_state = "CANCELLED"
+                    logger.info(f"[PendingInteraction] Cancelled interaction for session={sid} goal_id={goal_id}.")
+                    self._pending_by_session.pop(sid, None)
         try:
             from core.task_context_index import get_task_context_index
             get_task_context_index().remove_task(goal_id)
@@ -254,20 +279,54 @@ class PendingInteractionManager:
     def on_session_end(self, session_id: Optional[str] = None) -> None:
         """Immediately releases ownership and clears active pending interactions on session termination."""
         with self._lock:
-            if self._pending:
-                if session_id is None or self._pending.session_id == session_id:
-                    logger.info(f"[PendingInteraction] Session ended. Releasing ownership for goal_id={self._pending.goal_id}.")
-                    self._pending.resolved = True
-                    self._pending.status = "SESSION_ENDED"
-                    self._pending.current_state = "SESSION_ENDED"
-                    self._pending = None
+            if session_id:
+                pending = self._pending_by_session.pop(session_id, None)
+                if pending:
+                    logger.info(f"[PendingInteraction] Session {session_id} ended. Releasing ownership for goal_id={pending.goal_id}.")
+                    pending.resolved = True
+                    pending.status = "SESSION_ENDED"
+                    pending.current_state = "SESSION_ENDED"
+            else:
+                for sid, pending in list(self._pending_by_session.items()):
+                    pending.resolved = True
+                    pending.status = "SESSION_ENDED"
+                    pending.current_state = "SESSION_ENDED"
+                self._pending_by_session.clear()
 
-    def clear(self) -> None:
+    def clear(self, session_id: Optional[str] = None) -> None:
         """Clears any pending interaction."""
         with self._lock:
-            self._pending = None
+            if session_id:
+                self._pending_by_session.pop(session_id, None)
+            else:
+                self._pending_by_session.clear()
 
-    def try_resolve_follow_up(self, input_text: str) -> Tuple[bool, Optional[PendingInteraction], Dict[str, Any]]:
+    def try_resolve_follow_up(self, input_text: str, session_id: Optional[str] = None) -> Tuple[bool, Optional[PendingInteraction], Dict[str, Any]]:
+        """
+        Attempts to resolve an active pending interaction with the user's input.
+        Delegates task ownership decision directly to the central Orchestrator.
+        """
+        pending = self.get_active(session_id=session_id)
+        if not pending:
+            return False, None, {}
+
+        try:
+            from core.orchestrator import get_orchestrator
+            orchestrator = get_orchestrator()
+            belongs, filled_slots, reason = orchestrator.evaluate_task_ownership(input_text, pending)
+            if reason == "CANCEL":
+                self.cancel(pending.goal_id, session_id=session_id)
+                return False, None, {}
+            if belongs and filled_slots:
+                logger.info(
+                    f"[PendingInteraction] Successfully matched input to goal_id={pending.goal_id}: "
+                    f"filled={filled_slots} (reason={reason})"
+                )
+                return True, pending, filled_slots
+        except Exception as e:
+            logger.warning(f"[PendingInteraction] Error in orchestrator task ownership evaluation: {e}")
+
+        return False, None, {}
         """
         Attempts to resolve an active pending interaction with the user's input.
         Delegates task ownership decision directly to the central Orchestrator.

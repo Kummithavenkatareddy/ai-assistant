@@ -44,6 +44,14 @@ from pipelines.voice.intentional_speech_gate import (
 )
 
 
+from contracts.execution_identity import (
+    ExecutionIdentity,
+    generate_session_id,
+    generate_turn_id,
+    generate_request_id,
+)
+
+
 class ConversationSessionState(str, Enum):
     """Live Conversation Session states."""
     IDLE = "IDLE"
@@ -73,7 +81,7 @@ class ConversationSession:
         audio_input_runtime: Optional[Any] = None,
         agent_input_sink: Optional[Callable[[str, Dict[str, Any]], str]] = None,
     ):
-        self.session_id = session_id or f"csession_{uuid.uuid4().hex[:8]}"
+        self.session_id = session_id or generate_session_id("sess")
         
         # Inactivity timeout (default 10.0s, configurable)
         if inactivity_timeout_seconds is not None:
@@ -97,6 +105,8 @@ class ConversationSession:
         self._processing_watchdog: Optional[threading.Timer] = None
         self._turn_audio_chunks: List[np.ndarray] = []
         self._turn_count = 0
+        self._active_turn_id: Optional[str] = None
+        self._active_request_id: Optional[str] = None
         self._is_active = False
         self._last_audio_emit_time = 0.0
 
@@ -151,6 +161,13 @@ class ConversationSession:
 
     def _on_task_finished(self, event_type: str, data: Any) -> None:
         with self._lock:
+            # Stale task protection: ignore completion events from older requests if a newer request is active
+            if isinstance(data, dict):
+                req_id = data.get("request_id")
+                if req_id and self._active_request_id and req_id != self._active_request_id:
+                    logger.debug(f"[SESSION] Ignoring stale task completion from req_id={req_id} (active={self._active_request_id})")
+                    return
+
             if self.state == ConversationSessionState.PROCESSING:
                 tts_speaking = False
                 try:
@@ -175,9 +192,22 @@ class ConversationSession:
             self.state = new_state
             emit_event("SESSION_STATE_CHANGED", {
                 "session_id": self.session_id,
+                "turn_id": self._active_turn_id,
+                "request_id": self._active_request_id,
                 "state": new_state.value,
                 "previous_state": old_state.value,
             })
+            try:
+                from ui.events.event_bus import get_ui_event_bus
+                get_ui_event_bus().publish("SESSION_STATE_CHANGED", {
+                    "session_id": self.session_id,
+                    "turn_id": self._active_turn_id,
+                    "request_id": self._active_request_id,
+                    "state": new_state.value,
+                    "previous_state": old_state.value,
+                })
+            except Exception:
+                pass
 
     def start(self) -> bool:
         """Starts the session and registers as an audio frame consumer."""
@@ -239,6 +269,7 @@ class ConversationSession:
             self._set_state(ConversationSessionState.ACTIVE_LISTENING)
             self.turn_manager.start_turn()
             self._turn_audio_chunks.clear()
+            self._start_inactivity_timer()
 
     def on_audio_frame(self, frame: np.ndarray, rms: float) -> None:
         """
@@ -411,17 +442,37 @@ class ConversationSession:
 
             # ACCEPT — submit stripped text to UnifiedInputPipeline
             self._turn_count += 1
-            logger.info(f'[INPUT] UnifiedInputPipeline.submit(source="VOICE", text="{submission_text}")')
+            turn_id = generate_turn_id(f"turn_{self.session_id}_{self._turn_count}")
+            req_id = generate_request_id(f"req_{self.session_id}_{self._turn_count}")
+            self._active_turn_id = turn_id
+            self._active_request_id = req_id
+
+            logger.info(f'[INPUT] UnifiedInputPipeline.submit(source="VOICE", text="{submission_text}", request_id="{req_id}")')
             logger.info("[SESSION] ACTIVE_LISTENING -> PROCESSING")
             self._set_state(ConversationSessionState.PROCESSING)
             self._start_processing_watchdog()
 
-            self._submit_to_pipeline(submission_text)
+            self._submit_to_pipeline(submission_text, turn_id=turn_id, request_id=req_id)
 
-    def _submit_to_pipeline(self, text: str) -> str:
+    def _submit_to_pipeline(self, text: str, turn_id: Optional[str] = None, request_id: Optional[str] = None) -> str:
         """Submits transcribed user command to UnifiedInputPipeline."""
+        t_id = turn_id or self._active_turn_id or f"turn_{self._turn_count}"
+        r_id = request_id or self._active_request_id or generate_request_id()
+
+        meta = {
+            "session_id": self.session_id,
+            "turn_id": t_id,
+            "request_id": r_id,
+            "conversation_mode": True,
+            "execution_identity": ExecutionIdentity(
+                request_id=r_id,
+                session_id=self.session_id,
+                turn_id=t_id,
+            ),
+        }
+
         if self._agent_input_sink is not None:
-            return self._agent_input_sink(text, {"session_id": self.session_id, "conversation_mode": True})
+            return self._agent_input_sink(text, meta)
 
         try:
             from core.unified_input_pipeline import get_unified_pipeline
@@ -429,7 +480,7 @@ class ConversationSession:
             return pipeline.submit(
                 source="VOICE",
                 text=text,
-                metadata={"session_id": self.session_id, "conversation_mode": True}
+                metadata=meta
             )
         except Exception as exc:
             logger.error(f"[ConversationSession] Error submitting to UnifiedInputPipeline: {exc}")
@@ -483,9 +534,9 @@ class ConversationSession:
     def _on_inactivity_timeout(self) -> None:
         """Handles inactivity timeout; transitions back to IDLE."""
         with self._lock:
-            if self.state == ConversationSessionState.WAITING_FOR_USER:
-                logger.info("[SESSION] Inactivity timeout")
-                logger.info("[SESSION] WAITING_FOR_USER -> IDLE")
+            if self.state in (ConversationSessionState.WAITING_FOR_USER, ConversationSessionState.ACTIVE_LISTENING):
+                logger.info(f"[SESSION] Inactivity timeout ({self.inactivity_timeout_seconds}s)")
+                logger.info(f"[SESSION] {self.state.value} -> IDLE")
                 self._set_state(ConversationSessionState.IDLE)
                 self.turn_manager.reset()
                 self._turn_audio_chunks.clear()

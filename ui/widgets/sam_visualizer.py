@@ -24,13 +24,20 @@ class SamVisualizerWidget(QWidget):
     """
 
     STATE_COLORS = {
-        "IDLE": (0, 240, 255),          # Cyan
-        "LISTENING": (0, 230, 118),     # Emerald Green
-        "THINKING": (189, 147, 249),    # Purple / Lavender
-        "EXECUTING": (255, 184, 108),   # Amber
-        "SPEAKING": (0, 240, 255),      # Bright Cyan
+        "IDLE": (0, 240, 255),                  # Cyan
+        "PASSIVE": (0, 240, 255),               # Cyan
+        "ACTIVATING": (0, 230, 118),            # Emerald Green
+        "LISTENING": (0, 230, 118),             # Emerald Green
+        "ACTIVE_LISTENING": (0, 230, 118),      # Emerald Green
+        "TRANSCRIBING": (0, 230, 118),          # Emerald Green
+        "WAITING_FOR_USER": (0, 230, 118),      # Emerald Green
+        "INPUT_READY": (189, 147, 249),         # Purple / Lavender
+        "THINKING": (189, 147, 249),            # Purple / Lavender
+        "PROCESSING": (189, 147, 249),          # Purple / Lavender
+        "EXECUTING": (255, 184, 108),           # Amber
+        "SPEAKING": (0, 240, 255),              # Bright Cyan
         "WAITING_FOR_CONFIRMATION": (255, 170, 0),
-        "ERROR": (255, 85, 85),         # Crimson
+        "ERROR": (255, 85, 85),                 # Crimson
     }
 
     def __init__(self, parent=None):

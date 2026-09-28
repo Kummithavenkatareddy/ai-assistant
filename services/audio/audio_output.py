@@ -12,10 +12,7 @@ import numpy as np
 from logs.logger import logger
 from services.voice.runtime_state import AudioDeviceStatus
 
-try:
-    import pyaudio
-except ImportError:
-    pyaudio = None
+from services.audio.pyaudio_compat import pyaudio
 
 PLAYBACK_SAFETY_MARGIN_SECONDS = 0.08
 

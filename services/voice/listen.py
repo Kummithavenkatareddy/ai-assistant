@@ -3,10 +3,7 @@ import time
 import threading
 import numpy as np
 import scipy.signal
-try:
-    import pyaudio
-except ImportError:
-    pyaudio = None
+from services.audio.pyaudio_compat import pyaudio
 
 from config.settings import WHISPER_MODEL_SIZE
 from logs.logger import logger

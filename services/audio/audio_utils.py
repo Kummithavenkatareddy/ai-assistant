@@ -142,7 +142,9 @@ class AudioDeviceManager:
         with cls._pa_lock:
             if cls._shared_pa is None:
                 try:
-                    import pyaudio
+                    from services.audio.pyaudio_compat import pyaudio
+                    if pyaudio is None:
+                        raise ImportError("PyAudio / PyAudioWPatch is not installed")
                     cls._shared_pa = pyaudio.PyAudio()
                 except Exception as pa_err:
                     logger.error(f"[AudioDeviceManager] Failed to instantiate PyAudio: {pa_err}")

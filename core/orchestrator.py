@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, List, Tuple
 
 from logs.logger import logger
+from core.events import emit_event
 from core.fast_router import fast_classify_intent, normalize_addressing
 from core.task_context import TaskContext
 from core.workflow_state_machine import (
@@ -571,6 +572,12 @@ class Orchestrator:
                     action=act,
                     metadata={"error": fail_reason, "verif_status": verif_status}
                 )
+            emit_event("AGENT_STATE", {
+                "role": "VERIFIER",
+                "status": "IDLE" if res.status == ActionVerificationStatus.ACTION_VERIFIED else "VERIFYING",
+                "task": f"Result: {res.status.value}",
+                "details": res.reason
+            })
             return res
 
         # 1. User required state (missing slots, confirmation rejected, ambiguous contact)
@@ -798,8 +805,22 @@ class Orchestrator:
         norm_source = (source or "TEXT").upper().strip()
         turn_meta = dict(metadata or {})
 
+        emit_event("AGENT_STATE", {
+            "role": "COORDINATOR",
+            "status": "EVALUATING",
+            "task": clean_text,
+            "request_id": req_id,
+            "source": norm_source,
+        })
+
         # 1. Empty input check
         if not clean_text:
+            emit_event("AGENT_STATE", {
+                "role": "COORDINATOR",
+                "status": "IDLE",
+                "task": "Empty input discarded",
+                "request_id": req_id,
+            })
             return OrchestrationDecision(
                 decision_type=OrchestrationDecisionType.NO_ACTION,
                 execution_route=ExecutionRoute.UNSUPPORTED,
@@ -816,10 +837,11 @@ class Orchestrator:
         lower_t = clean_text.lower().rstrip(".!?")
         if lower_t in ("stop", "cancel", "never mind", "abort", "quiet", "shut up", "be quiet"):
             pim = self._get_pending_manager()
-            active_pending = pim.get_active()
+            turn_session_id = turn_meta.get("session_id", "default_session")
+            active_pending = pim.get_active(session_id=turn_session_id)
             if active_pending:
                 logger.info(f"[Orchestrator] Turn '{clean_text}' cancels active pending interaction for goal_id={active_pending.goal_id}.")
-                pim.cancel(active_pending.goal_id)
+                pim.cancel(active_pending.goal_id, session_id=turn_session_id)
                 return OrchestrationDecision(
                     decision_type=OrchestrationDecisionType.CANCEL_TASK,
                     execution_route=ExecutionRoute.TASK_CONTROL,
@@ -847,8 +869,8 @@ class Orchestrator:
         # 3. Subordinate PendingInteraction / Task Ownership arbitration
         # The Orchestrator explicitly decides whether input belongs to the pending task BEFORE slot filling occurs.
         pim = self._get_pending_manager()
-        active_pending = pim.get_active()
-        harness = self._get_harness()
+        turn_session_id = turn_meta.get("session_id", "default_session")
+        active_pending = pim.get_active(session_id=turn_session_id)
 
         active_candidates = []
         if active_pending:
@@ -888,7 +910,7 @@ class Orchestrator:
             elif res.decision == OwnershipDecision.CANCEL_TASK:
                 target_gid = res.target_goal_id or active_pending.goal_id
                 logger.info(f"[Orchestrator] User explicitly cancelled pending interaction for goal_id={target_gid}.")
-                pim.cancel(target_gid)
+                pim.cancel(target_gid, session_id=turn_session_id)
                 return OrchestrationDecision(
                     decision_type=OrchestrationDecisionType.CANCEL_TASK,
                     execution_route=ExecutionRoute.TASK_CONTROL,
@@ -973,6 +995,7 @@ class Orchestrator:
                 )
 
         # Check if SamHarness can deterministically handle this command (e.g. open_app)
+        harness = self._get_harness()
         if harness.can_handle(clean_text):
             ctx = harness.context(command=clean_text, metadata=turn_meta, source=norm_source, request_id=req_id)
             intent_data = harness.intent(ctx)
