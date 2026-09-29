@@ -243,12 +243,31 @@ class ToolCallingLayer:
             return dict(args), None
 
         filled_args = dict(args)
+        # Common parameter aliases across actions and tools
+        alias_fallbacks = {
+            "app_name": ["target", "name", "app"],
+            "contact_name": ["contact", "target", "recipient"],
+            "message": ["text", "body", "content"],
+            "query": ["target", "search_term", "track"],
+            "title": ["target", "window_title", "window_title_part"],
+            "action_type": ["action"],
+            "path": ["target", "workspace_path"],
+            "command": ["cmd", "target"],
+        }
         for param_name, param_def in schema.parameters.items():
-            if param_name not in filled_args:
-                if param_def.required:
-                    return {}, f"Missing required parameter '{param_name}'."
-                elif param_def.default is not None:
-                    filled_args[param_name] = param_def.default
+            if param_name not in filled_args or filled_args[param_name] in (None, ""):
+                # Check alias fallbacks
+                found_alias = False
+                for alias in alias_fallbacks.get(param_name, []):
+                    if alias in filled_args and filled_args[alias] not in (None, ""):
+                        filled_args[param_name] = filled_args[alias]
+                        found_alias = True
+                        break
+                if not found_alias:
+                    if param_def.required:
+                        return {}, f"Missing required parameter '{param_name}'."
+                    elif param_def.default is not None:
+                        filled_args[param_name] = param_def.default
 
         return filled_args, None
 

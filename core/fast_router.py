@@ -11,7 +11,7 @@ from logs.logger import logger
 OPEN_APPS = {
     "chrome": ["open chrome", "launch chrome", "start chrome", "open browser", "open google chrome"],
     "spotify": ["open spotify", "launch spotify", "start spotify", "play spotify"],
-    "vscode": ["open vscode", "open visual studio code", "launch vscode", "open code"],
+    "vscode": ["open vscode", "open vs code", "open visual studio code", "launch vscode", "launch vs code", "start vscode", "start vs code", "open code"],
     "notepad": ["open notepad", "launch notepad", "start notepad"],
     "calculator": ["open calculator", "launch calculator", "start calculator", "open calc"],
     "whatsapp": ["open whatsapp", "launch whatsapp", "start whatsapp"],

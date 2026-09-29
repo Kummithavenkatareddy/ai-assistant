@@ -167,6 +167,38 @@ class UnifiedInputPipeline:
             self._complete_request(req_id, clean_text)
             return req_id
 
+        if decision.decision_type == OrchestrationDecisionType.CLARIFICATION_REQUIRED:
+            q_text = decision.deterministic_response or "Could you please clarify?"
+            logger.info(f"[UnifiedInputPipeline] Clarification needed: '{q_text}'")
+            try:
+                from services.voice.speak import speak
+                speak(q_text)
+            except Exception as se:
+                logger.debug(f"[UnifiedInputPipeline] Speak error: {se}")
+            try:
+                from core.user_event_stream import emit_user_event
+                emit_user_event("SAM_RESPONSE", q_text)
+            except Exception:
+                pass
+            try:
+                from core.event_bus import get_event_bus
+                get_event_bus().publish("assistant_response", {"role": "sam", "content": q_text})
+            except Exception:
+                pass
+
+            acceptance_dur_ms = (time.time() - t0) * 1000
+            emit_event("INPUT_ACCEPTED", {
+                "request_id": req_id,
+                "task_id": decision.target_task_id or f"clarify_{req_id}",
+                "goal_id": decision.target_goal_id,
+                "source": norm_source,
+                "text": clean_text,
+                "status": "WAITING_FOR_USER",
+                "latency_ms": acceptance_dur_ms
+            })
+            self._complete_request(req_id, clean_text)
+            return req_id
+
         mode = get_runtime_mode()
 
         if norm_source == "TEXT" and mode == RuntimeMode.V2:
@@ -199,12 +231,14 @@ class UnifiedInputPipeline:
                 harness = get_harness()
                 # Ensure harness uses the canonical pipeline scheduler instance
                 harness._scheduler = self._scheduler
-                if harness.can_handle(clean_text):
+                fast_res = decision.metadata.get("fast_res") if decision.metadata else None
+                if harness.can_handle(clean_text, fast_res=fast_res):
                     task = harness.handle_open_app(
                         command=clean_text,
                         source=norm_source,
                         request_id=req_id,
-                        metadata=metadata
+                        metadata=metadata,
+                        fast_res=fast_res
                     )
             except Exception as e:
                 logger.warning(f"[UnifiedInputPipeline] Harness execution error: {e}. Falling back to default scheduler.")

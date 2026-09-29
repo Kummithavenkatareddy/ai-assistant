@@ -98,6 +98,11 @@ def main() -> None:
             signal_timer.start(500)
 
             logger.info("[MAIN] ENTERING_QT_EVENT_LOOP")
+            logger.info(
+                "[STARTUP] FULLY_READY\n"
+                "core=true\n"
+                "ui=true"
+            )
             logger.info("[Main] Sam Desktop Control Center is active and running. Close window or press Ctrl+C to terminate.")
 
             try:
@@ -110,6 +115,12 @@ def main() -> None:
         else:
             # Fallback headless loop
             logger.info("[MAIN] ENTERING_RUNTIME_LOOP (HEADLESS)")
+            logger.info(
+                "[STARTUP] FULLY_READY\n"
+                "core=true\n"
+                "ui=false\n"
+                "headless=true"
+            )
             logger.info("[Main] Sam assistant headless runtime active. Press Ctrl+C to terminate.")
             try:
                 while not shutdown_event.is_set():

@@ -282,7 +282,9 @@ def focus_existing_window(target: str) -> bool:
 
                 is_match = any(st in title for st in search_titles)
                 if target_clean == "spotify" and not is_match:
-                    if (spotify_pids and p_id in spotify_pids) or cls_name in ("Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "SpotifyMainWindow"):
+                    # Generic Electron/Chromium classes (Chrome_WidgetWin_0/1) MUST only match if process is spotify.exe
+                    is_spotify_proc = bool(spotify_pids and p_id in spotify_pids)
+                    if is_spotify_proc or cls_name == "SpotifyMainWindow":
                         is_hung = False
                         try:
                             import ctypes

@@ -82,8 +82,10 @@ def verify_spotify_readiness(timeout: float = 8.0) -> Tuple[bool, str, Optional[
                     p_id = 0
 
                 is_spotify_pid = bool(spotify_pids and p_id in spotify_pids)
-                is_spotify_class = cls_name in ("Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "SpotifyMainWindow")
-                is_spotify_title = "spotify" in w_title.lower() or " - " in w_title
+                # Chrome_WidgetWin_0/1 is used by all Electron apps (including Antigravity IDE and VS Code).
+                # It is ONLY a Spotify window if the process is actually spotify.exe!
+                is_spotify_class = (is_spotify_pid and cls_name in ("Chrome_WidgetWin_0", "Chrome_WidgetWin_1")) or (cls_name == "SpotifyMainWindow")
+                is_spotify_title = ("spotify" in w_title.lower()) or (is_spotify_pid and " - " in w_title)
 
                 if (is_spotify_pid or is_spotify_class or is_spotify_title) and (win32gui.IsWindowVisible(h) or win32gui.IsIconic(h)):
                     candidate_hwnds.append(h)

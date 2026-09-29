@@ -72,6 +72,31 @@ class TaskOwnershipResolver:
     def __init__(self) -> None:
         self.index = get_task_context_index()
 
+    @staticmethod
+    def _is_continuation_fragment(text: str) -> bool:
+        """
+        Determines whether the input is a discourse continuation fragment without a standalone command.
+        Examples: 'and', 'then', 'also', 'and then', 'and also', 'plus', 'next', 'after that', 'and uh'.
+        Does NOT match actionable sentences like 'and play music' or 'then open Chrome'.
+        """
+        clean = text.strip().lower().rstrip(".,!?…")
+        if not clean:
+            return False
+
+        connectives = {
+            "and", "then", "and then", "also", "and also", "plus",
+            "next", "after that", "as well", "and uh", "and um",
+            "then uh", "then um", "also uh", "also um", "so", "so uh"
+        }
+        if clean in connectives:
+            return True
+
+        # Connective followed only by articles / fillers (e.g., "and the", "and a", "and uh...")
+        if re.match(r"^(?:and|then|also|plus|so)\s+(?:the|a|an|uh|um|er|well)$", clean):
+            return True
+
+        return False
+
     def resolve_ownership(
         self,
         input_text: str,
@@ -159,6 +184,31 @@ class TaskOwnershipResolver:
             return OwnershipResolutionResult(
                 decision=OwnershipDecision.NO_MATCH,
                 reason="NO_ACTIVE_VALID_CANDIDATES"
+            )
+
+        # Check if the input is a discourse continuation fragment (e.g. "and", "then", "also", "and then")
+        # When an active task/goal is in flight, continuation fragments should remain associated with the
+        # active goal and NOT spawn an independent complex/LLM task.
+        if self._is_continuation_fragment(clean):
+            best_cand = valid_candidates[0]
+            cand_tid = getattr(best_cand, "task_id", "") or f"task_{getattr(best_cand, 'goal_id', 'unknown')[:8]}"
+            cand_gid = getattr(best_cand, "goal_id", "") or cand_tid
+            logger.info(
+                f"[TaskOwnership] input={clean!r} matched active candidate {cand_tid} as CONTINUATION_FRAGMENT. "
+                f"decision=CONTINUE_TASK"
+            )
+            return OwnershipResolutionResult(
+                decision=OwnershipDecision.CONTINUE_TASK,
+                target_task_id=cand_tid,
+                target_goal_id=cand_gid,
+                filled_slots={"continuation_fragment": clean},
+                matched_slot="continuation",
+                slot_type="FRAGMENT",
+                extracted_value=clean,
+                confidence=0.90,
+                evidence_score=0.90,
+                candidate_task_ids=[cand_tid],
+                reason="ACTIVE_GOAL_CONTINUATION_FRAGMENT"
             )
 
         # ------------------------------------------------------------------

@@ -79,10 +79,16 @@ class LocalVoicePipeline(VoicePipeline):
         if not clean_text:
             return ""
         uip = self._get_input_pipeline()
+        try:
+            from config.settings import get_stt_provider
+            stt_name = get_stt_provider()
+        except Exception:
+            stt_name = "OPENVINO"
+
         meta = {
             "voice_pipeline": "LOCAL",
             "provider": "LOCAL",
-            "stt": "FASTER_WHISPER",
+            "stt": stt_name,
             "tts": "KOKORO",
         }
         if metadata:
@@ -96,11 +102,17 @@ class LocalVoicePipeline(VoicePipeline):
                 logger.warning("[LocalVoicePipeline] Already running.")
                 return
 
+            try:
+                from config.settings import get_stt_provider
+                stt_name = get_stt_provider()
+            except Exception:
+                stt_name = "OPENVINO"
+
             logger.info(
-                "[VOICE] PIPELINE=LOCAL\n"
-                "[VOICE] WAKE=LOCAL\n"
-                "[VOICE] STT=FASTER_WHISPER\n"
-                "[VOICE] TTS=KOKORO"
+                f"[VOICE] PIPELINE=LOCAL\n"
+                f"[VOICE] WAKE=LOCAL\n"
+                f"[VOICE] STT={stt_name}\n"
+                f"[VOICE] TTS=KOKORO"
             )
 
             # Lazy-init local components if not injected
@@ -166,10 +178,15 @@ class LocalVoicePipeline(VoicePipeline):
             return self._running
 
     def health_check(self) -> Dict[str, Any]:
+        try:
+            from config.settings import get_stt_provider
+            stt_name = get_stt_provider()
+        except Exception:
+            stt_name = "OPENVINO"
         return {
             "pipeline": "LOCAL",
             "wake": "LOCAL",
-            "stt": "FASTER_WHISPER",
+            "stt": stt_name,
             "tts": "KOKORO",
             "running": self.is_running(),
             "vsm_active": self._vsm.is_session_active() if self._vsm and hasattr(self._vsm, "is_session_active") else False,

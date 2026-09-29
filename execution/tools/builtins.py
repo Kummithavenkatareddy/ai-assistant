@@ -12,6 +12,8 @@ from execution.adapters.whatsapp import (
 from execution.adapters.browser import (
     BrowserOpenTool,
     BrowserSearchTool,
+    BrowserBusSearchTool,
+    BrowserExtractResultsTool,
 )
 from execution.adapters.terminal import TerminalExecuteTool
 from execution.adapters.files import (
@@ -46,6 +48,12 @@ def create_default_tool_registry() -> ToolRegistry:
     # Browser
     registry.register(BrowserOpenTool())
     registry.register(BrowserSearchTool())
+    registry.register(BrowserBusSearchTool())
+    registry.register(BrowserExtractResultsTool())
+
+    # Weather
+    from execution.adapters.weather import WeatherQueryTool
+    registry.register(WeatherQueryTool())
 
     # Terminal
     registry.register(TerminalExecuteTool())

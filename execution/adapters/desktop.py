@@ -53,7 +53,7 @@ class DesktopOpenAppTool(BaseTool):
         context: Optional[Any] = None,
         cancellation_token: Optional[Any] = None,
     ) -> ActionResult:
-        app_name = params.get("app_name", "").strip()
+        app_name = (params.get("app_name") or params.get("target") or "").strip()
         if not app_name:
             return ActionResult.execution_failure(
                 action="desktop.open_app",
@@ -61,13 +61,49 @@ class DesktopOpenAppTool(BaseTool):
                 error_type="InvalidParameterError",
             )
 
+        from core.events import emit_event
         coordinator = ExecutionCoordinator()
         action = AutomationAction(
             action_type="open_app",
             target=app_name,
-            metadata={"target": app_name},
+            metadata={"target": app_name, "app_name": app_name},
         )
-        return coordinator.execute_action(action)
+        emit_event("DRIVER_STARTED", {
+            "tool": self.name,
+            "action": "open_app",
+            "target": app_name,
+        })
+        res = coordinator.execute_action(action)
+        emit_event("DRIVER_COMPLETED", {
+            "tool": self.name,
+            "action": "open_app",
+            "target": app_name,
+            "success": bool(getattr(res, "success", False)),
+        })
+        return res
+
+    def verify(
+        self,
+        params: Dict[str, Any],
+        result: ActionResult,
+        context: Optional[Any] = None,
+    ) -> ActionResult:
+        app_name = (params.get("app_name") or params.get("target") or "").strip()
+        if app_name:
+            try:
+                from execution.drivers.desktop.app_actions import verify_active_app
+                is_active = verify_active_app(app_name)
+                result.verified = is_active
+                result.verification_status = VerificationStatus.VERIFIED.value if is_active else VerificationStatus.FAILED.value
+                if is_active:
+                    result.verification = f"Verified {app_name} is running and responsive."
+            except Exception as ve:
+                result.verification_status = VerificationStatus.UNAVAILABLE.value
+                result["verification_error"] = str(ve)
+        else:
+            result.verified = True
+            result.verification_status = VerificationStatus.VERIFIED.value
+        return result
 
 
 class DesktopWindowControlTool(BaseTool):

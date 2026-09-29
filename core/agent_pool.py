@@ -209,23 +209,6 @@ class AgentWorker:
         ):
             try:
                 # 1. Inspect TaskContext & Reasoning Phase
-                with self._lock:
-                    self.state = AgentState.REASONING
-                    self.started_at = time.time()
-                    self.last_progress_at = time.time()
-                    task.started_at = self.started_at
-                    task.status = TaskStatus.EXECUTING
-
-                emit_agent_event(
-                    AgentLifecycleEvent.AGENT_REASONING_STARTED,
-                    agent_id=self.agent_id,
-                    request_id=task.request_id,
-                    session_id=getattr(task, "session_id", "default_session"),
-                    goal_id=getattr(task, "goal_id", None),
-                    task_id=task.task_id,
-                    state=self.state.value,
-                )
-
                 # Check if this task requires LLM reasoning (non-deterministic / complex classification)
                 requires_llm = (task.classification == "COMPLEX" or (
                     task.classification == "CHAT" and not task.metadata.get("deterministic_response")
@@ -233,6 +216,23 @@ class AgentWorker:
 
                 llm_slot_acquired = False
                 if requires_llm:
+                    with self._lock:
+                        self.state = AgentState.REASONING
+                        self.started_at = time.time()
+                        self.last_progress_at = time.time()
+                        task.started_at = self.started_at
+                        task.status = TaskStatus.EXECUTING
+
+                    emit_agent_event(
+                        AgentLifecycleEvent.AGENT_REASONING_STARTED,
+                        agent_id=self.agent_id,
+                        request_id=task.request_id,
+                        session_id=getattr(task, "session_id", "default_session"),
+                        goal_id=getattr(task, "goal_id", None),
+                        task_id=task.task_id,
+                        state=self.state.value,
+                    )
+
                     with self._lock:
                         self.state = AgentState.WAITING_FOR_LLM_RESOURCE
                         self.current_resource = "LLM"
@@ -251,17 +251,24 @@ class AgentWorker:
                         self.state = AgentState.REASONING
                         self.llm_in_use = "Gemini"
 
-                # Reasoning complete
-                emit_agent_event(
-                    AgentLifecycleEvent.AGENT_REASONING_COMPLETED,
-                    agent_id=self.agent_id,
-                    request_id=task.request_id,
-                    session_id=getattr(task, "session_id", "default_session"),
-                    goal_id=getattr(task, "goal_id", None),
-                    task_id=task.task_id,
-                    state=self.state.value,
-                    llm=self.llm_in_use,
-                )
+                    # Reasoning complete
+                    emit_agent_event(
+                        AgentLifecycleEvent.AGENT_REASONING_COMPLETED,
+                        agent_id=self.agent_id,
+                        request_id=task.request_id,
+                        session_id=getattr(task, "session_id", "default_session"),
+                        goal_id=getattr(task, "goal_id", None),
+                        task_id=task.task_id,
+                        state=self.state.value,
+                        llm=self.llm_in_use,
+                    )
+                else:
+                    # Deterministic tasks directly proceed without fake REASONING state
+                    with self._lock:
+                        self.started_at = time.time()
+                        self.last_progress_at = time.time()
+                        task.started_at = self.started_at
+                        task.status = TaskStatus.EXECUTING
 
                 if self.cancellation_token.is_set() or task.cancellation_token.is_set():
                     self._handle_cancellation(task)
@@ -709,6 +716,15 @@ def get_agent_pool() -> AgentPool:
             if _agent_pool_instance is None:
                 _agent_pool_instance = AgentPool()
     return _agent_pool_instance
+
+
+def reset_agent_pool() -> None:
+    """Resets the singleton AgentPool (for test isolation)."""
+    global _agent_pool_instance
+    with _agent_pool_lock:
+        if _agent_pool_instance:
+            _agent_pool_instance.cancel_all()
+        _agent_pool_instance = None
 
 
 # Alias AgentManager to AgentPool for compatibility

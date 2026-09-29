@@ -221,6 +221,155 @@ class Orchestrator:
         self._retryable_task: Optional[Dict[str, Any]] = None
         self._retry_lock = threading.Lock()
 
+    def plan_task_graph(
+        self,
+        command: str,
+        session_id: str = "default_session",
+        request_id: Optional[str] = None,
+    ) -> Any:
+        """
+        Creates, validates, and returns an authoritative TaskGraphContract.
+        Uses fast deterministic construction for single known commands, or
+        the LLM TaskGraphPlanner for complex / multi-intent requests.
+        """
+        from contracts.task_graph import TaskGraphContract
+        from core.task_graph.validator import TaskGraphValidator
+        from core.planner.task_graph_planner import get_task_graph_planner
+
+        req_id = request_id or f"req_{uuid.uuid4().hex[:8]}"
+        clean_text = command.strip()
+
+        planner = get_task_graph_planner()
+
+        fast_res = fast_classify_intent(clean_text)
+        intent = fast_res.get("intent_type", "")
+        is_multiline = "\n" in clean_text
+        lines = [l.strip() for l in clean_text.splitlines() if l.strip()]
+
+        if not is_multiline and len(lines) <= 1 and intent in ("open_app", "spotify_play", "system_action", "browser_open"):
+            logger.info(f"[Orchestrator] Direct TaskGraph path selected for deterministic command: '{clean_text}'")
+            graph = planner.create_direct_graph(clean_text, session_id=session_id)
+        else:
+            logger.info(f"[Orchestrator] LLM TaskGraphPlanner path selected for: '{clean_text[:60]}...'")
+            graph = planner.plan(clean_text, session_id=session_id)
+
+        # Strict validation
+        TaskGraphValidator.validate(graph)
+        emit_event("PLAN_CREATED", {"goal_id": graph.goal_id, "tasks_count": len(graph.tasks), "request_id": req_id})
+        emit_event("PLAN_VALIDATED", {"goal_id": graph.goal_id, "tasks_count": len(graph.tasks), "request_id": req_id})
+        return graph
+
+    def execute_task_graph(
+        self,
+        graph_or_command: Any,
+        session_id: str = "default_session",
+        request_id: Optional[str] = None,
+        timeout: float = 60.0,
+    ) -> Dict[str, Any]:
+        """
+        Authoritatively plans, schedules, executes, and aggregates a TaskGraph.
+        Enforces MAX_ACTIVE_AGENTS=3, resource locks, dependency unlocks, and result aggregation.
+        """
+        from core.task_graph.validator import TaskGraphValidator
+        from orchestration.aggregator import TaskResultAggregator
+
+        req_id = request_id or f"req_{uuid.uuid4().hex[:8]}"
+        t0 = time.time()
+
+        if isinstance(graph_or_command, str):
+            graph = self.plan_task_graph(graph_or_command, session_id=session_id, request_id=req_id)
+        else:
+            graph = graph_or_command
+            TaskGraphValidator.validate(graph)
+
+        sched = self._scheduler
+        if sched is None:
+            from core.task_scheduler import get_task_scheduler
+            sched = get_task_scheduler()
+            self._scheduler = sched
+
+        engine = sched.schedule_graph(graph)
+        raw_results = sched.wait_for_graph(engine, timeout=timeout)
+
+        # Aggregate results across all branches
+        aggregator = TaskResultAggregator()
+        aggregated = aggregator.aggregate(engine, raw_results)
+
+        # Emit goal completion event
+        goal_status = aggregated.get("status", "COMPLETED")
+        if goal_status == "COMPLETED":
+            emit_event("GOAL_COMPLETED", {"goal_id": graph.goal_id, "request_id": req_id, "duration": time.time() - t0})
+        elif goal_status == "PARTIAL":
+            emit_event("GOAL_PARTIAL", {"goal_id": graph.goal_id, "request_id": req_id, "duration": time.time() - t0})
+        else:
+            emit_event("GOAL_FAILED", {"goal_id": graph.goal_id, "request_id": req_id, "duration": time.time() - t0})
+
+        sam_resp = aggregated.get("response_text", "")
+        if sam_resp:
+            logger.info(f"[Orchestrator] SAM_RESPONSE: {sam_resp}")
+            try:
+                from core.user_event_stream import emit_user_event
+                emit_user_event("SAM_RESPONSE", sam_resp)
+            except Exception:
+                pass
+            try:
+                from core.event_bus import get_event_bus
+                get_event_bus().publish("assistant_response", {"role": "sam", "content": sam_resp})
+            except Exception:
+                pass
+
+        return aggregated
+
+    def get_agents_panel_state(self) -> Dict[str, Any]:
+        """
+        Exposes TaskGraph and AgentPool state for UI Agents Panel (Requirement 26).
+        Differentiates System Roles from Actual Worker Agents (Agent-01..Agent-03).
+        """
+        from core.agent_pool import get_agent_pool
+        pool = get_agent_pool()
+        workers = pool.get_all_agents()
+
+        sched = self._scheduler
+        if sched is None:
+            from core.task_scheduler import get_task_scheduler
+            sched = get_task_scheduler()
+
+        active_tasks = sched.get_active_tasks() if sched else []
+
+        return {
+            "system_roles": [
+                {"role": "Coordinator", "status": "ACTIVE", "description": "Global routing, intent classification & session arbitration"},
+                {"role": "Planner", "status": "ACTIVE", "description": "DAG task graph planning & schema validation"},
+                {"role": "Executor", "status": "ACTIVE", "description": "Resource-safe subordinate tool execution via AgentPool"},
+                {"role": "Verifier", "status": "ACTIVE", "description": "Execution-level postcondition verification"},
+            ],
+            "actual_agent_pool": [
+                {
+                    "agent_id": w.agent_id,
+                    "task_id": w.current_task_id,
+                    "state": w.state.value if hasattr(w.state, "value") else str(w.state),
+                    "current_operation": w.current_action,
+                    "resources": [r[0] for r in w.held_resources],
+                    "llm_usage": w.llm_in_use,
+                    "started_at": w.assigned_at,
+                    "queue_position": 0 if w.is_active() else None,
+                }
+                for w in workers
+            ],
+            "max_active_agents": pool.max_active_agents,
+            "active_tasks_count": len(active_tasks),
+            "queued_tasks": [
+                {
+                    "task_id": t.task_id,
+                    "command": t.command,
+                    "status": t.status.value if hasattr(t.status, "value") else str(t.status),
+                    "priority": t.priority.value if hasattr(t.priority, "value") else str(t.priority),
+                    "required_resources": t.required_resources,
+                }
+                for t in active_tasks
+            ],
+        }
+
     def record_retryable_task(
         self,
         task_id: str,
@@ -361,7 +510,8 @@ class Orchestrator:
     def should_supersede(
         self,
         new_input: str,
-        task_context: Optional[TaskContext] = None
+        task_context: Optional[TaskContext] = None,
+        fast_res: Optional[Dict[str, Any]] = None
     ) -> Tuple[bool, str]:
         """
         Evaluates whether an incoming user input should supersede or bypass the active task context.
@@ -378,7 +528,7 @@ class Orchestrator:
         if lower in ("cancel", "abort", "never mind", "stop", "forget it", "quit", "exit"):
             return True, "USER_CANCELLATION"
 
-        is_cmd, cmd_reason, _ = self.is_new_command(clean)
+        is_cmd, cmd_reason, _ = self.is_new_command(clean, fast_res=fast_res)
         if is_cmd:
             return True, f"NEW_COMMAND_{cmd_reason}"
 
@@ -686,7 +836,7 @@ class Orchestrator:
     # ------------------------------------------------------------------
     # Deterministic Task Ownership & Command Recognition
     # ------------------------------------------------------------------
-    def is_new_command(self, input_text: str) -> Tuple[bool, str, Dict[str, Any]]:
+    def is_new_command(self, input_text: str, fast_res: Optional[Dict[str, Any]] = None) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Determines whether the input is an independent, newly triggered command
         using deterministic FastRouter classification and command signals.
@@ -700,8 +850,9 @@ class Orchestrator:
         clean = normalize_addressing(input_text).strip()
         lower = clean.lower().rstrip(".!?")
 
-        # 1. Deterministic FastRouter classification
-        fast_res = fast_classify_intent(clean)
+        # 1. Deterministic FastRouter classification (reuse if supplied)
+        if fast_res is None:
+            fast_res = fast_classify_intent(clean)
         intent_type = fast_res.get("intent_type", "unknown")
 
         if intent_type in (
@@ -876,6 +1027,16 @@ class Orchestrator:
         if active_pending:
             active_candidates.append(active_pending)
 
+        # Include any currently executing/waiting goals from ExecutiveAgent
+        try:
+            from core.executive_agent import get_executive_agent
+            exec_agent = get_executive_agent()
+            for g in exec_agent.get_active_goals():
+                if g not in active_candidates and getattr(g, "goal_id", None) != getattr(active_pending, "goal_id", None):
+                    active_candidates.append(g)
+        except Exception:
+            pass
+
         if active_candidates:
             from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
             resolver = get_task_ownership_resolver()
@@ -886,27 +1047,49 @@ class Orchestrator:
                 base_date=turn_meta.get("base_date")
             )
 
-            if res.decision == OwnershipDecision.CONTINUE_TASK and res.filled_slots:
-                target_gid = res.target_goal_id or active_pending.goal_id
-                target_tid = res.target_task_id or active_pending.task_id or f"task_{target_gid[:8]}"
-                logger.info(
-                    f"[Orchestrator] Input '{clean_text}' matched active pending interaction for "
-                    f"goal_id={target_gid}: filled_slots={res.filled_slots} (reason={res.reason})"
-                )
-                return OrchestrationDecision(
-                    decision_type=OrchestrationDecisionType.CONTINUE_TASK,
-                    execution_route=ExecutionRoute.WORKFLOW,
-                    execution_mode=ExecutionMode.PLANNED,
-                    delegate="ExecutiveAgent",
-                    command=clean_text,
-                    source=norm_source,
-                    request_id=req_id,
-                    target_goal_id=target_gid,
-                    target_task_id=target_tid,
-                    filled_slots=res.filled_slots,
-                    reason=f"SLOT_MATCHED_{res.reason}",
-                    metadata=turn_meta
-                )
+            if res.decision == OwnershipDecision.CONTINUE_TASK:
+                target_gid = res.target_goal_id or (active_pending.goal_id if active_pending else None) or "goal_active"
+                target_tid = res.target_task_id or (active_pending.task_id if active_pending else None) or f"task_{target_gid[:8]}"
+
+                # If this is a continuation fragment (e.g. "and", "then"), do not trigger an independent task
+                if res.reason.startswith("ACTIVE_GOAL_CONTINUATION_FRAGMENT"):
+                    logger.info(
+                        f"[Orchestrator] Input '{clean_text}' is a continuation fragment for active goal {target_gid}. "
+                        f"Associating with active goal without creating a new independent task."
+                    )
+                    return OrchestrationDecision(
+                        decision_type=OrchestrationDecisionType.NO_ACTION,
+                        execution_route=ExecutionRoute.TASK_CONTROL,
+                        execution_mode=ExecutionMode.CONTROL,
+                        delegate="PendingInteractionManager",
+                        command=clean_text,
+                        source=norm_source,
+                        request_id=req_id,
+                        target_goal_id=target_gid,
+                        target_task_id=target_tid,
+                        reason="ACTIVE_GOAL_CONTINUATION_FRAGMENT",
+                        metadata=dict(turn_meta, continuation_fragment=clean_text, active_goal_id=target_gid)
+                    )
+
+                if res.filled_slots:
+                    logger.info(
+                        f"[Orchestrator] Input '{clean_text}' matched active pending interaction for "
+                        f"goal_id={target_gid}: filled_slots={res.filled_slots} (reason={res.reason})"
+                    )
+                    return OrchestrationDecision(
+                        decision_type=OrchestrationDecisionType.CONTINUE_TASK,
+                        execution_route=ExecutionRoute.WORKFLOW,
+                        execution_mode=ExecutionMode.PLANNED,
+                        delegate="ExecutiveAgent",
+                        command=clean_text,
+                        source=norm_source,
+                        request_id=req_id,
+                        target_goal_id=target_gid,
+                        target_task_id=target_tid,
+                        filled_slots=res.filled_slots,
+                        reason=f"SLOT_MATCHED_{res.reason}",
+                        metadata=turn_meta
+                    )
             elif res.decision == OwnershipDecision.CANCEL_TASK:
                 target_gid = res.target_goal_id or active_pending.goal_id
                 logger.info(f"[Orchestrator] User explicitly cancelled pending interaction for goal_id={target_gid}.")
@@ -940,14 +1123,16 @@ class Orchestrator:
                     metadata=turn_meta
                 )
             else:
+                active_gid = getattr(active_pending, "goal_id", None) or res.target_goal_id or "active"
                 logger.info(
-                    f"[Orchestrator] Input '{clean_text}' does NOT belong to active goal {active_pending.goal_id} "
+                    f"[Orchestrator] Input '{clean_text}' does NOT belong to active goal {active_gid} "
                     f"(reason={res.reason}). Routing independently as a NEW_TASK without absorbing slots."
                 )
 
         # 4. Intent Classification & Deterministic Routing (FastRouter & Harness Delegate)
         clean_addressed = normalize_addressing(clean_text).strip()
         fast_res = fast_classify_intent(clean_addressed)
+        turn_meta["fast_res"] = fast_res
         classification = fast_res.get("classification", "ACTION")
         intent_type = fast_res.get("intent_type", "unknown")
         plan = fast_res.get("plan", [])
@@ -996,9 +1181,9 @@ class Orchestrator:
 
         # Check if SamHarness can deterministically handle this command (e.g. open_app)
         harness = self._get_harness()
-        if harness.can_handle(clean_text):
-            ctx = harness.context(command=clean_text, metadata=turn_meta, source=norm_source, request_id=req_id)
-            intent_data = harness.intent(ctx)
+        if harness.can_handle(clean_text, fast_res=fast_res):
+            ctx = harness.context(command=clean_text, metadata=turn_meta, source=norm_source, request_id=req_id, fast_res=fast_res)
+            intent_data = harness.intent(ctx, fast_res=fast_res)
             plan_data = harness.plan(intent_data)
             det_resp = plan_data.get("deterministic_response")
             logger.info(
@@ -1249,4 +1434,12 @@ def get_orchestrator() -> Orchestrator:
             if _orchestrator_instance is None:
                 _orchestrator_instance = Orchestrator()
     return _orchestrator_instance
+
+
+def reset_orchestrator() -> None:
+    """Resets the singleton Orchestrator (for test isolation)."""
+    global _orchestrator_instance
+    with _orchestrator_lock:
+        _orchestrator_instance = None
+
 

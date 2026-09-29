@@ -463,9 +463,15 @@ def _record_and_transcribe(
         last_metrics["confidence"] = confidence.upper()
         last_metrics["transcript"] = transcribed_text
         logger.debug(f"[Timing] Whisper completed: {whisper_dur:.2f} sec")
+        try:
+            from config.settings import get_stt_provider
+            stt_prov = get_stt_provider()
+        except Exception:
+            stt_prov = "FASTER_WHISPER"
+
         logger.debug(
             f"[STT]\n"
-            f"provider=FASTER_WHISPER\n"
+            f"provider={stt_prov}\n"
             f"model={WHISPER_MODEL_SIZE}\n"
             f"audio_duration_ms={audio_dur_ms:.1f}\n"
             f"inference_ms={whisper_dur*1000:.1f}\n"

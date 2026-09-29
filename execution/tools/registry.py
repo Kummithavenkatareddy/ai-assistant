@@ -63,19 +63,57 @@ class ToolRegistry:
                 return True
             return False
 
+    # Canonical alias mapping from logical actions to registered tool names
+    ALIAS_MAP: Dict[str, str] = {
+        "open_app": "desktop.open_app",
+        "launch_app": "desktop.open_app",
+        "focus_window": "desktop.window_control",
+        "close_window": "desktop.window_control",
+        "maximize_window": "desktop.window_control",
+        "minimize_window": "desktop.window_control",
+        "restore_window": "desktop.window_control",
+        "media_control": "desktop.media_control",
+        "spotify_search": "spotify.search",
+        "spotify_play": "spotify.play",
+        "browser_open": "browser.open",
+        "browser_search": "browser.search",
+        "search_buses": "browser.search_buses",
+        "extract_results": "browser.extract_results",
+        "normalize_results": "browser.extract_results",
+        "return_results": "browser.extract_results",
+        "weather_query": "weather.query",
+        "get_weather": "weather.query",
+        "query_weather": "weather.query",
+        "return_weather": "weather.query",
+        "whatsapp_send": "whatsapp.send_message",
+        "whatsapp_send_message": "whatsapp.send_message",
+        "whatsapp_search": "whatsapp.search_contact",
+        "whatsapp_search_contact": "whatsapp.search_contact",
+        "terminal_run": "terminal.execute",
+        "terminal_execute": "terminal.execute",
+        "vscode_open": "vscode.open_workspace",
+        "vscode_open_workspace": "vscode.open_workspace",
+    }
+
     def get(self, name: str) -> Optional[BaseTool]:
         """
-        Retrieve a tool by name, or None if not found.
+        Retrieve a tool by name (or canonical action alias), or None if not found.
         """
         with self._lock:
-            return self._tools.get(name)
+            tool = self._tools.get(name)
+            if tool is not None:
+                return tool
+            mapped = self.ALIAS_MAP.get(name)
+            if mapped:
+                return self._tools.get(mapped)
+            return None
 
     def contains(self, name: str) -> bool:
         """
-        Check if a tool name is registered.
+        Check if a tool name (or alias) is registered.
         """
         with self._lock:
-            return name in self._tools
+            return name in self._tools or (name in self.ALIAS_MAP and self.ALIAS_MAP[name] in self._tools)
 
     def list_tools(self) -> List[BaseTool]:
         """

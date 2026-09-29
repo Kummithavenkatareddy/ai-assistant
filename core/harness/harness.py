@@ -125,24 +125,31 @@ class SamHarness:
         command: str,
         metadata: Optional[Dict[str, Any]] = None,
         source: str = "TEXT",
-        request_id: Optional[str] = None
+        request_id: Optional[str] = None,
+        fast_res: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """Captures input context and metadata."""
+        meta = dict(metadata or {})
+        res = fast_res or meta.get("fast_res")
         return {
             "command": (command or "").strip(),
             "source": (source or "TEXT").upper(),
             "request_id": request_id,
-            "metadata": metadata or {},
+            "metadata": meta,
+            "fast_res": res,
             "timestamp": time.time(),
         }
 
     # ------------------------------------------------------------------
     # Lifecycle Stage 2: Intent
     # ------------------------------------------------------------------
-    def intent(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+    def intent(self, ctx: Dict[str, Any], fast_res: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Classifies intent using deterministic fast routing."""
-        cmd = ctx.get("command", "")
-        fast_res = fast_classify_intent(cmd)
+        resolved_fast_res = fast_res or ctx.get("fast_res")
+        if not resolved_fast_res:
+            cmd = ctx.get("command", "")
+            resolved_fast_res = fast_classify_intent(cmd)
+        fast_res = resolved_fast_res
         target = ""
         if fast_res.get("plan"):
             target = fast_res["plan"][0].get("target", "")
@@ -196,6 +203,10 @@ class SamHarness:
             source=ctx.get("source", "TEXT"),
             request_id=ctx.get("request_id"),
             metadata=task_metadata,
+            pre_classified_intent="open_app",
+            pre_classified_plan=plan_data.get("plan"),
+            pre_classified_resources=["DESKTOP_INPUT"],
+            pre_classified_classification="ACTION",
         )
         return task
 
@@ -221,14 +232,14 @@ class SamHarness:
     # ------------------------------------------------------------------
     # Public Gateway for UnifiedInputPipeline
     # ------------------------------------------------------------------
-    def can_handle(self, command: str) -> bool:
+    def can_handle(self, command: str, fast_res: Optional[Dict[str, Any]] = None) -> bool:
         """
         Determines if SamHarness can deterministically handle this command.
         In Phase 1, only 'open_app' commands are handled.
         """
         if not command or not command.strip():
             return False
-        res = fast_classify_intent(command)
+        res = fast_res or fast_classify_intent(command)
         return res.get("intent_type") == "open_app"
 
     def handle_open_app(
@@ -236,13 +247,14 @@ class SamHarness:
         command: str,
         source: str = "TEXT",
         request_id: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        fast_res: Optional[Dict[str, Any]] = None
     ) -> Task:
         """
         Executes the open_app flow through the harness stages:
         Context -> Intent -> Plan -> Execute.
         """
-        ctx = self.context(command=command, metadata=metadata, source=source, request_id=request_id)
+        ctx = self.context(command=command, metadata=metadata, source=source, request_id=request_id, fast_res=fast_res)
         intent_data = self.intent(ctx)
         plan_data = self.plan(intent_data)
         logger.info(

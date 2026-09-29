@@ -18,6 +18,8 @@ from core.task_graph.errors import (
 )
 from core.task_graph.task import Task
 from core.task_graph.task_graph import TaskGraph
+from core.task_graph.validator import TaskGraphValidator, PlanValidationError
+from core.task_graph.engine import TaskGraphEngine
 
 __all__ = [
     "TaskPriority",
@@ -32,4 +34,7 @@ __all__ = [
     "InvalidGraphError",
     "Task",
     "TaskGraph",
+    "TaskGraphValidator",
+    "PlanValidationError",
+    "TaskGraphEngine",
 ]

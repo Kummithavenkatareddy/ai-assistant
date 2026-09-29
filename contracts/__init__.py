@@ -28,6 +28,24 @@ from contracts.schemas import (
     ToolSchema,
 )
 from contracts.tool import BaseTool
+from contracts.task_graph import (
+    Goal,
+    TaskGraphContract,
+    TaskNode,
+    TaskDependency,
+    TaskInput,
+    TaskResult,
+    TaskArtifact,
+    TaskResourceRequirement,
+    TaskCondition,
+    TaskStatus,
+    TaskPriority,
+    WorkflowType,
+    PendingInteraction,
+    AgentAssignment,
+    ExecutionMetadata,
+    VerificationResult,
+)
 
 __all__ = [
     # Action result
@@ -53,4 +71,21 @@ __all__ = [
     "ToolSchema",
     # Tool interface
     "BaseTool",
+    # TaskGraph contracts
+    "Goal",
+    "TaskGraphContract",
+    "TaskNode",
+    "TaskDependency",
+    "TaskInput",
+    "TaskResult",
+    "TaskArtifact",
+    "TaskResourceRequirement",
+    "TaskCondition",
+    "TaskStatus",
+    "TaskPriority",
+    "WorkflowType",
+    "PendingInteraction",
+    "AgentAssignment",
+    "ExecutionMetadata",
+    "VerificationResult",
 ]

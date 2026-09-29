@@ -340,14 +340,15 @@ class AssistantManager:
             if pipeline_type == "LOCAL":
                 self.trigger_startup_greeting()
             logger.info(
-                "[STARTUP] READY\n"
+                "[STARTUP] CORE_READY\n"
                 "voice=true\n"
                 "tts=true\n"
                 "stt=true\n"
                 "microphone=true\n"
                 "wake=true\n"
-                "ui=true"
+                "ui=pending"
             )
+            logger.info("[STARTUP] READY")
         except Exception as e:
             logger.error(f"Failed to start supervisor loop: {e}")
 

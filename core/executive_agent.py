@@ -70,23 +70,8 @@ class ExecutiveAgent:
         self._planner_cache: Dict[str, Dict[str, Any]] = {}
         self._active_goal_threads: Dict[str, threading.Thread] = {}
         
-        # Resource locks - bridged to canonical TaskScheduler AuthoritativeResourceLock
-        try:
-            from core.task_scheduler import get_task_scheduler
-            sched = get_task_scheduler()
-            self.resource_locks = {
-                res: sched.get_resource_lock(res)
-                for res in ["DESKTOP_INPUT", "NETWORK", "CPU", "MEMORY", "AUDIO", "VISION", "CHROME_WINDOW", "WHATSAPP", "TTS", "AI_REASONING"]
-            }
-        except Exception:
-            self.resource_locks = {
-                "DESKTOP_INPUT": threading.RLock(),
-                "NETWORK": threading.RLock(),
-                "CPU": threading.RLock(),
-                "MEMORY": threading.RLock(),
-                "AUDIO": threading.RLock(),
-                "VISION": threading.RLock()
-            }
+        # Note: Resource authority is strictly owned by TaskScheduler / AgentPool.
+        # ExecutiveAgent is an execution coordinator and NEVER manages resource locks.
         
         # Background scheduling loop: demoted/gated so TaskScheduler remains the sole canonical scheduler
         self._scheduler_loop_enabled = False
@@ -100,6 +85,11 @@ class ExecutiveAgent:
             if plugin not in self.planners:
                 self.planners.append(plugin)
                 logger.info(f"[ExecutiveAgent] Registered planner plugin: {plugin.__class__.__name__}")
+
+    def get_active_goals(self) -> List[Goal]:
+        """Returns all currently running or active goals."""
+        with self._lock:
+            return [g for g in self.goals.values() if getattr(g, "status", "") in ("RUNNING", GoalStatus.RUNNING, "WAITING", GoalStatus.WAITING)]
 
     def _transition_goal_state(self, goal: Goal, new_status: str, reason: str = "") -> None:
         """Transitions goal lifecycle status with structured logging and event emission."""
@@ -678,18 +668,46 @@ Respond ONLY with a valid JSON object in the following format:
                 pim = get_pending_interaction_manager()
                 pending = pim.get_active()
                 if pending and (pending.goal_id == goal_id or not goal_id):
-                    # Synthesize/restore goal from pending interaction
-                    contact_name = pending.known_entities.get("contact", "")
-                    msg_text = filled_slots.get("message") or follow_up_text
-                    goal = Goal(
-                        goal_text=f"Send WhatsApp message to {contact_name}",
-                        plan=[{"action": "whatsapp_send", "contact": contact_name, "message": msg_text}],
-                        request_id=f"req_{goal_id[:8]}",
-                        status="RUNNING"
-                    )
+                    # Synthesize/restore goal from pending interaction using typed workflow domain
+                    wf_type = str(getattr(pending, "workflow_type", "GENERIC")).lower()
+                    if "weather" in wf_type or "weather" in pending.objective.lower():
+                        loc = filled_slots.get("location") or follow_up_text
+                        goal = Goal(
+                            goal_text=f"Check weather for {loc}",
+                            plan=[{"action": "weather_query", "location": loc}],
+                            request_id=f"req_{goal_id[:8]}",
+                            status="RUNNING"
+                        )
+                        goal.workflow_type = "weather"
+                    elif "spotify" in wf_type or "spotify" in pending.objective.lower():
+                        q_val = filled_slots.get("query") or follow_up_text
+                        goal = Goal(
+                            goal_text=f"Play {q_val} on Spotify",
+                            plan=[{"action": "spotify_search", "query": q_val}, {"action": "spotify_play", "query": q_val}],
+                            request_id=f"req_{goal_id[:8]}",
+                            status="RUNNING"
+                        )
+                        goal.workflow_type = "spotify"
+                    elif "whatsapp" in wf_type or "whatsapp" in pending.objective.lower() or "message" in pending.objective.lower():
+                        contact_name = pending.known_entities.get("contact", "")
+                        msg_text = filled_slots.get("message") or follow_up_text
+                        goal = Goal(
+                            goal_text=f"Send WhatsApp message to {contact_name}",
+                            plan=[{"action": "whatsapp_send", "contact": contact_name, "message": msg_text}],
+                            request_id=f"req_{goal_id[:8]}",
+                            status="RUNNING"
+                        )
+                        goal.workflow_type = "whatsapp"
+                    else:
+                        goal = Goal(
+                            goal_text=pending.objective or f"Resume goal {goal_id}",
+                            plan=[{"action": "execute", "inputs": filled_slots}],
+                            request_id=f"req_{goal_id[:8]}",
+                            status="RUNNING"
+                        )
                     goal.goal_id = goal_id or pending.goal_id
                     self.goals[goal.goal_id] = goal
-                    logger.info(f"[ExecutiveAgent] Restored goal {goal.goal_id} from pending interaction for {contact_name}")
+                    logger.info(f"[ExecutiveAgent] Restored goal {goal.goal_id} from pending interaction for workflow '{wf_type}'")
                 else:
                     logger.warning(f"[ExecutiveAgent] Cannot resume: goal_id={goal_id} not found.")
                     return False
@@ -714,6 +732,77 @@ Respond ONLY with a valid JSON object in the following format:
             f"[ExecutiveAgent] Resuming goal {goal_id}: known={known}, remaining_missing={remaining_missing}"
         )
 
+        wf_domain = (getattr(goal, "workflow_type", None) or (pending.workflow_type if pending else None) or "").lower()
+
+        # ------------------------------------------------------------------
+        # 1. WEATHER WORKFLOW ISOLATION
+        # ------------------------------------------------------------------
+        if "weather" in wf_domain or "weather" in goal.goal_text.lower():
+            loc = known.get("location") or filled_slots.get("location") or follow_up_text
+            if not loc:
+                q = "Which location's weather would you like to know?"
+                with goal.lock:
+                    goal.pending_question = q
+                    goal.status = "WAITING_FOR_USER"
+                if pending:
+                    pending.question = q
+                    pending.status = "WAITING_FOR_USER"
+                logger.info(f"[ExecutiveAgent] Weather location needed: {q}")
+                get_event_bus().publish("goal_paused", goal.to_dict())
+                return True
+
+            pim.resolve(goal_id)
+            task_dict = {"action": "weather_query", "location": loc}
+            with goal.lock:
+                goal.goal_text = f"get weather in {loc}"
+                goal.task_queue = [task_dict]
+                goal.pending_question = None
+                goal.status = "RUNNING"
+                goal.required_resources = ["NETWORK"]
+
+            logger.info(f"[ExecutiveAgent] Resuming weather execution for '{goal.goal_text}'")
+            get_event_bus().publish("goal_running", goal.to_dict())
+            self._start_goal_execution(goal)
+            return True
+
+        # ------------------------------------------------------------------
+        # 2. SPOTIFY WORKFLOW ISOLATION
+        # ------------------------------------------------------------------
+        if "spotify" in wf_domain or "spotify" in goal.goal_text.lower():
+            q_val = known.get("query") or filled_slots.get("query") or follow_up_text
+            if not q_val:
+                q = "What music or artist would you like to play on Spotify?"
+                with goal.lock:
+                    goal.pending_question = q
+                    goal.status = "WAITING_FOR_USER"
+                if pending:
+                    pending.question = q
+                    pending.status = "WAITING_FOR_USER"
+                logger.info(f"[ExecutiveAgent] Spotify query needed: {q}")
+                get_event_bus().publish("goal_paused", goal.to_dict())
+                return True
+
+            pim.resolve(goal_id)
+            tasks = [
+                {"action": "open_app", "target": "spotify"},
+                {"action": "spotify_search", "query": q_val},
+                {"action": "spotify_play", "query": q_val},
+            ]
+            with goal.lock:
+                goal.goal_text = f"play {q_val} on spotify"
+                goal.task_queue = tasks
+                goal.pending_question = None
+                goal.status = "RUNNING"
+                goal.required_resources = ["DESKTOP_INPUT", "SPOTIFY"]
+
+            logger.info(f"[ExecutiveAgent] Resuming spotify execution for '{goal.goal_text}'")
+            get_event_bus().publish("goal_running", goal.to_dict())
+            self._start_goal_execution(goal)
+            return True
+
+        # ------------------------------------------------------------------
+        # 3. WHATSAPP WORKFLOW
+        # ------------------------------------------------------------------
         # Multi-turn clarification check: are more slots missing?
         if remaining_missing:
             next_slot = remaining_missing[0]
@@ -902,12 +991,7 @@ Respond ONLY with a valid JSON object in the following format:
                         goal.execution_context.current_page = desktop_ctx.get("browser_url", "")
                 
                 # Fetch browser open tabs
-                from execution.drivers.browser.controller import BrowserController
-                open_tabs = []
-                try:
-                    open_tabs = BrowserController.get().get_browser_pages_info()
-                except Exception:
-                    pass
+                open_tabs = desktop_ctx.get("open_tabs", [])
                 
                 ui_state = {
                     "focused_window": goal.execution_context.focused_window,
@@ -995,21 +1079,6 @@ Respond ONLY with a valid JSON object in the following format:
             except Exception as e:
                 logger.debug(f"[GoalExecutor] Focus restoration skipped: {e}")
 
-            # Resource Locking Strategy
-            required_resources = get_required_resources_for_action(action_name)
-            logger.debug(f"[GoalExecutor] Action '{action_name}' requires resources {required_resources}. Acquiring locks...")
-
-            acquired_locks = []
-            for res_name in sorted(required_resources):
-                lock = self.resource_locks.get(res_name)
-                if lock is None:
-                    lock = self.resource_locks.setdefault(res_name, self.resource_locks.get("DESKTOP_INPUT"))
-                if lock:
-                    logger.debug(f"[RESOURCE_REQUESTED] goal_id={goal.goal_id} action='{action_name}' resource='{res_name}'")
-                    lock.acquire()
-                    acquired_locks.append((res_name, lock))
-                    logger.debug(f"[RESOURCE_GRANTED] goal_id={goal.goal_id} action='{action_name}' resource='{res_name}'") 
-
             success = False
             summary = {}
             step_res = {}
@@ -1021,32 +1090,24 @@ Respond ONLY with a valid JSON object in the following format:
                     emit_user_event("TASK_STARTED", tracking_task_str, {"action": action_name, "goal_id": goal.goal_id})
                 except Exception:
                     pass
-                logger.debug(f"[GoalExecutor] Locks acquired. Executing task step via execute_step: {tracking_task_str}")
+                logger.debug(f"[GoalExecutor] Executing task step via execute_step: {tracking_task_str}")
                 step_res = self.execute_step(decision if original_task is None else original_task, goal=goal)
 
                 # ── Tail-Callback Path ─────────────────────────────────────────────
-                # When execute_step returns ACTION_IN_PROGRESS it means the supervisor
-                # timeout fired while a long-running automation worker (e.g. whatsapp_send)
-                # is still alive.  We must NOT release the resource locks here — instead
-                # we transfer lock ownership to a TailCallback thread that waits for the
-                # real result and applies it to the goal.
                 if step_res.get("status") == "ACTION_IN_PROGRESS":
                     tail_worker = step_res["worker_thread"]
                     tail_result_container = step_res["result_container"]
                     logger.debug(
                         f"[GoalExecutor] ACTION_IN_PROGRESS detected for '{action_name}'. "
-                        f"Transferring lock ownership to TailCallback thread. "
-                        f"Locks will NOT be released here."
+                        f"Transferring execution to TailCallback thread."
                     )
                     tail_thread = threading.Thread(
                         target=self._run_tail_callback,
-                        args=(goal, tail_worker, tail_result_container, list(acquired_locks), tracking_task_str, action_name, params),
+                        args=(goal, tail_worker, tail_result_container, [], tracking_task_str, action_name, params),
                         daemon=True,
                         name=f"TailCallback-{goal.goal_id[:8]}"
                     )
                     tail_thread.start()
-                    # Prevent the finally-block from releasing locks — the tail owns them.
-                    acquired_locks = []
                     break  # Exit the goal loop; tail thread owns continuation.
                 # ── End Tail-Callback Path ─────────────────────────────────────────
 
@@ -1057,12 +1118,10 @@ Respond ONLY with a valid JSON object in the following format:
 
                 with goal.lock:
                     goal.execution_results.append(summary)
-            finally:
-                for res_name, lock in reversed(acquired_locks):
-                    lock.release()
-                    logger.debug(f"[RESOURCE_RELEASED] goal_id={goal.goal_id} action='{action_name}' resource='{res_name}'")
-                if acquired_locks:
-                    logger.debug(f"[GoalExecutor] Released locks: {[r for r, _ in acquired_locks]}")
+            except Exception as loop_step_exc:
+                logger.error(f"[GoalExecutor] Error during step execution: {loop_step_exc}", exc_info=True)
+                step_res = {"success": False, "status": "FAILED", "failure_reason": str(loop_step_exc)}
+                success = False
 
             step_status = step_res.get("status") or step_res.get("status_string")
             is_waiting = (
@@ -1422,10 +1481,89 @@ Respond ONLY with a valid JSON object in the following format:
 
         return result_container.get("res", {"success": False, "status": "FAILED", "failure_reason": "No execution result returned"})
 
+    def _map_action_to_tool(self, action_name: str, target: str, params: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+        """Maps logical action and parameters to canonical ToolRegistry tool identifier and arguments."""
+        clean_act = action_name.lower().strip()
+        args = dict(params)
+
+        if clean_act in ("open_app", "launch_app"):
+            app_target = target or args.get("app_name") or args.get("target") or ""
+            args["app_name"] = app_target
+            args["target"] = app_target
+            return "desktop.open_app", args
+
+        elif clean_act in ("focus_window", "close_window", "maximize_window", "minimize_window", "restore_window"):
+            win_title = target or args.get("title") or args.get("window_title_part") or ""
+            args["action_type"] = clean_act
+            args["title"] = win_title
+            return "desktop.window_control", args
+
+        elif clean_act in ("media_control", "play_pause", "next_track", "prev_track", "stop"):
+            control = target or args.get("control") or clean_act
+            args["control"] = control
+            return "desktop.media_control", args
+
+        elif clean_act == "spotify_search":
+            query = target or args.get("query") or ""
+            args["query"] = query
+            return "spotify.search", args
+
+        elif clean_act in ("spotify_play", "spotify_compound_play"):
+            query = target or args.get("query") or args.get("track") or ""
+            args["query"] = query
+            return "spotify.play", args
+
+        elif clean_act == "browser_open":
+            url = target or args.get("url") or ""
+            args["url"] = url
+            return "browser.open", args
+
+        elif clean_act == "browser_search":
+            query = target or args.get("query") or ""
+            args["query"] = query
+            return "browser.search", args
+
+        elif clean_act in ("browser_switch_tab", "browser_new_tab"):
+            url = args.get("url") or args.get("query") or target or ""
+            args["url"] = url
+            return "browser.open", args
+
+        elif clean_act in ("whatsapp_send", "whatsapp_send_message"):
+            contact = args.get("contact") or args.get("contact_name") or target or ""
+            message = args.get("message") or args.get("text") or ""
+            args["contact_name"] = contact
+            args["contact"] = contact
+            args["message"] = message
+            args["text"] = message
+            return "whatsapp.send_message", args
+
+        elif clean_act in ("whatsapp_search", "whatsapp_search_contact"):
+            query = target or args.get("query") or args.get("contact") or ""
+            args["query"] = query
+            return "whatsapp.search_contact", args
+
+        elif clean_act in ("terminal_run", "terminal_execute"):
+            cmd = args.get("command") or target or ""
+            args["command"] = cmd
+            return "terminal.execute", args
+
+        from execution.tools.registry import get_tool_registry
+        reg = get_tool_registry()
+        if reg.contains(clean_act):
+            return clean_act, args
+
+        return clean_act, args
+
     def _execute_step_inner(self, task: Any, goal: Optional[Goal] = None) -> Dict[str, Any]:
-        from services.assistant_manager import assistant
-        from core.intent_result import IntentResult
-        from core.exceptions import ElementNotFoundError
+        """
+        Executes a single step strictly through the canonical ToolCallingLayer.
+        ExecutiveAgent is a task coordinator, NEVER a direct application or driver executor.
+        """
+        import uuid
+        from execution.tools.calling_layer import get_tool_calling_layer
+        from execution.tools.request import ToolCallRequest
+        from core.events import emit_event
+        from core.goal import GoalStatus
 
         decision = self._resolve_task_to_action(task)
         action_name = decision.get("action", "").lower().strip()
@@ -1435,8 +1573,8 @@ Respond ONLY with a valid JSON object in the following format:
         if not action_name:
             return {"success": False, "status": "FAILED", "failure_reason": "Empty action name"}
 
-        # Canonical schema validation for whatsapp_send
-        if action_name == "whatsapp_send":
+        # Canonical parameter validation for whatsapp_send
+        if action_name in ("whatsapp_send", "whatsapp_send_message"):
             contact = params.get("contact") or target
             message = params.get("message") or params.get("text")
             if not contact or not str(contact).strip():
@@ -1448,191 +1586,122 @@ Respond ONLY with a valid JSON object in the following format:
             params["contact"] = str(contact).strip()
             params["message"] = str(message).strip()
 
-        # Direct action handlers
-        if action_name == "focus_window":
-            window_title_part = params.get("window_title_part", "")
-            success = self.focus_window_by_name(window_title_part)
-            return {"success": success, "status": "COMPLETED" if success else "FAILED", "verification": f"Focused window matching {window_title_part}" if success else "Failed focus"}
-        elif action_name == "browser_switch_tab":
-            from execution.drivers.browser.controller import BrowserController
-            success = BrowserController.get().switch_to_tab(params.get("query", ""))
-            return {"success": success, "status": "COMPLETED" if success else "FAILED"}
-        elif action_name == "browser_new_tab":
-            from execution.drivers.browser.controller import BrowserController
-            success = BrowserController.get().open_new_tab(params.get("url", ""))
-            return {"success": success, "status": "COMPLETED" if success else "FAILED"}
-        elif action_name == "run_workflow":
-            from core.workflow_planner import build_workflow
-            from core.workflow_engine import execute_workflow
-            from core.workflow_context import WorkflowContext
+        tool_name, tool_args = self._map_action_to_tool(action_name, target, params)
+        req_id = getattr(goal, "request_id", None) or f"req_{uuid.uuid4().hex[:8]}"
+        task_id = getattr(goal, "goal_id", None) or f"task_{uuid.uuid4().hex[:8]}"
 
-            workflow = build_workflow(params.get("task_text", ""))
-            context = WorkflowContext(total_steps=len(workflow))
-            summary = execute_workflow(workflow, assistant.executor, context)
-            success = True
-            for step in workflow:
-                if context.get_status(step["step_id"]) == "FAILED":
-                    success = False
-                    break
-            return {"success": success, "status": "COMPLETED" if success else "FAILED", "summary": summary}
+        # ── Strict Bounded Handoff Invariant ────────────────────────────────
+        # READY_TO_EXECUTE -> TOOL_REQUESTED -> TOOL_INVOKED -> EXECUTION_STARTED
+        emit_event("READY_TO_EXECUTE", {
+            "task_id": task_id,
+            "goal_id": getattr(goal, "goal_id", None),
+            "action": action_name,
+            "tool": tool_name,
+            "request_id": req_id,
+        })
 
-        # Check visual target cache if present
-        if self.last_visual_target and action_name in ("click_element", "input_text"):
-            tgt_lower = (target or "").lower().strip()
-            val_lower = self.last_visual_target.get("label", "").lower().strip()
-            if not tgt_lower or tgt_lower in val_lower or val_lower in tgt_lower:
-                params["element_id"] = self.last_visual_target.get("id")
-                params["x"] = self.last_visual_target.get("center", [0, 0])[0]
-                params["y"] = self.last_visual_target.get("center", [0, 0])[1]
-                self.last_visual_target = None
+        emit_event("TOOL_REQUESTED", {
+            "task_id": task_id,
+            "goal_id": getattr(goal, "goal_id", None),
+            "action": action_name,
+            "tool": tool_name,
+            "request_id": req_id,
+            "arguments": tool_args,
+        })
+        logger.info(f"[TOOL_REQUESTED] tool={tool_name} action={action_name} request_id={req_id}")
 
-        # Tier 1 & Tier 2: Attempt Native/UIA execution with 3.0s lookup timeout
-        params["_lookup_timeout"] = 3.0
-        if goal and "goal_id" not in params:
-            params["goal_id"] = goal.goal_id
-        intent_result = IntentResult(
-            action=action_name,
-            target=target,
-            parameters=params,
-            source="executive_agent"
+        tool_calling_layer = get_tool_calling_layer()
+        tool_req = ToolCallRequest(
+            tool_name=tool_name,
+            arguments=tool_args,
+            request_id=req_id,
+            task_id=task_id,
+            session_id=getattr(goal, "session_id", "default_session"),
         )
 
-        tier12_success = False
-        execution_result = {}
+        emit_event("TOOL_INVOKED", {
+            "task_id": task_id,
+            "goal_id": getattr(goal, "goal_id", None),
+            "action": action_name,
+            "tool": tool_name,
+            "request_id": req_id,
+        })
+        logger.info(f"[TOOL_INVOKED] tool={tool_name} action={action_name} request_id={req_id}")
 
-        try:
-            execution_result = assistant.executor.execute(intent_result)
-            tier12_success = execution_result.get("success", False)
-        except ElementNotFoundError as e:
-            logger.info(f"[ExecutiveAgent] Tier 1/2 raised ElementNotFoundError for '{target}': {e}")
-        except Exception as e:
-            logger.warning(f"[ExecutiveAgent] Tier 1/2 execution exception: {e}")
+        emit_event("EXECUTION_STARTED", {
+            "task_id": task_id,
+            "goal_id": getattr(goal, "goal_id", None),
+            "action": action_name,
+            "tool": tool_name,
+            "request_id": req_id,
+        })
+        logger.info(f"[EXECUTION_STARTED] tool={tool_name} action={action_name} target='{target}'")
 
-        if tier12_success:
-            verif_stat = execution_result.get("verification_status") or execution_result.get("verification") or "OK"
-            logger.info(f"[FOREGROUND][ACTION] {action_name} executed successfully. verif={verif_stat}")
-            logger.info(f"[FOREGROUND][VERIFY] status={verif_stat}")
+        # Execute through canonical ToolCallingLayer
+        tool_res = tool_calling_layer.execute(tool_req)
+
+        # Execution Outcome & Verification
+        success = bool(tool_res.get("success", False))
+        verif_msg = tool_res.get("verification_status") or tool_res.get("verification") or ("OK" if success else "FAILED")
+        verified = bool(tool_res.get("verified", success))
+        status_str = str(tool_res.get("status_string", tool_res.get("status", ""))).lower()
+        err_type = tool_res.get("error_type") or ""
+
+        emit_event("VERIFICATION_STARTED", {
+            "task_id": task_id,
+            "goal_id": getattr(goal, "goal_id", None),
+            "action": action_name,
+            "tool": tool_name,
+        })
+        logger.info(f"[VERIFICATION_STARTED] tool={tool_name} action={action_name}")
+
+        emit_event("VERIFICATION_COMPLETED", {
+            "task_id": task_id,
+            "goal_id": getattr(goal, "goal_id", None),
+            "action": action_name,
+            "tool": tool_name,
+            "status": verif_msg,
+            "verified": verified,
+        })
+        logger.info(f"[VERIFICATION_COMPLETED] tool={tool_name} status={verif_msg} verified={verified}")
+
+        if success:
+            logger.info(f"[FOREGROUND][ACTION] {action_name} executed successfully via {tool_name}. verif={verif_msg}")
             return {
                 "success": True,
                 "status": "COMPLETED",
-                "summary": dict(execution_result),
-                "verification_status": verif_stat,
-                "verified": execution_result.get("verified", True)
+                "summary": dict(tool_res),
+                "verification_status": verif_msg,
+                "verified": verified,
+                "tool": tool_name,
+                "target": target,
+                "duration_ms": tool_res.get("duration_ms", 0.0),
             }
 
-        # Completely bypass ScreenCapture and Vision Grounding for deterministic actions, empty targets, or cancelled/failed confirmations
-        execution_status = str(execution_result.get("status_string", "")).lower()
-        err_type = execution_result.get("error_type") or execution_result.get("metadata", {}).get("error") or ""
-        if (
-            action_name in (
-                "open_app", "launch_app", "whatsapp_send", "browser_open", "browser_search",
-                "browser_navigate_section", "browser_switch_tab", "browser_new_tab",
-                "terminal_run", "media_control", "spotify_search", "spotify_play"
-            )
-            or not target
-            or execution_status in ("cancelled", "rejected", "waiting_user", "blocked")
-            or err_type in ("UNKNOWN_CONTACT", "AMBIGUOUS_CONTACT", "AMBIGUOUS_ACTION_ARGUMENTS", "CAPABILITY_NOT_SUPPORTED")
-        ):
-            logger.info(f"[ExecutiveAgent] Action '{action_name}' (target='{target}', status='{execution_status}', error='{err_type}') failed or cancelled at Tier 1/2. Bypassing Tier 3 Vision Grounding.")
-            reason = execution_result.get("failure_reason") or execution_result.get("verification") or "Action failed at Tier 1/2"
-            if execution_status in ("cancelled", "rejected"):
-                return {"success": False, "status": "CANCELLED", "failure_reason": reason, "error_type": err_type, "summary": dict(execution_result)}
-            elif execution_status == "waiting_user" or err_type in ("AMBIGUOUS_CONTACT", "AMBIGUOUS_ACTION_ARGUMENTS"):
-                if goal:
-                    with goal.lock:
-                        if err_type == "AMBIGUOUS_CONTACT":
-                            goal.status = GoalStatus.WAITING_FOR_CONTACT_SELECTION
-                            goal.waiting_for = "CONTACT_SELECTION"
-                            cand_list = (
-                                execution_result.get("data", {}).get("candidates")
-                                or execution_result.get("metadata", {}).get("candidates")
-                                or execution_result.get("candidates")
-                                or []
-                            )
-                            goal.waiting_candidates = cand_list
-                        else:
-                            goal.status = GoalStatus.WAITING_FOR_USER
-                            goal.waiting_for = None
-                            goal.waiting_candidates = []
-                        goal.pending_question = reason
-                return {
-                    "success": False,
-                    "status": getattr(goal, "status", GoalStatus.WAITING_FOR_USER) if goal else "WAITING_FOR_USER",
-                    "failure_reason": reason,
-                    "error_type": err_type,
-                    "summary": dict(execution_result)
-                }
-            elif err_type == "UNKNOWN_CONTACT":
-                if goal:
-                    with goal.lock:
-                        goal.status = GoalStatus.FAILED
-                return {"success": False, "status": "FAILED", "failure_reason": reason, "error_type": err_type, "summary": dict(execution_result)}
-            return {"success": False, "status": "FAILED", "failure_reason": reason, "error_type": err_type, "summary": dict(execution_result)}
+        # Check if user confirmation/clarification is required
+        if status_str in ("waiting_user", "waiting_for_confirmation") or err_type in ("CONFIRMATION_REQUIRED", "ConfirmationRequiredError"):
+            if goal:
+                with goal.lock:
+                    goal.status = GoalStatus.WAITING_FOR_USER
+                    goal.pending_question = tool_res.get("error") or "Confirmation required"
+            return {
+                "success": False,
+                "status": "WAITING_FOR_USER",
+                "failure_reason": tool_res.get("error") or "Confirmation required",
+                "error_type": err_type,
+                "summary": dict(tool_res),
+                "tool": tool_name,
+            }
 
-        # Tier 3 (Vision Grounding): If Tier 1/2 fails or raises ElementNotFoundError
-        logger.info(f"[ExecutiveAgent] Tier 1/2 failed or missing control for '{target}'. Cascading to Tier 3 (Vision Grounding)...")
-
-        vision_attempts = 0
-        max_vision_attempts = 2
-
-        while vision_attempts < max_vision_attempts:
-            vision_attempts += 1
-            logger.info(f"[ExecutiveAgent] Tier 3 Vision Grounding attempt {vision_attempts}/{max_vision_attempts} for '{target}'...")
-
-            try:
-                from services.vision.screen_capture import capture_entire_screen
-                from core.local_model_engine import get_local_model_engine
-
-                capture = capture_entire_screen()
-                engine = get_local_model_engine()
-
-                v_res = engine.analyze_image(
-                    capture.image,
-                    prompt=f"Identify the UI element '{target}' on screen and return JSON with bounding_box and center coordinates [x, y]."
-                )
-
-                target_coords = None
-                if isinstance(v_res, dict):
-                    elements = v_res.get("visible_elements") or v_res.get("elements") or []
-                    for elem in elements:
-                        if isinstance(elem, dict):
-                            lbl = (elem.get("label") or elem.get("text") or "").lower()
-                            if not target or target.lower() in lbl or lbl in target.lower():
-                                center = elem.get("center") or elem.get("bounding_box")
-                                if center and len(center) >= 2:
-                                    target_coords = (center[0], center[1])
-                                    break
-
-                if not target_coords:
-                    from core.vision_manager import get_vision_manager
-                    vm = get_vision_manager()
-                    vm.invalidate_cache()
-                    matches = vm.find_best_match(target) if target else []
-                    if matches:
-                        from services.vision.coordinate_mapper import CoordinateMapper
-                        cx, cy = CoordinateMapper.safe_click_point(matches[0].bounding_box)
-                        target_coords = (cx, cy)
-
-                if target_coords:
-                    cx, cy = target_coords
-                    logger.info(f"[ExecutiveAgent] Vision Grounding located '{target}' at ({cx}, {cy}). Executing action...")
-                    params["x"] = cx
-                    params["y"] = cy
-                    intent_result.parameters = params
-
-                    vis_res = assistant.executor.execute(intent_result)
-                    if vis_res.get("success", False):
-                        logger.info(f"[ExecutiveAgent] Tier 3 Vision Grounding succeeded for target '{target}'.")
-                        return {"success": True, "status": "COMPLETED", "summary": dict(vis_res)}
-
-            except Exception as ve:
-                logger.warning(f"[ExecutiveAgent] Vision Grounding attempt {vision_attempts} failed: {ve}")
-
-            time.sleep(0.3)
-
-        # Tier 3 failed after 2 retries -> User Escalation
-        logger.warning(f"[ExecutiveAgent] Tier 3 Vision Grounding failed after {max_vision_attempts} retries for '{target}'. Escalating to WAITING state.")
-        return self._escalate_to_user_waiting(task, goal, reason=f"Could not locate '{target}' after Vision Grounding retries.")
+        logger.warning(f"[ExecutiveAgent] Tool '{tool_name}' failed: {tool_res.get('error')}")
+        return {
+            "success": False,
+            "status": "FAILED",
+            "failure_reason": tool_res.get("error") or f"Tool '{tool_name}' execution failed",
+            "error_type": err_type,
+            "summary": dict(tool_res),
+            "tool": tool_name,
+        }
 
     def _escalate_to_user_waiting(self, task: Any, goal: Optional[Goal], reason: str) -> Dict[str, Any]:
         from core.vision_manager import get_vision_manager
@@ -1744,26 +1813,12 @@ Respond ONLY with a valid JSON object in the following format:
                 summary = step_res
 
             # Recipient integrity validation in TailCallback
-            if action_name == "whatsapp_send" and success and isinstance(summary, dict):
-                req_contact = params.get("contact") or params.get("target") or ""
-                res_contact = summary.get("contact") or ""
-                if req_contact and res_contact:
-                    try:
-                        from execution.drivers.whatsapp.contact_resolver import check_recipient_integrity
-                        is_match, _ = check_recipient_integrity(req_contact, None, res_contact)
-                        if not is_match:
-                            logger.error(
-                                f"[TailCallback] RECIPIENT_MISMATCH: requested='{req_contact}', "
-                                f"actual='{res_contact}'. Overriding late success to FAILURE."
-                            )
-                            success = False
-                            summary["success"] = False
-                            summary["error"] = "RECIPIENT_MISMATCH"
-                            summary["error_type"] = "RECIPIENT_MISMATCH"
-                            summary["verification_status"] = "RECIPIENT_MISMATCH"
-                            summary["failure_reason"] = f"Recipient mismatch: requested '{req_contact}' but sent to '{res_contact}'"
-                    except Exception as re:
-                        logger.warning(f"[TailCallback] Recipient check error: {re}")
+            if action_name == "whatsapp_send" and isinstance(summary, dict):
+                if summary.get("error_type") == "RECIPIENT_MISMATCH" or summary.get("error") == "RECIPIENT_MISMATCH":
+                    logger.error(
+                        f"[TailCallback] RECIPIENT_MISMATCH detected in execution result. Overriding to FAILURE."
+                    )
+                    success = False
 
             with goal.lock:
                 goal.execution_results.append(summary)
@@ -1871,20 +1926,6 @@ Respond ONLY with a valid JSON object in the following format:
                 pass
 
         finally:
-            # Always release locks — this is the ONLY place they are released in
-            # the tail-callback path.
-            for item in reversed(acquired_locks):
-                try:
-                    if isinstance(item, tuple):
-                        res_name, lock = item
-                        lock.release()
-                        logger.debug(f"[TailCallback][RESOURCE_RELEASED] goal='{goal.goal_text}' resource='{res_name}'")
-                    else:
-                        item.release()  # backwards compat: bare lock object
-                except RuntimeError:
-                    pass  # already released
-            if acquired_locks:
-                logger.debug(f"[TailCallback] Released locks for goal '{goal.goal_text}'.")
             # Check if there's a next pending goal to schedule
             self._process_next_pending_goal()
 
@@ -2250,41 +2291,22 @@ Respond ONLY with a valid JSON object:
             self._start_goal_execution(active_g)
 
     def focus_window_by_name(self, window_title_part: str) -> bool:
-        """Attempts to find and activate a window containing window_title_part in its title."""
-        import win32gui
-        import win32con
+        """Delegates window focus operation strictly to canonical desktop.window_control tool."""
+        if not window_title_part:
+            return False
+        from execution.tools.calling_layer import get_tool_calling_layer
+        from execution.tools.request import ToolCallRequest
         try:
-            import pygetwindow as gw
-            windows = gw.getWindowsWithTitle(window_title_part)
-            if windows:
-                win = windows[0]
-                if win.isMinimized:
-                    win.restore()
-                win.activate()
-                logger.info(f"[WindowFocus] Focused window: '{win.title}'")
-                return True
+            res = get_tool_calling_layer().execute(
+                ToolCallRequest(
+                    tool_name="desktop.window_control",
+                    arguments={"action_type": "focus_window", "title": window_title_part}
+                )
+            )
+            return bool(res.get("success", False))
         except Exception as e:
-            logger.debug(f"[WindowFocus] Failed to focus window using pygetwindow: {e}")
-            
-        # Fallback to win32gui window listing
-        def enum_windows_callback(hwnd, extra):
-            title = win32gui.GetWindowText(hwnd)
-            if window_title_part.lower() in title.lower():
-                extra.append(hwnd)
-                
-        hwnds = []
-        try:
-            win32gui.EnumWindows(enum_windows_callback, hwnds)
-            if hwnds:
-                hwnd = hwnds[0]
-                if win32gui.IsIconic(hwnd):
-                    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-                win32gui.SetForegroundWindow(hwnd)
-                logger.info(f"[WindowFocus] Focused window via win32gui HWND {hwnd}")
-                return True
-        except Exception as e:
-            logger.warning(f"[WindowFocus] Failed to focus window via win32gui: {e}")
-        return False
+            logger.warning(f"[WindowFocus] Failed to focus window '{window_title_part}' via tool: {e}")
+            return False
 
 
     def _scheduler_loop(self) -> None:
