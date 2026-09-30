@@ -185,10 +185,12 @@ def test_whatsapp_clarification_no_task_dispatch():
 def test_watchdog_cancellation_and_resource_recovery():
     """
     Test 3 & 4:
-    1. Task A acquires DESKTOP_INPUT.
-    2. Watchdog timeout occurs and cancels Task A.
-    3. DESKTOP_INPUT is cleanly released.
-    4. Task B requests DESKTOP_INPUT and immediately receives RESOURCE_GRANTED.
+    1. Task A acquires DESKTOP_INPUT and is EXECUTING.
+    2. Conversation session watchdog timeout occurs: session resets to WAITING_FOR_USER,
+       but Task A continues executing (conversation watchdog does not kill executing task).
+    3. Task execution timeout / scheduler cancellation cancels Task A.
+    4. DESKTOP_INPUT is cleanly released.
+    5. Task B requests DESKTOP_INPUT and immediately receives RESOURCE_GRANTED.
     """
     from core.task_scheduler import TaskScheduler, TaskStatus
     from core.agent_pool import AgentPool
@@ -221,15 +223,19 @@ def test_watchdog_cancellation_and_resource_recovery():
     session._active_task_id = task_a.task_id
     session._active_request_id = task_a.request_id
 
-    # Call watchdog timeout handler with scheduler mocked
-    with patch("core.task_scheduler.get_task_scheduler", return_value=scheduler):
-        session._on_processing_watchdog_timeout()
+    # Call conversation watchdog timeout handler
+    session._on_processing_watchdog_timeout()
 
-    # 3. Assert session transitioned and Task A is cancelled
+    # Assert conversation session transitioned but executing task was NOT killed
     assert session.state == ConversationSessionState.WAITING_FOR_USER
-    assert task_a.status in (TaskStatus.CANCELLED, TaskStatus.FAILED)
+    assert task_a.status == TaskStatus.EXECUTING
 
-    # 4. Assert DESKTOP_INPUT is released
+    # 3. Explicit task execution cancellation by scheduler
+    cancelled = scheduler.cancel_task(task_a.task_id, reason="Task execution timeout")
+    assert cancelled is True
+    assert task_a.status == TaskStatus.CANCELLED
+
+    # 4. Assert DESKTOP_INPUT is released upon scheduler cancellation
     assert desktop_lock.locked() is False
 
     # 5. Task B requests DESKTOP_INPUT and immediately receives it

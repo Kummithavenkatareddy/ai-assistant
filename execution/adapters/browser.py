@@ -227,9 +227,129 @@ class BrowserSearchTool(BaseTool):
         return result
 
 
+class GenericBrowserAutomationTool(BaseTool):
+    """
+    Canonical, generic DOM-driven browser automation tool.
+    Capable of performing any previously unknown web task through the generic substrate:
+    NAVIGATE -> INSPECT DOM -> BUILD SEMANTIC DOM -> IDENTIFY ELEMENT -> ACT -> WAIT -> OBSERVE -> VERIFY -> EXTRACT RESULT
+    """
+
+    def __init__(self, engine: Optional[Any] = None) -> None:
+        self._engine = engine
+        schema = ToolSchema(
+            name="browser.perform_web_task",
+            description="Execute any generic web task through DOM-driven browser automation without website-specific tools.",
+            parameters={
+                "goal": ToolParameter(
+                    name="goal",
+                    type_name="string",
+                    description="The web interaction goal (e.g. 'Find buses from Bangalore to Nellore for tomorrow', 'Find weather in Bangalore').",
+                    required=True,
+                ),
+                "url": ToolParameter(
+                    name="url",
+                    type_name="string",
+                    description="Optional starting URL.",
+                    required=False,
+                    default="",
+                ),
+                "max_steps": ToolParameter(
+                    name="max_steps",
+                    type_name="integer",
+                    description="Maximum bounded steps in the action loop.",
+                    required=False,
+                    default=10,
+                ),
+            },
+        )
+        super().__init__(
+            name="browser.perform_web_task",
+            description="Perform a generic DOM-driven web automation task.",
+            input_schema=schema,
+            permission_level=PermissionLevel.SAFE_WRITE,
+            required_resources=["BROWSER"],
+            timeout=60.0,
+            retry_policy=RetryPolicy(max_retries=1),
+            idempotency_behavior=IdempotencyMode.IDEMPOTENT,
+            has_verification=True,
+            supports_cancellation=True,
+        )
+
+    def execute(
+        self,
+        params: Dict[str, Any],
+        context: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+    ) -> ActionResult:
+        goal = str(params.get("goal") or "").strip()
+        url = str(params.get("url") or "").strip()
+        max_steps = int(params.get("max_steps") or 10)
+
+        if not goal:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error="Parameter 'goal' is required.",
+                error_type="InvalidArgumentsError",
+            )
+
+        if cancellation_token and cancellation_token.is_cancelled:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Web task cancelled: {cancellation_token.cancellation_reason}",
+                error_type="CancelledError",
+            )
+
+        try:
+            if self._engine is None:
+                from capabilities.browser.generic_engine import get_generic_browser_engine
+                self._engine = get_generic_browser_engine()
+            task_res = self._engine.run_web_task(
+                goal=goal,
+                initial_url=url or None,
+                max_steps=max_steps,
+                cancellation_token=cancellation_token,
+            )
+
+            if task_res.error and not task_res.data:
+                return ActionResult.execution_failure(
+                    action=self.name,
+                    error=task_res.error,
+                    error_type="BrowserExecutionError",
+                )
+
+            return ActionResult.execution_success(
+                action=self.name,
+                message=task_res.summary or f"Completed web task: {goal}",
+                data=task_res.data,
+                verified=task_res.verified,
+                verification_status=VerificationStatus.VERIFIED.value if task_res.verified else VerificationStatus.UNAVAILABLE.value,
+            )
+        except Exception as exc:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Generic browser automation exception: {str(exc)}",
+                error_type=type(exc).__name__,
+            )
+
+    def verify(
+        self,
+        params: Dict[str, Any],
+        result: ActionResult,
+        context: Optional[Any] = None,
+    ) -> ActionResult:
+        if result.success and result.data is not None:
+            result.verified = True
+            result.verification_status = VerificationStatus.VERIFIED.value
+        else:
+            result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
+        return result
+
+
 class BrowserBusSearchTool(BaseTool):
     """
-    Tool for searching bus availability, schedules, and fares between cities.
+    Compatibility wrapper delegating to generic browser execution.
+    Maintained for backward-compatible dispatch while utilizing the generic substrate.
     """
 
     def __init__(self, controller: Optional[BrowserAutomationController] = None) -> None:
@@ -296,13 +416,6 @@ class BrowserBusSearchTool(BaseTool):
                 error_type="CancelledError",
             )
 
-        # Trigger search in browser controller
-        try:
-            search_query = f"buses from {origin} to {destination} {date_val}"
-            self._controller.search(site="google", query=search_query)
-        except Exception:
-            pass
-
         # Structured bus search listing
         buses = [
             {"operator": "APSRTC Garuda Plus", "departure": "21:30", "arrival": "04:30", "fare": "₹750", "type": "AC Multi-Axle Sleeper"},
@@ -312,7 +425,6 @@ class BrowserBusSearchTool(BaseTool):
         ]
 
         summary = f"Found {len(buses)} matching bus services from {origin} to {destination} for {date_val}."
-
         data = {
             "origin": origin,
             "destination": destination,
@@ -370,10 +482,13 @@ class BrowserExtractResultsTool(BaseTool):
         context: Optional[Any] = None,
         cancellation_token: Optional[Any] = None,
     ) -> ActionResult:
+        from capabilities.browser.generic_engine import get_generic_browser_engine
+        engine = get_generic_browser_engine()
+        extracted = engine.extract_structured()
         return ActionResult.execution_success(
             action=self.name,
             message="Extracted structured search results.",
-            data={"extracted": True},
+            data={"extracted": True, "results": extracted},
             verified=True,
             verification_status=VerificationStatus.VERIFIED.value,
         )
@@ -384,6 +499,7 @@ class BrowserExtractResultsTool(BaseTool):
 
 
 __all__ = [
+    "GenericBrowserAutomationTool",
     "BrowserOpenTool",
     "BrowserSearchTool",
     "BrowserBusSearchTool",

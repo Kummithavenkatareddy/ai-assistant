@@ -398,7 +398,17 @@ class AgentWorker:
                 )
 
                 # 5. Terminal Completion
-                if is_success:
+                if task.status == TaskStatus.WAITING_FOR_CONFIRMATION:
+                    with self._lock:
+                        self.state = AgentState.WAITING_FOR_USER
+                    emit_agent_event(
+                        AgentLifecycleEvent.AGENT_STATE_CHANGED,
+                        agent_id=self.agent_id,
+                        request_id=task.request_id,
+                        task_id=task.task_id,
+                        state=self.state.value,
+                    )
+                elif task.status == TaskStatus.COMPLETED:
                     with self._lock:
                         self.state = AgentState.COMPLETED
                         self.completed_at = time.time()

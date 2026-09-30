@@ -10,6 +10,7 @@ from execution.adapters.whatsapp import (
     WhatsAppSendMessageTool,
 )
 from execution.adapters.browser import (
+    GenericBrowserAutomationTool,
     BrowserOpenTool,
     BrowserSearchTool,
     BrowserBusSearchTool,
@@ -22,7 +23,12 @@ from execution.adapters.files import (
     FileWriteTool,
     FileDeleteTool,
 )
-from execution.adapters.spotify import SpotifyPlayTool, SpotifySearchTool
+from execution.adapters.spotify import (
+    SpotifyPlayTool,
+    SpotifySearchTool,
+    SpotifySelectResultTool,
+    SpotifyShortcutTool,
+)
 from execution.adapters.vscode import (
     VSCodeOpenWorkspaceTool,
     VSCodeGetStatusTool,
@@ -46,6 +52,7 @@ def create_default_tool_registry() -> ToolRegistry:
     registry.register(WhatsAppSendMessageTool())
 
     # Browser
+    registry.register(GenericBrowserAutomationTool())
     registry.register(BrowserOpenTool())
     registry.register(BrowserSearchTool())
     registry.register(BrowserBusSearchTool())
@@ -66,7 +73,9 @@ def create_default_tool_registry() -> ToolRegistry:
 
     # Spotify
     registry.register(SpotifySearchTool())
+    registry.register(SpotifySelectResultTool())
     registry.register(SpotifyPlayTool())
+    registry.register(SpotifyShortcutTool())
 
     # VS Code
     registry.register(VSCodeOpenWorkspaceTool())

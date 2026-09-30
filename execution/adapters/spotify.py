@@ -3,8 +3,8 @@ Spotify Automation Tool Adapters for Sam V2.
 Consolidated into execution/adapters/spotify.py during Phase E3.
 
 Wraps application actions, search result selection, and Windows URI protocols.
-Delegates low-level window/protocol automation to SpotifyDriver and
-verification to execution.verification.spotify.
+Delegates low-level window/protocol automation to SpotifyDriver,
+matching to SpotifyMatcher, and verification to execution.verification.spotify.
 """
 
 from __future__ import annotations
@@ -25,7 +25,14 @@ from contracts.schemas import (
     RetryPolicy,
 )
 from execution.drivers.spotify.driver import SpotifyDriver
-from execution.verification.spotify import verify_spotify_playback, get_spotify_song
+from execution.drivers.spotify.matcher import (
+    SpotifySearchResult,
+    SpotifyResultType,
+    analyze_and_rank_results,
+    normalize_query,
+)
+from execution.drivers.spotify.shortcuts import SpotifyShortcutsManager, SpotifyShortcut
+from execution.verification.spotify import verify_spotify_playback, get_spotify_song, verify_spotify_readiness
 from logs.logger import logger
 
 
@@ -56,7 +63,7 @@ class SpotifySearchTool(BaseTool):
             timeout=10.0,
             retry_policy=RetryPolicy(max_retries=1),
             idempotency_behavior=IdempotencyMode.IDEMPOTENT,
-            has_verification=False,
+            has_verification=True,
             supports_cancellation=True,
         )
 
@@ -66,7 +73,8 @@ class SpotifySearchTool(BaseTool):
         context: Optional[Any] = None,
         cancellation_token: Optional[Any] = None,
     ) -> ActionResult:
-        query = (params.get("query") or "").strip()
+        raw_query = params.get("query") or params.get("target") or ""
+        query = normalize_query(str(raw_query))
         if not query:
             return ActionResult.execution_failure(
                 action=self.name,
@@ -81,34 +89,257 @@ class SpotifySearchTool(BaseTool):
                 error_type="CancelledError",
             )
 
-        try:
-            encoded = urllib.parse.quote(query)
-            search_uri = f"spotify:search:{encoded}"
-            
-            # Format structured search result entry
-            sanitized_title = query.title()
-            results = [
-                {
-                    "title": sanitized_title,
-                    "query": query,
-                    "uri": search_uri,
-                    "type": "track_or_album",
-                    "exact_match": True,
-                }
-            ]
+        from core.events import emit_event
+        emit_event("DRIVER_STARTED", {
+            "tool": self.name,
+            "action": "spotify_search",
+            "query": query,
+        })
+        logger.info(f"[DRIVER_STARTED] tool={self.name} action=spotify_search query='{query}'")
 
-            logger.info(f"[SpotifySearchTool] Search completed for query='{query}'. Found {len(results)} structured candidate(s).")
+        try:
+            # Focus Spotify window and query candidate extraction from desktop / URI
+            SpotifyDriver.focus_spotify_window()
+            raw_candidates = SpotifyDriver.search_candidates(query)
+            selected, ranked = analyze_and_rank_results(raw_candidates, query)
+
+            ranked_dicts = [r.to_dict() for r in ranked]
+            selected_dict = selected.to_dict() if selected else (ranked_dicts[0] if ranked_dicts else None)
+
+            driver_success = bool(ranked)
+            emit_event("DRIVER_COMPLETED", {
+                "tool": self.name,
+                "action": "spotify_search",
+                "query": query,
+                "success": driver_success,
+                "candidate_count": len(ranked),
+            })
+            logger.info(
+                f"[DRIVER_COMPLETED] tool={self.name} action=spotify_search "
+                f"success={driver_success} candidates={len(ranked)}"
+            )
+
+            if not driver_success:
+                return ActionResult.execution_failure(
+                    action=self.name,
+                    error=f"No Spotify search results found for '{query}'",
+                    error_type="NoResultsFoundError",
+                )
+
+            logger.info(
+                f"[SpotifySearchTool] Search completed for query='{query}'. "
+                f"Selected: {selected_dict.get('title') if selected_dict else 'None'} ({len(ranked)} candidates)"
+            )
             return ActionResult.execution_success(
                 action=self.name,
                 message=f"Found Spotify search results for '{query}'",
-                data={"query": query, "results": results, "selected_result": results[0]},
+                data={
+                    "query": query,
+                    "results": ranked_dicts,
+                    "selected_result": selected_dict,
+                    "result_type": selected_dict.get("result_type", "TRACK") if selected_dict else "TRACK",
+                    "uri": selected_dict.get("uri", "") if selected_dict else "",
+                    "selected_track": selected_dict.get("title", "") if selected_dict else "",
+                },
             )
         except Exception as exc:
+            from core.events import emit_event
+            emit_event("DRIVER_COMPLETED", {
+                "tool": self.name,
+                "action": "spotify_search",
+                "query": query,
+                "success": False,
+                "error": str(exc),
+            })
             return ActionResult.execution_failure(
                 action=self.name,
                 error=f"Spotify search error: {str(exc)}",
                 error_type=type(exc).__name__,
             )
+
+    def verify(
+        self,
+        params: Dict[str, Any],
+        result: ActionResult,
+        context: Optional[Any] = None,
+    ) -> ActionResult:
+        """
+        Active state verification for Spotify search.
+        Requires:
+        1. Spotify process & window handle exist.
+        2. Returned result artifact is non-empty and valid.
+        """
+        if not result.is_success:
+            result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
+            return result
+
+        hwnd = SpotifyDriver.get_spotify_hwnd()
+        if not hwnd:
+            result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
+            result.error = "Search verification failed: Spotify window handle not found."
+            result.success = False
+            return result
+
+        data = result.data or {}
+        results = data.get("results") or []
+        selected = data.get("selected_result")
+        if not results and not selected:
+            result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
+            result.error = "Search verification failed: returned result artifact is empty."
+            result.success = False
+            return result
+
+        result.verified = True
+        result.verification_status = VerificationStatus.VERIFIED.value
+        result.verification = f"Verified Spotify search for '{params.get('query')}' ({len(results)} candidate(s))."
+        result.verification_details = {
+            "ready": True,
+            "hwnd": hwnd,
+            "candidate_count": len(results),
+            "selected_title": selected.get("title") if selected else "",
+        }
+        return result
+
+
+class SpotifySelectResultTool(BaseTool):
+    """
+    Tool for selecting a specific search candidate result before playback.
+    """
+
+    def __init__(self) -> None:
+        schema = ToolSchema(
+            name="spotify.select_result",
+            description="Select a specific Spotify search result by URI or index.",
+            parameters={
+                "uri": ToolParameter(
+                    name="uri",
+                    type_name="string",
+                    description="The Spotify URI of the selected result.",
+                    required=False,
+                    default="",
+                ),
+                "query": ToolParameter(
+                    name="query",
+                    type_name="string",
+                    description="Search query to select best result for.",
+                    required=False,
+                    default="",
+                ),
+            },
+        )
+        super().__init__(
+            name="spotify.select_result",
+            description="Select Spotify result.",
+            input_schema=schema,
+            permission_level=PermissionLevel.READ_ONLY,
+            required_resources=["spotify.session"],
+            timeout=5.0,
+            retry_policy=RetryPolicy(max_retries=1),
+            idempotency_behavior=IdempotencyMode.IDEMPOTENT,
+            has_verification=True,
+            supports_cancellation=True,
+        )
+
+    def execute(
+        self,
+        params: Dict[str, Any],
+        context: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+    ) -> ActionResult:
+        uri = (params.get("uri") or "").strip()
+        query = normalize_query(params.get("query") or "")
+        candidates = params.get("candidates")
+
+        if not uri and not query and candidates is None:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error="Must provide 'uri', 'query', or 'candidates' to select a result.",
+                error_type="InvalidArgumentsError",
+            )
+
+        from core.events import emit_event
+        emit_event("DRIVER_STARTED", {
+            "tool": self.name,
+            "action": "spotify_select_result",
+            "query": query,
+            "uri": uri,
+        })
+
+        if candidates is not None:
+            from execution.drivers.spotify.matcher import analyze_and_rank_results
+            selected, ranked = analyze_and_rank_results(candidates, query)
+            if not selected and not ranked:
+                emit_event("DRIVER_COMPLETED", {
+                    "tool": self.name,
+                    "action": "spotify_select_result",
+                    "success": False,
+                })
+                return ActionResult.execution_success(
+                    action=self.name,
+                    message=f"No matching Spotify results for '{query}'",
+                    data={"matched": False, "status": "NO_RESULTS_FOUND", "query": query},
+                )
+            best = selected or ranked[0]
+            emit_event("DRIVER_COMPLETED", {
+                "tool": self.name,
+                "action": "spotify_select_result",
+                "success": True,
+                "selected_title": best.title,
+            })
+            return ActionResult.execution_success(
+                action=self.name,
+                message=f"Selected {best.result_type.value}: '{best.title}' by '{best.artist}'",
+                data={
+                    "matched": best.matched,
+                    "selected_uri": best.uri,
+                    "selected_title": best.title,
+                    "selected_artist": best.artist,
+                    "result_type": best.result_type.value if hasattr(best.result_type, "value") else str(best.result_type),
+                    "match_score": best.match_score,
+                    "query": query,
+                    "selected_result": best.to_dict(),
+                },
+            )
+
+        if not uri:
+            encoded = urllib.parse.quote(query)
+            uri = f"spotify:search:{encoded}"
+
+        selected = {
+            "query": query,
+            "uri": uri,
+            "title": query.title() if query else "Selected Result",
+            "matched": True,
+        }
+        emit_event("DRIVER_COMPLETED", {
+            "tool": self.name,
+            "action": "spotify_select_result",
+            "success": True,
+            "uri": uri,
+        })
+        return ActionResult.execution_success(
+            action=self.name,
+            message=f"Selected Spotify result for '{query or uri}'",
+            data={"selected_result": selected, "uri": uri, "query": query, "matched": True, "selected_uri": uri, "selected_title": selected["title"]},
+        )
+
+    def verify(
+        self,
+        params: Dict[str, Any],
+        result: ActionResult,
+        context: Optional[Any] = None,
+    ) -> ActionResult:
+        if not result.is_success:
+            result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
+            return result
+        has_sel = bool(result.data.get("selected_result") or result.data.get("uri"))
+        result.verified = has_sel
+        result.verification_status = VerificationStatus.VERIFIED.value if has_sel else VerificationStatus.FAILED.value
+        return result
 
 
 class SpotifyPlayTool(BaseTool):
@@ -164,10 +395,6 @@ class SpotifyPlayTool(BaseTool):
         context: Optional[Any] = None,
         cancellation_token: Optional[Any] = None,
     ) -> ActionResult:
-        uri = (params.get("uri") or "").strip()
-        query = (params.get("query") or "").strip()
-        track_title = (params.get("track_title") or "").strip()
-
         if cancellation_token and cancellation_token.is_cancelled:
             return ActionResult.execution_failure(
                 action=self.name,
@@ -175,58 +402,386 @@ class SpotifyPlayTool(BaseTool):
                 error_type="CancelledError",
             )
 
-        if not uri and not query:
-            target_uri = "spotify:"
-            expected_title = track_title or "active track"
-        elif uri:
-            target_uri = uri
-            expected_title = track_title or query or uri
-        else:
-            encoded = urllib.parse.quote(query)
-            target_uri = f"spotify:search:{encoded}"
-            expected_title = track_title or query
+        # 1. Resolve selected_result, result_type, and query
+        selected_result = (
+            params.get("selected_result")
+            or (context.artifacts.get("selected_result") if (context and hasattr(context, "artifacts") and isinstance(context.artifacts, dict)) else None)
+            or SpotifyDriver.get_selected_result()
+        )
 
-        logger.info(f"[SpotifyPlayTool] Launching exact target URI: '{target_uri}' (expected='{expected_title}')")
+        raw_query = params.get("query") or params.get("track") or ""
+        query = normalize_query(str(raw_query))
+        track_title = (params.get("track_title") or "").strip()
+        uri = (params.get("uri") or "").strip()
+
+        if not selected_result:
+            if query:
+                from execution.drivers.spotify.matcher import parse_query_intent
+                intent = parse_query_intent(query)
+                req_t = intent.get("requested_type", SpotifyResultType.TRACK)
+                t_str = req_t.value if hasattr(req_t, "value") else str(req_t)
+                selected_result = {
+                    "title": track_title or intent.get("title") or query,
+                    "type": t_str.lower(),
+                    "result_type": t_str.upper(),
+                    "uri": uri or (f"spotify:search:{urllib.parse.quote(query)}" if query else ""),
+                }
+            elif uri:
+                selected_result = {
+                    "title": track_title or "track",
+                    "type": "track",
+                    "result_type": "TRACK",
+                    "uri": uri,
+                }
+            else:
+                selected_result = {
+                    "title": "active track",
+                    "type": "track",
+                    "result_type": "TRACK",
+                    "uri": "spotify:",
+                }
+
+        result_type = str(
+            params.get("result_type")
+            or selected_result.get("result_type")
+            or selected_result.get("type")
+            or "TRACK"
+        ).upper()
+
+        SpotifyDriver.focus_spotify_window()
+        spotify_hwnd = SpotifyDriver.get_spotify_hwnd()
+        from core.events import emit_event
 
         try:
-            SpotifyDriver.launch_uri(target_uri)
-            
-            # Allow Spotify process a moment to register playback
-            time.sleep(1.2)
+            # 2. Type-specific playback dispatch & activity control events
+            if result_type == "PLAYLIST":
+                emit_event("DRIVER_STARTED", {
+                    "tool": self.name,
+                    "action": "spotify_open_playlist",
+                    "query": query,
+                    "result_type": "PLAYLIST",
+                    "playlist": selected_result.get("title"),
+                })
+                emit_event("DRIVER_STARTED", {
+                    "tool": self.name,
+                    "action": "spotify_play_playlist",
+                    "query": query,
+                    "result_type": "PLAYLIST",
+                    "playlist": selected_result.get("title"),
+                })
+                ok, song_or_err, meta = SpotifyDriver.play_playlist(selected_result, hwnd=spotify_hwnd)
 
-            # Verify playback against currently playing song title
-            verified, verif_status_str, playing_track = verify_spotify_playback(
-                expected_track=expected_title,
-                timeout=2.0,
-            )
+            elif result_type == "ALBUM":
+                emit_event("DRIVER_STARTED", {
+                    "tool": self.name,
+                    "action": "spotify_play_album",
+                    "query": query,
+                    "result_type": "ALBUM",
+                    "album": selected_result.get("title"),
+                })
+                ok, song_or_err, meta = SpotifyDriver.play_album(selected_result, hwnd=spotify_hwnd)
 
-            if verified:
-                verif_status = VerificationStatus.OK.value
+            elif result_type == "ARTIST":
+                emit_event("DRIVER_STARTED", {
+                    "tool": self.name,
+                    "action": "spotify_play_artist",
+                    "query": query,
+                    "result_type": "ARTIST",
+                    "artist": selected_result.get("title"),
+                })
+                ok, song_or_err, meta = SpotifyDriver.play_artist(selected_result, hwnd=spotify_hwnd)
+
             else:
-                verif_status = VerificationStatus.UNAVAILABLE.value
+                emit_event("DRIVER_STARTED", {
+                    "tool": self.name,
+                    "action": "spotify_play_track",
+                    "query": query,
+                    "result_type": "TRACK",
+                    "track": selected_result.get("title"),
+                })
+                ok, song_or_err, meta = SpotifyDriver.play_track(selected_result, hwnd=spotify_hwnd)
+
+            if not ok:
+                emit_event("DRIVER_COMPLETED", {
+                    "tool": self.name,
+                    "action": f"spotify_play_{result_type.lower()}",
+                    "success": False,
+                    "error": song_or_err,
+                })
+                return ActionResult.execution_failure(
+                    action=self.name,
+                    error=f"Spotify playback failed: {song_or_err}",
+                    error_type=song_or_err,
+                )
+
+            actual_playing = meta.get("track") or song_or_err
+            emit_event("DRIVER_COMPLETED", {
+                "tool": self.name,
+                "action": f"spotify_play_{result_type.lower()}",
+                "success": True,
+                "result_type": result_type,
+                "playing_track": actual_playing,
+            })
+            logger.info(f"[DRIVER_COMPLETED] tool={self.name} action=spotify_play_{result_type.lower()} success=True")
 
             return ActionResult.execution_success(
                 action=self.name,
-                message=f"Playing '{playing_track if (playing_track and playing_track != 'None') else expected_title}' on Spotify",
+                message=f"Playback started for '{selected_result.get('title')}' ({actual_playing})",
                 data={
                     "query": query,
-                    "uri": target_uri,
-                    "selected_track": expected_title,
-                    "playing_track": playing_track or expected_title,
+                    "uri": selected_result.get("uri"),
+                    "selected_track": selected_result.get("title"),
+                    "expected_title": selected_result.get("title"),
+                    "playing_track": actual_playing,
+                    "result_type": result_type,
+                    "selected_result": selected_result,
                 },
-                verified=verified,
-                verification_status=verif_status,
             )
 
         except Exception as exc:
+            emit_event("DRIVER_COMPLETED", {
+                "tool": self.name,
+                "action": f"spotify_play_{result_type.lower()}",
+                "success": False,
+                "error": str(exc),
+            })
             return ActionResult.execution_failure(
                 action=self.name,
-                error=f"Failed to play Spotify track: {str(exc)}",
+                error=f"Failed to play Spotify {result_type.lower()}: {str(exc)}",
                 error_type=type(exc).__name__,
             )
+
+    def verify(
+        self,
+        params: Dict[str, Any],
+        result: ActionResult,
+        context: Optional[Any] = None,
+    ) -> ActionResult:
+        """
+        Active state verification for Spotify playback.
+        Establishes:
+        1. Spotify is active and running.
+        2. Audio playback is verified via window title / native state.
+        3. Playing track is consistent with expected track / query (exact for TRACK, existence for PLAYLIST/ALBUM).
+        """
+        if not result.is_success:
+            result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
+            return result
+
+        result_type = str(
+            result.data.get("result_type")
+            or params.get("result_type")
+            or "TRACK"
+        ).upper()
+
+        expected_title = (
+            result.data.get("expected_title")
+            or result.data.get("selected_track")
+            or params.get("track_title")
+            or params.get("query")
+            or ""
+        )
+
+        verified, verif_status_str, playing_track = verify_spotify_playback(
+            expected_track=expected_title,
+            timeout=8.0,
+            result_type=result_type,
+        )
+
+        if verified:
+            result.verified = True
+            result.verification_status = VerificationStatus.VERIFIED.value
+            if result_type == "PLAYLIST":
+                result.verification = f"Playing playlist '{expected_title}' (active track '{playing_track}') on Spotify"
+            else:
+                result.verification = f"Playing '{playing_track or expected_title}' on Spotify"
+            result.data["playing"] = True
+            result.data["playing_track"] = playing_track or expected_title
+            result.data["verified_playback"] = True
+            result.verification_details = {
+                "playing": True,
+                "playing_track": playing_track or expected_title,
+                "expected_track": expected_title,
+                "result_type": result_type,
+            }
+        else:
+            result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
+            result.error = f"Playback verification failed: expected '{expected_title}', playing '{playing_track}' [result_type={result_type}]"
+            result.data["playing"] = False
+            result.data["playing_track"] = playing_track or "None"
+            result.data["verified_playback"] = False
+            result.success = False
+            result.verification_details = {
+                "playing": False,
+                "playing_track": playing_track or "None",
+                "expected_track": expected_title,
+                "result_type": result_type,
+            }
+
+        return result
+
+
+class SpotifyShortcutTool(BaseTool):
+    """
+    Tool for controlling Spotify via deterministic native keyboard shortcuts.
+    """
+
+    def __init__(self) -> None:
+        schema = ToolSchema(
+            name="spotify.shortcut",
+            description="Execute a Spotify playback or media shortcut (next, prev, play_pause, volume_up, volume_down).",
+            parameters={
+                "shortcut": ToolParameter(
+                    name="shortcut",
+                    type_name="string",
+                    description="Shortcut action: 'next_track', 'previous_track', 'play_pause', 'volume_up', 'volume_down', 'focus_search'.",
+                    required=True,
+                ),
+            },
+        )
+        super().__init__(
+            name="spotify.shortcut",
+            description="Execute Spotify shortcut.",
+            input_schema=schema,
+            permission_level=PermissionLevel.SAFE_WRITE,
+            required_resources=["spotify.session"],
+            timeout=5.0,
+            retry_policy=RetryPolicy(max_retries=1),
+            idempotency_behavior=IdempotencyMode.NON_IDEMPOTENT,
+            has_verification=True,
+            supports_cancellation=True,
+        )
+
+    def execute(
+        self,
+        params: Dict[str, Any],
+        context: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+    ) -> ActionResult:
+        sc_name = params.get("shortcut") or params.get("action") or params.get("control") or ""
+        sc_map = {
+            "spotify_next": "next_track",
+            "spotify_prev": "previous_track",
+            "spotify_previous": "previous_track",
+            "spotify_pause": "pause",
+            "spotify_resume": "resume",
+        }
+        sc_name = sc_map.get(str(sc_name).lower(), sc_name)
+        if not sc_name:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error="Parameter 'shortcut' is required.",
+                error_type="InvalidArgumentsError",
+            )
+
+        from core.events import emit_event
+        emit_event("DRIVER_STARTED", {
+            "tool": self.name,
+            "action": "spotify_shortcut",
+            "shortcut": sc_name,
+        })
+        logger.info(f"[DRIVER_STARTED] tool={self.name} action=spotify_shortcut shortcut='{sc_name}'")
+
+        success, reason, meta = SpotifyShortcutsManager.execute_shortcut(sc_name)
+
+        emit_event("DRIVER_COMPLETED", {
+            "tool": self.name,
+            "action": "spotify_shortcut",
+            "shortcut": sc_name,
+            "success": success,
+            "details": meta,
+        })
+        logger.info(f"[DRIVER_COMPLETED] tool={self.name} action=spotify_shortcut shortcut='{sc_name}' success={success}")
+
+        if success:
+            return ActionResult.execution_success(
+                action=self.name,
+                message=reason,
+                data=meta,
+                verified=True,
+                verification_status=VerificationStatus.OK.value,
+            )
+        else:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=reason,
+                error_type="ShortcutExecutionError",
+            )
+
+    def verify(
+        self,
+        params: Dict[str, Any],
+        result: ActionResult,
+        context: Optional[Any] = None,
+    ) -> ActionResult:
+        """
+        Active state verification for Spotify shortcut execution.
+        Verifies:
+        - pause: playback state is PAUSED
+        - play / resume: playback state is PLAYING
+        - next / prev: track title or active playback exists
+        """
+        if not result.is_success:
+            result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
+            return result
+
+        from core.events import emit_event
+        sc_name = (params.get("shortcut") or params.get("action") or params.get("control") or "").lower()
+        sc_map = {
+            "spotify_next": "next_track",
+            "spotify_prev": "previous_track",
+            "spotify_previous": "previous_track",
+            "spotify_pause": "pause",
+            "spotify_resume": "resume",
+        }
+        sc_name = sc_map.get(sc_name, sc_name)
+
+        emit_event("VERIFICATION_STARTED", {
+            "tool": self.name,
+            "action": "spotify_shortcut",
+            "shortcut": sc_name,
+        })
+
+        verified = True
+        verification_msg = f"Shortcut '{sc_name}' executed successfully."
+
+        try:
+            if sc_name in ("pause", "stop"):
+                state = SpotifyDriver.get_playback_state()
+                verified = (state == "PAUSED")
+                verification_msg = f"Spotify playback state is {state}"
+            elif sc_name in ("play", "resume"):
+                state = SpotifyDriver.get_playback_state()
+                verified = (state == "PLAYING")
+                verification_msg = f"Spotify playback state is {state}"
+            elif sc_name in ("next_track", "previous_track", "next", "prev"):
+                curr = SpotifyDriver.get_current_track()
+                verified = bool(curr and curr != "None")
+                verification_msg = f"Current track after skip is '{curr}'" if curr else "Skip executed"
+        except Exception as exc:
+            logger.debug(f"[SpotifyShortcutTool] Verification check notice: {exc}")
+
+        result.verified = verified
+        result.verification_status = VerificationStatus.VERIFIED.value if verified else VerificationStatus.FAILED.value
+        result.verification = verification_msg
+
+        emit_event("VERIFICATION_COMPLETED", {
+            "tool": self.name,
+            "action": "spotify_shortcut",
+            "shortcut": sc_name,
+            "verified": verified,
+            "details": {"verification": verification_msg},
+        })
+
+        return result
 
 
 __all__ = [
     "SpotifySearchTool",
+    "SpotifySelectResultTool",
     "SpotifyPlayTool",
+    "SpotifyShortcutTool",
 ]

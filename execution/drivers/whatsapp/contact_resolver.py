@@ -593,6 +593,12 @@ class ContactResolutionResult:
         elif self.contact_name and not self.normalized_name:
             self.normalized_name = normalize_name(self.contact_name)
 
+    @property
+    def is_group(self) -> bool:
+        if self.selected_contact and hasattr(self.selected_contact, "is_group"):
+            return bool(self.selected_contact.is_group)
+        return "group" in (self.contact_name or "").lower()
+
 
 def _damerau_levenshtein_distance(s1: str, s2: str) -> int:
     """Calculates Damerau-Levenshtein distance (including adjacent transpositions)."""

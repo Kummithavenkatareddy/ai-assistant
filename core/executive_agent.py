@@ -358,19 +358,36 @@ class ExecutiveAgent:
         goal_text: str,
         plan: Optional[List[Dict[str, Any]]] = None,
         request_id: Optional[str] = None,
-        deterministic_response: Optional[str] = None
+        deterministic_response: Optional[str] = None,
+        intent: Optional[str] = None,
+        requested_query: Optional[str] = None,
     ) -> Goal:
         """Sets a new high-level goal, schedules it, and triggers asynchronous planning/execution."""
         parent_id = None
         dependencies = []
         
+        detected_intent = intent
+        detected_query = requested_query
+        if plan:
+            actions = [t.get("action") if isinstance(t, dict) else t for t in plan]
+            if any(a in ("spotify_compound_play", "spotify_search", "spotify_play") for a in actions):
+                detected_intent = detected_intent or "spotify_compound_play"
+                for t in plan:
+                    if isinstance(t, dict) and t.get("query"):
+                        detected_query = detected_query or t["query"]
+                        break
+            elif len(actions) == 1 and actions[0] in ("open_app", "launch_app"):
+                detected_intent = detected_intent or "open_app"
+
         goal = Goal(
             goal_text,
             plan=plan,
             parent_id=parent_id,
             dependencies=dependencies,
             request_id=request_id,
-            deterministic_response=deterministic_response
+            deterministic_response=deterministic_response,
+            intent=detected_intent,
+            requested_query=detected_query,
         )
         
         # Auto-detect required resources based on initial plan if available
@@ -386,8 +403,27 @@ class ExecutiveAgent:
                 g for g in self.goals.values()
                 if g.status in ("PLANNING", "RUNNING", GoalStatus.PLANNING, GoalStatus.RUNNING)
             ]
+            # Issue 3 / Issue 10: Preempt stale FAILED or ACTION_IN_PROGRESS goals
+            # so a new explicit command is never blocked by a stale terminal state.
+            stale_goals = [
+                g for g in self.goals.values()
+                if g.status in (
+                    "FAILED", "ACTION_IN_PROGRESS",
+                    GoalStatus.FAILED, GoalStatus.ACTION_IN_PROGRESS
+                )
+            ]
+            for sg in stale_goals:
+                logger.info(
+                    f"[ExecutiveAgent] Preempting stale goal '{sg.goal_text[:30]}' "
+                    f"(status={sg.status}) for new command '{goal_text}'"
+                )
+                with sg.lock:
+                    sg.status = "CANCELLED"
+                    sg.task_queue = []
+                    sg.current_step = None
+                sg.completion_event.set()
             self.goals[goal.goal_id] = goal
-            
+
         if active_goals:
             goal.status = "PENDING"
             logger.info(f"[ExecutiveAgent] Active goal in progress ({active_goals[0].goal_text[:20]}). Enqueued '{goal_text}' as PENDING.")
@@ -396,7 +432,7 @@ class ExecutiveAgent:
 
         logger.info(f"[ExecutiveAgent] Enqueued goal '{goal_text}' (ID: {goal.goal_id}) | dependencies={dependencies}")
         get_event_bus().publish("goal_created", goal.to_dict())
-        
+
         if not goal.task_queue:
             goal.status = "PLANNING"
             get_event_bus().publish("goal_planning", goal.to_dict())
@@ -410,7 +446,7 @@ class ExecutiveAgent:
             goal.status = "RUNNING"
             get_event_bus().publish("goal_running", goal.to_dict())
             self._start_goal_execution(goal)
-            
+
         return goal
 
 
@@ -801,68 +837,70 @@ Respond ONLY with a valid JSON object in the following format:
             return True
 
         # ------------------------------------------------------------------
-        # 3. WHATSAPP WORKFLOW
+        # 3. WHATSAPP WORKFLOW ISOLATION
         # ------------------------------------------------------------------
-        # Multi-turn clarification check: are more slots missing?
-        if remaining_missing:
-            next_slot = remaining_missing[0]
-            contact = known.get("contact", "the contact")
-            if next_slot == "message":
-                q = f"What message would you like to send to {contact}?"
-            elif next_slot == "platform":
-                q = f"Which platform should I use to send the message to {contact}?"
-            else:
-                q = f"Please provide {next_slot} for {goal.goal_text}."
+        if "whatsapp" in wf_domain or "whatsapp" in goal.goal_text.lower() or "message" in wf_domain:
+            # Multi-turn clarification check: are more slots missing?
+            if remaining_missing:
+                next_slot = remaining_missing[0]
+                contact = known.get("contact", "the contact")
+                if next_slot == "message":
+                    q = f"What message would you like to send to {contact}?"
+                elif next_slot == "platform":
+                    q = f"Which platform should I use to send the message to {contact}?"
+                elif next_slot == "contact":
+                    q = "Who would you like to message?"
+                else:
+                    q = f"Please provide {next_slot} for {goal.goal_text}."
 
-            with goal.lock:
-                goal.pending_question = q
-                goal.status = "WAITING_FOR_USER"
-            if pending:
-                pending.question = q
-                pending.status = "WAITING_FOR_USER"
+                with goal.lock:
+                    goal.pending_question = q
+                    goal.status = "WAITING_FOR_USER"
+                if pending:
+                    pending.question = q
+                    pending.status = "WAITING_FOR_USER"
 
-            logger.info(f"[ExecutiveAgent] Multi-turn clarification needed: {q}")
-            get_event_bus().publish("goal_paused", goal.to_dict())
-            try:
-                from services.assistant_manager import assistant
-                if assistant and hasattr(assistant, "speech") and assistant.speech:
-                    completed_evt = threading.Event()
-                    assistant.speech.speak(q, completed_evt)
-            except Exception as se:
-                logger.debug(f"[ExecutiveAgent] TTS speak failed: {se}")
-            return True
+                logger.info(f"[ExecutiveAgent] WhatsApp multi-turn clarification needed: {q}")
+                get_event_bus().publish("goal_paused", goal.to_dict())
+                try:
+                    from services.assistant_manager import assistant
+                    if assistant and hasattr(assistant, "speech") and assistant.speech:
+                        completed_evt = threading.Event()
+                        assistant.speech.speak(q, completed_evt)
+                except Exception as se:
+                    logger.debug(f"[ExecutiveAgent] TTS speak failed: {se}")
+                return True
 
-        contact = str(known.get("contact", "")).strip()
-        platform = str(known.get("platform", "whatsapp")).lower()
-        message = str(known.get("message", "")).strip()
+            contact = str(known.get("contact", "")).strip()
+            platform = str(known.get("platform", "whatsapp")).lower()
+            message = str(known.get("message", "")).strip()
 
-        # Invariant: Never execute whatsapp_send when contact or message is empty
-        if (platform == "whatsapp" or "whatsapp" in goal.goal_text.lower()) and (not contact or not message):
-            missing_slot = "contact" if not contact else "message"
-            q = "Who would you like to message?" if not contact else f"What message would you like to send to {contact}?"
-            logger.warning(f"[ExecutiveAgent] Incomplete WhatsApp parameters: contact='{contact}', message='{message}'. Reprompting: {q}")
-            with goal.lock:
-                goal.pending_question = q
-                goal.status = "WAITING_FOR_USER"
-            if pending:
-                pending.question = q
-                pending.status = "WAITING_FOR_USER"
-                if missing_slot not in pending.missing_slots:
-                    pending.missing_slots.append(missing_slot)
-            get_event_bus().publish("goal_paused", goal.to_dict())
-            try:
-                from services.assistant_manager import assistant
-                if assistant and hasattr(assistant, "speech") and assistant.speech:
-                    completed_evt = threading.Event()
-                    assistant.speech.speak(q, completed_evt)
-            except Exception as se:
-                logger.debug(f"[ExecutiveAgent] TTS speak failed: {se}")
-            return True
+            # Invariant: Never execute whatsapp_send when contact or message is empty
+            if (not contact or not message):
+                missing_slot = "contact" if not contact else "message"
+                q = "Who would you like to message?" if not contact else f"What message would you like to send to {contact}?"
+                logger.warning(f"[ExecutiveAgent] Incomplete WhatsApp parameters: contact='{contact}', message='{message}'. Reprompting: {q}")
+                with goal.lock:
+                    goal.pending_question = q
+                    goal.status = "WAITING_FOR_USER"
+                if pending:
+                    pending.question = q
+                    pending.status = "WAITING_FOR_USER"
+                    if missing_slot not in pending.missing_slots:
+                        pending.missing_slots.append(missing_slot)
+                get_event_bus().publish("goal_paused", goal.to_dict())
+                try:
+                    from services.assistant_manager import assistant
+                    if assistant and hasattr(assistant, "speech") and assistant.speech:
+                        completed_evt = threading.Event()
+                        assistant.speech.speak(q, completed_evt)
+                except Exception as se:
+                    logger.debug(f"[ExecutiveAgent] TTS speak failed: {se}")
+                return True
 
-        # All slots resolved
-        pim.resolve(goal_id)
+            # All WhatsApp slots resolved
+            pim.resolve(goal_id)
 
-        if platform == "whatsapp" or "whatsapp" in goal.goal_text.lower():
             task_dict = {
                 "action": "whatsapp_send",
                 "contact": contact,
@@ -871,21 +909,44 @@ Respond ONLY with a valid JSON object in the following format:
             }
             tasks = [task_dict]
             updated_text = f"send message to {contact} on whatsapp saying that {message}"
-        else:
-            tasks = [f"send message to {contact} via {platform}: {message}"]
-            updated_text = f"send message to {contact} on {platform} saying that {message}"
 
+            with goal.lock:
+                goal.goal_text = updated_text
+                goal.task_queue = list(tasks)
+                goal.pending_question = None
+                goal.status = "RUNNING"
+                goal.required_resources = ["whatsapp", "DESKTOP_INPUT"]
+
+            logger.info(f"[ExecutiveAgent] Resuming execution for goal '{goal.goal_text}' with tasks: {goal.task_queue}")
+            get_event_bus().publish("goal_updated", goal.to_dict())
+            get_event_bus().publish("goal_running", goal.to_dict())
+
+            self._start_goal_execution(goal)
+            return True
+
+        # ------------------------------------------------------------------
+        # 4. GENERIC WORKFLOW RESUMPTION (Never contaminates with WhatsApp state)
+        # ------------------------------------------------------------------
+        if remaining_missing:
+            next_slot = remaining_missing[0]
+            q = f"Please provide {next_slot} for {goal.goal_text}."
+            with goal.lock:
+                goal.pending_question = q
+                goal.status = "WAITING_FOR_USER"
+            if pending:
+                pending.question = q
+                pending.status = "WAITING_FOR_USER"
+            logger.info(f"[ExecutiveAgent] Generic multi-turn clarification needed: {q}")
+            get_event_bus().publish("goal_paused", goal.to_dict())
+            return True
+
+        pim.resolve(goal_id)
         with goal.lock:
-            goal.goal_text = updated_text
-            goal.task_queue = list(tasks)
             goal.pending_question = None
             goal.status = "RUNNING"
-            goal.required_resources = ["whatsapp", "DESKTOP_INPUT"] if platform == "whatsapp" else ["DESKTOP_INPUT"]
 
-        logger.info(f"[ExecutiveAgent] Resuming execution for goal '{goal.goal_text}' with tasks: {goal.task_queue}")
-        get_event_bus().publish("goal_updated", goal.to_dict())
+        logger.info(f"[ExecutiveAgent] Resuming generic goal execution: '{goal.goal_text}'")
         get_event_bus().publish("goal_running", goal.to_dict())
-
         self._start_goal_execution(goal)
         return True
 
@@ -1118,6 +1179,21 @@ Respond ONLY with a valid JSON object in the following format:
 
                 with goal.lock:
                     goal.execution_results.append(summary)
+                    if isinstance(summary, dict) and summary.get("data"):
+                        d = summary["data"]
+                        if isinstance(d, dict):
+                            if d.get("selected_result"):
+                                goal.artifacts["selected_track"] = d["selected_result"]
+                            if d.get("selected_track"):
+                                goal.artifacts["selected_track"] = d["selected_track"]
+                            if d.get("uri"):
+                                goal.artifacts["selected_uri"] = d["uri"]
+                            if d.get("results"):
+                                goal.artifacts["search_result"] = d["results"]
+                            if d.get("playing_track"):
+                                goal.artifacts["playing_track"] = d["playing_track"]
+                            if d.get("playing") is not None:
+                                goal.artifacts["playing"] = d["playing"]
             except Exception as loop_step_exc:
                 logger.error(f"[GoalExecutor] Error during step execution: {loop_step_exc}", exc_info=True)
                 step_res = {"success": False, "status": "FAILED", "failure_reason": str(loop_step_exc)}
@@ -1160,11 +1236,16 @@ Respond ONLY with a valid JSON object in the following format:
                     pass
 
                 if remaining_tasks == 0:
-                    logger.debug(f"[FOREGROUND][GOAL] All planned tasks completed for '{goal.goal_text}'. Completing goal immediately.")
                     with goal.lock:
                         goal.current_step = None
                         goal.estimated_progress = 100.0
-                    self._transition_goal_state(goal, GoalStatus.COMPLETED, "all_planned_tasks_completed")
+                    goal_res = goal.build_goal_result()
+                    if goal_res.status == "VERIFIED":
+                        logger.debug(f"[FOREGROUND][GOAL] All planned tasks verified for '{goal.goal_text}'. Completing goal immediately.")
+                        self._transition_goal_state(goal, GoalStatus.COMPLETED, "all_planned_tasks_completed")
+                    else:
+                        logger.warning(f"[FOREGROUND][GOAL] All planned tasks executed, but required verification criteria unmet for '{goal.goal_text}'. Failing goal.")
+                        self._transition_goal_state(goal, GoalStatus.FAILED, "required_verification_criteria_unmet")
                     break
             else:
                 err_type = str(summary.get("error_type") or summary.get("metadata", {}).get("error") or "")
@@ -1204,7 +1285,17 @@ Respond ONLY with a valid JSON object in the following format:
                     "TELEMETRY_FAILURE",
                     "MEMORY_LOGGING_FAILURE",
                     "TAB_METADATA_UNAVAILABLE",
-                    "CAPABILITY_NOT_SUPPORTED"
+                    "CAPABILITY_NOT_SUPPORTED",
+                    "DEPENDENCY_FAILURE",
+                    "MODULE_NOT_FOUND",
+                    "MODULENOTFOUNDERROR",
+                    "IMPORT_ERROR",
+                    "IMPORTERROR",
+                    "NO_MODULE_NAMED",
+                    "RESOURCE_UNAVAILABLE",
+                    "AUTHENTICATION_REQUIRED",
+                    "RATE_LIMIT_EXCEEDED",
+                    "USER_INPUT_REQUIRED",
                 )
                 is_unrecoverable = (
                     action_name in ("whatsapp_send", "browser_open")
@@ -1213,6 +1304,14 @@ Respond ONLY with a valid JSON object in the following format:
                     or any(e in fail_reason.upper() for e in non_replan_errors)
                     or not summary.get("recoverable", True)
                     or summary.get("metadata", {}).get("execution_failure", {}).get("recoverable") is False
+                )
+                fail_cat = "DEPENDENCY_FAILURE" if ("MODULE" in err_type.upper() or "IMPORT" in err_type.upper() or "BS4" in err_type.upper()) else ("RESOURCE_UNAVAILABLE" if ("RESOURCE" in err_type.upper() or "NOT_READY" in err_type.upper() or "UNAVAILABLE" in err_type.upper()) else "TOOL_FAILURE")
+                logger.info(
+                    f"[EXECUTION_FAILURE]\n"
+                    f"task_id={getattr(goal, 'task_id', tracking_task_str)}\n"
+                    f"tool={action_name}\n"
+                    f"failure_category={fail_cat}\n"
+                    f"error={err_type or fail_reason}"
                 )
                 if is_unrecoverable:
                     logger.info(f"[FOREGROUND][ACTION] Non-recoverable failure for '{action_name}' ({err_type or fail_reason}). Skipping replan.")
@@ -1270,11 +1369,13 @@ Respond ONLY with a valid JSON object in the following format:
         last_success = bool(last_res.get("success", False)) if has_results else True
         verif_status = last_res.get("verification_status", "")
 
+        goal_res = goal.build_goal_result()
         is_truly_completed = (
             status in (GoalStatus.SUCCEEDED, GoalStatus.COMPLETED, "SUCCEEDED", "COMPLETED")
             and (
-                auth_res.get("result", {}).get("verified") is True
-                or (last_success and verif_status in ("UNAVAILABLE", "", "OK", "VERIFIED"))
+                goal_res.status == "VERIFIED"
+                or auth_res.get("result", {}).get("verified") is True
+                or (last_success and verif_status in ("UNAVAILABLE", "", "OK", "VERIFIED") and goal_res.status != "FAILED")
             )
         )
         if is_truly_completed:
@@ -1289,7 +1390,12 @@ Respond ONLY with a valid JSON object in the following format:
             else:
                 from core.conversation_manager import get_conversation_manager
                 conv_mgr = get_conversation_manager()
-                spoken_response = conv_mgr.generate_execution_response(goal.goal_text, goal.execution_results, goal_status="COMPLETED")
+                spoken_response = conv_mgr.generate_execution_response(
+                    goal.goal_text,
+                    goal.execution_results,
+                    goal_status="COMPLETED",
+                    goal_result=goal_res,
+                )
             if spoken_response:
                 logger.info(f"[AGENT_RESPONSE] {spoken_response}")
                 try:
@@ -1314,7 +1420,12 @@ Respond ONLY with a valid JSON object in the following format:
             if assistant and hasattr(assistant, "speech") and assistant.speech:
                 from core.conversation_manager import get_conversation_manager
                 conv_mgr = get_conversation_manager()
-                spoken_response = conv_mgr.generate_execution_response(goal.goal_text, goal.execution_results, goal_status="FAILED")
+                spoken_response = conv_mgr.generate_execution_response(
+                    goal.goal_text,
+                    goal.execution_results,
+                    goal_status="FAILED",
+                    goal_result=goal_res,
+                )
                 if spoken_response:
                     logger.info(f"[AGENT_RESPONSE] {spoken_response}")
                     try:
@@ -1481,7 +1592,7 @@ Respond ONLY with a valid JSON object in the following format:
 
         return result_container.get("res", {"success": False, "status": "FAILED", "failure_reason": "No execution result returned"})
 
-    def _map_action_to_tool(self, action_name: str, target: str, params: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    def _map_action_to_tool(self, action_name: str, target: str, params: Dict[str, Any], goal: Optional[Any] = None) -> Tuple[str, Dict[str, Any]]:
         """Maps logical action and parameters to canonical ToolRegistry tool identifier and arguments."""
         clean_act = action_name.lower().strip()
         args = dict(params)
@@ -1504,14 +1615,54 @@ Respond ONLY with a valid JSON object in the following format:
             return "desktop.media_control", args
 
         elif clean_act == "spotify_search":
-            query = target or args.get("query") or ""
+            query = args.get("query") or (target if target and target.lower() not in ("spotify", "music", "the music") else "")
             args["query"] = query
             return "spotify.search", args
 
         elif clean_act in ("spotify_play", "spotify_compound_play"):
-            query = target or args.get("query") or args.get("track") or ""
+            query = args.get("query") or args.get("track") or (target if target and target.lower() not in ("spotify", "music", "the music") else "")
             args["query"] = query
+            # Propagate selected track/URI artifact from prior search step if available (Requirement 6 & 16.I)
+            if goal and hasattr(goal, "artifacts") and isinstance(goal.artifacts, dict):
+                sel_track = goal.artifacts.get("selected_track")
+                sel_result = goal.artifacts.get("selected_result")
+                result_type = goal.artifacts.get("result_type")
+                if sel_result and not args.get("selected_result"):
+                    args["selected_result"] = sel_result
+                if result_type and not args.get("result_type"):
+                    args["result_type"] = result_type
+                if isinstance(sel_track, dict):
+                    if not args.get("uri") and sel_track.get("uri"):
+                        args["uri"] = sel_track["uri"]
+                    if not args.get("track_title") and sel_track.get("title"):
+                        args["track_title"] = sel_track["title"]
+                elif isinstance(sel_track, str) and not args.get("track_title"):
+                    args["track_title"] = sel_track
+                if not args.get("uri") and goal.artifacts.get("selected_uri"):
+                    args["uri"] = goal.artifacts["selected_uri"]
             return "spotify.play", args
+
+        elif clean_act == "spotify_select_result":
+            query = args.get("query") or (target if target and target.lower() not in ("spotify", "music", "the music") else "")
+            args["query"] = query
+            return "spotify.select_result", args
+
+        elif clean_act == "spotify_shortcut":
+            sc = args.get("shortcut") or target or ""
+            args["shortcut"] = sc
+            return "spotify.shortcut", args
+
+        elif clean_act in ("spotify_pause", "spotify_resume", "spotify_next", "spotify_prev", "spotify_previous"):
+            sc_map = {
+                "spotify_pause": "pause",
+                "spotify_resume": "resume",
+                "spotify_next": "next_track",
+                "spotify_prev": "previous_track",
+                "spotify_previous": "previous_track",
+            }
+            sc = sc_map.get(clean_act, "play_pause")
+            args["shortcut"] = sc
+            return "spotify.shortcut", args
 
         elif clean_act == "browser_open":
             url = target or args.get("url") or ""
@@ -1519,7 +1670,7 @@ Respond ONLY with a valid JSON object in the following format:
             return "browser.open", args
 
         elif clean_act == "browser_search":
-            query = target or args.get("query") or ""
+            query = args.get("query") or (target if target and target.lower() not in ("browser", "chrome", "google", "web") else "")
             args["query"] = query
             return "browser.search", args
 
@@ -1529,16 +1680,17 @@ Respond ONLY with a valid JSON object in the following format:
             return "browser.open", args
 
         elif clean_act in ("whatsapp_send", "whatsapp_send_message"):
-            contact = args.get("contact") or args.get("contact_name") or target or ""
+            contact = args.get("contact") or args.get("contact_name") or args.get("recipient") or (target if target and target.lower() not in ("whatsapp", "whats app", "wa") else "")
             message = args.get("message") or args.get("text") or ""
             args["contact_name"] = contact
             args["contact"] = contact
+            args["recipient"] = contact
             args["message"] = message
             args["text"] = message
             return "whatsapp.send_message", args
 
         elif clean_act in ("whatsapp_search", "whatsapp_search_contact"):
-            query = target or args.get("query") or args.get("contact") or ""
+            query = args.get("query") or args.get("contact") or (target if target and target.lower() not in ("whatsapp", "whats app", "wa") else "")
             args["query"] = query
             return "whatsapp.search_contact", args
 
@@ -1573,6 +1725,22 @@ Respond ONLY with a valid JSON object in the following format:
         if not action_name:
             return {"success": False, "status": "FAILED", "failure_reason": "Empty action name"}
 
+        # Issue 5: Guard against unregistered / stub actions before hitting ToolCallingLayer
+        _UNROUTABLE_ACTIONS = frozenset({"run_workflow", "unknown", "none", ""})
+        if action_name in _UNROUTABLE_ACTIONS:
+            logger.error(
+                f"[ExecutiveAgent] Unroutable action '{action_name}' reached executor. "
+                f"This indicates a task normalization or planning failure. "
+                f"task_id={task_id} goal='{getattr(goal, 'goal_text', '')[:40]}'"
+            )
+            return {
+                "success": False,
+                "status": "FAILED",
+                "failure_reason": f"Action '{action_name}' is not routable. Task normalization failed.",
+                "error_type": "TASK_SCHEMA_INVALID",
+                "recoverable": False,
+            }
+
         # Canonical parameter validation for whatsapp_send
         if action_name in ("whatsapp_send", "whatsapp_send_message"):
             contact = params.get("contact") or target
@@ -1586,7 +1754,7 @@ Respond ONLY with a valid JSON object in the following format:
             params["contact"] = str(contact).strip()
             params["message"] = str(message).strip()
 
-        tool_name, tool_args = self._map_action_to_tool(action_name, target, params)
+        tool_name, tool_args = self._map_action_to_tool(action_name, target, params, goal=goal)
         req_id = getattr(goal, "request_id", None) or f"req_{uuid.uuid4().hex[:8]}"
         task_id = getattr(goal, "goal_id", None) or f"task_{uuid.uuid4().hex[:8]}"
 
@@ -1665,7 +1833,21 @@ Respond ONLY with a valid JSON object in the following format:
         })
         logger.info(f"[VERIFICATION_COMPLETED] tool={tool_name} status={verif_msg} verified={verified}")
 
-        if success:
+        # Check if tool verification explicitly failed
+        if tool_res.get("verified") is False and verif_msg in ("FAILED", "VERIFICATION_FAILED"):
+            logger.warning(f"[ExecutiveAgent] Tool '{tool_name}' execution completed but verification failed ({verif_msg}). Failing step.")
+            return {
+                "success": False,
+                "status": "FAILED",
+                "failure_reason": tool_res.get("error") or f"Verification failed for '{tool_name}': {verif_msg}",
+                "error_type": err_type or "VerificationFailedError",
+                "summary": dict(tool_res),
+                "verification_status": verif_msg,
+                "verified": False,
+                "tool": tool_name,
+            }
+
+        if success and verified:
             logger.info(f"[FOREGROUND][ACTION] {action_name} executed successfully via {tool_name}. verif={verif_msg}")
             return {
                 "success": True,
@@ -1861,7 +2043,10 @@ Respond ONLY with a valid JSON object in the following format:
                         from core.conversation_manager import get_conversation_manager
                         conv_mgr = get_conversation_manager()
                         spoken = conv_mgr.generate_execution_response(
-                            goal.goal_text, goal.execution_results, goal_status="COMPLETED"
+                            goal.goal_text,
+                            goal.execution_results,
+                            goal_status="COMPLETED",
+                            goal_result=goal.build_goal_result(),
                         )
                         completed_evt = threading.Event()
                         try:
@@ -1902,7 +2087,10 @@ Respond ONLY with a valid JSON object in the following format:
                         from core.conversation_manager import get_conversation_manager
                         conv_mgr = get_conversation_manager()
                         spoken = conv_mgr.generate_execution_response(
-                            goal.goal_text, goal.execution_results, goal_status="FAILED"
+                            goal.goal_text,
+                            goal.execution_results,
+                            goal_status="FAILED",
+                            goal_result=goal.build_goal_result(),
                         )
                         completed_evt = threading.Event()
                         try:
@@ -1958,29 +2146,60 @@ Respond ONLY with a valid JSON object in the following format:
             return {"action": "goal_completed", "parameters": {}}, None
 
     def _resolve_task_to_action(self, task: Any) -> Dict[str, Any]:
+        """Resolves a raw task (dict or str) to canonical action/parameters.
+
+        Issue 9: executor reads ONLY task.action — never tool_name, operation, or name.
+        Issue 4: string tasks are normalized via CanonicalTask before action extraction.
+        The fallback run_workflow action is REMOVED — it is not registered in ToolRegistry.
+        """
         if isinstance(task, dict):
-            action = task.get("action", "")
+            # Issue 9: canonical priority order: action > action_name > operation > name
+            action = (
+                task.get("action")
+                or task.get("action_name")
+                or task.get("operation")
+                or task.get("name")
+                or ""
+            )
+            action = str(action).lower().strip()
+
             if "parameters" in task and isinstance(task["parameters"], dict) and task["parameters"]:
                 params = dict(task["parameters"])
             else:
-                params = {k: v for k, v in task.items() if k not in ("action", "parameters")}
+                _skip = {"action", "action_name", "operation", "name", "parameters"}
+                params = {k: v for k, v in task.items() if k not in _skip}
 
             for k, v in task.items():
-                if k not in ("action", "parameters") and k not in params:
+                if k not in ("action", "action_name", "operation", "name", "parameters") and k not in params:
                     params[k] = v
 
             target = params.get("target") or task.get("target") or params.get("contact") or ""
+            return {"action": action, "target": target, "parameters": params}
+
+        # --- String task: normalize via CanonicalTask (Issue 4) ---
+        task_text = str(task).strip() if task else ""
+        if not task_text:
+            logger.error("[ExecutiveAgent] _resolve_task_to_action received empty task string.")
+            return {"action": "", "target": "", "parameters": {}}
+
+        try:
+            from core.canonical_task import normalize_task as _normalize
+            ctask = _normalize(task_text)
+            logger.info(
+                f"[ExecutiveAgent] String task normalized to canonical: '{task_text}' "
+                f"-> action='{ctask.action}' args={ctask.arguments}"
+            )
             return {
-                "action": action,
-                "target": target,
-                "parameters": params
+                "action": ctask.action,
+                "target": ctask.arguments.get("target") or ctask.arguments.get("app_name") or "",
+                "parameters": ctask.arguments,
             }
-        else:
-            return {
-                "action": "run_workflow",
-                "target": None,
-                "parameters": {"task_text": str(task)}
-            }
+        except Exception as norm_err:
+            logger.error(
+                f"[ExecutiveAgent] Failed to normalize string task '{task_text}': {norm_err}. "
+                f"Returning empty action to prevent run_workflow fallback."
+            )
+            return {"action": "", "target": "", "parameters": {"task_text": task_text}}
 
     def _build_next_action_prompt(self, goal: Goal, ui_state: Dict[str, Any]) -> str:
         history_str = "\n".join(goal.execution_context.interaction_history)
@@ -2057,10 +2276,37 @@ Supported action names:
         return prompt
 
     def _replan_on_failure(self, goal: Goal, failed_task: str, execution_summary: dict) -> bool:
-        # Failure 4 safeguard: Spotify readiness failures must be handled deterministically, not via repeated LLM replan loops
+        """Issue 6: Bounded failure classification. Max 3 recovery attempts total per goal."""
+        # Issue 6: Hard bound on total recovery attempts to prevent infinite loop
+        MAX_RECOVERY_ATTEMPTS = 3
+        with goal.lock:
+            current_retry = goal.retry_count
+        if current_retry >= MAX_RECOVERY_ATTEMPTS:
+            logger.warning(
+                f"[REPLAN] Max recovery attempts ({MAX_RECOVERY_ATTEMPTS}) reached for goal "
+                f"'{goal.goal_text}'. Refusing further replanning."
+            )
+            return False
+
+        # Safeguard: Deterministic infrastructure, missing dependencies, and app readiness/playback failures must NOT trigger LLM replans
         fail_str = (str(failed_task) + " " + str(execution_summary)).lower()
-        if "spotify" in fail_str and any(k in fail_str for k in ("spotify_not_ready", "spotify_open_failed", "not responding", "desktop window")):
-            logger.warning(f"[ExecutiveAgent] Rejecting LLM replan loop for Spotify readiness failure on task '{failed_task}'.")
+        non_replan_errors = (
+            "dependency_failure", "modulenotfounderror", "module_not_found",
+            "no module named", "importerror", "import_error",
+            "spotify_not_ready", "spotify_open_failed", "not responding", "desktop window",
+            "action_not_registered", "task_schema_invalid", "capability_validation",
+            "spotify_window_handle_timeout", "readiness_failure",
+            "spotify_play", "spotify.play", "spotify_search", "playback_verification",
+            "playback mismatch", "verification failed"
+        )
+        if getattr(goal, "intent", None) == "spotify_compound_play" or any(k in fail_str for k in non_replan_errors):
+            logger.warning(
+                f"[EXECUTION_FAILURE]\n"
+                f"task={failed_task}\n"
+                f"failure_category=DETERMINISTIC_WORKFLOW_FAILURE\n"
+                f"details={fail_str[:120]}"
+            )
+            logger.warning(f"[ExecutiveAgent] Rejecting LLM replan for deterministic/dependency failure on task '{failed_task}'.")
             return False
 
         prompt = f"""You are the Executive Agent for sam, a desktop AI assistant.
@@ -2084,19 +2330,19 @@ Respond ONLY with a valid JSON object:
             raw_res = _query_ai_gateway(prompt)
             cleaned = _clean_json_text(raw_res)
             res = json.loads(cleaned)
-            
+
             for plugin in self.planners:
                 try:
                     plugin.on_replan(failed_task, execution_summary, res)
                 except Exception as pe:
                     logger.error(f"[ExecutiveAgent] Plugin error on replan: {pe}")
-            
+
             if res.get("recoverable", False):
                 with goal.lock:
                     new_tasks = res.get("new_tasks", [])
                     filtered_queue = [t for t in goal.task_queue if t not in new_tasks]
                     goal.task_queue = new_tasks + filtered_queue
-                
+
                 logger.info(f"[ExecutiveAgent] Replanned successfully. Tasks: {goal.task_queue}")
                 get_event_bus().publish("goal_updated", goal.to_dict())
                 return True

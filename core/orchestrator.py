@@ -246,7 +246,16 @@ class Orchestrator:
         is_multiline = "\n" in clean_text
         lines = [l.strip() for l in clean_text.splitlines() if l.strip()]
 
-        if not is_multiline and len(lines) <= 1 and intent in ("open_app", "spotify_play", "system_action", "browser_open"):
+        is_deterministic = (
+            planner.is_fast_deterministic(clean_text)
+            or intent in (
+                "open_app", "spotify_play", "spotify_compound_play", "spotify_search",
+                "spotify_next", "spotify_prev", "spotify_pause", "spotify_resume",
+                "system_action", "browser_open", "whatsapp_send", "whatsapp_search"
+            )
+        )
+
+        if not is_multiline and len(lines) <= 1 and is_deterministic:
             logger.info(f"[Orchestrator] Direct TaskGraph path selected for deterministic command: '{clean_text}'")
             graph = planner.create_direct_graph(clean_text, session_id=session_id)
         else:
@@ -860,6 +869,10 @@ class Orchestrator:
             "spotify_compound_play",
             "spotify_search",
             "spotify_play",
+            "spotify_next",
+            "spotify_prev",
+            "spotify_pause",
+            "spotify_resume",
             "browser_open",
             "system_action",
         ):
@@ -1124,10 +1137,36 @@ class Orchestrator:
                 )
             else:
                 active_gid = getattr(active_pending, "goal_id", None) or res.target_goal_id or "active"
+                # Enforce Pending Interaction Precedence (Requirement Phase 10)
+                is_explicit_cmd, cmd_reason, _ = self._is_explicit_command(clean_text)
+                if not is_explicit_cmd and active_pending:
+                    re_prompt = active_pending.prompt_question or active_pending.question or "Could you please provide the requested information?"
+                    logger.info(
+                        f"[Orchestrator] Input '{clean_text}' does not resolve pending slot {active_pending.missing_slots} "
+                        f"and is not an explicit command ({res.reason}). Keeping pending interaction {active_gid} and re-prompting."
+                    )
+                    return OrchestrationDecision(
+                        decision_type=OrchestrationDecisionType.CLARIFICATION_REQUIRED,
+                        execution_route=ExecutionRoute.CLARIFICATION_REQUIRED,
+                        execution_mode=ExecutionMode.PLANNED,
+                        delegate="PendingInteractionManager",
+                        command=clean_text,
+                        source=norm_source,
+                        request_id=req_id,
+                        target_goal_id=active_gid,
+                        target_task_id=active_pending.task_id,
+                        classification="ACTION",
+                        intent_type="clarification_needed",
+                        reason="INVALID_SLOT_INPUT_PRESERVE_PENDING",
+                        deterministic_response=re_prompt,
+                        metadata=turn_meta
+                    )
                 logger.info(
                     f"[Orchestrator] Input '{clean_text}' does NOT belong to active goal {active_gid} "
                     f"(reason={res.reason}). Routing independently as a NEW_TASK without absorbing slots."
                 )
+                if active_pending and is_explicit_cmd:
+                    pim.cancel(active_pending.goal_id, session_id=turn_session_id)
 
         # 4. Intent Classification & Deterministic Routing (FastRouter & Harness Delegate)
         clean_addressed = normalize_addressing(clean_text).strip()
@@ -1238,10 +1277,22 @@ class Orchestrator:
             )
             logger.info(f"[Orchestrator] Incomplete action requiring clarification: '{clean_text}' (missing_slots={missing_slots})")
 
-            # Register PendingInteraction so subsequent user utterance resumes this exact task/session context
-            pim = self._get_pending_manager()
             g_id = f"goal_{uuid.uuid4().hex[:8]}"
             t_id = f"task_{uuid.uuid4().hex[:8]}"
+            wf_type = "whatsapp_send" if ("whatsapp" in clean_text.lower() or "message" in clean_text.lower() or known_entities.get("contact")) else "GENERIC"
+            slot_name = missing_slots[0] if missing_slots else "message"
+            slot_type = "MESSAGE_TEXT" if slot_name in ("message", "msg", "body") else "TEXT"
+            logger.info(
+                f"[PENDING_INTERACTION]\n"
+                f"workflow={wf_type}\n"
+                f"goal_id={g_id}\n"
+                f"task_id={t_id}\n"
+                f"slot={slot_name}\n"
+                f"slot_type={slot_type}"
+            )
+
+            # Register PendingInteraction so subsequent user utterance resumes this exact task/session context
+            pim = self._get_pending_manager()
             from core.pending_interaction import PendingInteraction
             pending_obj = PendingInteraction(
                 goal_id=g_id,
@@ -1251,9 +1302,13 @@ class Orchestrator:
                 prompt_question=q_text,
                 missing_slots=list(missing_slots),
                 missing_inputs=list(missing_slots),
+                expected_input_types={slot_name: slot_type},
                 known_entities=dict(known_entities),
                 resolved_inputs=dict(known_entities),
-                next_expected_input=missing_slots[0] if missing_slots else None,
+                workflow_type=wf_type,
+                action="whatsapp_send" if wf_type == "whatsapp_send" else None,
+                waiting_for=slot_name,
+                next_expected_input=slot_name,
                 session_id=turn_meta.get("session_id", "default_session"),
                 created_at=time.time()
             )

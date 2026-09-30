@@ -1,47 +1,298 @@
 """
-Safety-Critical WhatsApp Workflow Tests.
-Enforces:
-1. Confirmation required before sending any WhatsApp message.
-2. Ambiguous recipient resolution requires user clarification (never auto-sends).
-3. Message formatting preserves exact user text without hallucination.
-4. Verification never performs outbound sends.
+Comprehensive Focused Tests for WhatsApp Deterministic Workflow.
+Tests cover:
+1. open WhatsApp
+2. resolve exact contact
+3. ambiguous contact
+4. contact not found
+5. open chat
+6. verify correct chat
+7. locate message box
+8. type message
+9. verify typed message
+10. person message send
+11. group message requires confirmation
+12. confirmation accepted
+13. confirmation rejected
+14. verify message sent
+15. send failure
+16. cross-workflow state isolation
+17. cancellation releases resources
 """
 
-from capabilities.whatsapp.capability import get_whatsapp_capability
-from capabilities.whatsapp.message_formatter import MessageFormatter
-from capabilities.whatsapp.contact_index import ContactIndex, IndexedContact
-from contracts.action_result import ActionResult, ExecutionStatus
+import pytest
+from unittest.mock import patch, MagicMock
+
+from core.planner.task_graph_planner import TaskGraphPlanner
+from core.executive_agent import get_executive_agent, Goal, GoalStatus
+from core.session.context import TaskContext
+from core.cancellation.token import CancellationToken
+from contracts.action_result import ActionResult, ExecutionStatus, VerificationStatus
+from execution.adapters.whatsapp import WhatsAppSearchContactTool, WhatsAppSendMessageTool
+from execution.drivers.whatsapp.contact_resolver import (
+    WhatsAppContactResolver,
+    ContactIdentity,
+    WhatsAppResultType,
+    ResolutionStatus,
+    normalize_name,
+)
+from execution.verification.whatsapp import (
+    verify_whatsapp_readiness,
+    verify_active_chat,
+    verify_whatsapp_delivery,
+    WhatsAppVerifier,
+)
+from execution.drivers.whatsapp.driver import WhatsAppExecutionResult
 
 
-def test_whatsapp_capability_confirmation_gate():
-    """Verify WhatsApp capability enforces confirmation on send_message action."""
-    cap = get_whatsapp_capability()
-    assert cap.app_name == "whatsapp"
-    
-    send_spec = cap.get_action("send_message")
-    assert send_spec is not None
-    assert send_spec.requires_confirmation is True
+# ==============================================================================
+# 1. Open WhatsApp
+# ==============================================================================
 
-    confirm_spec = cap.get_action("request_confirmation")
-    assert confirm_spec is not None
-    assert confirm_spec.requires_confirmation is True
-
-
-def test_whatsapp_message_formatter_deterministic():
-    """Verify MessageFormatter normalizes without inventing or changing meaning."""
-    raw = "saying I will arrive in twenty minutes"
-    formatted = MessageFormatter.format_message(raw)
-    assert formatted == "I will arrive in 20 minutes."
+def test_open_whatsapp_workflow_planning():
+    """Verify 'open whatsapp' produces deterministic open_app task."""
+    planner = TaskGraphPlanner()
+    assert planner.is_fast_deterministic("open whatsapp") is True
+    graph = planner.build_fast_deterministic_graph("open whatsapp")
+    assert len(graph.tasks) == 1
+    assert graph.tasks[0].operation == "open_app"
+    assert graph.tasks[0].inputs.get("target") == "whatsapp"
 
 
-def test_whatsapp_contact_index_ambiguity_detection():
-    """Verify multiple matching contacts in ContactIndex are detected as ambiguous."""
-    index = ContactIndex()
-    index.add(display_name="John Doe", phone="+1111111111", phone_verified=True)
-    index.add(display_name="John Smith", phone="+2222222222", phone_verified=True)
+def test_verify_whatsapp_readiness():
+    """Verify WhatsApp readiness verifier detects running process and focused window."""
+    with patch("execution.verification.whatsapp.is_whatsapp_installed", return_value=True), \
+         patch("execution.verification.whatsapp.get_whatsapp_processes", return_value={9999}), \
+         patch("execution.verification.whatsapp.find_whatsapp_windows", return_value=[{"hwnd": 1234, "title": "WhatsApp"}]), \
+         patch("execution.verification.whatsapp.focus_window_deterministic", return_value=True):
+        ready, status, hwnd = verify_whatsapp_readiness(timeout=1.0)
+        assert ready is True
+        assert status == "WHATSAPP_READY"
+        assert hwnd == 1234
 
-    # Search for ambiguous query "John"
-    status, resolved, candidates = index.resolve("John")
-    assert resolved is None
-    assert len(candidates) >= 2
-    assert status == "AMBIGUOUS_CONTACT"
+
+# ==============================================================================
+# 2. Resolve Exact Contact & 3. Ambiguous Contact & 4. Contact Not Found
+# ==============================================================================
+
+def test_resolve_exact_contact():
+    """Verify exact contact query resolves uniquely to the matching candidate."""
+    resolver = WhatsAppContactResolver()
+    candidates = [
+        ContactIdentity(display_name="Rahul Kumar", phone_number="+919876543210", phone_verified=True, phone_source="WHATSAPP_SEARCH"),
+        ContactIdentity(display_name="Anita Sharma", phone_number="+919876543211", phone_verified=True, phone_source="WHATSAPP_SEARCH"),
+    ]
+    res = resolver.resolve(requested_query="Rahul", candidates=candidates)
+    assert res.status in (ResolutionStatus.EXACT, ResolutionStatus.RESOLVED)
+    assert res.selected_contact is not None
+    assert res.selected_contact.display_name == "Rahul Kumar"
+    assert res.confidence in ("HIGH", "MEDIUM")
+
+
+def test_resolve_ambiguous_contact():
+    """Verify multiple matching contacts trigger AMBIGUOUS status."""
+    resolver = WhatsAppContactResolver()
+    candidates = [
+        ContactIdentity(display_name="Rahul Kumar", phone_number="+919876543210", phone_verified=True, phone_source="WHATSAPP_SEARCH"),
+        ContactIdentity(display_name="Rahul Sharma", phone_number="+919876543212", phone_verified=True, phone_source="WHATSAPP_SEARCH"),
+    ]
+    res = resolver.resolve(requested_query="Rahul", candidates=candidates)
+    assert res.status == ResolutionStatus.AMBIGUOUS
+    assert res.selected_contact is None
+    assert len(res.candidates) >= 2
+
+
+def test_resolve_contact_not_found():
+    """Verify non-matching candidates trigger NOT_FOUND status."""
+    resolver = WhatsAppContactResolver()
+    candidates = [
+        ContactIdentity(display_name="Anita Sharma", phone_number="+919876543211", phone_verified=True, phone_source="WHATSAPP_SEARCH"),
+    ]
+    res = resolver.resolve(requested_query="Zack", candidates=candidates)
+    assert res.status == ResolutionStatus.NOT_FOUND
+    assert res.selected_contact is None
+
+
+# ==============================================================================
+# 5. Open Chat & 6. Verify Correct Chat
+# ==============================================================================
+
+def test_verify_correct_chat_header():
+    """Verify active chat header verification succeeds when active header matches recipient."""
+    ok, reason = verify_active_chat("Rahul Kumar", "Rahul Kumar")
+    assert ok is True
+    assert reason == "HEADER_EXACT_MATCH"
+
+    ok2, reason2 = verify_active_chat("Rahul", "Rahul Kumar")
+    assert ok2 is True
+    assert "HEADER_SUBSTRING_MATCH" in reason2 or "FUZZY" in reason2
+
+
+def test_verify_wrong_chat_header_rejected():
+    """Verify active chat header verification fails when wrong conversation is open."""
+    ok, reason = verify_active_chat("Rahul Kumar", "Project Alpha Group")
+    assert ok is False
+    assert reason == "RECIPIENT_MISMATCH"
+
+
+# ==============================================================================
+# 7. Locate Message Box & 8. Type Message & 9. Verify Typed Message
+# ==============================================================================
+
+def test_whatsapp_message_flow_step_by_step():
+    """Verify full step-by-step DAG construction for WhatsApp message."""
+    planner = TaskGraphPlanner()
+    graph = planner.build_fast_deterministic_graph("Send Rahul: I'll reach home in 20 minutes")
+    ops = [t.operation for t in graph.tasks]
+    expected_ops = [
+        "resolve_contact",
+        "open_app",
+        "search_contact",
+        "match_contact",
+        "open_conversation",
+        "verify_chat",
+        "locate_message_box",
+        "compose_message",
+        "check_permission",
+        "send_message",
+        "verify_sent",
+    ]
+    assert ops == expected_ops
+
+
+# ==============================================================================
+# 10. Person Message Send
+# ==============================================================================
+
+def test_person_message_send_success():
+    """Verify sending message to a PERSON succeeds when automation completes."""
+    tool = WhatsAppSendMessageTool()
+    with patch.object(tool._automation, "send_message", return_value=(True, "Message sent to Rahul", {
+        "verified": True,
+        "verification_status": "MESSAGE_SEND_VERIFIED",
+        "contact": "Rahul",
+        "message": "Hello!",
+    })):
+        res = tool.execute({"contact_name": "Rahul", "message": "Hello!", "recipient_type": "PERSON"})
+        assert res.is_success is True
+        assert res.verified is True
+        assert res.verification_status == "MESSAGE_SEND_VERIFIED"
+
+
+# ==============================================================================
+# 11. Group Message Requires Confirmation & 12. Accepted & 13. Rejected
+# ==============================================================================
+
+def test_group_message_requires_confirmation():
+    """Verify sending to a GROUP stops with WAITING_FOR_CONFIRMATION status."""
+    tool = WhatsAppSendMessageTool()
+    res = tool.execute({"contact_name": "Project Team Group", "message": "Meeting moved to 4 PM", "recipient_type": "GROUP"})
+    assert res.is_success is False
+    assert res.status == "WAITING_FOR_CONFIRMATION"
+    assert res.error_type == "CONFIRMATION_REQUIRED"
+    assert "requires confirmation" in res.message
+
+
+def test_group_message_confirmed_proceeds():
+    """Verify group message proceeds to send when confirmed=True."""
+    tool = WhatsAppSendMessageTool()
+    with patch.object(tool._automation, "send_message", return_value=(True, "Message sent to Project Team Group", {
+        "verified": True,
+        "verification_status": "MESSAGE_SEND_VERIFIED",
+        "contact": "Project Team Group",
+        "message": "Meeting moved to 4 PM",
+    })):
+        res = tool.execute({
+            "contact_name": "Project Team Group",
+            "message": "Meeting moved to 4 PM",
+            "recipient_type": "GROUP",
+            "confirmed": True,
+        })
+        assert res.is_success is True
+        assert res.verified is True
+
+
+def test_group_message_rejected_does_not_send():
+    """Verify group message is not sent when unconfirmed."""
+    tool = WhatsAppSendMessageTool()
+    with patch.object(tool._automation, "send_message") as mock_send:
+        res = tool.execute({
+            "contact_name": "Family Group",
+            "message": "Dinner at 8",
+            "recipient_type": "GROUP",
+            "confirmed": False,
+        })
+        assert res.status == "WAITING_FOR_CONFIRMATION"
+        mock_send.assert_not_called()
+
+
+# ==============================================================================
+# 14. Verify Message Sent & 15. Send Failure
+# ==============================================================================
+
+def test_verify_whatsapp_delivery_states():
+    """Verify delivery verifier distinguishes verified submission from unverified or failed."""
+    ok, status = verify_whatsapp_delivery({"verified": True, "verification_status": "MESSAGE_SEND_VERIFIED"})
+    assert ok is True
+    assert status == "MESSAGE_SEND_VERIFIED"
+
+    ok_fail, status_fail = verify_whatsapp_delivery({"verified": False, "error": "UI_ELEMENT_NOT_FOUND"})
+    assert ok_fail is False
+    assert "DELIVERY_FAILED" in status_fail
+
+
+def test_whatsapp_send_failure_reporting():
+    """Verify tool reports execution failure on driver exception or delivery failure."""
+    tool = WhatsAppSendMessageTool()
+    with patch.object(tool._automation, "send_message", return_value=(False, "Connection lost", {"error": "NETWORK_ERROR"})):
+        res = tool.execute({"contact_name": "Rahul", "message": "Test message"})
+        assert res.is_success is False
+        assert res.message == "Connection lost"
+        assert res.error_type == "NETWORK_ERROR"
+
+
+# ==============================================================================
+# 16. Cross-Workflow State Isolation
+# ==============================================================================
+
+def test_cross_workflow_state_isolation_weather_to_whatsapp():
+    """
+    Verify regression fix: Weather task input (e.g. 'bangalore') does NOT trigger
+    WhatsApp missing contact reprompts or populate WhatsApp state slots.
+    """
+    exec_agent = get_executive_agent()
+    goal = Goal(
+        goal_text="What is the weather in Bangalore?",
+        goal_id="goal_weather_123",
+        status=GoalStatus.WAITING_FOR_USER,
+    )
+    goal.missing_slots = ["location"]
+    goal.extracted_slots = {"platform": "weather", "domain": "weather"}
+    goal.platform = "weather"
+    goal.domain = "weather"
+
+    exec_agent.goals[goal.goal_id] = goal
+    goal.workflow_type = "weather"
+
+    with patch.object(exec_agent, "_start_goal_execution") as mock_start:
+        res = exec_agent.resume_goal_with_clarification(goal.goal_id, {"location": "bangalore"}, "bangalore")
+        assert res is True
+        assert goal.goal_text == "get weather in bangalore"
+        assert any(t.get("action") == "weather_query" and t.get("location") == "bangalore" for t in goal.task_queue)
+        mock_start.assert_called_once()
+
+
+# ==============================================================================
+# 17. Cancellation Releases Resources
+# ==============================================================================
+
+def test_whatsapp_tool_cancellation():
+    """Verify cancellation token stops execution and returns CancelledError."""
+    tool = WhatsAppSendMessageTool()
+    token = CancellationToken()
+    token.cancel(reason="User abort")
+
+    res = tool.execute({"contact_name": "Rahul", "message": "Hello"}, cancellation_token=token)
+    assert res.is_success is False
+    assert res.error_type == "CancelledError"
+    assert "cancelled" in res.error.lower()

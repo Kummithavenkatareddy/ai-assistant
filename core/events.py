@@ -84,6 +84,7 @@ def emit_event(state: str, data: Optional[Dict[str, Any]] = None) -> None:
     # Publish to central EventBus
     get_event_bus().publish(f"state:{state}", payload)
     get_event_bus().publish("system_state", payload)
+    get_event_bus().publish(state, payload)
 
 
 def emit_chain_event(event_type: str, data: Optional[Dict[str, Any]] = None) -> None:

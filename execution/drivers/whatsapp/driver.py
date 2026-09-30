@@ -130,7 +130,7 @@ def find_whatsapp_windows(wa_pids: Optional[set] = None) -> List[Dict[str, Any]]
     hdesk = None
     if u32:
         try:
-            hdesk = u32.OpenDesktopW("default", 0, False, 0x01FF)
+            hdesk = u32.OpenInputDesktop(0, False, 0x01FF)
             if hdesk:
                 u32.SetThreadDesktop(hdesk)
         except Exception:

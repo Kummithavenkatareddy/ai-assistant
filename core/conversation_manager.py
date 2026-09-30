@@ -122,6 +122,7 @@ def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
             intent_type = fast_res.get("intent_type", "")
             if intent_type in (
                 "spotify_compound_play", "spotify_search", "spotify_play",
+                "spotify_next", "spotify_prev", "spotify_pause", "spotify_resume",
                 "whatsapp_send", "browser_open", "browser_compound_search",
                 "open_app", "system_action", "media_control"
             ):
@@ -965,11 +966,13 @@ class ConversationManager:
         self,
         original_command: str,
         execution_results: List[Dict[str, Any]],
-        goal_status: Optional[str] = None
+        goal_status: Optional[str] = None,
+        goal_result: Optional[Any] = None,
     ) -> str:
         """
-        Synthesizes a state-aware natural spoken response based on verified execution results.
-        Enforces invariant: ONLY returns success response if goal_status is COMPLETED and execution_results are fully verified.
+        Synthesizes a state-aware natural spoken response based on authoritative goal result.
+        Uses goal intent rather than intermediate task results to formulate the response.
+        Enforces invariant: ONLY returns success response if goal_status is COMPLETED/VERIFIED and execution_results are fully verified.
         """
         if goal_status in ("WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION"):
             return "Waiting for your input to continue."
@@ -977,6 +980,15 @@ class ConversationManager:
             return "The action is currently paused."
         if goal_status == "CANCELLED":
             return "The action was cancelled."
+
+        # Extract structured goal metadata if provided
+        gr_dict: Dict[str, Any] = {}
+        if goal_result is not None:
+            gr_dict = goal_result.to_dict() if hasattr(goal_result, "to_dict") else dict(goal_result)
+
+        intent = gr_dict.get("intent", "")
+        artifacts = gr_dict.get("artifacts", {})
+        query = gr_dict.get("requested_query", "")
 
         has_results = bool(execution_results)
         def _is_res_ok(r: Any) -> bool:
@@ -994,19 +1006,34 @@ class ConversationManager:
         all_success = has_results and all(_is_res_ok(r) for r in execution_results)
 
         valid_completed_status = (
-            goal_status in ("COMPLETED", "SUCCEEDED")
+            goal_status in ("COMPLETED", "SUCCEEDED", "VERIFIED")
+            or gr_dict.get("status") in ("COMPLETED", "SUCCEEDED", "VERIFIED")
             or goal_status is None
         )
 
-        is_spotify_playback = (
-            ("spotify" in original_command.lower() and any(w in original_command.lower() for w in ("play", "song", "listen", "search")))
+        # Detect Spotify playback intent if not explicit
+        if not intent:
+            all_actions = [str(r.get("action", "")) for r in execution_results if isinstance(r, dict)]
+            if any("spotify" in a and ("play" in a or "search" in a) for a in all_actions) or re.search(r'\b(?:play|listen\s+to)\b', original_command, re.IGNORECASE):
+                intent = "spotify_compound_play"
+            elif any("open_app" in a or "launch" in a for a in all_actions) and len(execution_results) == 1:
+                intent = "open_app"
+
+        is_spotify_transport = intent in ("spotify_pause", "spotify_resume", "spotify_next", "spotify_prev", "spotify_previous") or any(
+            isinstance(r, dict) and r.get("action") in ("spotify_pause", "spotify_resume", "spotify_next", "spotify_prev", "spotify_previous")
+            for r in execution_results
+        )
+
+        is_spotify_playback = not is_spotify_transport and (
+            intent in ("spotify_compound_play", "spotify_play")
+            or ("spotify" in original_command.lower() and any(w in original_command.lower() for w in ("play", "song", "listen", "search")))
             or any(
-                isinstance(r, dict) and str(r.get("action", "")).startswith("spotify_")
+                isinstance(r, dict) and ("spotify" in str(r.get("action", "")))
                 for r in execution_results
             )
         )
 
-        if not all_success or not valid_completed_status:
+        if not all_success or not valid_completed_status or gr_dict.get("status") == "FAILED":
             last_err = ""
             for r in reversed(execution_results):
                 if isinstance(r, dict) and not _is_res_ok(r):
@@ -1020,46 +1047,75 @@ class ConversationManager:
                     if err_candidate:
                         last_err = err_candidate
                         break
+            if is_spotify_transport:
+                return "Sorry, I couldn't control Spotify playback." if not last_err else f"Sorry, I couldn't control Spotify playback: {last_err}"
             if is_spotify_playback:
                 return "Sorry, I couldn't play that on Spotify." if not last_err else f"Sorry, I couldn't play that on Spotify: {last_err}"
             if last_err:
                 return f"Sorry, the action failed: {last_err}"
             return "Sorry, I couldn't complete that action."
 
+        # Branch 0.8: Spotify transport controls (pause, resume, next, previous)
+        if is_spotify_transport:
+            if intent == "spotify_pause" or any(isinstance(r, dict) and r.get("action") == "spotify_pause" for r in execution_results):
+                return "Pausing Spotify."
+            if intent == "spotify_resume" or any(isinstance(r, dict) and r.get("action") == "spotify_resume" for r in execution_results):
+                return "Resuming Spotify."
+            if intent == "spotify_next" or any(isinstance(r, dict) and r.get("action") == "spotify_next" for r in execution_results):
+                return "Skipping to next track."
+            if intent in ("spotify_prev", "spotify_previous") or any(isinstance(r, dict) and r.get("action") in ("spotify_prev", "spotify_previous") for r in execution_results):
+                return "Skipping to previous track."
+
+        # Branch 1: Spotify playback (Highest priority for playback goals)
         if is_spotify_playback:
             track = ""
-            for r in execution_results:
-                if isinstance(r, dict):
-                    track = r.get("_current_track") or r.get("track") or r.get("parameters", {}).get("_current_track", "")
-                    if track:
+            track_info = artifacts.get("selected_track")
+            if isinstance(track_info, dict):
+                track = track_info.get("title") or track_info.get("name") or ""
+            elif isinstance(track_info, str):
+                track = track_info
+            if not track:
+                track = artifacts.get("playing_track") or ""
+            if not track:
+                for r in execution_results:
+                    if isinstance(r, dict):
+                        track = r.get("_current_track") or r.get("track") or r.get("parameters", {}).get("_current_track", "")
+                        if track:
+                            break
+
+            if not query:
+                for r in execution_results:
+                    if isinstance(r, dict) and r.get("query"):
+                        query = str(r["query"])
                         break
-            q = ""
-            for r in execution_results:
-                if isinstance(r, dict) and r.get("query"):
-                    q = r.get("query")
-                    break
-            if not q:
+            if not query:
                 m_q = re.search(r'\bplay\s+(.+?)(?:\s+(?:on|in)\s+spotify|\s+songs?|$)', original_command, re.IGNORECASE)
                 if m_q:
-                    q = m_q.group(1).strip()
-            if track and track != "None":
+                    query = m_q.group(1).strip()
+
+            if track and track != "None" and track.lower() != "spotify":
                 return f"Playing {track} on Spotify."
-            if q:
-                return f"Playing {q} on Spotify."
+            if query:
+                return f"Playing {query} on Spotify."
             return "Playing on Spotify."
 
-        # Deterministic response for open_app / launch_app actions
-        is_open_app = any(
-            isinstance(r, dict) and r.get("action") in ("open_app", "launch_app")
-            for r in execution_results
+        # Branch 2: Deterministic response for open_app / launch_app actions
+        # (ONLY for goals whose primary intent was opening an app, never for compound playback)
+        is_open_app = (
+            intent in ("open_app", "launch_app")
+            or (
+                any(isinstance(r, dict) and r.get("action") in ("open_app", "launch_app", "desktop.open_app") for r in execution_results)
+                and not any(w in original_command.lower() for w in ("play", "listen", "song"))
+            )
         )
         if is_open_app:
-            target_app = ""
-            for r in execution_results:
-                if isinstance(r, dict) and r.get("action") in ("open_app", "launch_app"):
-                    target_app = r.get("app") or r.get("target") or r.get("parameters", {}).get("app") or r.get("parameters", {}).get("target", "")
-                    if target_app:
-                        break
+            target_app = artifacts.get("target_app") or ""
+            if not target_app:
+                for r in execution_results:
+                    if isinstance(r, dict) and r.get("action") in ("open_app", "launch_app", "desktop.open_app"):
+                        target_app = r.get("app") or r.get("target") or r.get("parameters", {}).get("app") or r.get("parameters", {}).get("target", "")
+                        if target_app:
+                            break
             if not target_app:
                 m_app = re.search(r'\b(?:open|launch|start)\s+(.+)$', original_command, re.IGNORECASE)
                 if m_app:

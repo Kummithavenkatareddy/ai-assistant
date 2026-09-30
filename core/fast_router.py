@@ -95,8 +95,8 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
     norm_text = normalize_addressing(text)
     clean_text = norm_text.lower().strip().rstrip(".!?")
 
-    # Strip conversational transition prefixes (e.g. "now", "please", "then", "just", "so", "next")
-    m_trans = re.match(r'^(?:now|please|then|just|so|next)[,:\s]+\s*', clean_text, re.IGNORECASE)
+    # Strip conversational transition prefixes (e.g. "can you", "could you", "now", "please", "then", "just", "so", "next,")
+    m_trans = re.match(r'^(?:can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|would\s+you(?:\s+please)?|will\s+you(?:\s+please)?|now|please|then|just|so|next(?=[,:]|\s+(?:can|could|would|will|please|open|launch|start|search|play|go|visit|send|do|run|create|write)))[,:\s]+\s*', clean_text, re.IGNORECASE)
     if m_trans:
         trans_stripped = clean_text[m_trans.end():].strip()
         if trans_stripped:
@@ -210,8 +210,83 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
             "required_resources": ["chrome_window", "DESKTOP_INPUT", "NETWORK"]
         }
 
-    # 2.5 Spotify Fast-Path & Compound Playback
+    # 2.5 Spotify Fast-Path & Playback Controls
+    # AUTHORITATIVE PRECEDENCE RULE: Transport control MUST be checked BEFORE compound search/play.
 
+    # 2.5.1 Transport Controls (pause, resume, next, previous)
+    SPOTIFY_PAUSE_COMMANDS = {
+        "pause", "pause spotify", "pause music", "pause the music", "stop music", "stop spotify",
+    }
+    SPOTIFY_RESUME_COMMANDS = {
+        "play", "resume", "resume spotify", "resume music", "resume the music",
+        "play music", "unpause", "unpause spotify",
+    }
+    SPOTIFY_NEXT_COMMANDS = {
+        "next", "next song", "next track",
+        "play next", "play next song", "play next track",
+        "skip", "skip song", "skip track", "next music",
+    }
+    SPOTIFY_PREV_COMMANDS = {
+        "previous", "previous song", "previous track",
+        "prev", "prev song", "prev track",
+        "play previous", "play previous song", "play previous track",
+        "go back a song", "previous music",
+    }
+
+    if clean_text in SPOTIFY_PAUSE_COMMANDS:
+        logger.info("[FastRouter] Matched Spotify pause")
+        return {
+            "classification": "ACTION",
+            "intent_type": "spotify_pause",
+            "plan": [{"action": "spotify_pause", "shortcut": "pause", "target": "spotify"}],
+            "response": "Pausing Spotify.",
+            "required_resources": ["spotify", "DESKTOP_INPUT"]
+        }
+
+    if clean_text in SPOTIFY_RESUME_COMMANDS:
+        logger.info("[FastRouter] Matched Spotify resume/play")
+        return {
+            "classification": "ACTION",
+            "intent_type": "spotify_resume",
+            "plan": [{"action": "spotify_resume", "shortcut": "resume", "target": "spotify"}],
+            "response": "Resuming Spotify.",
+            "required_resources": ["spotify", "DESKTOP_INPUT"]
+        }
+
+    if clean_text in SPOTIFY_NEXT_COMMANDS:
+        logger.info("[FastRouter] Matched Spotify next track")
+        return {
+            "classification": "ACTION",
+            "intent_type": "spotify_next",
+            "plan": [{"action": "spotify_next", "shortcut": "next_track", "target": "spotify"}],
+            "response": "Skipping to next track.",
+            "required_resources": ["spotify", "DESKTOP_INPUT"]
+        }
+
+    if clean_text in SPOTIFY_PREV_COMMANDS:
+        logger.info("[FastRouter] Matched Spotify previous track")
+        return {
+            "classification": "ACTION",
+            "intent_type": "spotify_prev",
+            "plan": [{"action": "spotify_prev", "shortcut": "previous_track", "target": "spotify"}],
+            "response": "Skipping to previous track.",
+            "required_resources": ["spotify", "DESKTOP_INPUT"]
+        }
+
+    # 2.5.2 "play the first result" / "play result"
+    if re.match(r'^play\s+(?:the\s+)?(?:first\s+)?result$', clean_text, re.IGNORECASE):
+        logger.info("[FastRouter] Matched Spotify play first result")
+        return {
+            "classification": "ACTION",
+            "intent_type": "spotify_play",
+            "plan": [
+                {"action": "spotify_play", "target": "spotify"}
+            ],
+            "response": "Playing result.",
+            "required_resources": ["spotify", "DESKTOP_INPUT"]
+        }
+
+    # 2.5.3 Spotify Compound Playback (Search + Select + Play)
     # Pattern A: "open/launch/start spotify and play/listen to <query>"
     m_spotify_compound = re.match(
         r'^(?:open|launch|start)\s+spotify\s+(?:and|then|\,)\s+(?:play|listen\s+to)\s+(.+)$',
@@ -243,6 +318,13 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
         re.IGNORECASE
     )
 
+    SPOTIFY_QUERY_EXCLUSIONS = (
+        "spotify", "music", "the music", "result", "the first result", "first result", "the result",
+        "next", "next song", "next track", "play next", "play next song", "play next track",
+        "previous", "previous song", "previous track", "play previous", "play previous song", "play previous track", "prev",
+        "pause", "resume"
+    )
+
     query = None
     if m_spotify_compound:
         query = m_spotify_compound.group(1).strip()
@@ -254,7 +336,7 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
         query = (m_spotify_music.group(1) or m_spotify_music.group(2) or m_spotify_music.group(3)).strip()
     elif m_spotify_direct:
         cand = m_spotify_direct.group(1).strip()
-        if cand.lower() not in ("spotify", "music", "the music", "result", "the first result", "first result", "the result"):
+        if cand.lower() not in SPOTIFY_QUERY_EXCLUSIONS:
             query = cand
 
     if query:
@@ -274,14 +356,14 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
             "required_resources": ["spotify", "DESKTOP_INPUT"]
         }
 
-    # Pattern E: "search spotify for <query>" or "search for <query> on spotify"
+    # 2.5.4 Pattern E: Spotify Search Only
     m_spotify_search = re.match(
-        r'^(?:search\s+spotify\s+for|search\s+for\s+(.+?)\s+on\s+spotify)\s*(.+)?$',
+        r'^(?:search\s+spotify\s+for\s+(.+)|search\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+spotify|search\s+spotify\s+(.+))$',
         clean_text,
         re.IGNORECASE
     )
     if m_spotify_search:
-        q = (m_spotify_search.group(1) or m_spotify_search.group(2) or "").strip()
+        q = (m_spotify_search.group(1) or m_spotify_search.group(2) or m_spotify_search.group(3) or "").strip()
         if q:
             logger.info(f"[FastRouter] Matched Spotify search for query='{q}'")
             return {
@@ -294,19 +376,6 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
                 "response": f"Searching Spotify for {q}.",
                 "required_resources": ["spotify", "DESKTOP_INPUT"]
             }
-
-    # Pattern F: "play the first result" / "play result"
-    if re.match(r'^play\s+(?:the\s+)?(?:first\s+)?result$', clean_text, re.IGNORECASE):
-        logger.info("[FastRouter] Matched Spotify play first result")
-        return {
-            "classification": "ACTION",
-            "intent_type": "spotify_play",
-            "plan": [
-                {"action": "spotify_play", "target": "spotify"}
-            ],
-            "response": "Playing result.",
-            "required_resources": ["spotify", "DESKTOP_INPUT"]
-        }
 
     # 3. Direct App Launch Fast-Path
     # Guard: do NOT match if text contains chaining connectors or extra action verbs

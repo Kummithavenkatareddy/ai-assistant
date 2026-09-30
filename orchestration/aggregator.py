@@ -160,6 +160,7 @@ class TaskResultAggregator:
             "waiting_branches": waiting_branches,
             "branch_summaries": branch_summaries,
             "artifacts": all_artifacts,
+            "tasks_completed": [t.task_id for t in all_tasks if t.status == TaskStatus.COMPLETED],
         }
 
     def _summarize_branch(self, wf_name: str, tasks: List[TaskNode]) -> str:

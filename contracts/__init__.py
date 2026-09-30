@@ -46,6 +46,15 @@ from contracts.task_graph import (
     ExecutionMetadata,
     VerificationResult,
 )
+from contracts.browser import (
+    BrowserActionType,
+    SemanticElement,
+    SemanticDOM,
+    BrowserAction,
+    BrowserActionResult,
+    BrowserTaskState,
+    BrowserTaskResult,
+)
 
 __all__ = [
     # Action result
@@ -88,4 +97,12 @@ __all__ = [
     "AgentAssignment",
     "ExecutionMetadata",
     "VerificationResult",
+    # Browser contracts
+    "BrowserActionType",
+    "SemanticElement",
+    "SemanticDOM",
+    "BrowserAction",
+    "BrowserActionResult",
+    "BrowserTaskState",
+    "BrowserTaskResult",
 ]

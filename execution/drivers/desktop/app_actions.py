@@ -172,6 +172,15 @@ def verify_active_app(target: str, timeout: float = 5.0) -> bool:
         is_ready, _, _ = verify_spotify_readiness(timeout=timeout)
         return is_ready
 
+    # WhatsApp-specific readiness check
+    if target_clean == "whatsapp":
+        try:
+            from execution.verification.whatsapp import verify_whatsapp_readiness
+            is_ready, _, _ = verify_whatsapp_readiness(timeout=timeout)
+            return is_ready
+        except Exception:
+            pass
+
     try:
         import win32gui, win32process, win32api, win32con
         HAS_WIN32 = True
@@ -261,8 +270,18 @@ def focus_existing_window(target: str) -> bool:
         import win32gui, win32con, win32process, win32api
         found_hwnds = []
 
-        spotify_pids = set()
         if target_clean == "spotify":
+            try:
+                from execution.drivers.spotify.driver import SpotifyDriver
+                s_hwnd = SpotifyDriver.get_spotify_hwnd()
+                logger.info(f"[app_actions] SpotifyDriver.get_spotify_hwnd() = {s_hwnd}")
+                if s_hwnd:
+                    found_hwnds.append(s_hwnd)
+            except Exception as exc:
+                logger.warning(f"[app_actions] Error getting spotify hwnd: {exc}")
+
+        spotify_pids = set()
+        if target_clean == "spotify" and not found_hwnds:
             try:
                 import psutil
                 for p in psutil.process_iter(['pid', 'name']):
@@ -280,11 +299,9 @@ def focus_existing_window(target: str) -> bool:
                 except Exception:
                     p_id = 0
 
-                is_match = any(st in title for st in search_titles)
-                if target_clean == "spotify" and not is_match:
-                    # Generic Electron/Chromium classes (Chrome_WidgetWin_0/1) MUST only match if process is spotify.exe
+                if target_clean == "spotify":
                     is_spotify_proc = bool(spotify_pids and p_id in spotify_pids)
-                    if is_spotify_proc or cls_name == "SpotifyMainWindow":
+                    if is_spotify_proc:
                         is_hung = False
                         try:
                             import ctypes
@@ -292,35 +309,54 @@ def focus_existing_window(target: str) -> bool:
                                 is_hung = bool(ctypes.windll.user32.IsHungAppWindow(hwnd))
                         except Exception:
                             is_hung = False
-                        if not is_hung:
-                            is_match = True
+                        if not is_hung and cls_name != "Chrome_WidgetWin_0":
+                            found_hwnds.append(hwnd)
+                    return True
 
+                is_match = any(st in title for st in search_titles)
                 if is_match:
                     found_hwnds.append(hwnd)
             return True
 
-        win32gui.EnumWindows(enum_cb, None)
+        try:
+            win32gui.EnumWindows(enum_cb, None)
+        except Exception:
+            pass
 
         if found_hwnds:
             hwnd = found_hwnds[0]
-            if win32gui.IsIconic(hwnd):
-                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-            else:
-                win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
 
-            fore_hwnd = win32gui.GetForegroundWindow()
-            if fore_hwnd and fore_hwnd != hwnd:
-                fore_thread, _ = win32process.GetWindowThreadProcessId(fore_hwnd)
-                app_thread = win32api.GetCurrentThreadId()
-                if fore_thread != app_thread:
-                    win32process.AttachThreadInput(fore_thread, app_thread, True)
-                    win32gui.SetForegroundWindow(hwnd)
-                    win32gui.BringWindowToTop(hwnd)
-                    win32process.AttachThreadInput(fore_thread, app_thread, False)
+            # For Spotify (and any cross-desktop-boundary window), we must attach the
+            # thread to the input desktop before making any win32gui calls, because
+            # Spotify runs on the interactive desktop while our worker thread may not
+            # be attached to it — making win32gui see an "Invalid window handle".
+            import ctypes as _ctypes
+            _u32 = _ctypes.windll.user32
+            _hdesk = None
+            try:
+                _hdesk = _u32.OpenInputDesktop(0, False, 0x01FF)
+                if _hdesk:
+                    _u32.SetThreadDesktop(_hdesk)
+            except Exception:
+                pass
+
+            try:
+                if _u32.IsIconic(hwnd):
+                    _u32.ShowWindow(hwnd, 9)  # SW_RESTORE
                 else:
-                    win32gui.SetForegroundWindow(hwnd)
-            else:
-                win32gui.SetForegroundWindow(hwnd)
+                    _u32.ShowWindow(hwnd, 5)  # SW_SHOW
+
+                _u32.SetForegroundWindow(hwnd)
+                _u32.BringWindowToTop(hwnd)
+            except Exception as fe:
+                logger.debug(f"[app_actions] ctypes focus attempt failed for hwnd={hwnd}: {fe}")
+            finally:
+                if _hdesk:
+                    try:
+                        _u32.CloseDesktop(_hdesk)
+                    except Exception:
+                        pass
+
             logger.info(f"[app_actions] Win32 focused existing window for target '{target}' (hwnd={hwnd}).")
             return True
     except Exception as exc:
@@ -334,16 +370,19 @@ def open_app(target: str, retry_policy: Optional[RetryPolicy] = None, check_wind
     verifies via process handle checks, and retries on failures.
     """
     target_clean = target.lower().strip()
+    logger.info(f"[app_actions] open_app called with target='{target}', target_clean='{target_clean}'")
 
     # 1. Check if application is ALREADY OPEN -> Switch Focus!
-    if focus_existing_window(target):
-        if verify_active_app(target):
-            return ActionResult(
-                success=True,
-                pid=None,
-                execution_time=0.0,
-                output=f"Switched focus to existing {get_display_name(target)} window."
-            )
+    already_focused = focus_existing_window(target)
+    logger.info(f"[app_actions] focus_existing_window('{target}') returned {already_focused}")
+    if already_focused:
+        verify_active_app(target, timeout=2.0)
+        return ActionResult(
+            success=True,
+            pid=None,
+            execution_time=0.0,
+            output=f"Switched focus to existing {get_display_name(target)} window."
+        )
 
     if target.lower() == "chrome":
         logger.info("[app_actions] Special case: Chrome requested, delegating to browser_controller.")
@@ -398,11 +437,22 @@ def open_app(target: str, retry_policy: Optional[RetryPolicy] = None, check_wind
             _spotify_state = "SPOTIFY_STARTING"
             _spotify_last_launch_time = now
             try:
-                os.startfile("spotify:")
-                launched = True
-                logger.info("[app_actions] Launched Spotify via protocol 'spotify:'")
+                spotify_app_exe = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps\Spotify.exe")
+                if os.path.exists(spotify_app_exe):
+                    subprocess.Popen([spotify_app_exe])
+                    launched = True
+                    logger.info(f"[app_actions] Launched Spotify via '{spotify_app_exe}'")
+                else:
+                    os.startfile("spotify:")
+                    launched = True
+                    logger.info("[app_actions] Launched Spotify via protocol 'spotify:'")
             except Exception as e:
-                logger.warning(f"[app_actions] Failed protocol launch for spotify: {e}")
+                try:
+                    os.startfile("spotify:")
+                    launched = True
+                    logger.info("[app_actions] Fallback: launched Spotify via protocol 'spotify:'")
+                except Exception as ex2:
+                    logger.warning(f"[app_actions] Failed launch for spotify: {e}, fallback: {ex2}")
 
     if not launched:
         resolver = get_app_resolver()
@@ -523,3 +573,5 @@ def search(platform: str, query: str) -> bool:
 def open_chrome() -> bool:
     res = open_app("chrome")
     return res.success
+
+launch_app = open_app

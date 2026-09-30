@@ -23,6 +23,7 @@ class SlotType(str, Enum):
     FEEDBACK = "FEEDBACK"
     NUMBER = "NUMBER"
     TEXT = "TEXT"
+    MESSAGE_TEXT = "MESSAGE_TEXT"
     CUSTOM = "CUSTOM"
 
 
@@ -435,10 +436,20 @@ class SlotValidator:
                 except ValueError:
                     return False, None, None
 
-        elif type_str in ("TEXT", "MESSAGE", "QUERY", "SEARCH_QUERY", "BODY", "CUSTOM"):
+        elif type_str in ("TEXT", "MESSAGE", "MESSAGE_TEXT", "QUERY", "SEARCH_QUERY", "BODY", "CUSTOM"):
             clean = text.strip().strip("\"'")
+            if type_str in ("MESSAGE", "MESSAGE_TEXT", "TEXT"):
+                # Strip conversational prefixes if user said "tell him/her/them that ...", "saying that ...", "that ..."
+                m_pref = re.match(
+                    r'^(?:tell\s+(?:him|her|them|sam)?\s*(?:that)?|say(?:ing)?\s*(?:that)?|send\s*(?:that)?|that\s+)\s*(.+)$',
+                    clean,
+                    re.IGNORECASE
+                )
+                if m_pref and len(m_pref.group(1).strip()) > 0:
+                    clean = m_pref.group(1).strip()
             if clean:
-                return True, clean, "TEXT"
+                ret_type = "MESSAGE_TEXT" if type_str in ("MESSAGE", "MESSAGE_TEXT") else "TEXT"
+                return True, clean, ret_type
             return False, None, None
 
         return False, None, None
@@ -461,4 +472,6 @@ class SlotValidator:
             return SlotType.CONFIRMATION
         if s in ("count", "number", "amount", "quantity"):
             return SlotType.NUMBER
+        if s in ("message", "message_text", "msg", "body"):
+            return SlotType.MESSAGE_TEXT
         return SlotType.TEXT

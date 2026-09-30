@@ -156,30 +156,9 @@ class ConversationSession:
     def _on_processing_watchdog_timeout(self) -> None:
         with self._lock:
             if self.state == ConversationSessionState.PROCESSING:
-                logger.warning("[SESSION] Watchdog timeout in PROCESSING (15s) -> cancelling active task and resetting to WAITING_FOR_USER")
-                # Authoritative task & goal cancellation to free DESKTOP_INPUT and worker resources
-                try:
-                    from core.task_scheduler import get_task_scheduler
-                    sched = get_task_scheduler()
-                    active_tasks = sched.get_active_tasks()
-                    for t in active_tasks:
-                        if t.session_id == self.session_id or (self._active_request_id and t.request_id == self._active_request_id):
-                            logger.info(f"[SESSION] Watchdog cancelling stuck task_id={t.task_id} request_id={t.request_id}")
-                            sched.cancel_task(t.task_id, reason="Processing watchdog timeout (15s)")
-                except Exception as ce:
-                    logger.debug(f"[SESSION] Watchdog task cancellation error: {ce}")
-
-                try:
-                    from core.executive_agent import get_executive_agent
-                    agent = get_executive_agent()
-                    if hasattr(agent, "get_active_goals"):
-                        for g in agent.get_active_goals():
-                            if getattr(g, "session_id", None) == self.session_id or (self._active_request_id and getattr(g, "request_id", None) == self._active_request_id):
-                                logger.info(f"[SESSION] Watchdog cancelling stuck goal_id={g.goal_id}")
-                                agent.cancel_goal(goal_id=g.goal_id, reason="Processing watchdog timeout (15s)")
-                except Exception as ge:
-                    logger.debug(f"[SESSION] Watchdog goal cancellation error: {ge}")
-
+                logger.warning(
+                    "[SESSION] Watchdog timeout in PROCESSING (15s) -> resetting conversation state to WAITING_FOR_USER without cancelling background task execution."
+                )
                 self._transition_to_waiting_for_user()
 
     def _on_task_finished(self, event_type: str, data: Any) -> None:

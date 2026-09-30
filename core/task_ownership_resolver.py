@@ -292,13 +292,22 @@ class TaskOwnershipResolver:
                     )
                     if is_valid:
                         # Extra guard for contact/text confusion
-                        if exp_type == SlotType.TEXT and "contact" in missing_slots and not known_entities.get("contact"):
+                        if exp_type in (SlotType.TEXT, SlotType.MESSAGE_TEXT, "TEXT", "MESSAGE_TEXT") and "contact" in missing_slots and not known_entities.get("contact"):
                             # Don't absorb arbitrary text into message if contact is missing first
                             continue
                         filled_slots[slot_name] = norm_val
                         matched_slot = slot_name
                         matched_type = type_name
                         slot_match_score = 0.95
+                        cand_wf = getattr(cand, "workflow_type", "GENERIC")
+                        logger.info(
+                            f"[SLOT_FILLED]\n"
+                            f"workflow={cand_wf}\n"
+                            f"goal_id={cand_gid}\n"
+                            f"task_id={cand_tid}\n"
+                            f"slot={slot_name}\n"
+                            f"slot_type={type_name}"
+                        )
                         break
 
             # 2c. Direct Task Feedback / Query Revision for active search/browser workflows

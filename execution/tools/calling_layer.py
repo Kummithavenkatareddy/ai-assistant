@@ -68,13 +68,17 @@ class ToolCallingLayer:
         tool_name = request.tool_name
 
         # 0. Idempotency and Deduplication Check
+        cache_key = (
+            f"{request.request_id}:{tool_name}:{sorted((k, str(v)) for k, v in (request.arguments or {}).items())}"
+            if request.request_id else None
+        )
         with self._cache_lock:
             if request.idempotency_key and request.idempotency_key in self._idempotency_cache:
                 logger.info(f"[ToolCallingLayer] Returning cached result for idempotency_key: {request.idempotency_key}")
                 return self._idempotency_cache[request.idempotency_key]
-            if request.request_id and request.request_id in self._request_cache:
-                logger.info(f"[ToolCallingLayer] Returning cached result for request_id: {request.request_id}")
-                return self._request_cache[request.request_id]
+            if cache_key and cache_key in self._request_cache:
+                logger.info(f"[ToolCallingLayer] Returning cached result for {tool_name} (request_id: {request.request_id})")
+                return self._request_cache[cache_key]
 
         # 1. Validate Tool Existence
         tool: Optional[BaseTool] = self.registry.get(tool_name)
@@ -225,8 +229,8 @@ class ToolCallingLayer:
             with self._cache_lock:
                 if request.idempotency_key:
                     self._idempotency_cache[request.idempotency_key] = final_result
-                if request.request_id:
-                    self._request_cache[request.request_id] = final_result
+                if cache_key:
+                    self._request_cache[cache_key] = final_result
 
         return final_result
 

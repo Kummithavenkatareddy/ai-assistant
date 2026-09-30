@@ -93,6 +93,10 @@ class DesktopOpenAppTool(BaseTool):
             try:
                 from execution.drivers.desktop.app_actions import verify_active_app
                 is_active = verify_active_app(app_name)
+                if not is_active and app_name.lower() == "spotify":
+                    from execution.drivers.spotify.driver import SpotifyDriver
+                    if SpotifyDriver.get_spotify_hwnd():
+                        is_active = True
                 result.verified = is_active
                 result.verification_status = VerificationStatus.VERIFIED.value if is_active else VerificationStatus.FAILED.value
                 if is_active:

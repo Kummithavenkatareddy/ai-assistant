@@ -2,8 +2,38 @@ import uuid
 import threading
 from enum import Enum
 from typing import Optional, List, Dict, Any
-
+from dataclasses import dataclass, field
 from datetime import datetime
+
+
+@dataclass
+class GoalResult:
+    """Authoritative goal-level execution and verification result."""
+    goal_id: str
+    status: str  # VERIFIED | COMPLETED | FAILED | WAITING_FOR_USER | CANCELLED
+    intent: str = ""
+    requested_query: str = ""
+    completed_tasks: List[str] = field(default_factory=list)
+    failed_tasks: List[str] = field(default_factory=list)
+    verification: Dict[str, Any] = field(default_factory=dict)
+    artifacts: Dict[str, Any] = field(default_factory=dict)
+    details: str = ""
+    timestamp: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "goal_id": self.goal_id,
+            "status": self.status,
+            "intent": self.intent,
+            "requested_query": self.requested_query,
+            "completed_tasks": list(self.completed_tasks),
+            "failed_tasks": list(self.failed_tasks),
+            "verification": dict(self.verification),
+            "artifacts": dict(self.artifacts),
+            "details": self.details,
+            "timestamp": self.timestamp,
+        }
+
 
 class GoalStatus(str, Enum):
     """Lifecycle status enumeration for goals."""
@@ -23,6 +53,7 @@ class GoalStatus(str, Enum):
     # Transient sentinel: worker thread is still alive after supervisor timeout.
     # Goal must NOT be published as FAILED while in this state.
     ACTION_IN_PROGRESS = "ACTION_IN_PROGRESS"
+
 
 class ExecutionContext:
     """Snapshot of environment context at the time of Goal execution."""
@@ -75,7 +106,7 @@ class ExecutionContext:
 
 
 class Goal:
-    """Represents a high-level user request or sub-goal handled by the Scheduler."""
+    """Represents a discrete goal, holding its execution state, active lock, and queue of tasks."""
     def __init__(
         self,
         goal_text: str,
@@ -87,7 +118,9 @@ class Goal:
         goal_id: Optional[str] = None,
         status: Optional[str] = None,
         request_id: Optional[str] = None,
-        deterministic_response: Optional[str] = None
+        deterministic_response: Optional[str] = None,
+        intent: Optional[str] = None,
+        requested_query: Optional[str] = None,
     ) -> None:
         self.goal_id: str = goal_id or str(uuid.uuid4())
         self.request_id: Optional[str] = request_id
@@ -96,6 +129,9 @@ class Goal:
         self.priority: int = priority
         self.status: str = status or GoalStatus.QUEUED
         self.deterministic_response: Optional[str] = deterministic_response
+        self.intent: Optional[str] = intent
+        self.requested_query: Optional[str] = requested_query
+        self.artifacts: Dict[str, Any] = {}
 
         self.dependencies: List[str] = dependencies or []
         self.required_resources: List[str] = required_resources or []
@@ -122,69 +158,135 @@ class Goal:
         self.lock: threading.Lock = threading.Lock()
         self.completion_event: threading.Event = threading.Event()
 
-    @property
-    def authoritative_result(self) -> Dict[str, Any]:
+    def build_goal_result(self) -> GoalResult:
+        """
+        Builds the authoritative goal result capturing structured artifacts,
+        verification status per required milestone, and strict goal completion criteria.
+        """
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        last_res = self.execution_results[-1] if self.execution_results else {}
-        
-        # Check strict verified completion criteria
         has_results = bool(self.execution_results)
-        all_results_ok = has_results and all(
-            isinstance(r, dict)
-            and r.get("success", False) is True
-            and r.get("verified", True) is True
-            and r.get("verification_status") not in (
-                "DELIVERY_UNVERIFIED", "UNVERIFIED", "FAILED",
-                "WHATSAPP_NOT_RUNNING", "CHAT_NOT_VERIFIED",
-                "AMBIGUOUS_CONTACT", "CONTACT_NOT_FOUND"
-            )
-            for r in self.execution_results
-        )
-        last_result_ok = (
-            has_results
-            and isinstance(last_res, dict)
-            and last_res.get("success", False) is True
-            and last_res.get("verified", True) is True
-            and last_res.get("verification_status") not in (
-                "DELIVERY_UNVERIFIED", "UNVERIFIED", "FAILED",
-                "WHATSAPP_NOT_RUNNING", "CHAT_NOT_VERIFIED",
-                "AMBIGUOUS_CONTACT", "CONTACT_NOT_FOUND"
-            )
+        last_res = self.execution_results[-1] if has_results else {}
+
+        # 1. Determine intent
+        intent = self.intent or ""
+        if not intent:
+            all_actions = [str(r.get("action", "")) for r in self.execution_results if isinstance(r, dict)]
+            if any("spotify" in a and ("play" in a or "search" in a) for a in all_actions):
+                intent = "spotify_compound_play"
+            elif any("whatsapp" in a for a in all_actions):
+                intent = "whatsapp_send"
+            elif len(all_actions) == 1 and ("open_app" in all_actions[0] or "launch" in all_actions[0]):
+                intent = "open_app"
+            else:
+                intent = "generic_action"
+
+        # 2. Extract requested query
+        query = self.requested_query or ""
+        if not query:
+            for r in self.execution_results:
+                if isinstance(r, dict) and r.get("query"):
+                    query = str(r["query"])
+                    break
+        if not query:
+            import re
+            m = re.search(r'\bplay\s+(.+?)(?:\s+(?:on|in)\s+spotify|\s+songs?|$)', self.goal_text, re.IGNORECASE)
+            if m:
+                query = m.group(1).strip()
+
+        # 3. Aggregate verification checks
+        verif: Dict[str, Any] = {}
+        for r in self.execution_results:
+            if not isinstance(r, dict):
+                continue
+            act = str(r.get("action", ""))
+            v_ok = bool(r.get("verified", False))
+            if "open_app" in act or "launch" in act or "desktop" in act:
+                verif["spotify_ready"] = bool(verif.get("spotify_ready", False) or v_ok or r.get("success", False))
+            if "search" in act:
+                verif["search_verified"] = bool(verif.get("search_verified", False) or v_ok)
+            if "play" in act:
+                verif["playback_verified"] = bool(verif.get("playback_verified", False) or v_ok)
+
+        # 4. Aggregate artifacts
+        artifacts = dict(self.artifacts)
+        for r in self.execution_results:
+            if not isinstance(r, dict):
+                continue
+            data = r.get("data") if isinstance(r.get("data"), dict) else {}
+            if data.get("selected_result") and not artifacts.get("selected_track"):
+                artifacts["selected_track"] = data["selected_result"]
+            if data.get("selected_track") and not artifacts.get("selected_track"):
+                artifacts["selected_track"] = data["selected_track"]
+            if data.get("playing_track"):
+                artifacts["playing_track"] = data["playing_track"]
+            if data.get("playing") is not None:
+                artifacts["playing"] = data["playing"]
+
+        # 5. Strict verification criteria check (Requirement 5)
+        is_completed_status = self.status in (
+            GoalStatus.SUCCEEDED, GoalStatus.COMPLETED, GoalStatus.RUNNING,
+            "SUCCEEDED", "COMPLETED", "RUNNING"
         )
         no_remaining_queue = len(self.task_queue) == 0
-        is_completed_status = self.status in (GoalStatus.SUCCEEDED, GoalStatus.COMPLETED, "SUCCEEDED", "COMPLETED")
+        has_failures = bool(self.failed_tasks)
 
-        is_verified = (
-            is_completed_status
-            and (all_results_ok or last_result_ok)
-            and no_remaining_queue
-            and bool(last_res.get("success", False))
-            and bool(last_res.get("verified", True))
+        if intent in ("spotify_compound_play", "spotify_play"):
+            # Criteria: playback must be verified
+            req_playback = verif.get("playback_verified", False)
+            # If search was part of the plan, search must also be verified
+            has_search_task = any("search" in str(r.get("action", "")) for r in self.execution_results if isinstance(r, dict))
+            req_search = verif.get("search_verified", False) if has_search_task else True
+            # If open_app was part of the plan, spotify readiness must be verified
+            has_open_task = any("open_app" in str(r.get("action", "")) for r in self.execution_results if isinstance(r, dict))
+            req_ready = verif.get("spotify_ready", False) if has_open_task else True
+
+            verified = bool(is_completed_status and no_remaining_queue and not has_failures and req_playback and req_search and req_ready)
+            status = "VERIFIED" if verified else "FAILED"
+        else:
+            all_results_ok = has_results and all(
+                isinstance(r, dict)
+                and r.get("success", False) is True
+                and r.get("verified", True) is True
+                and r.get("verification_status") not in (
+                    "DELIVERY_UNVERIFIED", "UNVERIFIED", "FAILED",
+                    "WHATSAPP_NOT_RUNNING", "CHAT_NOT_VERIFIED",
+                    "AMBIGUOUS_CONTACT", "CONTACT_NOT_FOUND"
+                )
+                for r in self.execution_results
+            )
+            verified = bool(is_completed_status and no_remaining_queue and not has_failures and all_results_ok)
+            if verified:
+                status = "VERIFIED"
+            elif has_failures or self.status in (GoalStatus.FAILED, "FAILED"):
+                status = "FAILED"
+            else:
+                status = self.status
+
+        details = (
+            last_res.get("verification")
+            or last_res.get("verification_reason")
+            or last_res.get("failure_reason")
+            or self.reasoning_summary
+            or "Execution outcome"
         )
-        action_name = last_res.get("action", self.current_step or "unknown")
 
-        normalized_status = self.status
-        if is_completed_status:
-            normalized_status = "SUCCEEDED" if is_verified else "FAILED"
-        elif self.status in (GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.WAITING_FOR_CONTACT_SELECTION, "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "WAITING_FOR_CONTACT_SELECTION"):
-            normalized_status = "WAITING_FOR_USER"
-        elif self.status in (GoalStatus.PENDING, GoalStatus.QUEUED, "PENDING", "QUEUED"):
-            normalized_status = "QUEUED"
-        elif self.status in (GoalStatus.CANCELLED, "CANCELLED"):
-            normalized_status = "CANCELLED"
-        elif self.status in (GoalStatus.FAILED, "FAILED"):
-            normalized_status = "FAILED"
+        return GoalResult(
+            goal_id=self.goal_id,
+            status=status,
+            intent=intent,
+            requested_query=query,
+            completed_tasks=list(self.completed_tasks),
+            failed_tasks=list(self.failed_tasks),
+            verification=verif,
+            artifacts=artifacts,
+            details=details,
+            timestamp=timestamp,
+        )
 
-        return {
-            "goal_id": self.goal_id,
-            "status": normalized_status,
-            "action": action_name,
-            "result": {
-                "verified": is_verified,
-                "timestamp": timestamp,
-                "details": last_res.get("verification") or last_res.get("verification_reason") or last_res.get("failure_reason") or self.reasoning_summary or "Execution outcome"
-            }
-        }
+    @property
+    def authoritative_result(self) -> Dict[str, Any]:
+        """Returns the authoritative GoalResult dictionary."""
+        return self.build_goal_result().to_dict()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -194,11 +296,14 @@ class Goal:
             "parent_id": self.parent_id,
             "priority": self.priority,
             "status": self.status,
+            "intent": self.intent,
+            "requested_query": self.requested_query,
             "dependencies": list(self.dependencies),
             "required_resources": list(self.required_resources),
             "task_queue": list(self.task_queue),
             "completed_tasks": list(self.completed_tasks),
             "failed_tasks": list(self.failed_tasks),
+            "artifacts": dict(self.artifacts),
             "current_step": self.current_step,
             "retry_count": self.retry_count,
             "estimated_progress": self.estimated_progress,

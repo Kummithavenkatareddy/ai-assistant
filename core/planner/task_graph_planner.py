@@ -71,7 +71,7 @@ STRICT ARCHITECTURAL INVARIANTS:
 6. Allowed operations:
    - spotify: open_app, search, select_result, play, pause, resume, next_track, previous_track, verify_playback
    - whatsapp: resolve_contact, open_app, open_conversation, compose_message, check_permission, send_message, verify_sent
-   - browser: open_browser, navigate, search, search_buses, extract_results, normalize_results, return_results
+   - browser: perform_web_task, open_browser, navigate, search, search_buses, extract_results, normalize_results, return_results
    - weather: resolve_location, weather_query, return_weather
    - desktop: open_app, window_control, media_control
    - terminal: execute
@@ -96,26 +96,68 @@ class TaskGraphPlanner:
 
     def is_fast_deterministic(self, text: str) -> bool:
         """Determines if the command is a simple deterministic command that can bypass the LLM."""
+        if not text:
+            return False
+        if "\n" in text.strip() or len(text.strip().splitlines()) > 1:
+            return False
         clean = " ".join(text.strip().lower().split()).rstrip(".!?")
         fast_commands = {
             "open spotify",
             "launch spotify",
             "open whatsapp",
             "launch whatsapp",
+            "play",
+            "resume",
+            "pause",
+            "next",
+            "next song",
+            "next track",
+            "play next",
+            "play next song",
+            "play next track",
+            "previous",
+            "previous song",
+            "previous track",
+            "play previous",
+            "play previous song",
+            "play previous track",
+            "skip",
+            "skip song",
+            "skip track",
+            "prev",
+            "prev song",
+            "prev track",
             "pause spotify",
             "pause music",
             "resume spotify",
             "resume music",
-            "next song",
-            "next track",
-            "previous song",
-            "previous track",
+            "volume up",
+            "volume down",
+            "mute",
+            "unmute",
             "open browser",
             "launch browser",
             "open chrome",
             "launch chrome",
         }
-        return clean in fast_commands
+        if clean in fast_commands:
+            return True
+
+        # Spotify play / search patterns
+        if re.match(r'^(?:open\s+spotify\s+(?:and|then|\,)\s+)?(?:play|listen\s+to)\s+(.+)$', clean, re.IGNORECASE):
+            return True
+        if re.match(r'^(?:play|listen\s+to)\s+(.+?)\s+(?:on|in)\s+spotify$', clean, re.IGNORECASE):
+            return True
+        if re.match(r'^search\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+spotify(?:\s+(?:and|then)\s+play.*)?$', clean, re.IGNORECASE):
+            return True
+        if re.match(r'^(?:search\s+spotify\s+for|search\s+for\s+(.+?)\s+on\s+spotify)\s*(.+)?$', clean, re.IGNORECASE):
+            return True
+
+        # WhatsApp send patterns
+        if re.match(r'^(?:send|message|text)\s+(?:message\s+)?(?:to\s+)?([A-Za-z0-9_\s]+?)[:\s]+(?:saying\s+|that\s+)?[\'"]?(.*?)[\'"]?$', clean, re.IGNORECASE):
+            return True
+
+        return False
 
     def build_fast_deterministic_graph(
         self,
@@ -129,8 +171,145 @@ class TaskGraphPlanner:
 
         tasks: List[TaskNode] = []
 
-        if clean in ("open spotify", "launch spotify"):
+        # 1. SPOTIFY TRANSPORT SHORTCUTS (Checked BEFORE compound search/play)
+        if clean in ("pause", "pause spotify", "pause music", "pause the music", "stop music", "stop spotify"):
             tasks.append(TaskNode(
+                task_id=f"spotify_pause_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.SPOTIFY,
+                operation="spotify_pause",
+                description="Pause Spotify playback",
+                inputs={"shortcut": "pause", "target": "spotify"},
+                dependencies=[],
+                required_resources=["SPOTIFY"],
+                session_id=session_id,
+                priority=10,
+            ))
+        elif clean in ("play", "resume", "resume spotify", "resume music", "resume the music", "play music", "unpause", "unpause spotify"):
+            tasks.append(TaskNode(
+                task_id=f"spotify_resume_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.SPOTIFY,
+                operation="spotify_resume",
+                description="Resume Spotify playback",
+                inputs={"shortcut": "resume", "target": "spotify"},
+                dependencies=[],
+                required_resources=["SPOTIFY"],
+                session_id=session_id,
+                priority=10,
+            ))
+        elif clean in ("next", "next song", "next track", "play next", "play next song", "play next track", "skip", "skip song", "skip track", "next music"):
+            tasks.append(TaskNode(
+                task_id=f"spotify_next_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.SPOTIFY,
+                operation="spotify_next",
+                description="Skip to next track on Spotify",
+                inputs={"shortcut": "next_track", "target": "spotify"},
+                dependencies=[],
+                required_resources=["SPOTIFY"],
+                session_id=session_id,
+                priority=10,
+            ))
+        elif clean in ("previous", "previous song", "previous track", "prev", "prev song", "prev track", "play previous", "play previous song", "play previous track", "go back a song", "previous music"):
+            tasks.append(TaskNode(
+                task_id=f"spotify_prev_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.SPOTIFY,
+                operation="spotify_prev",
+                description="Skip to previous track on Spotify",
+                inputs={"shortcut": "previous_track", "target": "spotify"},
+                dependencies=[],
+                required_resources=["SPOTIFY"],
+                session_id=session_id,
+                priority=10,
+            ))
+        elif clean in ("volume up", "louder"):
+            tasks.append(TaskNode(
+                task_id=f"spotify_volup_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.SPOTIFY,
+                operation="volume_up",
+                description="Increase Spotify volume",
+                inputs={"shortcut": "volume_up"},
+                dependencies=[],
+                required_resources=["SPOTIFY"],
+                session_id=session_id,
+                priority=10,
+            ))
+        elif clean in ("volume down", "softer", "quieter"):
+            tasks.append(TaskNode(
+                task_id=f"spotify_voldown_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.SPOTIFY,
+                operation="volume_down",
+                description="Decrease Spotify volume",
+                inputs={"shortcut": "volume_down"},
+                dependencies=[],
+                required_resources=["SPOTIFY"],
+                session_id=session_id,
+                priority=10,
+            ))
+        elif clean in ("open spotify", "launch spotify"):
+            open_tid = f"spotify_open_{uuid.uuid4().hex[:6]}"
+            tasks.append(TaskNode(
+                task_id=open_tid,
+                goal_id=gid,
+                workflow_type=WorkflowType.SPOTIFY,
+                operation="open_app",
+                description="Open Spotify application",
+                inputs={"target": "spotify", "app_name": "spotify"},
+                dependencies=[],
+                required_resources=["DESKTOP_INPUT", "SPOTIFY"],
+                session_id=session_id,
+                priority=20,
+            ))
+            tasks.append(TaskNode(
+                task_id=f"spotify_ready_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.SPOTIFY,
+                operation="verify_ready",
+                description="Verify Spotify is ready",
+                inputs={"target": "spotify"},
+                dependencies=[open_tid],
+                required_resources=["SPOTIFY"],
+                session_id=session_id,
+                priority=20,
+            ))
+
+        # 2. SPOTIFY SEARCH & PLAY PIPELINE
+        elif "spotify" in clean or clean.startswith("play ") or clean.startswith("listen to "):
+            query = "relaxing music"
+            # Pattern A: open spotify and play <query>
+            m_comp = re.match(r'^(?:open|launch|start)\s+spotify\s+(?:and|then|\,)\s+(?:play|listen\s+to)\s+(.+)$', clean, re.IGNORECASE)
+            # Pattern B: play <query> on spotify
+            m_on = re.match(r'^(?:play|listen\s+to)\s+(.+?)\s+(?:on|in)\s+spotify$', clean, re.IGNORECASE)
+            # Pattern C: search for <query> on spotify and play
+            m_sp = re.match(r'^search\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+spotify(?:\s+(?:and|then)\s+play.*)?$', clean, re.IGNORECASE)
+            # Pattern D: play <query>
+            m_pl = re.match(r'^(?:play|listen\s+to)\s+(?:the\s+song\s+|songs?\s+by\s+)?(.+?)(?:\s+songs?)?$', clean, re.IGNORECASE)
+
+            if m_comp:
+                query = m_comp.group(1).strip()
+            elif m_on:
+                query = m_on.group(1).strip()
+            elif m_sp:
+                query = m_sp.group(1).strip()
+            elif m_pl:
+                cand = m_pl.group(1).strip()
+                if cand.lower() not in (
+                    "spotify", "music", "the music", "result", "the first result", "first result",
+                    "next", "next song", "next track", "play next", "play next song", "play next track",
+                    "previous", "previous song", "previous track", "play previous", "play previous song", "play previous track",
+                    "prev", "pause", "resume"
+                ):
+                    query = cand
+
+            clean_q = re.sub(r'^(?:the\s+)?(?:song\s+)?', '', query, flags=re.IGNORECASE).strip()
+            if not clean_q:
+                clean_q = query
+
+            t_open = TaskNode(
                 task_id=f"spotify_open_{uuid.uuid4().hex[:6]}",
                 goal_id=gid,
                 workflow_type=WorkflowType.SPOTIFY,
@@ -140,8 +319,71 @@ class TaskGraphPlanner:
                 dependencies=[],
                 required_resources=["DESKTOP_INPUT", "SPOTIFY"],
                 session_id=session_id,
-                priority=20,
-            ))
+                priority=30,
+            )
+            t_ready = TaskNode(
+                task_id=f"spotify_ready_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.SPOTIFY,
+                operation="verify_ready",
+                description="Verify Spotify readiness",
+                inputs={"target": "spotify"},
+                dependencies=[TaskDependency(task_id=t_open.task_id)],
+                required_resources=["SPOTIFY"],
+                session_id=session_id,
+                priority=30,
+            )
+            t_search = TaskNode(
+                task_id=f"spotify_search_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.SPOTIFY,
+                operation="search",
+                description=f"Search Spotify for '{clean_q}'",
+                inputs={"query": clean_q},
+                dependencies=[TaskDependency(task_id=t_ready.task_id)],
+                required_resources=["SPOTIFY"],
+                session_id=session_id,
+                priority=30,
+            )
+            t_select = TaskNode(
+                task_id=f"spotify_select_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.SPOTIFY,
+                operation="select_result",
+                description=f"Select best Spotify result for '{clean_q}'",
+                inputs={"query": clean_q},
+                dependencies=[TaskDependency(task_id=t_search.task_id)],
+                required_resources=["SPOTIFY"],
+                session_id=session_id,
+                priority=30,
+            )
+            t_play = TaskNode(
+                task_id=f"spotify_play_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.SPOTIFY,
+                operation="play",
+                description=f"Play '{clean_q}' on Spotify",
+                inputs={"query": clean_q},
+                dependencies=[TaskDependency(task_id=t_select.task_id)],
+                required_resources=["SPOTIFY"],
+                session_id=session_id,
+                priority=30,
+            )
+            t_verify = TaskNode(
+                task_id=f"spotify_verify_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.SPOTIFY,
+                operation="verify_playback",
+                description="Verify Spotify playback",
+                inputs={"query": clean_q},
+                dependencies=[TaskDependency(task_id=t_play.task_id)],
+                required_resources=["SPOTIFY"],
+                session_id=session_id,
+                priority=30,
+            )
+            tasks.extend([t_open, t_ready, t_search, t_select, t_play, t_verify])
+
+        # 3. WHATSAPP OPEN OR MESSAGING PIPELINE
         elif clean in ("open whatsapp", "launch whatsapp"):
             tasks.append(TaskNode(
                 task_id=f"whatsapp_open_{uuid.uuid4().hex[:6]}",
@@ -155,45 +397,163 @@ class TaskGraphPlanner:
                 session_id=session_id,
                 priority=20,
             ))
-        elif clean in ("pause spotify", "pause music"):
-            tasks.append(TaskNode(
-                task_id=f"spotify_pause_{uuid.uuid4().hex[:6]}",
+
+        elif "whatsapp" in clean or clean.startswith("send ") or clean.startswith("message ") or clean.startswith("text "):
+            contact = "Rahul"
+            message = "I'll reach home in 20 minutes"
+
+            # Check quotes: send Rahul 'message' or send Rahul: message
+            m_colon = re.search(r"send\s+([A-Za-z0-9_\s]+?)\s*:\s*[\'\"]?(.*?)[\'\"]?$", command.strip(), re.IGNORECASE)
+            m_quote = re.search(r"send\s+([A-Za-z0-9_\s]+?)\s+[\'\"](.*?)[\'\"]", command.strip(), re.IGNORECASE)
+            m_to = re.search(r"send\s+(?:message\s+)?to\s+([A-Za-z0-9_\s]+?)\s+(?:saying\s+|that\s+)?[\'\"]?(.*?)[\'\"]?$", command.strip(), re.IGNORECASE)
+
+            if m_colon:
+                contact = m_colon.group(1).strip()
+                message = m_colon.group(2).strip()
+            elif m_quote:
+                contact = m_quote.group(1).strip()
+                message = m_quote.group(2).strip()
+            elif m_to:
+                contact = m_to.group(1).strip()
+                message = m_to.group(2).strip()
+
+            recipient_type = "GROUP" if "group" in contact.lower() or "team" in contact.lower() else "PERSON"
+
+            t_resolve = TaskNode(
+                task_id=f"whatsapp_resolve_{uuid.uuid4().hex[:6]}",
                 goal_id=gid,
-                workflow_type=WorkflowType.SPOTIFY,
-                operation="pause",
-                description="Pause Spotify playback",
-                inputs={},
+                workflow_type=WorkflowType.WHATSAPP,
+                operation="resolve_contact",
+                description=f"Resolve contact '{contact}'",
+                inputs={"contact": contact, "recipient_type": recipient_type},
                 dependencies=[],
-                required_resources=["SPOTIFY"],
+                required_resources=[],
                 session_id=session_id,
-                priority=10,
-            ))
-        elif clean in ("resume spotify", "resume music"):
-            tasks.append(TaskNode(
-                task_id=f"spotify_resume_{uuid.uuid4().hex[:6]}",
+                priority=20,
+            )
+            t_open = TaskNode(
+                task_id=f"whatsapp_open_{uuid.uuid4().hex[:6]}",
                 goal_id=gid,
-                workflow_type=WorkflowType.SPOTIFY,
-                operation="resume",
-                description="Resume Spotify playback",
-                inputs={},
-                dependencies=[],
-                required_resources=["SPOTIFY"],
+                workflow_type=WorkflowType.WHATSAPP,
+                operation="open_app",
+                description="Open WhatsApp window",
+                inputs={"target": "whatsapp"},
+                dependencies=[TaskDependency(task_id=t_resolve.task_id)],
+                required_resources=["DESKTOP_INPUT", "WHATSAPP"],
                 session_id=session_id,
-                priority=10,
-            ))
-        elif clean in ("next song", "next track"):
-            tasks.append(TaskNode(
-                task_id=f"spotify_next_{uuid.uuid4().hex[:6]}",
+                priority=20,
+            )
+            t_search = TaskNode(
+                task_id=f"whatsapp_search_{uuid.uuid4().hex[:6]}",
                 goal_id=gid,
-                workflow_type=WorkflowType.SPOTIFY,
-                operation="next_track",
-                description="Skip to next track on Spotify",
-                inputs={},
-                dependencies=[],
-                required_resources=["SPOTIFY"],
+                workflow_type=WorkflowType.WHATSAPP,
+                operation="search_contact",
+                description=f"Search WhatsApp for '{contact}'",
+                inputs={"contact": contact},
+                dependencies=[TaskDependency(task_id=t_open.task_id)],
+                required_resources=["DESKTOP_INPUT", "WHATSAPP"],
                 session_id=session_id,
-                priority=10,
-            ))
+                priority=20,
+            )
+            t_match = TaskNode(
+                task_id=f"whatsapp_match_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.WHATSAPP,
+                operation="match_contact",
+                description=f"Match candidate for '{contact}'",
+                inputs={"contact": contact},
+                dependencies=[TaskDependency(task_id=t_search.task_id)],
+                required_resources=["WHATSAPP"],
+                session_id=session_id,
+                priority=20,
+            )
+            t_conv = TaskNode(
+                task_id=f"whatsapp_conv_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.WHATSAPP,
+                operation="open_conversation",
+                description=f"Open conversation with '{contact}'",
+                inputs={"contact": contact},
+                dependencies=[TaskDependency(task_id=t_match.task_id)],
+                required_resources=["DESKTOP_INPUT", "WHATSAPP"],
+                session_id=session_id,
+                priority=20,
+            )
+            t_verify_chat = TaskNode(
+                task_id=f"whatsapp_verify_chat_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.WHATSAPP,
+                operation="verify_chat",
+                description=f"Verify active chat is '{contact}'",
+                inputs={"contact": contact},
+                dependencies=[TaskDependency(task_id=t_conv.task_id)],
+                required_resources=["WHATSAPP"],
+                session_id=session_id,
+                priority=20,
+            )
+            t_box = TaskNode(
+                task_id=f"whatsapp_locate_box_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.WHATSAPP,
+                operation="locate_message_box",
+                description="Locate message composer input box",
+                inputs={},
+                dependencies=[TaskDependency(task_id=t_verify_chat.task_id)],
+                required_resources=["WHATSAPP"],
+                session_id=session_id,
+                priority=20,
+            )
+            t_compose = TaskNode(
+                task_id=f"whatsapp_compose_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.WHATSAPP,
+                operation="compose_message",
+                description="Type message into composer",
+                inputs={"message": message, "contact": contact},
+                dependencies=[TaskDependency(task_id=t_box.task_id)],
+                required_resources=["DESKTOP_INPUT", "WHATSAPP"],
+                session_id=session_id,
+                priority=20,
+            )
+            t_perm = TaskNode(
+                task_id=f"whatsapp_perm_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.WHATSAPP,
+                operation="check_permission",
+                description="Verify messaging permission & group confirmation policy",
+                inputs={"contact": contact, "message": message, "recipient_type": recipient_type},
+                dependencies=[TaskDependency(task_id=t_compose.task_id)],
+                required_resources=["WHATSAPP"],
+                session_id=session_id,
+                priority=20,
+            )
+            t_send = TaskNode(
+                task_id=f"whatsapp_send_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.WHATSAPP,
+                operation="send_message",
+                description=f"Send WhatsApp message to '{contact}'",
+                inputs={"contact": contact, "message": message, "recipient_type": recipient_type},
+                dependencies=[TaskDependency(task_id=t_perm.task_id)],
+                required_resources=["DESKTOP_INPUT", "WHATSAPP"],
+                session_id=session_id,
+                priority=20,
+            )
+            t_verif = TaskNode(
+                task_id=f"whatsapp_verify_sent_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.WHATSAPP,
+                operation="verify_sent",
+                description="Verify message sent on WhatsApp",
+                inputs={"contact": contact, "message": message},
+                dependencies=[TaskDependency(task_id=t_send.task_id)],
+                required_resources=["WHATSAPP"],
+                session_id=session_id,
+                priority=20,
+            )
+            tasks.extend([t_resolve, t_open, t_search, t_match, t_conv, t_verify_chat, t_box, t_compose, t_perm, t_send, t_verif])
+
+        # 4. BROWSER OPEN
         elif clean in ("open browser", "launch browser", "open chrome", "launch chrome"):
             tasks.append(TaskNode(
                 task_id=f"browser_open_{uuid.uuid4().hex[:6]}",

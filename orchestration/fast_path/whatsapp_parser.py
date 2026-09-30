@@ -147,7 +147,13 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
     if not text or not isinstance(text, str):
         return None
 
-    clean = text.strip().rstrip(".")
+    clean = text.strip().rstrip(".!?")
+    clean = re.sub(
+        r'^(?:hey\s+sam\s+)?(?:can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|would\s+you(?:\s+please)?|will\s+you(?:\s+please)?|please)\s+',
+        '',
+        clean,
+        flags=re.IGNORECASE
+    ).strip()
     lower = clean.lower()
 
     # Quick filter: must contain send/message/tell/whatsapp/reply
@@ -164,6 +170,8 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
         r"^send\s+(?P<msg>(?:this\s+|a\s+)?(?:whatsapp\s+)?message)\s+to\s+(?P<contact>all(?:\s+my)?\s+contacts|everyone|broadcast)$",
         # 1c. "send (a) (whatsapp) message to <contact>" (no message specified; entire remainder is contact)
         r"^send\s+(?:a\s+)?(?:whatsapp\s+)?message\s+to\s+(?P<contact>[^,:]+)$",
+        # 1d. "send to <contact>" (no message specified)
+        r"^send\s+to\s+(?P<contact>[^,:]+)$",
         # 3. "send <contact> (a|this) (whatsapp) message <SEP> <msg>"
         rf"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+(?:a\s+|this\s+|the\s+)?(?:whatsapp\s+)?message\s*{SEP}\s*(?P<msg>.+)$",
         # 5. "send (a) whatsapp to <contact> <SEP> <msg>"

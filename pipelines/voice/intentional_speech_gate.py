@@ -261,6 +261,19 @@ class IntentionalSpeechGate:
             reasons.append("waiting_for_user")
         # IDLE state contributes no positive signal
 
+        # --- Signal A2: Active Pending Clarification / Slot Interaction ---
+        is_pending_response = False
+        try:
+            from core.pending_interaction import get_pending_interaction_manager
+            pim = get_pending_interaction_manager()
+            active_pi = pim.get_active()
+            if active_pi and not getattr(active_pi, "is_expired", False) and not getattr(active_pi, "resolved", False):
+                is_pending_response = True
+                score += 0.50
+                reasons.append("pending_interaction_response")
+        except Exception:
+            pass
+
         # --- Signal B: Explicit Sam addressing ---
         has_sam_address = self._check_addressing(clean)
         if has_sam_address:
@@ -275,13 +288,13 @@ class IntentionalSpeechGate:
 
         # --- Signal D: Follow-up pattern ---
         is_follow_up = self._check_follow_up(clean)
-        if is_follow_up and (is_active_session or is_waiting or turn_count > 0):
+        if is_follow_up and (is_active_session or is_waiting or turn_count > 0 or is_pending_response):
             score += self.config.weight_follow_up
             reasons.append("follow_up_pattern")
 
-        # --- Signal E: Casual speech penalty ---
+        # --- Signal E: Casual speech penalty (suppressed if responding to pending interaction) ---
         is_casual = self._check_casual(clean)
-        if is_casual:
+        if is_casual and not is_pending_response:
             # Only apply full penalty if no other strong signals
             if not has_sam_address and not is_command and not is_follow_up:
                 score += self.config.weight_low_quality_penalty
