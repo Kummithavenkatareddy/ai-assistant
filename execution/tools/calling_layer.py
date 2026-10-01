@@ -305,10 +305,10 @@ class ToolCallingLayer:
                 "prompt": f"Are you sure you want to execute {tool.name} with parameters: {args}?",
             }
 
-        # 3. READ_ONLY and SAFE_WRITE tools (except terminal.execute) are allowed by default contract
+        # 3. READ_ONLY and SAFE_WRITE tools (except terminal.execute and whatsapp.send_message) are allowed by default contract
         if tool.permission_level == PermissionLevel.READ_ONLY:
             return {"allowed": True, "confirmation_required": False}
-        if tool.permission_level == PermissionLevel.SAFE_WRITE and tool.name != "terminal.execute":
+        if tool.permission_level == PermissionLevel.SAFE_WRITE and tool.name not in ("terminal.execute", "whatsapp.send_message"):
             return {"allowed": True, "confirmation_required": False}
 
         # 4. Check via existing PermissionManager evaluate

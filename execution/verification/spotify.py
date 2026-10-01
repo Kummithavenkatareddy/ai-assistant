@@ -233,11 +233,12 @@ def verify_spotify_playback(
     expected_track: str = "",
     timeout: float = 6.0,
     result_type: str = "TRACK",
+    selected_candidate: Optional[Dict[str, Any] | Any] = None,
+    expected_artist: str = "",
 ) -> Tuple[bool, str, Optional[str]]:
     """
-    Verifies that Spotify is actively playing audio and matches expected track/query or playlist playback.
-    For TRACK: requires exact / salience track title match.
-    For PLAYLIST / ALBUM: requires playback active and valid current track without requiring predetermined track title.
+    Verifies that Spotify is actively playing audio and matches expected candidate.
+    Uses tolerant fuzzy matching on title, metadata, and artist, NOT exact string equality.
     Returns: (verified, status_str, playing_track_title)
     """
     start_time = time.time()
@@ -245,48 +246,77 @@ def verify_spotify_playback(
     is_match = False
     req_type = (result_type or "TRACK").upper()
 
+    if selected_candidate:
+        cand_dict = selected_candidate.to_dict() if hasattr(selected_candidate, "to_dict") else dict(selected_candidate)
+        if not cand_dict.get("result_type"):
+            cand_dict["result_type"] = req_type
+    else:
+        cand_dict = {
+            "title": expected_track,
+            "artist": expected_artist,
+            "result_type": req_type,
+            "type": req_type.lower(),
+        }
+
+    match_details: Dict[str, Any] = {}
+    status_reason = "UNAVAILABLE"
+
     while time.time() - start_time < timeout:
         playing_track = get_spotify_song()
         if playing_track and playing_track != "None":
-            # For playlist or album: active playback of any track from the collection is valid
-            if req_type in ("PLAYLIST", "ALBUM"):
-                is_match = True
+            from execution.drivers.spotify.matcher import match_playback_metadata
+            is_match, status_reason, match_details = match_playback_metadata(
+                selected=cand_dict,
+                currently_playing=playing_track,
+            )
+            if is_match:
                 break
+        time.sleep(0.3)
 
-            exp_words = set(re.findall(r"\b[a-z0-9]+\b", expected_track.lower())) - SPOTIFY_NOISE_WORDS
-            if not expected_track or not exp_words:
-                is_match = True
-                break
-
-            play_words = set(re.findall(r"\b[a-z0-9]+\b", playing_track.lower())) - SPOTIFY_NOISE_WORDS
-            if exp_words and (exp_words & play_words or any(w in playing_track.lower() for w in exp_words)):
-                is_match = True
-                break
-            from difflib import SequenceMatcher
-            ratio = SequenceMatcher(None, expected_track.lower().strip(), playing_track.lower().strip()).ratio()
-            if ratio >= 0.5:
-                is_match = True
-                break
-
-            # If playing an album, soundtrack, or playlist collection, active playback of any track from it matches
-            if any(kw in expected_track.lower() for kw in ("soundtrack", "album", "playlist", "ost")):
-                is_match = True
-                break
-        time.sleep(0.4)
+    sel_title = cand_dict.get("title", expected_track)
+    sel_artist = cand_dict.get("artist", expected_artist)
 
     if not playing_track or playing_track == "None":
         logger.info(f"[SpotifyVerification] Playback check: no active track playing in window title.")
+        logger.warning(
+            f"Spotify verification:\n"
+            f'expected="{sel_title}" artist="{sel_artist}"\n'
+            f'actual="None" artist=""\n'
+            f'title_similarity=0.00\n'
+            f'artist_match=false\n'
+            f'result=FAIL\n'
+            f'reason="no active playback detected"'
+        )
         return False, "UNAVAILABLE", None
 
-    if req_type in ("PLAYLIST", "ALBUM") or not expected_track or is_match:
+    if is_match:
+        act_title = match_details.get("actual_title") or playing_track
+        act_art = match_details.get("actual_artist") or ""
+        sim = match_details.get("title_similarity", 1.0)
+        art_m = match_details.get("artist_match", True)
         logger.info(
-            f"[SpotifyVerification] Playback verified! Currently playing: '{playing_track}'"
-            + (f" [result_type={req_type}]" if req_type != "TRACK" else f" (matches '{expected_track}')")
+            f"Spotify verification:\n"
+            f'expected="{sel_title}" artist="{sel_artist}"\n'
+            f'actual="{act_title}" artist="{act_art}"\n'
+            f'title_similarity={sim:.2f}\n'
+            f'artist_match={str(art_m).lower()}\n'
+            f'result=PASS'
         )
         return True, "VERIFIED", playing_track
     else:
+        act_title = match_details.get("actual_title") or playing_track
+        act_art = match_details.get("actual_artist") or ""
+        sim = match_details.get("title_similarity", 0.0)
+        art_m = match_details.get("artist_match", False)
+        fail_reason = match_details.get("reason", status_reason)
         logger.warning(
-            f"[SpotifyVerification] Playback mismatch: currently playing '{playing_track}', expected '{expected_track}' [result_type={req_type}]"
+            f"Spotify verification:\n"
+            f'expected="{sel_title}" artist="{sel_artist}"\n'
+            f'actual="{act_title}" artist="{act_art}"\n'
+            f'title_similarity={sim:.2f}\n'
+            f'artist_match={str(art_m).lower()}\n'
+            f'result=FAIL\n'
+            f'reason="{fail_reason}"'
         )
         return False, "VERIFICATION_FAILED", playing_track
 
@@ -332,9 +362,27 @@ class SpotifyVerifier(BaseVerifier):
 
         # Strategy 4: playback verification (play / resume / verify_playback)
         elif "play" in action_name or "resume" in action_name or "playback" in action_name:
-            expected = ctx.get("query") or ctx.get("track") or action_result.data.get("selected_track") or action_result.data.get("query", "")
+            selected_cand = (
+                action_result.data.get("selected_candidate")
+                or action_result.data.get("selected_result")
+                or ctx.get("selected_candidate")
+                or ctx.get("selected_result")
+            )
+            expected = (
+                (selected_cand.get("title") if isinstance(selected_cand, dict) else getattr(selected_cand, "title", None))
+                or action_result.data.get("expected_title")
+                or action_result.data.get("selected_track")
+                or ctx.get("track")
+                or ctx.get("query")
+                or action_result.data.get("query", "")
+            )
             r_type = ctx.get("result_type") or action_result.data.get("result_type") or "TRACK"
-            verified, v_status, track_name = verify_spotify_playback(expected_track=expected, timeout=2.0, result_type=r_type)
+            verified, v_status, track_name = verify_spotify_playback(
+                expected_track=expected,
+                timeout=2.0,
+                result_type=r_type,
+                selected_candidate=selected_cand,
+            )
             action_result.verified = verified
             action_result.verification_status = VerificationStatus.VERIFIED.value if verified else VerificationStatus.UNAVAILABLE.value
             action_result.verification_details = {"playback_verified": verified, "track": track_name, "result_type": r_type}

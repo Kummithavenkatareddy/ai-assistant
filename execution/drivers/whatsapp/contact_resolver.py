@@ -132,6 +132,42 @@ class WhatsAppSearchResult:
         self.is_file_candidate = (self.result_type == WhatsAppResultType.FILE)
 
 
+class RecipientType(str, Enum):
+    CONTACT = "CONTACT"
+    GROUP = "GROUP"
+
+
+@dataclass
+class ResolvedWhatsAppRecipient:
+    """
+    Authoritative structured representation of a resolved WhatsApp recipient.
+    Encapsulates recipient type (CONTACT vs GROUP), matching confidence,
+    provenance, and ambiguity state.
+    """
+    name: str
+    recipient_type: str = "CONTACT"  # "CONTACT" | "GROUP"
+    is_group: bool = False
+    display_name: str = ""
+    identifier: Optional[str] = None
+    confidence: float = 1.0
+    source: str = "WHATSAPP_SEARCH"
+    phone: Optional[str] = None
+    phone_verified: bool = False
+    status: str = "RESOLVED"  # "RESOLVED" | "AMBIGUOUS_CONTACT" | "NOT_FOUND"
+    candidates: List[Any] = field(default_factory=list)
+    clarification_question: Optional[str] = None
+
+    def __post_init__(self):
+        if not self.display_name and self.name:
+            self.display_name = self.name
+        elif not self.name and self.display_name:
+            self.name = self.display_name
+        if self.recipient_type == "GROUP":
+            self.is_group = True
+        elif self.is_group:
+            self.recipient_type = "GROUP"
+
+
 @dataclass
 class RecipientIdentity:
     """
@@ -171,6 +207,7 @@ class ContactIdentity:
     is_group: bool = False
     has_direct_chat: bool = True
     target_type: str = "CONTACT"
+    recipient_type: str = "CONTACT"
 
     def __post_init__(self):
         if not self.normalized_name and self.display_name:
@@ -179,6 +216,9 @@ class ContactIdentity:
             self.contact_id = f"cid_{self.normalized_name}"
         if self.phone_number:
             self.phone_number = normalize_phone(self.phone_number)
+        if self.is_group:
+            self.recipient_type = "GROUP"
+            self.target_type = "GROUP"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -192,6 +232,7 @@ class ContactIdentity:
             "evidence_sources": self.evidence_sources,
             "is_group": self.is_group,
             "has_direct_chat": self.has_direct_chat,
+            "recipient_type": self.recipient_type,
         }
 
 
@@ -421,31 +462,38 @@ def classify_search_result(
 
 def aggregate_search_results_into_identities(
     results: List[WhatsAppSearchResult],
-    target_type: str = "CONTACT"
+    target_type: str = "ANY"
 ) -> Tuple[List[ContactIdentity], Dict[str, Any]]:
     """
     Collapses multiple WhatsAppSearchResult objects into unique ContactIdentity instances.
     Enforces: SEARCH RESULT ROW != CONTACT IDENTITY.
-    Ambiguity is determined solely by the number of unique contact identities.
+    Ambiguity is determined solely by the number of unique contact/recipient identities.
+    Preserves type=GROUP results unless explicitly filtering for PERSON/PHONE_NUMBER.
+    Keeps person and group candidates distinct.
 
     Returns:
         (unique_identities: List[ContactIdentity], candidate_ui_map: Dict[str, Any])
     """
-    # Group by (norm_name, phone_key) to ensure same name with different phone numbers stay distinct
-    identity_groups: List[Tuple[str, Optional[str], List[WhatsAppSearchResult]]] = []
+    # Group by (norm_name, is_group, phone_key) to ensure same name with different entity types or phones stay distinct
+    identity_groups: List[Tuple[str, bool, Optional[str], List[WhatsAppSearchResult]]] = []
     candidate_ui_map: Dict[str, Any] = {}
 
     for res in results:
-        # If target_type is CONTACT, strictly only consider person candidates (DIRECT_CHAT or CONTACT)
-        if target_type == "CONTACT" and not getattr(res, "is_person_candidate", False):
+        # If target_type is PERSON or PHONE_NUMBER, strictly only consider person candidates
+        if target_type in ("PERSON", "PHONE_NUMBER") and not getattr(res, "is_person_candidate", False):
             continue
         # If target_type is GROUP, only consider GROUP rows
         if target_type == "GROUP" and not getattr(res, "is_group_candidate", False):
+            continue
+        # Non-recipient candidates (MESSAGE, FILE, UNKNOWN) are not direct conversation targets
+        if not getattr(res, "is_person_candidate", False) and not getattr(res, "is_group_candidate", False):
             continue
 
         norm_name = res.normalized_display_name or normalize_name(res.extracted_contact_name or res.display_name)
         if not norm_name:
             continue
+
+        is_grp_res = getattr(res, "is_group_candidate", False)
 
         elem_phone = None
         if res.ui_element:
@@ -453,28 +501,28 @@ def aggregate_search_results_into_identities(
             if raw_p:
                 elem_phone = normalize_phone(raw_p)
 
-        # Find matching group: same norm_name and no conflicting phone
+        # Find matching group: same norm_name, same is_group, and no conflicting phone
         matched_group = None
         for grp in identity_groups:
-            g_name, g_phone, g_list = grp
-            if g_name == norm_name:
+            g_name, g_is_grp, g_phone, g_list = grp
+            if g_name == norm_name and g_is_grp == is_grp_res:
                 if not elem_phone or not g_phone or elem_phone == g_phone:
                     matched_group = grp
                     break
 
         if matched_group is not None:
-            g_name, g_phone, g_list = matched_group
+            g_name, g_is_grp, g_phone, g_list = matched_group
             g_list.append(res)
             # If group didn't have phone but this result has one, attach it
             if not g_phone and elem_phone:
                 idx = identity_groups.index(matched_group)
-                identity_groups[idx] = (g_name, elem_phone, g_list)
+                identity_groups[idx] = (g_name, g_is_grp, elem_phone, g_list)
         else:
-            identity_groups.append((norm_name, elem_phone, [res]))
+            identity_groups.append((norm_name, is_grp_res, elem_phone, [res]))
 
     unique_identities: List[ContactIdentity] = []
 
-    for norm_name, g_phone, res_list in identity_groups:
+    for norm_name, is_grp, g_phone, res_list in identity_groups:
         display_names = [r.display_name for r in res_list if r.display_name]
         best_display = max(display_names, key=len) if display_names else norm_name
 
@@ -482,15 +530,18 @@ def aggregate_search_results_into_identities(
         evidence_count = len(res_list)
 
         has_direct = any(r.result_type in (WhatsAppResultType.CONTACT, WhatsAppResultType.DIRECT_CHAT, WhatsAppResultType.CHAT) for r in res_list)
-        is_pure_group = any(r.result_type == WhatsAppResultType.GROUP for r in res_list)
+        is_pure_group = is_grp or any(r.result_type == WhatsAppResultType.GROUP for r in res_list)
 
         preferred_elem = None
         for r in res_list:
             if r.ui_element is not None:
-                if r.result_type in (WhatsAppResultType.DIRECT_CHAT, WhatsAppResultType.CHAT, WhatsAppResultType.CONTACT):
+                if is_pure_group and r.is_group_candidate:
                     preferred_elem = r.ui_element
                     break
-                elif preferred_elem is None and not is_pure_group:
+                elif not is_pure_group and r.result_type in (WhatsAppResultType.DIRECT_CHAT, WhatsAppResultType.CHAT, WhatsAppResultType.CONTACT):
+                    preferred_elem = r.ui_element
+                    break
+                elif preferred_elem is None:
                     preferred_elem = r.ui_element
 
         if preferred_elem is None:
@@ -523,10 +574,11 @@ def aggregate_search_results_into_identities(
             evidence_count=evidence_count,
             search_results=res_list,
             is_group=is_pure_group,
-            has_direct_chat=has_direct,
-            target_type=target_type
+            has_direct_chat=True if is_pure_group else has_direct,
+            target_type="GROUP" if is_pure_group else "CONTACT",
+            recipient_type="GROUP" if is_pure_group else "CONTACT",
         )
-        ident.identity_status = "GROUP_MEMBER_ONLY" if (is_pure_group and not has_direct) else "SEARCH_CANDIDATE"
+        ident.identity_status = "SEARCH_CANDIDATE"
 
         unique_identities.append(ident)
         if preferred_elem is not None:
@@ -676,12 +728,13 @@ class WhatsAppContactResolver:
                 confidence="LOW"
             )
 
-        # 0. Deduplicate incoming candidates by normalized_name so UI row count != candidate identity count
-        # Two candidates represent the same identity if their normalized names match AND they do not have conflicting phone numbers
+        # 0. Deduplicate incoming candidates by (normalized_name, is_group) so UI row count != candidate identity count
+        # Two candidates represent the same identity if their normalized names match, same entity type (person vs group),
+        # AND they do not have conflicting phone numbers
         unique_candidates: List[ContactIdentity] = []
         for cand in candidates:
             # If resolving for a person contact, filter out pure group identities
-            if target_type == "CONTACT" and getattr(cand, "is_group", False):
+            if target_type in ("PERSON", "PHONE_NUMBER") and getattr(cand, "is_group", False):
                 continue
             # If resolving for a group, only consider group identities
             if target_type == "GROUP" and not getattr(cand, "is_group", False):
@@ -692,8 +745,14 @@ class WhatsAppContactResolver:
                 continue
 
             cand_p = normalize_phone(getattr(cand, "phone_number", None) or getattr(cand, "phone", None) or "")
+            cand_is_grp = bool(getattr(cand, "is_group", False))
             merged = False
             for existing in unique_candidates:
+                exist_is_grp = bool(getattr(existing, "is_group", False))
+                # Never collapse a person candidate and a group candidate
+                if exist_is_grp != cand_is_grp:
+                    continue
+
                 exist_k = existing.normalized_name or normalize_name(existing.display_name)
                 if exist_k == k:
                     exist_p = normalize_phone(getattr(existing, "phone_number", None) or getattr(existing, "phone", None) or "")
@@ -777,7 +836,38 @@ class WhatsAppContactResolver:
 
         best_cand, best_score, best_reason, best_status = positive_candidates[0]
 
-        # 3. Check for distinct identities with identical top scores
+        # 3. Check for multiple matching candidates (e.g. "Suhas" matches both "Suhas" and "Suhas Naik")
+        query_tokens = norm_query.split()
+        matching_cands = []
+        for c, s, r, st in positive_candidates:
+            c_norm = c.normalized_name
+            c_tokens = c_norm.split()
+            if (query_tokens and all(qt in c_tokens for qt in query_tokens)) or (norm_query == c_norm):
+                if not any(mc.normalized_name == c.normalized_name for mc in matching_cands):
+                    matching_cands.append(c)
+
+        if len(matching_cands) > 1:
+            candidate_names = [c.display_name for c in matching_cands[:5]]
+            cand_list_str = "\n".join(f"{i+1}. {name}" for i, name in enumerate(candidate_names))
+            question = (
+                f'I found {len(matching_cands)} contacts matching "{requested_query}":\n'
+                f"{cand_list_str}\n\n"
+                f"Which one should I message?"
+            )
+            logger.warning(f"[WhatsAppResolver] Ambiguous contacts matching query '{requested_query}': {candidate_names}")
+            return ContactResolutionResult(
+                status=ResolutionStatus.AMBIGUOUS,
+                query=requested_query,
+                requested_query=requested_query,
+                candidates=[(c, s) for c, s, _, _ in positive_candidates],
+                alternatives=alternatives,
+                match_reason=f"Multiple contacts matching query '{requested_query}'",
+                score=best_score,
+                confidence="LOW",
+                clarification_question=question
+            )
+
+        # 3b. Check for distinct identities with identical top scores
         top_tier = [item for item in positive_candidates if item[1] == best_score]
         if len(top_tier) > 1:
             distinct_identities = set()
@@ -888,14 +978,16 @@ class WhatsAppContactResolver:
                 best_cand.phone_verified = True
 
         # Determine specific match_type string
-        if "token" in best_reason.lower():
+        if "prefix" in best_reason.lower():
+            match_type = "PREFIX"
+        elif "token" in best_reason.lower():
             match_type = "PARTIAL_TOKEN"
         elif best_status == ResolutionStatus.EXACT:
             match_type = "EXACT"
         else:
             match_type = "FUZZY"
 
-        cand_result_type = "DIRECT_CHAT" if getattr(best_cand, "has_direct_chat", False) else "CONTACT"
+        cand_result_type = "GROUP" if getattr(best_cand, "is_group", False) else ("DIRECT_CHAT" if getattr(best_cand, "has_direct_chat", False) else "CONTACT")
 
         logger.info(
             f"[WHATSAPP][RESOLUTION]\n"
@@ -907,6 +999,23 @@ class WhatsAppContactResolver:
             f"result_type={cand_result_type}\n"
             f"match_type={match_type}\n"
             f"confidence={confidence_str}"
+        )
+
+        logger.info(
+            f"[WHATSAPP][RECIPIENT_RESOLUTION]\n"
+            f"query='{requested_query}'\n"
+            f"candidate='{best_cand.display_name}'\n"
+            f"candidate_type={cand_result_type}\n"
+            f"match_type={match_type}\n"
+            f"confidence={confidence_str}\n"
+            f"status=RESOLVED"
+        )
+
+        logger.info(
+            f"[WHATSAPP][RECIPIENT]\n"
+            f"display_name='{best_cand.display_name}'\n"
+            f"recipient_type={'GROUP' if getattr(best_cand, 'is_group', False) else 'CONTACT'}\n"
+            f"is_group={str(bool(getattr(best_cand, 'is_group', False))).lower()}"
         )
 
         return ContactResolutionResult(
@@ -938,8 +1047,8 @@ class WhatsAppContactResolver:
         if not norm_query and not requested_phone:
             return 0.0, "Empty query", ResolutionStatus.NOT_FOUND
 
-        # Filter out pure group candidates when target is a person
-        if getattr(candidate, "is_group", False) and getattr(candidate, "target_type", "CONTACT") != "GROUP":
+        # Filter out pure group candidates ONLY when target is explicitly requested as PERSON
+        if getattr(candidate, "is_group", False) and getattr(candidate, "target_type", "") == "PERSON":
             return 0.0, "Group candidate ignored for person recipient", ResolutionStatus.NOT_FOUND
 
         # If a candidate only has GROUP_MEMBER_REFERENCE without direct chat, it cannot be messaged directly as a person
@@ -971,6 +1080,12 @@ class WhatsAppContactResolver:
         # Signal 4: Exact Normalized Name match
         if norm_query == c_norm:
             return 100.0, "Exact normalized name match", ResolutionStatus.EXACT
+
+        # Signal 4b: Normalized Prefix / Display Truncation match
+        # Handles WhatsApp UI display ellipses (e.g. 'GAAND CHAT... 📉' for 'gaand chat', or truncated display names)
+        if len(norm_query) >= 3 and len(c_norm) >= 3:
+            if c_norm.startswith(norm_query) or norm_query.startswith(c_norm):
+                return 98.0, "Normalized prefix match", ResolutionStatus.EXACT
 
         query_tokens = norm_query.split()
         cand_tokens = c_norm.split()
@@ -1022,6 +1137,56 @@ class WhatsAppContactResolver:
             return 45.0, f"Moderate fuzzy similarity ({ratio:.2f})", ResolutionStatus.FUZZY_MATCH
 
         return 0.0, "No match", ResolutionStatus.NOT_FOUND
+
+    def to_resolved_recipient(self, query: str, res: ContactResolutionResult) -> ResolvedWhatsAppRecipient:
+        """Converts internal ContactResolutionResult to authoritative ResolvedWhatsAppRecipient."""
+        if res.status == ResolutionStatus.AMBIGUOUS:
+            cand_names = [
+                c[0].display_name if isinstance(c, tuple) else getattr(c, "display_name", str(c))
+                for c in res.candidates
+            ]
+            unique_cand_names = []
+            for n in cand_names:
+                if n not in unique_cand_names:
+                    unique_cand_names.append(n)
+            return ResolvedWhatsAppRecipient(
+                name=query,
+                status="AMBIGUOUS_CONTACT",
+                candidates=unique_cand_names,
+                clarification_question=res.clarification_question,
+                confidence=0.0
+            )
+        elif res.status == ResolutionStatus.NOT_FOUND or not res.selected_contact:
+            return ResolvedWhatsAppRecipient(
+                name=query,
+                status="NOT_FOUND",
+                confidence=0.0
+            )
+        else:
+            c = res.selected_contact
+            is_grp = bool(
+                getattr(c, "is_group", False)
+                or getattr(c, "target_type", "") == "GROUP"
+                or getattr(c, "recipient_type", "") == "GROUP"
+                or any(w in c.display_name.lower().split() for w in ("group", "team", "batch", "class", "family"))
+            )
+            rec_type = "GROUP" if is_grp else "CONTACT"
+            return ResolvedWhatsAppRecipient(
+                name=c.display_name,
+                display_name=c.display_name,
+                recipient_type=rec_type,
+                is_group=is_grp,
+                identifier=c.contact_id,
+                confidence=(res.score / 100.0) if res.score else 1.0,
+                source="WHATSAPP_SEARCH",
+                phone=c.phone_number,
+                phone_verified=c.phone_verified,
+                status="RESOLVED"
+            )
+
+
+# Canonical alias for generic WhatsApp recipient resolution
+WhatsAppRecipientResolver = WhatsAppContactResolver
 
 
 def check_recipient_integrity(
@@ -1090,6 +1255,11 @@ def check_recipient_integrity(
     # e.g., requested "Rishi Kumar", actual "Rishi"
     if act_tokens and all(ct in req_tokens for ct in act_tokens):
         return True, "Actual recipient tokens discrete subset of requested name"
+
+    # Prefix / display truncation match (e.g. WhatsApp display truncation with '...' or emoji)
+    if len(req_norm) >= 4 and len(act_norm) >= 4:
+        if req_norm.startswith(act_norm) or act_norm.startswith(req_norm):
+            return True, "Prefix truncation match"
 
     # Bounded single typo and character elongation tolerance ONLY when lengths are similar (e.g. "Lingesa" vs "Lingesaaa 🏋️")
     if len(req_norm) >= 4 and len(act_norm) >= 4 and abs(len(req_norm) - len(act_norm)) <= 2:

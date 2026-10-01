@@ -41,6 +41,10 @@ from execution.drivers.spotify.matcher import (
     normalize_query,
     parse_query_intent,
     select_search_result,
+    match_playback_metadata,
+    clean_metadata_title,
+    is_container_title,
+    parse_spotify_window_title,
 )
 
 # Standard deterministic Spotify error codes
@@ -637,7 +641,7 @@ class SpotifyController:
                         # If sibling didn't explicitly declare type, check strong lexical indicators in candidate title
                         if detected_type == "TRACK":
                             t_low = clean_n.lower()
-                            if re.search(r'\b(?:playlists?|hits|all\s+songs|top\s+songs|best\s+of|compilation|vol\s*[\-\.]?\s*\d+|collection|viral\s+trending|melodies|favorites|favourites|radio)\b', t_low) or " | " in clean_n or re.search(r'love\s+songs\s+\d{4}', t_low):
+                            if is_container_title(clean_n) or re.search(r'\b(?:playlists?|mix|mixes|daily\s+mix|hits|all\s+songs|top\s+songs|best\s+of|compilation|vol\s*[\-\.]?\s*\d+|collection|viral\s+trending|melodies|favorites|favourites|radio)\b', t_low) or " | " in clean_n or re.search(r'love\s+songs\s+\d{4}', t_low):
                                 detected_type = "PLAYLIST"
                             elif re.search(r'\b(?:album)\b', t_low):
                                 detected_type = "ALBUM"
@@ -818,6 +822,14 @@ class SpotifyController:
 
         res_dict = selected.to_dict()
         cls._last_selected_result = res_dict
+
+        t_val = res_dict.get("type", "track")
+        logger.info(
+            f"Spotify selection:\n"
+            f'query="{query}"\n'
+            f'selected="{res_dict.get("title", "")}" artist="{res_dict.get("artist", "")}" type="{t_val}"\n'
+            f'score={res_dict.get("match_score", 0.0):.2f}'
+        )
         return res_dict, status
 
     @classmethod
@@ -830,17 +842,15 @@ class SpotifyController:
         Plays a specific TRACK candidate deterministically and verifies exact track playback.
         Returns: (success, track_title_or_error, metadata)
         """
-        target_hwnd = hwnd or cls.get_spotify_hwnd()
-        if not target_hwnd:
-            return False, SPOTIFY_WINDOW_NOT_FOUND, {"error": SPOTIFY_WINDOW_NOT_FOUND}
-
-        cls.focus(target_hwnd)
-        time.sleep(0.3)
-
         res_dict = result.to_dict() if hasattr(result, "to_dict") else dict(result)
         title = res_dict.get("title") or ""
         uri = res_dict.get("uri") or ""
         artist = res_dict.get("artist") or ""
+
+        target_hwnd = hwnd or cls.get_spotify_hwnd()
+        if target_hwnd:
+            cls.focus(target_hwnd)
+            time.sleep(0.3)
 
         # 1. Direct track URI launch if valid
         launched = False
@@ -854,9 +864,10 @@ class SpotifyController:
             time.sleep(1.0)
 
         if not launched:
-            logger.warning(f"[SpotifyController] play_track failed to launch/invoke playback for '{title}'")
-            return False, SPOTIFY_TRACK_PLAYBACK_FAILED, {
-                "error": SPOTIFY_TRACK_PLAYBACK_FAILED,
+            err_code = SPOTIFY_WINDOW_NOT_FOUND if not target_hwnd else SPOTIFY_TRACK_PLAYBACK_FAILED
+            logger.warning(f"[SpotifyController] play_track failed to launch/invoke playback for '{title}': {err_code}")
+            return False, err_code, {
+                "error": err_code,
                 "title": title,
                 "result_type": "TRACK",
             }
@@ -1324,6 +1335,7 @@ class SpotifyController:
                     "track": track,
                     "uri": selected.get("uri"),
                     "selected_result": selected,
+                    "selected_candidate": selected,
                     "result_type": r_type,
                 }
             return False, song_or_err, {"query": clean_q, "error": song_or_err, "selected_result": selected}

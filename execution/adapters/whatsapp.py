@@ -10,6 +10,7 @@ contact disambiguation to WhatsAppContactResolver.
 from __future__ import annotations
 
 import time
+import threading
 from typing import Dict, Any, Optional, List
 
 from logs.logger import logger
@@ -141,7 +142,7 @@ class WhatsAppSendMessageTool(BaseTool):
             name="whatsapp.send_message",
             description="Send a WhatsApp message.",
             input_schema=schema,
-            permission_level=PermissionLevel.CONFIRMATION_REQUIRED,
+            permission_level=PermissionLevel.SAFE_WRITE,
             required_resources=["whatsapp.session"],
             timeout=30.0,
             retry_policy=RetryPolicy(max_retries=0),
@@ -149,6 +150,8 @@ class WhatsAppSendMessageTool(BaseTool):
             has_verification=True,
             supports_cancellation=True,
         )
+        self._sent_cache: Dict[str, Any] = {}
+        self._cache_lock = threading.Lock()
 
     def execute(
         self,
@@ -182,7 +185,75 @@ class WhatsAppSendMessageTool(BaseTool):
                 error_type="CancelledError",
             )
 
-        # Enforce group confirmation requirement
+        # Idempotency check: prevent duplicate send from retries / timeout races
+        task_id = params.get("task_id") or (getattr(context, "task_id", None) if context else None)
+        idempotency_key = params.get("idempotency_key")
+        if not idempotency_key:
+            if task_id:
+                idempotency_key = f"{task_id}:{contact_name.lower()}:{message.strip()}"
+            else:
+                idempotency_key = f"{contact_name.lower()}:{message.strip()}"
+
+        with self._cache_lock:
+            now = time.time()
+            self._sent_cache = {k: v for k, v in self._sent_cache.items() if now - v[0] < 120.0}
+            if idempotency_key in self._sent_cache:
+                cached_time, cached_res = self._sent_cache[idempotency_key]
+                logger.info(f"[WhatsAppSendMessageTool] Idempotent send avoided for '{idempotency_key}' (cached {now - cached_time:.1f}s ago)")
+                return cached_res
+
+        # Stage 1: Resolve recipient identity and check ambiguity before typing or sending.
+        # Skip resolution when:
+        #   - A phone number is already provided (explicit phone path)
+        #   - recipient_type is "PERSON" or "PHONE_NUMBER" (caller has already resolved)
+        #   - recipient_type is "GROUP" (group handling is done in Stage 2 below)
+        #   - contact_name looks like a phone number
+        _pre_resolved = (
+            bool(requested_phone)
+            or (contact_name.startswith("+") and contact_name[1:].isdigit())
+            or (contact_name.isdigit() and len(contact_name) >= 10)
+            or recipient_type in ("PERSON", "PHONE_NUMBER", "GROUP")
+        )
+        if contact_name and not _pre_resolved:
+            resolved = self._automation.resolve_recipient(contact_name, recipient_type=recipient_type)
+            if resolved.status == "AMBIGUOUS_CONTACT":
+                logger.warning(f"[WhatsAppSendMessageTool] Ambiguous contact '{contact_name}'. Requiring clarification.")
+                return ActionResult(
+                    success=False,
+                    action=self.name,
+                    message=resolved.clarification_question or f"I found multiple contacts matching '{contact_name}'. Which one should I message?",
+                    error_type="AMBIGUOUS_CONTACT",
+                    status="AMBIGUOUS_CONTACT",
+                    execution_status=ExecutionStatus.WAITING_FOR_CONFIRMATION.value,
+                    verification_status=VerificationStatus.UNAVAILABLE.value,
+                    data={
+                        "contact": contact_name,
+                        "message": message,
+                        "candidates": resolved.candidates,
+                        "ambiguity": True,
+                        "status_code": "AMBIGUOUS_CONTACT"
+                    },
+                )
+            elif resolved.status == "NOT_FOUND":
+                logger.warning(f"[WhatsAppSendMessageTool] Contact '{contact_name}' not found.")
+                return ActionResult.execution_failure(
+                    action=self.name,
+                    error=f"Contact '{contact_name}' could not be resolved in WhatsApp.",
+                    error_type="UNKNOWN_CONTACT",
+                    data={"status_code": "UNKNOWN_CONTACT"}
+                )
+            elif resolved.status == "RESOLVED":
+                contact_name = resolved.display_name or resolved.name
+                params["contact_name"] = contact_name
+                if getattr(resolved, "is_group", False) or resolved.recipient_type == "GROUP":
+                    recipient_type = "GROUP"
+                    params["recipient_type"] = "GROUP"
+                    params["is_group"] = True
+                elif not recipient_type or recipient_type in ("NAME", "CONTACT"):
+                    recipient_type = resolved.recipient_type
+                    params["recipient_type"] = recipient_type
+
+        # Stage 2: Enforce group confirmation requirement
         is_group_requested = (
             recipient_type == "GROUP"
             or bool(params.get("is_group", False))
@@ -191,19 +262,29 @@ class WhatsAppSendMessageTool(BaseTool):
         is_confirmed = bool(params.get("confirmed", False) or (context and getattr(context, "is_confirmed", False)))
 
         if is_group_requested and not is_confirmed:
-            logger.info(f"[WhatsAppSendMessageTool] Group target '{contact_name}' requires explicit confirmation.")
+            from security.permission_manager import get_permission_manager
+            pm = get_permission_manager()
+            pm_res = pm._evaluate_risk("whatsapp_send", {
+                "contact": contact_name,
+                "contact_name": contact_name,
+                "message": message,
+                "recipient_type": "GROUP",
+                "is_group": True,
+            })
+            logger.info(f"[WhatsAppSendMessageTool] Group target '{contact_name}' requires explicit confirmation ({pm_res.reason}).")
+            prompt_msg = f'"{contact_name}" is a group chat — requires confirmation before sending to multiple people.\n\nMessage:\n"{message}"\n\nDo you want me to send it?'
             return ActionResult(
                 success=False,
                 action=self.name,
-                message=f"Sending a message to group '{contact_name}' requires confirmation. Please confirm sending: \"{message}\"",
+                message=prompt_msg,
                 error_type="CONFIRMATION_REQUIRED",
                 status="WAITING_FOR_CONFIRMATION",
                 execution_status=ExecutionStatus.WAITING_FOR_CONFIRMATION.value,
                 verification_status=VerificationStatus.UNAVAILABLE.value,
-                data={"contact_name": contact_name, "message": message, "is_group": True},
+                data={"contact_name": contact_name, "message": message, "is_group": True, "recipient_type": "GROUP"},
             )
 
-        # Delegate execution to canonical WhatsAppAutomation service
+        # Stage 3: Delegate execution to canonical WhatsAppAutomation service
         try:
             success, reason, data = self._automation.send_message(
                 contact_name=contact_name,
@@ -214,16 +295,18 @@ class WhatsAppSendMessageTool(BaseTool):
 
             if success:
                 verif_status = data.get("verification_status", "VERIFIED")
-                return ActionResult.execution_success(
+                res = ActionResult.execution_success(
                     action=self.name,
                     message=reason or f"Message sent to '{contact_name}'",
                     data=data,
                     verified=(verif_status in ("VERIFIED", "MESSAGE_SEND_VERIFIED", "MESSAGE_SUBMISSION_VERIFIED") or bool(data.get("verified", False))),
                     verification_status=verif_status,
                 )
+                with self._cache_lock:
+                    self._sent_cache[idempotency_key] = (time.time(), res)
+                return res
             else:
                 err_type = data.get("error", "DELIVERY_FAILED")
-                # Strict ambiguity handling: ask for clarification, never guess
                 if "AMBIGUOUS" in str(err_type) or "AMBIGUOUS" in str(reason):
                     logger.warning(f"[WhatsAppSendMessageTool] Ambiguous contact '{contact_name}'. Requiring clarification.")
                     return ActionResult(
@@ -231,9 +314,9 @@ class WhatsAppSendMessageTool(BaseTool):
                         action=self.name,
                         message=reason or f"AMBIGUOUS_CONTACT: Multiple matching contacts found for '{contact_name}'. Please specify which contact you mean.",
                         error_type="AMBIGUOUS_CONTACT",
-                        status="AMBIGUOUS",
-                        execution_status=ExecutionStatus.FAILED.value,
-                        verification_status=VerificationStatus.FAILED.value,
+                        status="AMBIGUOUS_CONTACT",
+                        execution_status=ExecutionStatus.WAITING_FOR_CONFIRMATION.value,
+                        verification_status=VerificationStatus.UNAVAILABLE.value,
                         data=data,
                     )
 
@@ -256,11 +339,132 @@ class WhatsAppSendMessageTool(BaseTool):
         result: ActionResult,
         context: Optional[TaskContext] = None,
     ) -> ActionResult:
-        # Existing WhatsApp automation already performs verification internally during send_message
+        return result
+
+
+class WhatsAppReadMessagesTool(BaseTool):
+    """
+    Tool for reading recent messages from a WhatsApp contact or group chat.
+    Non-destructive (READ_ONLY permission).
+    """
+
+    def __init__(self, automation: Optional[WhatsAppAutomation] = None) -> None:
+        self._automation = automation or WhatsAppAutomation()
+        schema = ToolSchema(
+            name="whatsapp.read_messages",
+            description="Read recent messages from a WhatsApp contact or group chat.",
+            parameters={
+                "contact_name": ToolParameter(
+                    name="contact_name",
+                    type_name="string",
+                    description="The contact or group name to read messages from.",
+                    required=False,
+                    default="",
+                ),
+                "limit": ToolParameter(
+                    name="limit",
+                    type_name="integer",
+                    description="Maximum number of recent messages to read (default 5).",
+                    required=False,
+                    default=5,
+                ),
+            },
+        )
+        super().__init__(
+            name="whatsapp.read_messages",
+            description="Read recent WhatsApp messages.",
+            input_schema=schema,
+            permission_level=PermissionLevel.READ_ONLY,
+            required_resources=["whatsapp.session"],
+            timeout=20.0,
+            retry_policy=RetryPolicy(max_retries=1),
+            idempotency_behavior=IdempotencyMode.IDEMPOTENT,
+            has_verification=True,
+            supports_cancellation=True,
+        )
+
+    def execute(
+        self,
+        params: Dict[str, Any],
+        context: Optional[TaskContext] = None,
+        cancellation_token: Optional[CancellationToken] = None,
+    ) -> ActionResult:
+        contact_name = (params.get("contact_name") or params.get("contact") or "").strip()
+        limit = int(params.get("limit", 5))
+
+        if cancellation_token and cancellation_token.is_cancelled:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Read cancelled: {cancellation_token.cancellation_reason}",
+                error_type="CancelledError",
+            )
+
+        # Ambiguity check for reading
+        if contact_name:
+            resolved = self._automation.resolve_recipient(contact_name)
+            if resolved.status == "AMBIGUOUS_CONTACT":
+                logger.warning(f"[WhatsAppReadMessagesTool] Ambiguous contact '{contact_name}' for reading.")
+                return ActionResult(
+                    success=False,
+                    action=self.name,
+                    message=resolved.clarification_question or f"I found multiple contacts matching '{contact_name}'. Which one do you mean?",
+                    error_type="AMBIGUOUS_CONTACT",
+                    status="AMBIGUOUS_CONTACT",
+                    execution_status=ExecutionStatus.FAILED.value,
+                    verification_status=VerificationStatus.FAILED.value,
+                    data={
+                        "contact": contact_name,
+                        "candidates": resolved.candidates,
+                        "ambiguity": True,
+                        "status_code": "AMBIGUOUS_CONTACT"
+                    },
+                )
+            elif resolved.status == "NOT_FOUND":
+                return ActionResult.execution_failure(
+                    action=self.name,
+                    error=f"Contact '{contact_name}' not found.",
+                    error_type="UNKNOWN_CONTACT",
+                    data={"status_code": "UNKNOWN_CONTACT"}
+                )
+            elif resolved.status == "RESOLVED":
+                contact_name = resolved.name
+
+        try:
+            success, reason, messages = self._automation.read_recent_messages(contact_name, limit=limit)
+            if success:
+                latest_text = messages[-1]["text"] if messages else ""
+                summary_msg = f"Last message from {contact_name}: \"{latest_text}\"" if latest_text else f"Read {len(messages)} messages from {contact_name}."
+                return ActionResult.execution_success(
+                    action=self.name,
+                    message=summary_msg,
+                    data={"messages": messages, "contact": contact_name, "count": len(messages), "latest_message": latest_text},
+                    verified=True,
+                    verification_status="MESSAGES_READ_VERIFIED",
+                )
+            else:
+                return ActionResult.execution_failure(
+                    action=self.name,
+                    error=reason or "Failed to read WhatsApp messages",
+                    error_type="READ_FAILED",
+                )
+        except Exception as exc:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"WhatsApp read exception: {str(exc)}",
+                error_type=type(exc).__name__,
+            )
+
+    def verify(
+        self,
+        params: Dict[str, Any],
+        result: ActionResult,
+        context: Optional[TaskContext] = None,
+    ) -> ActionResult:
         return result
 
 
 __all__ = [
     "WhatsAppSearchContactTool",
     "WhatsAppSendMessageTool",
+    "WhatsAppReadMessagesTool",
 ]

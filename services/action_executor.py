@@ -240,6 +240,25 @@ class ActionExecutor:
             else:
                 parameters["recipient_type"] = parameters.get("recipient_type") or "NAME"
 
+            # Pre-resolve recipient if type is not already established as GROUP
+            if contact_name and not is_phone and not is_bulk and not parameters.get("is_group") and parameters.get("recipient_type") != "GROUP":
+                try:
+                    from execution.drivers.whatsapp.driver import WhatsAppAutomation
+                    wa_auto = WhatsAppAutomation()
+                    resolved = wa_auto.resolve_recipient(contact_name, recipient_type="ANY")
+                    if resolved and resolved.status == "RESOLVED" and (getattr(resolved, "is_group", False) or resolved.recipient_type == "GROUP"):
+                        parameters["is_group"] = True
+                        parameters["recipient_type"] = "GROUP"
+                        parameters["contact"] = resolved.display_name or resolved.name
+                        parameters["contact_name"] = resolved.display_name or resolved.name
+                        if hasattr(result, "parameters") and isinstance(result.parameters, dict):
+                            result.parameters["is_group"] = True
+                            result.parameters["recipient_type"] = "GROUP"
+                            result.parameters["contact"] = parameters["contact"]
+                            result.parameters["contact_name"] = parameters["contact"]
+                except Exception as e:
+                    logger.debug(f"[ActionExecutor] Pre-resolution for group recipient check: {e}")
+
         # 1. Evaluate Risk via Centralized Permission Engine
         perm_result = self.permissions.evaluate(result)
 

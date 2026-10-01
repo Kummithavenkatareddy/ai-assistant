@@ -243,8 +243,13 @@ def test_verify_whatsapp_delivery_states():
 
 def test_whatsapp_send_failure_reporting():
     """Verify tool reports execution failure on driver exception or delivery failure."""
+    from execution.drivers.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
     tool = WhatsAppSendMessageTool()
-    with patch.object(tool._automation, "send_message", return_value=(False, "Connection lost", {"error": "NETWORK_ERROR"})):
+    resolved_contact = ResolvedWhatsAppRecipient(
+        name="Rahul", status="RESOLVED", recipient_type="CONTACT", confidence=1.0
+    )
+    with patch.object(tool._automation, "resolve_recipient", return_value=resolved_contact), \
+         patch.object(tool._automation, "send_message", return_value=(False, "Connection lost", {"error": "NETWORK_ERROR"})):
         res = tool.execute({"contact_name": "Rahul", "message": "Test message"})
         assert res.is_success is False
         assert res.message == "Connection lost"

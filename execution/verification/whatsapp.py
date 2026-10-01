@@ -86,13 +86,22 @@ def verify_active_chat(expected_recipient: str, active_header_title: str) -> Tup
 
     # High fuzzy similarity
     ratio = similarity_ratio(norm_expected, norm_active)
-    if ratio >= 85.0:
-        return True, f"HEADER_FUZZY_MATCH_{int(ratio)}"
+    if ratio >= 0.85:
+        return True, f"HEADER_FUZZY_MATCH_{int(ratio * 100)}"
+
+    from execution.drivers.whatsapp.contact_resolver import check_recipient_integrity
+    is_match, reason = check_recipient_integrity(
+        requested_name=expected_recipient,
+        requested_phone=None,
+        actual_name=active_header_title
+    )
+    if is_match:
+        return True, f"HEADER_INTEGRITY_MATCH: {reason}"
 
     logger.warning(
         f"[WhatsAppVerification] Active chat header mismatch: "
         f"expected '{expected_recipient}' (norm: '{norm_expected}'), "
-        f"got '{active_header_title}' (norm: '{norm_active}') [ratio={ratio:.1f}]"
+        f"got '{active_header_title}' (norm: '{norm_active}') [ratio={ratio:.2f}]"
     )
     return False, "RECIPIENT_MISMATCH"
 

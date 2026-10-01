@@ -8,11 +8,22 @@ being ingested as detached, conflicting tasks.
 
 import re
 import time
+import uuid
 import threading
 from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Any, Tuple
 
 from logs.logger import logger
+
+
+# ---------------------------------------------------------------------------
+# Question-type constants for structured pending interactions
+# ---------------------------------------------------------------------------
+QUESTION_TYPE_AMBIGUOUS_CONTACT = "AMBIGUOUS_CONTACT"
+QUESTION_TYPE_GROUP_CONFIRMATION = "GROUP_CONFIRMATION"
+QUESTION_TYPE_MISSING_PARAMETER = "MISSING_PARAMETER"
+QUESTION_TYPE_CONFIRMATION = "CONFIRMATION"
+QUESTION_TYPE_CLARIFICATION = "CLARIFICATION"
 
 
 @dataclass
@@ -50,6 +61,17 @@ class PendingInteraction:
     expires_at: float = field(default_factory=lambda: time.time() + 300.0)
     status: str = "WAITING_FOR_USER"
     resolved: bool = False
+
+    # ------------------------------------------------------------------
+    # Explicit typed interaction context (new — Phase PIM hardening)
+    # ------------------------------------------------------------------
+    # Unique ID for this interaction (independent of goal_id / task_id)
+    interaction_id: str = field(default_factory=lambda: f"pi_{uuid.uuid4().hex[:12]}")
+    # Structural type of the pending question
+    # One of: AMBIGUOUS_CONTACT, GROUP_CONFIRMATION, MISSING_PARAMETER, CONFIRMATION, CLARIFICATION
+    question_type: str = QUESTION_TYPE_CLARIFICATION
+    # For AMBIGUOUS_CONTACT: ordered list of candidate names shown to the user
+    candidates: List[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.prompt_question and self.question:
@@ -130,6 +152,10 @@ class PendingInteraction:
             "expires_at": self.expires_at,
             "status": self.status,
             "resolved": self.resolved,
+            # Typed interaction fields
+            "interaction_id": self.interaction_id,
+            "question_type": self.question_type,
+            "candidates": list(self.candidates),
         }
 
     @classmethod
@@ -168,6 +194,9 @@ class PendingInteraction:
             expires_at=float(data.get("expires_at", time.time() + 300.0)),
             status=data.get("status", "WAITING_FOR_USER"),
             resolved=bool(data.get("resolved", False)),
+            interaction_id=data.get("interaction_id") or f"pi_{uuid.uuid4().hex[:12]}",
+            question_type=data.get("question_type", QUESTION_TYPE_CLARIFICATION),
+            candidates=list(data.get("candidates", [])),
         )
 
     def to_task_context(self) -> Any:
@@ -205,10 +234,25 @@ class PendingInteractionManager:
         """Registers a new pending clarification interaction and indexes it semantically."""
         sid = interaction.session_id or "default_session"
         with self._lock:
+            existing = self._pending_by_session.get(sid)
+            if existing and not existing.is_expired and not existing.resolved:
+                if existing.goal_id != interaction.goal_id:
+                    logger.warning(
+                        f"[PENDING] already_active interaction_id={existing.interaction_id} "
+                        f"goal_id={existing.goal_id} while registering new goal_id={interaction.goal_id}. "
+                        f"Replacing (only one active clarification per session is supported)."
+                    )
             self._pending_by_session[sid] = interaction
             logger.info(
-                f"[PendingInteraction] Registered for session_id={sid} goal_id={interaction.goal_id} "
-                f"missing_slots={interaction.missing_slots} question={interaction.question!r}"
+                f"[PENDING] created "
+                f"interaction_id={interaction.interaction_id} "
+                f"goal_id={interaction.goal_id} "
+                f"task_id={interaction.task_id} "
+                f"question_type={interaction.question_type} "
+                f"session_id={sid} "
+                f"missing_slots={interaction.missing_slots} "
+                f"candidates={interaction.candidates} "
+                f"question={interaction.question!r}"
             )
         try:
             from core.task_context_index import get_task_context_index
@@ -250,7 +294,11 @@ class PendingInteractionManager:
                     pending.resolved = True
                     pending.status = "RESOLVED"
                     pending.current_state = "RESOLVED"
-                    logger.info(f"[PendingInteraction] Resolved interaction for session={sid} goal_id={goal_id}.")
+                    logger.info(
+                        f"[PENDING] resolved "
+                        f"interaction_id={pending.interaction_id} "
+                        f"goal_id={goal_id} session={sid}"
+                    )
                     self._pending_by_session.pop(sid, None)
         try:
             from core.task_context_index import get_task_context_index
@@ -268,7 +316,11 @@ class PendingInteractionManager:
                     pending.resolved = True
                     pending.status = "CANCELLED"
                     pending.current_state = "CANCELLED"
-                    logger.info(f"[PendingInteraction] Cancelled interaction for session={sid} goal_id={goal_id}.")
+                    logger.info(
+                        f"[PENDING] cancelled "
+                        f"interaction_id={pending.interaction_id} "
+                        f"goal_id={goal_id} session={sid}"
+                    )
                     self._pending_by_session.pop(sid, None)
         try:
             from core.task_context_index import get_task_context_index
@@ -305,50 +357,40 @@ class PendingInteractionManager:
         """
         Attempts to resolve an active pending interaction with the user's input.
         Delegates task ownership decision directly to the central Orchestrator.
+
+        Returns:
+            (is_follow_up, pending_interaction, filled_slots)
         """
         pending = self.get_active(session_id=session_id)
         if not pending:
             return False, None, {}
 
+        logger.info(
+            f"[PENDING] awaiting_response "
+            f"interaction_id={pending.interaction_id} "
+            f"goal_id={pending.goal_id} "
+            f"question_type={pending.question_type} "
+            f"input={input_text!r}"
+        )
+
         try:
             from core.orchestrator import get_orchestrator
             orchestrator = get_orchestrator()
             belongs, filled_slots, reason = orchestrator.evaluate_task_ownership(input_text, pending)
             if reason == "CANCEL":
+                logger.info(
+                    f"[PENDING] cancelled "
+                    f"interaction_id={pending.interaction_id} "
+                    f"goal_id={pending.goal_id} reason=user_cancel"
+                )
                 self.cancel(pending.goal_id, session_id=session_id)
                 return False, None, {}
             if belongs and filled_slots:
                 logger.info(
-                    f"[PendingInteraction] Successfully matched input to goal_id={pending.goal_id}: "
-                    f"filled={filled_slots} (reason={reason})"
-                )
-                return True, pending, filled_slots
-        except Exception as e:
-            logger.warning(f"[PendingInteraction] Error in orchestrator task ownership evaluation: {e}")
-
-        return False, None, {}
-        """
-        Attempts to resolve an active pending interaction with the user's input.
-        Delegates task ownership decision directly to the central Orchestrator.
-
-        Returns:
-            (is_follow_up, pending_interaction, filled_slots)
-        """
-        pending = self.get_active()
-        if not pending:
-            return False, None, {}
-
-        try:
-            from core.orchestrator import get_orchestrator
-            orchestrator = get_orchestrator()
-            belongs, filled_slots, reason = orchestrator.evaluate_task_ownership(input_text, pending)
-            if reason == "CANCEL":
-                self.cancel(pending.goal_id)
-                return False, None, {}
-            if belongs and filled_slots:
-                logger.info(
-                    f"[PendingInteraction] Successfully matched input to goal_id={pending.goal_id}: "
-                    f"filled={filled_slots} (reason={reason})"
+                    f"[PENDING] response_received "
+                    f"interaction_id={pending.interaction_id} "
+                    f"goal_id={pending.goal_id} "
+                    f"filled={filled_slots} reason={reason}"
                 )
                 return True, pending, filled_slots
         except Exception as e:

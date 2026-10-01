@@ -95,10 +95,60 @@ class ExecutiveAgent:
         """Transitions goal lifecycle status with structured logging and event emission."""
         old_status = ""
         new_val = ""
+        from core.task_state_store import TaskStateStore, TERMINAL_STATES
+
         with goal.lock:
             old_val = goal.status
             old_status = old_val.value if hasattr(old_val, "value") else str(old_val)
             new_val = new_status.value if hasattr(new_status, "value") else str(new_status)
+
+            # Invariant 1: If goal is already COMPLETED / SUCCEEDED, ignore stale failure or cancellation
+            if old_status in ("COMPLETED", "SUCCEEDED", GoalStatus.COMPLETED, GoalStatus.SUCCEEDED):
+                if new_val in ("FAILED", "CANCELLED", GoalStatus.FAILED, GoalStatus.CANCELLED):
+                    logger.warning(
+                        f"[GoalState] Goal {goal.goal_id[:8]} already COMPLETED. "
+                        f"Ignoring stale terminal transition to '{new_val}' (reason={reason})."
+                    )
+                    return False
+
+            # Invariant 2: If goal is already CANCELLED, late callbacks must not resurrect it
+            if old_status in ("CANCELLED", GoalStatus.CANCELLED):
+                logger.warning(
+                    f"[GoalState] Goal {goal.goal_id[:8]} is CANCELLED. "
+                    f"Late transition to '{new_val}' rejected (reason={reason})."
+                )
+                return False
+
+            # Invariant 3: If goal is already FAILED, do not silently overwrite with late success unless explicit recovery/retry owns it
+            if old_status in ("FAILED", GoalStatus.FAILED):
+                if new_val in ("COMPLETED", "SUCCEEDED", GoalStatus.COMPLETED, GoalStatus.SUCCEEDED) and "recovery" not in reason and "retry" not in reason:
+                    logger.warning(
+                        f"[GoalState] Goal {goal.goal_id[:8]} already FAILED. "
+                        f"Late success to '{new_val}' rejected without explicit recovery (reason={reason})."
+                    )
+                    return False
+
+            # If entering a terminal state, atomically transition via TaskStateStore
+            if new_val in TERMINAL_STATES:
+                try:
+                    store = TaskStateStore.get_instance()
+                    won, auth_status = store.try_atomic_terminal_transition(
+                        task_id=goal.goal_id,
+                        target_status=new_val,
+                        execution_owner=getattr(goal, "execution_owner", "FOREGROUND"),
+                        reason=reason
+                    )
+                    if not won:
+                        logger.warning(
+                            f"[GoalState] Goal {goal.goal_id[:8]} terminal transition to '{new_val}' lost race or unauthorized. "
+                            f"Authoritative status in store: '{auth_status}'"
+                        )
+                        goal.status = auth_status
+                        return False
+                    goal.terminal_at = time.time()
+                except Exception as store_err:
+                    logger.debug(f"[GoalState] TaskStateStore transition check: {store_err}")
+
             goal.status = new_val
             if new_val in (GoalStatus.SUCCEEDED, GoalStatus.COMPLETED, "SUCCEEDED", "COMPLETED"):
                 has_results = bool(goal.execution_results)
@@ -157,6 +207,7 @@ class ExecutiveAgent:
             f"reason={reason}"
         )
         get_event_bus().publish("goal_updated", goal.to_dict())
+        return True
 
     def _get_active_goal(self) -> Optional[Goal]:
         with self._lock:
@@ -423,6 +474,22 @@ class ExecutiveAgent:
                     sg.current_step = None
                 sg.completion_event.set()
             self.goals[goal.goal_id] = goal
+
+        try:
+            from core.task_state_store import TaskStateStore
+            TaskStateStore.get_instance().record_task_created(
+                task_id=goal.goal_id,
+                workflow_id=getattr(goal, "request_id", "") or "",
+                action=detected_intent or "",
+                status=goal.status
+            )
+            TaskStateStore.get_instance().start_execution(
+                execution_id=f"exec_fg_{goal.goal_id[:8]}",
+                task_id=goal.goal_id,
+                execution_owner="FOREGROUND"
+            )
+        except Exception as store_reg_err:
+            logger.debug(f"[ExecutiveAgent] TaskStateStore initial registration failed: {store_reg_err}")
 
         if active_goals:
             goal.status = "PENDING"
@@ -725,8 +792,10 @@ Respond ONLY with a valid JSON object in the following format:
                         )
                         goal.workflow_type = "spotify"
                     elif "whatsapp" in wf_type or "whatsapp" in pending.objective.lower() or "message" in pending.objective.lower():
-                        contact_name = pending.known_entities.get("contact", "")
-                        msg_text = filled_slots.get("message") or follow_up_text
+                        contact_name = filled_slots.get("contact") or pending.known_entities.get("contact", "")
+                        msg_text = filled_slots.get("message") or pending.known_entities.get("message", "")
+                        if not msg_text and "message" in pending.missing_slots:
+                            msg_text = follow_up_text
                         goal = Goal(
                             goal_text=f"Send WhatsApp message to {contact_name}",
                             plan=[{"action": "whatsapp_send", "contact": contact_name, "message": msg_text}],
@@ -757,6 +826,8 @@ Respond ONLY with a valid JSON object in the following format:
                 pending.known_entities.update(filled_slots)
                 for slot in list(pending.missing_slots):
                     if slot in filled_slots and filled_slots[slot]:
+                        pending.missing_slots.remove(slot)
+                    elif slot == "confirmation" and (filled_slots.get("confirmed") or filled_slots.get("confirmation")):
                         pending.missing_slots.remove(slot)
                 remaining_missing = list(pending.missing_slots)
                 known = dict(pending.known_entities)
@@ -840,11 +911,42 @@ Respond ONLY with a valid JSON object in the following format:
         # 3. WHATSAPP WORKFLOW ISOLATION
         # ------------------------------------------------------------------
         if "whatsapp" in wf_domain or "whatsapp" in goal.goal_text.lower() or "message" in wf_domain:
+            # Check candidate disambiguation if pending interaction has candidate list
+            candidates = pending.known_entities.get("candidates") if pending else None
+            if candidates and isinstance(candidates, list):
+                chosen_candidate = None
+                raw_choice = (filled_slots.get("contact") or follow_up_text or "").strip()
+                if raw_choice.isdigit():
+                    idx = int(raw_choice) - 1
+                    if 0 <= idx < len(candidates):
+                        c = candidates[idx]
+                        chosen_candidate = c.get("name") if isinstance(c, dict) else str(c)
+                else:
+                    for c in candidates:
+                        c_name = c.get("name") if isinstance(c, dict) else str(c)
+                        if raw_choice.lower() in (c_name.lower(), c_name.lower().split()[0]):
+                            chosen_candidate = c_name
+                            break
+                    if not chosen_candidate and raw_choice:
+                        chosen_candidate = raw_choice
+                if chosen_candidate:
+                    known["contact"] = chosen_candidate
+                    if "contact" in remaining_missing:
+                        remaining_missing.remove("contact")
+
+            # Check if this is a read operation
+            is_read = (
+                (pending and (getattr(pending, "action", "") in ("whatsapp_read", "whatsapp_read_messages", "whatsapp.read_messages") or "read" in getattr(pending, "objective", "").lower()))
+                or "read" in goal.goal_text.lower()
+                or "what did" in goal.goal_text.lower()
+                or "what was" in goal.goal_text.lower()
+            )
+
             # Multi-turn clarification check: are more slots missing?
             if remaining_missing:
                 next_slot = remaining_missing[0]
                 contact = known.get("contact", "the contact")
-                if next_slot == "message":
+                if next_slot == "message" and not is_read:
                     q = f"What message would you like to send to {contact}?"
                 elif next_slot == "platform":
                     q = f"Which platform should I use to send the message to {contact}?"
@@ -875,40 +977,72 @@ Respond ONLY with a valid JSON object in the following format:
             platform = str(known.get("platform", "whatsapp")).lower()
             message = str(known.get("message", "")).strip()
 
-            # Invariant: Never execute whatsapp_send when contact or message is empty
-            if (not contact or not message):
-                missing_slot = "contact" if not contact else "message"
-                q = "Who would you like to message?" if not contact else f"What message would you like to send to {contact}?"
-                logger.warning(f"[ExecutiveAgent] Incomplete WhatsApp parameters: contact='{contact}', message='{message}'. Reprompting: {q}")
-                with goal.lock:
-                    goal.pending_question = q
-                    goal.status = "WAITING_FOR_USER"
-                if pending:
-                    pending.question = q
-                    pending.status = "WAITING_FOR_USER"
-                    if missing_slot not in pending.missing_slots:
-                        pending.missing_slots.append(missing_slot)
-                get_event_bus().publish("goal_paused", goal.to_dict())
-                try:
-                    from services.assistant_manager import assistant
-                    if assistant and hasattr(assistant, "speech") and assistant.speech:
-                        completed_evt = threading.Event()
-                        assistant.speech.speak(q, completed_evt)
-                except Exception as se:
-                    logger.debug(f"[ExecutiveAgent] TTS speak failed: {se}")
-                return True
+            # Invariant: For send, contact and message cannot be empty; for read, contact cannot be empty
+            if is_read:
+                if not contact:
+                    q = "Whose messages would you like to read?"
+                    with goal.lock:
+                        goal.pending_question = q
+                        goal.status = "WAITING_FOR_USER"
+                    if pending:
+                        pending.question = q
+                        pending.status = "WAITING_FOR_USER"
+                    get_event_bus().publish("goal_paused", goal.to_dict())
+                    return True
 
-            # All WhatsApp slots resolved
-            pim.resolve(goal_id)
+                pim.resolve(goal_id)
+                task_dict = {
+                    "action": "whatsapp_read",
+                    "contact": contact,
+                    "limit": 5,
+                    "recipient_type": "NAME"
+                }
+                tasks = [task_dict]
+                updated_text = f"read messages from {contact} on whatsapp"
+            else:
+                if (not contact or not message):
+                    missing_slot = "contact" if not contact else "message"
+                    q = "Who would you like to message?" if not contact else f"What message would you like to send to {contact}?"
+                    logger.warning(f"[ExecutiveAgent] Incomplete WhatsApp parameters: contact='{contact}', message='{message}'. Reprompting: {q}")
+                    with goal.lock:
+                        goal.pending_question = q
+                        goal.status = "WAITING_FOR_USER"
+                    if pending:
+                        pending.question = q
+                        pending.status = "WAITING_FOR_USER"
+                        if missing_slot not in pending.missing_slots:
+                            pending.missing_slots.append(missing_slot)
+                    get_event_bus().publish("goal_paused", goal.to_dict())
+                    try:
+                        from services.assistant_manager import assistant
+                        if assistant and hasattr(assistant, "speech") and assistant.speech:
+                            completed_evt = threading.Event()
+                            assistant.speech.speak(q, completed_evt)
+                    except Exception as se:
+                        logger.debug(f"[ExecutiveAgent] TTS speak failed: {se}")
+                    return True
 
-            task_dict = {
-                "action": "whatsapp_send",
-                "contact": contact,
-                "message": message,
-                "recipient_type": "NAME"
-            }
-            tasks = [task_dict]
-            updated_text = f"send message to {contact} on whatsapp saying that {message}"
+                # All WhatsApp slots resolved
+                pim.resolve(goal_id)
+
+                orig_params = {}
+                if pending and hasattr(pending, "known_entities") and isinstance(pending.known_entities, dict):
+                    orig_params.update(pending.known_entities)
+                if goal.task_queue and isinstance(goal.task_queue[0], dict):
+                    orig_params.update(goal.task_queue[0])
+
+                task_dict = dict(orig_params)
+                task_dict.update({
+                    "action": "whatsapp_send",
+                    "contact": contact,
+                    "message": message,
+                    "recipient_type": orig_params.get("recipient_type", "CONTACT"),
+                    "is_group": orig_params.get("is_group", False),
+                })
+                if getattr(goal, "task_id", None):
+                    task_dict["task_id"] = goal.task_id
+                tasks = [task_dict]
+                updated_text = f"send message to {contact} on whatsapp saying that {message}"
 
             with goal.lock:
                 goal.goal_text = updated_text
@@ -1162,6 +1296,18 @@ Respond ONLY with a valid JSON object in the following format:
                         f"[GoalExecutor] ACTION_IN_PROGRESS detected for '{action_name}'. "
                         f"Transferring execution to TailCallback thread."
                     )
+                    self._transition_goal_state(goal, GoalStatus.ACTION_IN_PROGRESS, "detached_tail_callback_handoff")
+                    with goal.lock:
+                        goal.execution_owner = "DETACHED_TAIL_CALLBACK"
+                    try:
+                        from core.task_state_store import TaskStateStore
+                        TaskStateStore.get_instance().transition_execution_owner(
+                            task_id=goal.goal_id,
+                            from_owner="FOREGROUND",
+                            to_owner="DETACHED_TAIL_CALLBACK"
+                        )
+                    except Exception as te:
+                        logger.debug(f"[GoalExecutor] Failed to transfer execution owner in store: {te}")
                     tail_thread = threading.Thread(
                         target=self._run_tail_callback,
                         args=(goal, tail_worker, tail_result_container, [], tracking_task_str, action_name, params),
@@ -1381,51 +1527,27 @@ Respond ONLY with a valid JSON object in the following format:
         if is_truly_completed:
             with goal.lock:
                 goal.verified = True
-            logger.debug(f"[FOREGROUND][GOAL] COMPLETED: '{goal.goal_text}'")
-            get_event_bus().publish("goal_completed", goal.to_dict())
-            get_event_bus().publish("ACTION_SUCCEEDED", auth_res)
-            if getattr(goal, "deterministic_response", None):
-                spoken_response = goal.deterministic_response
-                logger.info(f"[ExecutiveAgent] Using deterministic response: '{spoken_response}' (bypassing LLM)")
-            else:
-                from core.conversation_manager import get_conversation_manager
-                conv_mgr = get_conversation_manager()
-                spoken_response = conv_mgr.generate_execution_response(
-                    goal.goal_text,
-                    goal.execution_results,
-                    goal_status="COMPLETED",
-                    goal_result=goal_res,
-                )
-            if spoken_response:
-                logger.info(f"[AGENT_RESPONSE] {spoken_response}")
-                try:
-                    from core.user_event_stream import emit_user_event
-                    emit_user_event("SAM_RESPONSE", spoken_response, {"goal_id": goal.goal_id})
-                except Exception:
-                    pass
-            
-            if assistant and hasattr(assistant, "speech") and assistant.speech:
-                is_real_speech = type(assistant.speech).__name__ not in ("MagicMock", "Mock")
-                completed_event = threading.Event()
-                assistant.speech.speak(spoken_response, completed_event)
-                if is_real_speech:
-                    completed_event.wait(timeout=30.0)
-        elif status in (GoalStatus.CANCELLED, "CANCELLED"):
-            get_event_bus().publish("goal_cancelled", goal.to_dict())
-            get_event_bus().publish("ACTION_FAILED", auth_res)
-        elif status in (GoalStatus.FAILED, "FAILED") or (status in (GoalStatus.SUCCEEDED, GoalStatus.COMPLETED) and not is_truly_completed):
-            self._transition_goal_state(goal, GoalStatus.FAILED, "unverified_or_failed_outcome")
-            get_event_bus().publish("goal_failed", goal.to_dict())
-            get_event_bus().publish("ACTION_FAILED", auth_res)
-            if assistant and hasattr(assistant, "speech") and assistant.speech:
-                from core.conversation_manager import get_conversation_manager
-                conv_mgr = get_conversation_manager()
-                spoken_response = conv_mgr.generate_execution_response(
-                    goal.goal_text,
-                    goal.execution_results,
-                    goal_status="FAILED",
-                    goal_result=goal_res,
-                )
+            should_emit = False
+            with goal.lock:
+                if not goal.terminal_reported:
+                    goal.terminal_reported = True
+                    should_emit = True
+            if should_emit:
+                logger.debug(f"[FOREGROUND][GOAL] COMPLETED: '{goal.goal_text}'")
+                get_event_bus().publish("goal_completed", goal.to_dict())
+                get_event_bus().publish("ACTION_SUCCEEDED", auth_res)
+                if getattr(goal, "deterministic_response", None):
+                    spoken_response = goal.deterministic_response
+                    logger.info(f"[ExecutiveAgent] Using deterministic response: '{spoken_response}' (bypassing LLM)")
+                else:
+                    from core.conversation_manager import get_conversation_manager
+                    conv_mgr = get_conversation_manager()
+                    spoken_response = conv_mgr.generate_execution_response(
+                        goal.goal_text,
+                        goal.execution_results,
+                        goal_status="COMPLETED",
+                        goal_result=goal_res,
+                    )
                 if spoken_response:
                     logger.info(f"[AGENT_RESPONSE] {spoken_response}")
                     try:
@@ -1433,11 +1555,53 @@ Respond ONLY with a valid JSON object in the following format:
                         emit_user_event("SAM_RESPONSE", spoken_response, {"goal_id": goal.goal_id})
                     except Exception:
                         pass
-                is_real_speech = type(assistant.speech).__name__ not in ("MagicMock", "Mock")
-                completed_event = threading.Event()
-                assistant.speech.speak(spoken_response, completed_event)
-                if is_real_speech:
-                    completed_event.wait(timeout=30.0)
+                
+                if assistant and hasattr(assistant, "speech") and assistant.speech:
+                    is_real_speech = type(assistant.speech).__name__ not in ("MagicMock", "Mock")
+                    completed_event = threading.Event()
+                    assistant.speech.speak(spoken_response, completed_event)
+                    if is_real_speech:
+                        completed_event.wait(timeout=30.0)
+        elif status in (GoalStatus.CANCELLED, "CANCELLED"):
+            should_emit = False
+            with goal.lock:
+                if not goal.terminal_reported:
+                    goal.terminal_reported = True
+                    should_emit = True
+            if should_emit:
+                get_event_bus().publish("goal_cancelled", goal.to_dict())
+                get_event_bus().publish("ACTION_FAILED", auth_res)
+        elif status in (GoalStatus.FAILED, "FAILED") or (status in (GoalStatus.SUCCEEDED, GoalStatus.COMPLETED) and not is_truly_completed):
+            self._transition_goal_state(goal, GoalStatus.FAILED, "unverified_or_failed_outcome")
+            should_emit = False
+            with goal.lock:
+                if not goal.terminal_reported:
+                    goal.terminal_reported = True
+                    should_emit = True
+            if should_emit:
+                get_event_bus().publish("goal_failed", goal.to_dict())
+                get_event_bus().publish("ACTION_FAILED", auth_res)
+                if assistant and hasattr(assistant, "speech") and assistant.speech:
+                    from core.conversation_manager import get_conversation_manager
+                    conv_mgr = get_conversation_manager()
+                    spoken_response = conv_mgr.generate_execution_response(
+                        goal.goal_text,
+                        goal.execution_results,
+                        goal_status="FAILED",
+                        goal_result=goal_res,
+                    )
+                    if spoken_response:
+                        logger.info(f"[AGENT_RESPONSE] {spoken_response}")
+                        try:
+                            from core.user_event_stream import emit_user_event
+                            emit_user_event("SAM_RESPONSE", spoken_response, {"goal_id": goal.goal_id})
+                        except Exception:
+                            pass
+                    is_real_speech = type(assistant.speech).__name__ not in ("MagicMock", "Mock")
+                    completed_event = threading.Event()
+                    assistant.speech.speak(spoken_response, completed_event)
+                    if is_real_speech:
+                        completed_event.wait(timeout=30.0)
 
         # Signal completion to any awaiting scheduler workers
         goal.completion_event.set()
@@ -1689,6 +1853,15 @@ Respond ONLY with a valid JSON object in the following format:
             args["text"] = message
             return "whatsapp.send_message", args
 
+        elif clean_act in ("whatsapp_read", "whatsapp_read_messages", "whatsapp_read_recent"):
+            contact = args.get("contact") or args.get("contact_name") or args.get("recipient") or (target if target and target.lower() not in ("whatsapp", "whats app", "wa") else "")
+            limit = args.get("limit") or 5
+            args["contact_name"] = contact
+            args["contact"] = contact
+            args["recipient"] = contact
+            args["limit"] = limit
+            return "whatsapp.read_messages", args
+
         elif clean_act in ("whatsapp_search", "whatsapp_search_contact"):
             query = args.get("query") or args.get("contact") or (target if target and target.lower() not in ("whatsapp", "whats app", "wa") else "")
             args["query"] = query
@@ -1756,7 +1929,7 @@ Respond ONLY with a valid JSON object in the following format:
 
         tool_name, tool_args = self._map_action_to_tool(action_name, target, params, goal=goal)
         req_id = getattr(goal, "request_id", None) or f"req_{uuid.uuid4().hex[:8]}"
-        task_id = getattr(goal, "goal_id", None) or f"task_{uuid.uuid4().hex[:8]}"
+        task_id = (task.get("task_id") if isinstance(task, dict) else getattr(task, "task_id", None)) or getattr(goal, "goal_id", None) or f"task_{uuid.uuid4().hex[:8]}"
 
         # ── Strict Bounded Handoff Invariant ────────────────────────────────
         # READY_TO_EXECUTE -> TOOL_REQUESTED -> TOOL_INVOKED -> EXECUTION_STARTED
@@ -1833,6 +2006,193 @@ Respond ONLY with a valid JSON object in the following format:
         })
         logger.info(f"[VERIFICATION_COMPLETED] tool={tool_name} status={verif_msg} verified={verified}")
 
+        # ── 1. AMBIGUOUS_CONTACT: park original goal in WAITING_FOR_USER and register PendingInteraction ──
+        # CRITICAL: This MUST be checked BEFORE any verification-failure or error-handling blocks
+        # so that AMBIGUOUS_CONTACT is NEVER treated as a terminal failure!
+        is_ambiguous_contact = (
+            err_type == "AMBIGUOUS_CONTACT"
+            or tool_res.get("status") == "AMBIGUOUS_CONTACT"
+            or status_str == "ambiguous_contact"
+            or tool_res.get("failure_category") == "AMBIGUOUS_CONTACT"
+            or tool_res.get("category") == "AMBIGUOUS_CONTACT"
+            or tool_res.get("failure_type") == "AMBIGUOUS_CONTACT"
+            or tool_res.get("contact_status") == "AMBIGUOUS_CONTACT"
+            or (isinstance(tool_res.get("data"), dict) and tool_res["data"].get("status_code") == "AMBIGUOUS_CONTACT")
+            or "AMBIGUOUS_CONTACT" in str(tool_res.get("error", "")).upper()
+            or "AMBIGUOUS_CONTACT" in str(tool_res.get("message", "")).upper()
+            or (bool(tool_res.get("candidates")) and len(tool_res.get("candidates", [])) > 1)
+        )
+        if is_ambiguous_contact:
+            data = dict(tool_res.get("data") or {})
+            raw_candidates = list(data.get("candidates") or tool_res.get("candidates") or [])
+            cand_names = []
+            for c in raw_candidates:
+                if isinstance(c, dict):
+                    cand_names.append(c.get("name") or c.get("display_name") or str(c))
+                else:
+                    cand_names.append(str(c))
+
+            contact_name = params.get("contact") or params.get("contact_name") or ""
+            clarification_q = (
+                tool_res.get("message")
+                or tool_res.get("error")
+                or ""
+            )
+            if not clarification_q or "Multiple contacts found" in clarification_q:
+                numbered = "\n".join(f"  {i+1}. {c}" for i, c in enumerate(cand_names))
+                clarification_q = f"I found {len(cand_names)} contacts matching '{contact_name}':\n{numbered}\nWhich one should I message?"
+
+            if goal:
+                with goal.lock:
+                    goal.status = GoalStatus.WAITING_FOR_USER
+                    goal.waiting_for = "CONTACT_SELECTION"
+                    goal.waiting_candidates = cand_names
+                    goal.pending_question = clarification_q
+
+            # Register explicit PendingInteraction attached to ORIGINAL goal and task
+            try:
+                from core.pending_interaction import (
+                    PendingInteraction as _PI,
+                    get_pending_interaction_manager,
+                    QUESTION_TYPE_AMBIGUOUS_CONTACT,
+                )
+                pi_candidates = cand_names if cand_names else list(goal.waiting_candidates if goal else [])
+                _pi = _PI(
+                    interaction_id=f"pi_{uuid.uuid4().hex[:12]}",
+                    goal_id=getattr(goal, "goal_id", ""),
+                    task_id=task_id,
+                    request_id=getattr(goal, "request_id", None),
+                    original_request=getattr(goal, "goal_text", ""),
+                    objective=getattr(goal, "goal_text", ""),
+                    question=clarification_q,
+                    prompt_question=clarification_q,
+                    missing_slots=["contact"],
+                    known_entities=dict(params),
+                    action=action_name,
+                    status="ACTIVE",
+                    current_state="WAITING_FOR_USER",
+                    waiting_for="contact_selection",
+                    workflow_type="whatsapp",
+                    question_type=QUESTION_TYPE_AMBIGUOUS_CONTACT,
+                    candidates=pi_candidates,
+                )
+                get_pending_interaction_manager().register(_pi)
+                logger.info(
+                    f"[PENDING] created\n"
+                    f"interaction_id={_pi.interaction_id}\n"
+                    f"goal_id={_pi.goal_id}\n"
+                    f"task_id={_pi.task_id}\n"
+                    f"question_type=AMBIGUOUS_CONTACT\n"
+                    f"candidates={cand_names}"
+                )
+            except Exception as _pi_err:
+                logger.warning(f"[ExecutiveAgent] Failed to register AMBIGUOUS_CONTACT PendingInteraction: {_pi_err}")
+
+            # Speak the clarification question via TTS
+            try:
+                from services.voice.speak import speak
+                speak(clarification_q)
+            except Exception:
+                try:
+                    from services.assistant_manager import assistant
+                    if assistant and hasattr(assistant, "speech") and assistant.speech:
+                        _evt = threading.Event()
+                        assistant.speech.speak(clarification_q, _evt)
+                except Exception:
+                    pass
+
+            from core.event_bus import get_event_bus
+            if goal:
+                get_event_bus().publish("goal_waiting_user_input", goal.to_dict())
+                get_event_bus().publish("goal_paused", goal.to_dict())
+
+            return {
+                "success": False,
+                "status": "WAITING_FOR_USER",
+                "failure_reason": clarification_q,
+                "error_type": "AMBIGUOUS_CONTACT",
+                "summary": dict(tool_res),
+                "tool": tool_name,
+                "candidates": cand_names,
+            }
+
+        # ── 2. CONFIRMATION_REQUIRED: park original goal in WAITING_FOR_USER and register PendingInteraction ──
+        is_confirmation_req = (
+            status_str in ("waiting_user", "waiting_for_confirmation")
+            or err_type in ("CONFIRMATION_REQUIRED", "ConfirmationRequiredError")
+            or tool_res.get("status") == "WAITING_FOR_CONFIRMATION"
+        )
+        if is_confirmation_req:
+            prompt_q = tool_res.get("message") or tool_res.get("error") or "Confirmation required"
+            if goal:
+                with goal.lock:
+                    goal.status = GoalStatus.WAITING_FOR_USER
+                    goal.waiting_for = "confirmation"
+                    goal.pending_question = prompt_q
+
+            try:
+                from core.pending_interaction import (
+                    PendingInteraction as _PI,
+                    get_pending_interaction_manager,
+                    QUESTION_TYPE_CONFIRMATION,
+                )
+                _pi = _PI(
+                    interaction_id=f"pi_{uuid.uuid4().hex[:12]}",
+                    goal_id=getattr(goal, "goal_id", ""),
+                    task_id=task_id,
+                    request_id=getattr(goal, "request_id", None),
+                    original_request=getattr(goal, "goal_text", ""),
+                    objective=getattr(goal, "goal_text", ""),
+                    question=prompt_q,
+                    prompt_question=prompt_q,
+                    missing_slots=["confirmation"],
+                    known_entities=dict(params),
+                    action=action_name,
+                    status="ACTIVE",
+                    current_state="WAITING_FOR_USER",
+                    waiting_for="confirmation",
+                    workflow_type="whatsapp",
+                    question_type=QUESTION_TYPE_CONFIRMATION,
+                    candidates=[],
+                )
+                get_pending_interaction_manager().register(_pi)
+                logger.info(
+                    f"[PENDING] created\n"
+                    f"interaction_id={_pi.interaction_id}\n"
+                    f"goal_id={_pi.goal_id}\n"
+                    f"task_id={_pi.task_id}\n"
+                    f"question_type=CONFIRMATION\n"
+                    f"candidates=[]"
+                )
+            except Exception as _pi_err:
+                logger.warning(f"[ExecutiveAgent] Failed to register CONFIRMATION PendingInteraction: {_pi_err}")
+
+            try:
+                from services.voice.speak import speak
+                speak(prompt_q)
+            except Exception:
+                try:
+                    from services.assistant_manager import assistant
+                    if assistant and hasattr(assistant, "speech") and assistant.speech:
+                        _evt = threading.Event()
+                        assistant.speech.speak(prompt_q, _evt)
+                except Exception:
+                    pass
+
+            from core.event_bus import get_event_bus
+            if goal:
+                get_event_bus().publish("goal_waiting_user_input", goal.to_dict())
+                get_event_bus().publish("goal_paused", goal.to_dict())
+
+            return {
+                "success": False,
+                "status": "WAITING_FOR_USER",
+                "failure_reason": prompt_q,
+                "error_type": "CONFIRMATION_REQUIRED",
+                "summary": dict(tool_res),
+                "tool": tool_name,
+            }
+
         # Check if tool verification explicitly failed
         if tool_res.get("verified") is False and verif_msg in ("FAILED", "VERIFICATION_FAILED"):
             logger.warning(f"[ExecutiveAgent] Tool '{tool_name}' execution completed but verification failed ({verif_msg}). Failing step.")
@@ -1858,21 +2218,6 @@ Respond ONLY with a valid JSON object in the following format:
                 "tool": tool_name,
                 "target": target,
                 "duration_ms": tool_res.get("duration_ms", 0.0),
-            }
-
-        # Check if user confirmation/clarification is required
-        if status_str in ("waiting_user", "waiting_for_confirmation") or err_type in ("CONFIRMATION_REQUIRED", "ConfirmationRequiredError"):
-            if goal:
-                with goal.lock:
-                    goal.status = GoalStatus.WAITING_FOR_USER
-                    goal.pending_question = tool_res.get("error") or "Confirmation required"
-            return {
-                "success": False,
-                "status": "WAITING_FOR_USER",
-                "failure_reason": tool_res.get("error") or "Confirmation required",
-                "error_type": err_type,
-                "summary": dict(tool_res),
-                "tool": tool_name,
             }
 
         logger.warning(f"[ExecutiveAgent] Tool '{tool_name}' failed: {tool_res.get('error')}")
@@ -1967,6 +2312,9 @@ Respond ONLY with a valid JSON object in the following format:
         from core.event_bus import get_event_bus
 
         try:
+            with goal.lock:
+                goal.execution_owner = "DETACHED_TAIL_CALLBACK"
+
             logger.debug(
                 f"[TailCallback] Waiting for automation worker to finish "
                 f"for goal '{goal.goal_text}' (action={action_name})..."
@@ -2036,29 +2384,36 @@ Respond ONLY with a valid JSON object in the following format:
                     goal, GoalStatus.COMPLETED, "tail_callback_late_success"
                 )
 
-                # Emit TTS success
-                try:
-                    from services.assistant_manager import assistant
-                    if assistant and hasattr(assistant, "speech") and assistant.speech:
-                        from core.conversation_manager import get_conversation_manager
-                        conv_mgr = get_conversation_manager()
-                        spoken = conv_mgr.generate_execution_response(
-                            goal.goal_text,
-                            goal.execution_results,
-                            goal_status="COMPLETED",
-                            goal_result=goal.build_goal_result(),
-                        )
-                        completed_evt = threading.Event()
-                        try:
-                            assistant.speech.speak(spoken, completed_evt)
-                            completed_evt.wait()
-                        except TypeError:
-                            assistant.speech.speak(spoken)
-                except Exception as te:
-                    logger.debug(f"[TailCallback] TTS success speak failed: {te}")
+                should_emit = False
+                with goal.lock:
+                    if not goal.terminal_reported and goal.status in ("COMPLETED", "SUCCEEDED", GoalStatus.COMPLETED, GoalStatus.SUCCEEDED):
+                        goal.terminal_reported = True
+                        should_emit = True
 
-                get_event_bus().publish("goal_completed", goal.to_dict())
-                get_event_bus().publish("ACTION_SUCCEEDED", goal.authoritative_result)
+                if should_emit:
+                    # Emit TTS success
+                    try:
+                        from services.assistant_manager import assistant
+                        if assistant and hasattr(assistant, "speech") and assistant.speech:
+                            from core.conversation_manager import get_conversation_manager
+                            conv_mgr = get_conversation_manager()
+                            spoken = conv_mgr.generate_execution_response(
+                                goal.goal_text,
+                                goal.execution_results,
+                                goal_status="COMPLETED",
+                                goal_result=goal.build_goal_result(),
+                            )
+                            completed_evt = threading.Event()
+                            try:
+                                assistant.speech.speak(spoken, completed_evt)
+                                completed_evt.wait(timeout=5.0)
+                            except TypeError:
+                                assistant.speech.speak(spoken)
+                    except Exception as te:
+                        logger.debug(f"[TailCallback] TTS success speak failed: {te}")
+
+                    get_event_bus().publish("goal_completed", goal.to_dict())
+                    get_event_bus().publish("ACTION_SUCCEEDED", goal.authoritative_result)
 
             else:
                 logger.warning(
@@ -2080,29 +2435,36 @@ Respond ONLY with a valid JSON object in the following format:
                     goal, GoalStatus.FAILED, "tail_callback_late_failure"
                 )
 
-                # Emit TTS failure
-                try:
-                    from services.assistant_manager import assistant
-                    if assistant and hasattr(assistant, "speech") and assistant.speech:
-                        from core.conversation_manager import get_conversation_manager
-                        conv_mgr = get_conversation_manager()
-                        spoken = conv_mgr.generate_execution_response(
-                            goal.goal_text,
-                            goal.execution_results,
-                            goal_status="FAILED",
-                            goal_result=goal.build_goal_result(),
-                        )
-                        completed_evt = threading.Event()
-                        try:
-                            assistant.speech.speak(spoken, completed_evt)
-                            completed_evt.wait()
-                        except TypeError:
-                            assistant.speech.speak(spoken)
-                except Exception as te:
-                    logger.debug(f"[TailCallback] TTS failure speak failed: {te}")
+                should_emit = False
+                with goal.lock:
+                    if not goal.terminal_reported and goal.status in ("FAILED", GoalStatus.FAILED):
+                        goal.terminal_reported = True
+                        should_emit = True
 
-                get_event_bus().publish("goal_failed", goal.to_dict())
-                get_event_bus().publish("ACTION_FAILED", goal.authoritative_result)
+                if should_emit:
+                    # Emit TTS failure
+                    try:
+                        from services.assistant_manager import assistant
+                        if assistant and hasattr(assistant, "speech") and assistant.speech:
+                            from core.conversation_manager import get_conversation_manager
+                            conv_mgr = get_conversation_manager()
+                            spoken = conv_mgr.generate_execution_response(
+                                goal.goal_text,
+                                goal.execution_results,
+                                goal_status="FAILED",
+                                goal_result=goal.build_goal_result(),
+                            )
+                            completed_evt = threading.Event()
+                            try:
+                                assistant.speech.speak(spoken, completed_evt)
+                                completed_evt.wait(timeout=5.0)
+                            except TypeError:
+                                assistant.speech.speak(spoken)
+                    except Exception as te:
+                        logger.debug(f"[TailCallback] TTS failure speak failed: {te}")
+
+                    get_event_bus().publish("goal_failed", goal.to_dict())
+                    get_event_bus().publish("ACTION_FAILED", goal.authoritative_result)
 
         except Exception as cb_exc:
             logger.error(f"[TailCallback] Unhandled exception in tail callback: {cb_exc}")

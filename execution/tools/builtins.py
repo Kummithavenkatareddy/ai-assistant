@@ -8,6 +8,7 @@ from execution.tools.registry import ToolRegistry
 from execution.adapters.whatsapp import (
     WhatsAppSearchContactTool,
     WhatsAppSendMessageTool,
+    WhatsAppReadMessagesTool,
 )
 from execution.adapters.browser import (
     GenericBrowserAutomationTool,
@@ -50,6 +51,7 @@ def create_default_tool_registry() -> ToolRegistry:
     # WhatsApp
     registry.register(WhatsAppSearchContactTool())
     registry.register(WhatsAppSendMessageTool())
+    registry.register(WhatsAppReadMessagesTool())
 
     # Browser
     registry.register(GenericBrowserAutomationTool())

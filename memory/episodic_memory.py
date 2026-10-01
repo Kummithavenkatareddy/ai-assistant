@@ -45,6 +45,48 @@ def _extract_domain(url: str) -> str:
     except Exception:
         return url
 
+
+def safe_parse_json_dict(text: Any) -> Optional[Dict[str, Any]]:
+    """
+    Safely parses model output into a dictionary, handling:
+    - empty string / None / whitespace
+    - markdown-wrapped JSON (```json ... ```)
+    - leading/trailing non-JSON commentary
+    - malformed JSON or provider errors
+    Never raises an exception.
+    """
+    if not text or not isinstance(text, str):
+        return None
+
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+
+    # 1. Strip markdown fences if present
+    cleaned = re.sub(r'^```(?:json)?\s*', '', cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r'\s*```$', '', cleaned)
+    cleaned = cleaned.strip()
+
+    # 2. Direct json.loads
+    try:
+        val = json.loads(cleaned)
+        if isinstance(val, dict):
+            return val
+    except Exception:
+        pass
+
+    # 3. Search for outermost JSON object {...}
+    m = re.search(r'(\{[\s\S]*\})', cleaned)
+    if m:
+        try:
+            val = json.loads(m.group(1))
+            if isinstance(val, dict):
+                return val
+        except Exception:
+            pass
+
+    return None
+
 class EpisodeState:
     """In-memory representation of the active episodic window."""
     def __init__(self) -> None:
@@ -249,10 +291,13 @@ Respond ONLY with a valid JSON object in the following format:
 }}
 """
         try:
-            from services.proactive_suggestion_engine import ask_ai_general, _clean_json_text
+            from services.proactive_suggestion_engine import ask_ai_general
             raw_res = ask_ai_general(prompt)
-            cleaned = _clean_json_text(raw_res)
-            res = json.loads(cleaned)
+            res = safe_parse_json_dict(raw_res)
+            
+            if not res:
+                logger.info("[EpisodicMemory] Non-JSON or empty response from model. Skipping episodic memory gracefully.")
+                return
             
             if not res.get("meaningful", False):
                 logger.info(f"[EpisodicMemory] Episode not meaningful enough: {res.get('summary', 'No summary')}")
@@ -332,14 +377,13 @@ Respond ONLY with a valid JSON object in the following format:
 }}
 """
         try:
-            from services.proactive_suggestion_engine import ask_ai_general, _clean_json_text
+            from services.proactive_suggestion_engine import ask_ai_general
             raw_res = ask_ai_general(prompt)
-            cleaned = _clean_json_text(raw_res)
-            res = json.loads(cleaned)
+            res = safe_parse_json_dict(raw_res) or {}
             
             summary = res.get("summary", "")
             if not summary:
-                summary = text.replace("remember this", "").strip(" :")
+                summary = text.replace("remember this", "").strip(" :") or text.strip()
                 
             people = json.dumps(res.get("people", ["Reddy"]))
             applications = json.dumps(res.get("applications", []))
@@ -477,19 +521,19 @@ Applications used: {list(all_apps)}
 
 Please generate a summary of the day in this exact markdown format (with bullet points and list of applications/tools):
 {date_display} Summary
-• <Highlight 1>
-• <Highlight 2>
-• <Highlight 3>
-• ...
-• Used <list of applications/tools used>
+- <Highlight 1>
+- <Highlight 2>
+- <Highlight 3>
+- ...
+- Used <list of applications/tools used>
 
 Example:
 June 24 Summary
-• Implemented Conversation Manager
-• Built Desktop Context Manager
-• Discussed future Vision system
-• Planned local AI migration
-• Used VS Code, GitHub and Spotify
+- Implemented Conversation Manager
+- Built Desktop Context Manager
+- Discussed future Vision system
+- Planned local AI migration
+- Used VS Code, GitHub and Spotify
 
 Only return the formatted markdown text and nothing else. Do not include markdown code block syntax or extra text.
 """
@@ -515,7 +559,7 @@ Only return the formatted markdown text and nothing else. Do not include markdow
         return ""
 
     def get_yesterday_summary(self) -> Optional[str]:
-        """Retrieves or compiles on-the-fly yesterday's daily memory digest, falling back to the latest summary."""
+        # Retrieves or compiles yesterday daily memory digest
         yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
         
         try:

@@ -99,6 +99,18 @@ class PermissionManager:
                 reason="Screen analysis and description are read-only."
             )
 
+        # Non-destructive WhatsApp actions (search & read)
+        if action in (
+            "whatsapp_search", "whatsapp_search_contact", "whatsapp.search_contact",
+            "whatsapp_read", "whatsapp_read_messages", "whatsapp.read_messages",
+            "whatsapp_read_recent"
+        ):
+            return PermissionResult(
+                is_allowed=True,
+                risk=RiskLevel.SAFE,
+                reason="WhatsApp contact search and message reading are non-destructive."
+            )
+
         # Destructive WhatsApp actions
         if action in ("whatsapp_delete_chat", "whatsapp_clear_chat", "whatsapp_delete_message"):
             return PermissionResult(
@@ -107,8 +119,8 @@ class PermissionManager:
                 reason="Destructive WhatsApp action requires user confirmation."
             )
 
-        if action == "whatsapp_send":
-            contact = params.get("contact") or params.get("target") or ""
+        if action in ("whatsapp_send", "whatsapp_send_message", "whatsapp.send_message"):
+            contact = params.get("contact") or params.get("contact_name") or params.get("target") or ""
             message = params.get("message") or params.get("text", "")
             recipients = params.get("recipients")
 
@@ -160,18 +172,19 @@ class PermissionManager:
                     reason="Sending WhatsApp message to an unknown or untrusted recipient requires user confirmation."
                 )
 
-            if params.get("contact_status") == "UNKNOWN_CONTACT":
+            if params.get("contact_status") in ("UNKNOWN_CONTACT", "AMBIGUOUS_CONTACT") or params.get("ambiguous"):
                 return PermissionResult(
                     is_allowed=True,
                     risk=RiskLevel.CONFIRMATION_REQUIRED,
-                    reason=f"Recipient '{contact}' is unknown or not found in WhatsApp. Requires clarification."
+                    reason=f"Recipient '{contact}' is ambiguous or not resolved. Requires user clarification."
                 )
 
             # 5. Group messaging requires confirmation
             is_group = (
                 bool(params.get("is_group"))
-                or params.get("recipient_type") == "GROUP"
-                or params.get("target_type") == "GROUP"
+                or str(params.get("recipient_type", "")).upper() in ("GROUP", "RECIPIENTTYPE.GROUP")
+                or str(params.get("target_type", "")).upper() in ("GROUP", "RECIPIENTTYPE.GROUP")
+                or any(k in str(contact).lower().split() for k in ("group", "team", "family", "class", "batch"))
             )
             if is_group:
                 return PermissionResult(

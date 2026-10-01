@@ -165,12 +165,24 @@ def _match_fast_path_action(text: str) -> Optional[Dict[str, Any]]:
             f"[WHATSAPP_MESSAGE]\n"
             f"normalized_message='{message_val}'"
         )
+        if wa_parsed.get("action") == "whatsapp_read":
+            return {
+                "classification": "ACTION",
+                "response": f"Reading messages from {contact_val}.",
+                "plan": [{
+                    "action": "whatsapp_read",
+                    "contact": contact_val,
+                    "limit": wa_parsed.get("limit", 5),
+                    "recipient_type": wa_parsed.get("recipient_type", "CONTACT")
+                }]
+            }
+
         is_bulk = contact_val.lower() in ("all", "all contacts", "all my contacts", "everyone", "broadcast")
         plan_item = {
             "action": "whatsapp_send",
             "contact": contact_val,
             "message": message_val,
-            "recipient_type": wa_parsed.get("recipient_type", "NAME")
+            "recipient_type": wa_parsed.get("recipient_type", "CONTACT")
         }
         if is_bulk:
             plan_item["is_bulk"] = True
@@ -1032,8 +1044,20 @@ class ConversationManager:
                 for r in execution_results
             )
         )
+        last_step_ok = _is_res_ok(execution_results[-1]) if has_results else True
+        is_completed = (
+            goal_status in ("COMPLETED", "SUCCEEDED", "VERIFIED")
+            or gr_dict.get("status") in ("COMPLETED", "SUCCEEDED", "VERIFIED")
+        )
 
-        if not all_success or not valid_completed_status or gr_dict.get("status") == "FAILED":
+        is_failed = (
+            goal_status in ("FAILED", "CANCELLED")
+            or gr_dict.get("status") in ("FAILED", "CANCELLED")
+            or (not is_completed and (not all_success or not valid_completed_status or not last_step_ok))
+            or (is_completed and has_results and not last_step_ok)
+        )
+
+        if is_failed:
             last_err = ""
             for r in reversed(execution_results):
                 if isinstance(r, dict) and not _is_res_ok(r):

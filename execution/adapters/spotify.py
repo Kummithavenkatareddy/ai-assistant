@@ -535,6 +535,7 @@ class SpotifyPlayTool(BaseTool):
                     "playing_track": actual_playing,
                     "result_type": result_type,
                     "selected_result": selected_result,
+                    "selected_candidate": selected_result,
                 },
             )
 
@@ -562,7 +563,7 @@ class SpotifyPlayTool(BaseTool):
         Establishes:
         1. Spotify is active and running.
         2. Audio playback is verified via window title / native state.
-        3. Playing track is consistent with expected track / query (exact for TRACK, existence for PLAYLIST/ALBUM).
+        3. Playing track is consistent with expected track / query (tolerant for TRACK, existence for PLAYLIST/ALBUM).
         """
         if not result.is_success:
             result.verified = False
@@ -575,8 +576,15 @@ class SpotifyPlayTool(BaseTool):
             or "TRACK"
         ).upper()
 
+        selected_cand = (
+            result.data.get("selected_candidate")
+            or result.data.get("selected_result")
+            or params.get("selected_result")
+        )
+
         expected_title = (
-            result.data.get("expected_title")
+            (selected_cand.get("title") if isinstance(selected_cand, dict) else getattr(selected_cand, "title", None))
+            or result.data.get("expected_title")
             or result.data.get("selected_track")
             or params.get("track_title")
             or params.get("query")
@@ -587,6 +595,7 @@ class SpotifyPlayTool(BaseTool):
             expected_track=expected_title,
             timeout=8.0,
             result_type=result_type,
+            selected_candidate=selected_cand,
         )
 
         if verified:

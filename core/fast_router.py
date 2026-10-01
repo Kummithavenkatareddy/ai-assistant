@@ -114,33 +114,90 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
         from orchestration.fast_path.whatsapp_parser import parse_whatsapp_intent
         wa_parsed = parse_whatsapp_intent(text)
         if wa_parsed and not wa_parsed.get("error"):
+            action = wa_parsed.get("action", "whatsapp_send")
             contact_val = wa_parsed.get("contact", "")
             message_val = wa_parsed.get("message", "")
-            if contact_val and not message_val:
-                logger.info(f"[FastRouter] Matched WhatsApp intent to '{contact_val}' missing message slot -> clarification_needed")
+            rec_type = wa_parsed.get("recipient_type", "CONTACT")
+
+            if action == "whatsapp_read":
+                logger.info(f"[FastRouter] Matched WhatsApp read intent for '{contact_val}'")
                 return {
                     "classification": "ACTION",
-                    "intent_type": "clarification_needed",
-                    "plan": [],
-                    "response": f"What message should I send to {contact_val}?",
-                    "question": f"What message should I send to {contact_val}?",
-                    "missing_slots": ["message"],
-                    "known_entities": {"contact": contact_val, "recipient_type": wa_parsed.get("recipient_type", "NAME")},
+                    "intent_type": "whatsapp_read",
+                    "plan": [{
+                        "action": "whatsapp_read",
+                        "contact": contact_val,
+                        "limit": wa_parsed.get("limit", 5),
+                        "recipient_type": rec_type
+                    }],
+                    "response": f"Reading messages from {contact_val}.",
                     "required_resources": ["whatsapp"]
                 }
-            logger.info(f"[FastRouter] Matched WhatsApp intent to '{contact_val}'")
-            return {
-                "classification": "ACTION",
-                "intent_type": "whatsapp_send",
-                "plan": [{
+            elif action == "whatsapp_reply":
+                logger.info(f"[FastRouter] Matched WhatsApp reply intent for '{contact_val}'")
+                plan = []
+                if wa_parsed.get("need_read"):
+                    plan.append({
+                        "action": "whatsapp_read",
+                        "contact": contact_val,
+                        "limit": 3,
+                        "recipient_type": rec_type
+                    })
+                plan.append({
                     "action": "whatsapp_send",
                     "contact": contact_val,
                     "message": message_val,
-                    "recipient_type": wa_parsed.get("recipient_type", "NAME")
-                }],
-                "response": "On it.",
-                "required_resources": ["whatsapp", "DESKTOP_INPUT"]
-            }
+                    "recipient_type": rec_type,
+                    "is_reply": True,
+                    "auto_reply": wa_parsed.get("auto_reply", False)
+                })
+                return {
+                    "classification": "ACTION",
+                    "intent_type": "whatsapp_reply",
+                    "plan": plan,
+                    "response": f"Replying to {contact_val}.",
+                    "required_resources": ["whatsapp", "DESKTOP_INPUT"]
+                }
+            else:
+                if contact_val and not message_val:
+                    logger.info(f"[FastRouter] Matched WhatsApp intent to '{contact_val}' missing message slot -> clarification_needed")
+                    return {
+                        "classification": "ACTION",
+                        "intent_type": "clarification_needed",
+                        "plan": [],
+                        "response": f"What message should I send to {contact_val}?",
+                        "question": f"What message should I send to {contact_val}?",
+                        "missing_slots": ["message"],
+                        "known_entities": {"contact": contact_val, "recipient_type": rec_type},
+                        "required_resources": ["whatsapp"]
+                    }
+                elif message_val and not contact_val:
+                    logger.info(f"[FastRouter] Matched WhatsApp intent missing contact slot -> clarification_needed")
+                    q_text = f"Who should I send the {message_val} message to?" if len(message_val.split()) <= 3 else "Who would you like to message?"
+                    return {
+                        "classification": "ACTION",
+                        "intent_type": "clarification_needed",
+                        "plan": [],
+                        "response": q_text,
+                        "question": q_text,
+                        "missing_slots": ["contact"],
+                        "known_entities": {"message": message_val, "recipient_type": rec_type},
+                        "required_resources": ["whatsapp"]
+                    }
+                logger.info(f"[FastRouter] Matched WhatsApp intent to '{contact_val}'")
+                return {
+                    "classification": "ACTION",
+                    "intent_type": "whatsapp_send",
+                    "plan": [{
+                        "action": "whatsapp_send",
+                        "contact": contact_val,
+                        "message": message_val,
+                        "recipient_type": rec_type,
+                        "is_group": wa_parsed.get("is_group", False),
+                    }],
+                    "response": "On it.",
+                    "required_resources": ["whatsapp", "DESKTOP_INPUT"]
+                }
     except Exception:
         pass
 
@@ -221,6 +278,11 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
         "play", "resume", "resume spotify", "resume music", "resume the music",
         "play music", "unpause", "unpause spotify",
     }
+    SPOTIFY_GENERIC_MUSIC_COMMANDS = {
+        "play songs", "play some songs", "play music", "play some music",
+        "put on some music", "put on music", "play something",
+        "play a song", "play any song", "start music", "start playing music"
+    }
     SPOTIFY_NEXT_COMMANDS = {
         "next", "next song", "next track",
         "play next", "play next song", "play next track",
@@ -240,6 +302,19 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
             "intent_type": "spotify_pause",
             "plan": [{"action": "spotify_pause", "shortcut": "pause", "target": "spotify"}],
             "response": "Pausing Spotify.",
+            "required_resources": ["spotify", "DESKTOP_INPUT"]
+        }
+
+    if clean_text in SPOTIFY_GENERIC_MUSIC_COMMANDS:
+        logger.info(f"[FastRouter] Matched generic Spotify music playback for '{clean_text}'")
+        return {
+            "classification": "ACTION",
+            "intent_type": "spotify_resume",
+            "plan": [
+                {"action": "open_app", "target": "spotify"},
+                {"action": "spotify_resume", "shortcut": "resume", "target": "spotify"}
+            ],
+            "response": "Playing music on Spotify.",
             "required_resources": ["spotify", "DESKTOP_INPUT"]
         }
 
@@ -322,7 +397,7 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
         "spotify", "music", "the music", "result", "the first result", "first result", "the result",
         "next", "next song", "next track", "play next", "play next song", "play next track",
         "previous", "previous song", "previous track", "play previous", "play previous song", "play previous track", "prev",
-        "pause", "resume"
+        "pause", "resume", "songs", "some songs", "something", "some music", "a song", "any song", "tracks"
     )
 
     query = None

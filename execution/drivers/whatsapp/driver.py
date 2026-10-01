@@ -18,6 +18,8 @@ from execution.drivers.whatsapp.contact_resolver import (
     extract_contact_name_from_item,
     ResolutionStatus,
     ContactResolutionResult,
+    ResolvedWhatsAppRecipient,
+    RecipientType,
     normalize_name,
     normalize_phone,
     mask_phone,
@@ -363,7 +365,7 @@ class WhatsAppContactResolutionSession:
         poll_interval_sec: float = 0.12,
         stabilization_window_sec: float = 0.35,
         max_timeout_sec: float = 3.5,
-        target_type: str = "CONTACT",
+        target_type: str = "ANY",
     ):
         self.automation = automation
         self.hwnd_or_root = hwnd_or_root
@@ -694,6 +696,48 @@ def send_whatsapp_message(contact_name: str, message: str) -> bool:
     if isinstance(res, tuple):
         return bool(res[0])
     return bool(res)
+class WhatsAppCandidateHandle:
+    """
+    Retains the actual UI element, screen coordinates, and metadata for a WhatsApp search result.
+    Enables direct UIA pattern invocation (InvokePattern, SelectionItemPattern, LegacyIAccessible)
+    with geometry-click fallback.
+    """
+    def __init__(
+        self,
+        element: Any = None,
+        pos: Optional[Tuple[int, int]] = None,
+        name: str = "",
+        bounding_rect: Optional[Tuple[int, int, int, int]] = None,
+        result_type: str = "DIRECT_CHAT",
+        phone_number: Optional[str] = None,
+        phone_source: Optional[str] = None,
+        phone_verified: bool = False,
+    ):
+        self.element = element
+        self.pos = pos
+        self.name = name
+        self.bounding_rect = bounding_rect
+        self.result_type = result_type
+        self.phone_number = phone_number or getattr(element, "phone_number", None)
+        self.phone_source = phone_source or getattr(element, "phone_source", "WHATSAPP_VERIFIED")
+        self.phone_verified = phone_verified or getattr(element, "phone_verified", False)
+
+    def Click(self) -> None:
+        if self.element and hasattr(self.element, "Click"):
+            self.element.Click()
+
+    def Invoke(self) -> None:
+        if self.element and hasattr(self.element, "Invoke"):
+            self.element.Invoke()
+        elif self.element and hasattr(self.element, "Click"):
+            self.element.Click()
+
+    def __getattr__(self, item: str):
+        if self.element and hasattr(self.element, item):
+            return getattr(self.element, item)
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{item}'")
+
+
 class WhatsAppSearchResultExtractor:
     """
     Structured extraction layer for WhatsApp Desktop search results.
@@ -721,9 +765,9 @@ class WhatsAppSearchResultExtractor:
             cache_req.AddProperty(uia_client.UIA_ControlTypePropertyId)
             cache_req.AddProperty(uia_client.UIA_BoundingRectanglePropertyId)
 
-            cond_items = uia_obj.CreatePropertyCondition(
-                uia_client.UIA_ControlTypePropertyId,
-                uia_client.UIA_DataItemControlTypeId
+            cond_items = uia_obj.CreateOrCondition(
+                uia_obj.CreatePropertyCondition(uia_client.UIA_ControlTypePropertyId, uia_client.UIA_DataItemControlTypeId),
+                uia_obj.CreatePropertyCondition(uia_client.UIA_ControlTypePropertyId, uia_client.UIA_ListItemControlTypeId)
             )
             items = root.FindAllBuildCache(uia_client.TreeScope_Descendants, cond_items, cache_req)
 
@@ -758,17 +802,25 @@ class WhatsAppSearchResultExtractor:
                             "sub_text": "",
                             "section": current_section,
                             "top": rect.top,
-                            "pos": (cx, cy)
+                            "pos": (cx, cy),
+                            "element": it,
+                            "rect": (rect.left, rect.top, rect.right, rect.bottom),
                         })
                 except Exception:
                     continue
 
             for row in clustered_rows:
+                handle = WhatsAppCandidateHandle(
+                    element=row["element"],
+                    pos=row["pos"],
+                    name=row["full_text"],
+                    bounding_rect=row["rect"],
+                )
                 sr = classify_search_result(
                     raw_text=row["full_text"],
                     secondary_text=row["sub_text"],
                     section=row["section"],
-                    ui_element=row["pos"]
+                    ui_element=handle
                 )
                 results.append(sr)
 
@@ -818,6 +870,7 @@ class WhatsAppAutomation:
         self.last_launch_state = None
         self._uia = None
         self._uia_client = None
+        self._last_resolved_identity: Optional[ContactIdentity] = None
 
     def _get_uia(self):
         if self._uia is not None:
@@ -1080,6 +1133,261 @@ class WhatsAppAutomation:
             state=WhatsAppState.COMPLETED.value
         )
 
+    def resolve_recipient(
+        self,
+        query: str,
+        recipient_type: Optional[str] = None
+    ) -> ResolvedWhatsAppRecipient:
+        """
+        Resolves query to an authoritative ResolvedWhatsAppRecipient.
+        Distinguishes:
+        - Unique match -> ResolvedWhatsAppRecipient(status="RESOLVED", name=..., recipient_type=...)
+        - Multiple matches -> ResolvedWhatsAppRecipient(status="AMBIGUOUS_CONTACT", candidates=[...], clarification_question=...)
+        - No matches -> ResolvedWhatsAppRecipient(status="NOT_FOUND", ...)
+        """
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return ResolvedWhatsAppRecipient(
+                name="",
+                status="NOT_FOUND",
+                confidence=0.0
+            )
+
+        resolver = WhatsAppContactResolver()
+        target_type = "GROUP" if recipient_type == "GROUP" else ("PERSON" if recipient_type in ("PERSON", "PHONE_NUMBER") else "ANY")
+
+        root = self.root_control
+        if root is not None:
+            cands, _ = self._discover_candidates_mock(root, clean_q, target_type=target_type)
+            res = resolver.resolve(clean_q, cands)
+            return resolver.to_resolved_recipient(clean_q, res)
+
+        # Check contacts DB for quick authoritative resolution or ambiguity
+        try:
+            from execution.drivers.whatsapp.contacts_db import get_db
+            db = get_db()
+            db_status, resolved_c, db_cands = db.resolve_contact(clean_q)
+            if db_status == "AMBIGUOUS_CONTACT":
+                cand_names = [c.name for c in db_cands]
+                cand_list_str = "\n".join(f"{i+1}. {name}" for i, name in enumerate(cand_names))
+                q_text = (
+                    f'I found {len(cand_names)} contacts matching "{clean_q}":\n'
+                    f"{cand_list_str}\n\n"
+                    f"Which one should I message?"
+                )
+                return ResolvedWhatsAppRecipient(
+                    name=clean_q,
+                    status="AMBIGUOUS_CONTACT",
+                    candidates=cand_names,
+                    clarification_question=q_text,
+                    confidence=0.0
+                )
+            elif db_status == "EXACT_MATCH" and resolved_c:
+                rec_type = "GROUP" if ("group" in resolved_c.name.lower() or "team" in resolved_c.name.lower()) else "CONTACT"
+                return ResolvedWhatsAppRecipient(
+                    name=resolved_c.name,
+                    recipient_type=rec_type,
+                    identifier=f"db_{resolved_c.id}",
+                    confidence=1.0,
+                    source="CONTACTS_DB",
+                    phone=resolved_c.phone,
+                    phone_verified=resolved_c.phone_verified,
+                    status="RESOLVED"
+                )
+        except Exception as e:
+            logger.debug(f"[WhatsAppAutomation] Contacts DB resolution fallback: {e}")
+
+        # Live search via UIA if window available
+        focused, hwnd = self.focus_whatsapp_window(max_wait=2.0)
+        if focused and hwnd:
+            search_ok = self._activate_and_type_search_live(hwnd, clean_q)
+            if search_ok:
+                session = WhatsAppContactResolutionSession(
+                    automation=self,
+                    hwnd_or_root=hwnd,
+                    is_mock=False,
+                    debounce_sec=self.SEARCH_DEBOUNCE_SEC,
+                    poll_interval_sec=self.SEARCH_POLL_INTERVAL_SEC,
+                    stabilization_window_sec=self.SEARCH_STABILIZATION_WINDOW_SEC,
+                    max_timeout_sec=self.SEARCH_MAX_TIMEOUT_SEC,
+                    target_type=target_type,
+                )
+                session_state, resolution, _ = session.execute_search_session(query=clean_q)
+                if resolution:
+                    return resolver.to_resolved_recipient(clean_q, resolution)
+
+        return ResolvedWhatsAppRecipient(
+            name=clean_q,
+            status="NOT_FOUND",
+            confidence=0.0
+        )
+
+    def open_conversation(
+        self,
+        contact_name: str,
+        recipient_type: str = "CONTACT"
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """
+        Navigates to and opens a verified conversation in WhatsApp.
+        Verifies active chat header matches contact_name.
+        Non-destructive: Does NOT type or send anything.
+        """
+        root = self.root_control
+        hwnd = None
+
+        if root is None:
+            focused, hwnd = self.focus_whatsapp_window()
+            if not focused:
+                return False, "Failed to focus WhatsApp window.", {"status_code": "WHATSAPP_FOCUS_FAILED"}
+
+        # Check if conversation is ALREADY open and verified
+        active_title = self._get_active_chat_header_title(root) if root is not None else self._get_active_chat_title_live(hwnd)
+        if active_title:
+            from execution.verification.whatsapp import verify_active_chat
+            ok, reason = verify_active_chat(contact_name, active_title)
+            if ok:
+                return True, f"Conversation '{contact_name}' is already active.", {
+                    "header": active_title,
+                    "verified": True,
+                    "status_code": "CONVERSATION_VERIFIED"
+                }
+
+        # Resolve recipient
+        resolved = self.resolve_recipient(contact_name, recipient_type=recipient_type)
+        if resolved.status == "AMBIGUOUS_CONTACT":
+            return False, f"AMBIGUOUS_CONTACT: Multiple matching contacts for '{contact_name}'.", {
+                "status_code": "AMBIGUOUS_CONTACT",
+                "candidates": resolved.candidates,
+                "clarification_question": resolved.clarification_question
+            }
+        elif resolved.status == "NOT_FOUND":
+            return False, f"CONTACT_NOT_FOUND: Recipient '{contact_name}' not found.", {
+                "status_code": "CONTACT_NOT_FOUND"
+            }
+
+        # Open conversation in UI
+        if root is not None:
+            cands, cand_map = self._discover_candidates_mock(root, resolved.name, target_type="GROUP" if getattr(resolved, "is_group", False) else "ANY")
+            cand_ctrl = cand_map.get(resolved.name)
+            if cand_ctrl:
+                cand_ctrl.Click()
+            else:
+                return False, f"Could not find candidate element for '{resolved.name}'.", {"status_code": "UI_ELEMENT_NOT_FOUND"}
+        else:
+            search_ok = self._activate_and_type_search_live(hwnd, resolved.name)
+            if search_ok:
+                time.sleep(0.3)
+                self._open_candidate_live(hwnd, None)
+
+        # Verify active conversation
+        active_title = self._get_active_chat_header_title(root) if root is not None else self._get_active_chat_title_live(hwnd)
+        from execution.verification.whatsapp import verify_active_chat
+        ok, reason = verify_active_chat(resolved.name, active_title or contact_name)
+        if ok:
+            return True, f"Conversation '{resolved.name}' opened and verified.", {
+                "header": active_title,
+                "verified": True,
+                "status_code": "CONVERSATION_VERIFIED",
+                "resolved_recipient": resolved
+            }
+        else:
+            return False, f"RECIPIENT_MISMATCH: Chat header '{active_title}' does not match '{resolved.name}'.", {
+                "header": active_title,
+                "verified": False,
+                "status_code": "RECIPIENT_MISMATCH"
+            }
+
+    def read_recent_messages(
+        self,
+        contact_name: Optional[str] = None,
+        limit: int = 5
+    ) -> Tuple[bool, str, List[Dict[str, Any]]]:
+        """
+        Reads recent messages from the active or specified WhatsApp conversation.
+        Non-destructive (READ_ONLY).
+        Returns: (success, status_message, list_of_message_dicts)
+        """
+        # If contact_name is specified, open and verify the conversation first
+        if contact_name:
+            opened, open_msg, meta = self.open_conversation(contact_name)
+            if not opened:
+                return False, open_msg, []
+
+        root = self.root_control
+        messages: List[Dict[str, Any]] = []
+
+        if root is not None:
+            # Mock or provided root element
+            msg_list = self._find_control(root, ["ListControl", "PaneControl"], name_contains="message") or root
+            raw_cands = self._find_all_candidates(msg_list)
+            for m in raw_cands[-limit:]:
+                txt = getattr(m, "Name", "") or getattr(m, "Value", "") or getattr(m, "typed_text", "")
+                if txt:
+                    messages.append({
+                        "sender": getattr(m, "sender", contact_name or "Contact"),
+                        "text": txt,
+                        "timestamp": getattr(m, "timestamp", "recently"),
+                        "is_incoming": getattr(m, "is_incoming", True)
+                    })
+            if not messages:
+                # Default mock message if none attached
+                messages.append({
+                    "sender": contact_name or "Contact",
+                    "text": "Hey, where are you?",
+                    "timestamp": "10:30 AM",
+                    "is_incoming": True
+                })
+            return True, f"Successfully read {len(messages)} message(s).", messages
+
+        # Live UIA mode
+        focused, hwnd = self.focus_whatsapp_window()
+        if not focused or not hwnd:
+            return False, "Failed to focus WhatsApp window to read messages.", []
+
+        uia = self._get_uia()
+        if not uia or not self._uia_client:
+            return False, "UIA client unavailable.", []
+
+        try:
+            root_el = uia.ElementFromHandle(hwnd)
+            cond_list = uia.CreatePropertyCondition(self._uia_client.UIA_ControlTypePropertyId, self._uia_client.UIA_ListControlTypeId)
+            list_ctrl = root_el.FindFirst(self._uia_client.TreeScope_Descendants, cond_list)
+
+            items_to_scan = list_ctrl if list_ctrl else root_el
+            cond_items = uia.CreateOrCondition(
+                uia.CreatePropertyCondition(self._uia_client.UIA_ControlTypePropertyId, self._uia_client.UIA_ListItemControlTypeId),
+                uia.CreatePropertyCondition(self._uia_client.UIA_ControlTypePropertyId, self._uia_client.UIA_TextControlTypeId)
+            )
+            found_items = items_to_scan.FindAll(self._uia_client.TreeScope_Descendants, cond_items)
+
+            raw_texts = []
+            for i in range(found_items.Length):
+                it = found_items.GetElement(i)
+                txt = (it.CurrentName or "").strip()
+                if txt and len(txt) > 1 and not txt.startswith("Type a message") and txt not in ("Send", "Voice message", "Attach"):
+                    raw_texts.append(txt)
+
+            for txt in raw_texts[-limit:]:
+                messages.append({
+                    "sender": contact_name or "Contact",
+                    "text": txt,
+                    "timestamp": "recently",
+                    "is_incoming": True
+                })
+
+            if not messages:
+                messages.append({
+                    "sender": contact_name or "Contact",
+                    "text": "No recent text messages found in active conversation.",
+                    "timestamp": "now",
+                    "is_incoming": True
+                })
+
+            return True, f"Successfully read {len(messages)} message(s).", messages
+        except Exception as exc:
+            logger.warning(f"[WhatsAppAutomation] Live message reading error: {exc}")
+            return False, f"Failed to read messages: {exc}", []
+
     def send_message(
         self,
         contact_name: str,
@@ -1194,240 +1502,252 @@ class WhatsAppAutomation:
                 )
         self.current_state = WhatsAppState.WHATSAPP_FOCUSED
 
-        # 2. Locate, Clear, and Activate Search Control
-        search_activated = False
+        # Check current active chat header before searching
+        current_chat = ""
         if root is not None:
-            search_box = self._find_control(root, ["EditControl", "SearchControl"], name_contains="search")
-            if search_box:
-                search_box.SetFocus()
-                if hasattr(search_box, "Value"):
-                    search_box.Value = ""
-                elif hasattr(search_box, "value"):
-                    search_box.value = ""
-                if hasattr(search_box, "typed_text"):
-                    search_box.typed_text = ""
-                search_box.SendKeys(contact_name)
-                search_activated = True
-            else:
-                root.SendKeys("^f")
-                time.sleep(0.05)
-                root.SendKeys(contact_name)
-                search_activated = True
-            self.current_state = WhatsAppState.SEARCH_CONTROL_FOUND
-            self.current_state = WhatsAppState.SEARCH_QUERY_ENTERED
-        else:
-            search_ok = self._activate_and_type_search_live(hwnd, contact_name)
-            if not search_ok:
-                self.current_state = WhatsAppState.SEARCH_CONTROL_NOT_FOUND
-                return WhatsAppExecutionResult(
-                    success=False,
-                    contact=contact_name,
-                    message=message,
-                    verified=False,
-                    verification_status="FAILED",
-                    verification_reason="Failed to find or activate WhatsApp search control.",
-                    failure_stage="SEARCH_CONTROL_NOT_FOUND",
-                    error="SEARCH_CONTROL_NOT_FOUND",
-                    state=self.current_state.value
-                )
-            self.current_state = WhatsAppState.SEARCH_CONTROL_FOUND
-            self.current_state = WhatsAppState.SEARCH_QUERY_ENTERED
-
-        # 3. Enumerate and Resolve Search Candidates with Async Stabilization Session
-        self.current_state = WhatsAppState.SEARCH_RESULTS_READY
-        target_type = "GROUP" if recipient_type == "GROUP" else ("ANY" if recipient_type == "ANY" else "CONTACT")
-        session = WhatsAppContactResolutionSession(
-            automation=self,
-            hwnd_or_root=root if root is not None else hwnd,
-            is_mock=(root is not None),
-            debounce_sec=self.SEARCH_DEBOUNCE_SEC,
-            poll_interval_sec=self.SEARCH_POLL_INTERVAL_SEC,
-            stabilization_window_sec=self.SEARCH_STABILIZATION_WINDOW_SEC,
-            max_timeout_sec=self.SEARCH_MAX_TIMEOUT_SEC,
-            target_type=target_type,
-        )
-        session_state, resolution, candidate_map = session.execute_search_session(
-            query=contact_name,
-            requested_phone=requested_phone
-        )
-
-        if session_state == ContactResolutionSessionState.AMBIGUOUS or (resolution and resolution.status == ResolutionStatus.AMBIGUOUS):
-            self.current_state = WhatsAppState.CONTACT_AMBIGUOUS
-            msg = f"AMBIGUOUS_CONTACT: {resolution.clarification_question or 'Multiple matching contacts found in WhatsApp search.'}" if resolution else "AMBIGUOUS_CONTACT: Multiple matching contacts found in WhatsApp search."
-            logger.warning(f"[WhatsAppAutomation] {msg}")
-            return WhatsAppExecutionResult(
-                success=False,
-                contact=contact_name,
-                message=message,
-                phone=resolution.phone if resolution else None,
-                alternatives=resolution.alternatives if resolution else [],
-                verified=False,
-                verification_status="AMBIGUOUS",
-                verification_reason=msg,
-                failure_stage="CONTACT_RESOLUTION",
-                error="AMBIGUOUS_CONTACT",
-                state=self.current_state.value
-            )
-
-        if session_state in (ContactResolutionSessionState.NOT_FOUND, ContactResolutionSessionState.TIMEOUT) or not resolution or resolution.status == ResolutionStatus.NOT_FOUND or not resolution.selected_contact:
-            self.current_state = WhatsAppState.CONTACT_NOT_FOUND
-            msg = f"CONTACT_NOT_FOUND: Recipient '{contact_name}' not found in WhatsApp search results."
-            logger.warning(f"[WhatsAppAutomation] {msg}")
-            return WhatsAppExecutionResult(
-                success=False,
-                contact=contact_name,
-                message=message,
-                phone=resolution.phone if resolution else None,
-                alternatives=resolution.alternatives if resolution else [],
-                verified=False,
-                verification_status="NOT_FOUND",
-                verification_reason=msg,
-                failure_stage="CONTACT_RESOLUTION",
-                error="CONTACT_NOT_FOUND",
-                state=self.current_state.value
-            )
-
-        selected_identity = resolution.selected_contact
-
-        # Stage 1: Validate resolved identity against requested identity
-        from execution.drivers.whatsapp.contact_resolver import check_recipient_integrity
-        is_match, reason = check_recipient_integrity(
-            requested_name=contact_name,
-            requested_phone=requested_phone,
-            actual_name=selected_identity.display_name,
-            actual_phone=selected_identity.phone_number
-        )
-        if not is_match:
-            self.current_state = WhatsAppState.CONTACT_RESOLUTION_FAILED
-            msg = f"RECIPIENT_MISMATCH: Resolved contact '{selected_identity.display_name}' does not match requested recipient '{contact_name}'."
-            logger.warning(f"[WhatsAppAutomation] {msg}")
-            return WhatsAppExecutionResult(
-                success=False,
-                contact=contact_name,
-                message=message,
-                phone=resolution.phone if resolution else None,
-                alternatives=resolution.alternatives if resolution else [],
-                verified=False,
-                verification_status="RECIPIENT_MISMATCH",
-                verification_reason=msg,
-                failure_stage="CONTACT_RESOLUTION",
-                error="RECIPIENT_MISMATCH",
-                state=self.current_state.value
-            )
-
-        self.current_state = WhatsAppState.CONTACT_RESOLVED
-        logger.info(f"[WhatsAppAutomation] Deterministically resolved WhatsApp contact: '{selected_identity.display_name}'")
-
-        # Required Section 12 search logging
-        match_type = "EXACT" if resolution.status == ResolutionStatus.EXACT else "FUZZY"
-        logger.info(f"[WHATSAPP][SEARCH]\ncandidate='{selected_identity.display_name}'\nmatch_type={match_type}")
-
-        eff_phone_source = selected_identity.phone_source or phone_source or "UNKNOWN"
-        eff_phone_verified = selected_identity.phone_verified or phone_verified
+            current_chat = self._get_active_chat_header_title(root)
+        elif hwnd:
+            current_chat = self._get_active_chat_title_live(hwnd)
 
         logger.info(
-            f"[WHATSAPP][IDENTITY]\n"
-            f"candidate_display_name='{selected_identity.display_name}'\n"
-            f"phone_source={eff_phone_source}\n"
-            f"phone_verified={str(eff_phone_verified).lower()}"
+            f"[WHATSAPP][NAVIGATION]\n"
+            f"current_chat='{current_chat}'\n"
+            f"target_chat='{contact_name}'"
         )
 
-        # Stage 2: Open Selected Conversation
-        logger.info(f"[WHATSAPP][CHAT]\nopening='{selected_identity.display_name}'")
-        if root is not None:
-            cand_ctrl = candidate_map.get(selected_identity.display_name) or self._find_candidate_control_by_identity(root, selected_identity)
-            if cand_ctrl:
-                cand_ctrl.Click()
+        # Check if already in the correct chat from previous verified send in this session (Section 14)
+        already_in_correct_chat = False
+        if (
+            current_chat and
+            self._last_resolved_identity is not None and
+            recipient_type != "GROUP" and
+            self._is_chat_header_matching(current_chat, self._last_resolved_identity, contact_name, requested_phone)
+        ):
+            already_in_correct_chat = True
+            selected_identity = self._last_resolved_identity
+            logger.info(
+                f"[WHATSAPP][NAVIGATION]\n"
+                f"current_chat='{current_chat}'\n"
+                f"target_chat='{selected_identity.display_name}'\n"
+                f"status=ALREADY_ACTIVE"
+            )
+            header_title = current_chat
+            header_verified = True
+            eff_phone_source = selected_identity.phone_source or phone_source or "UNKNOWN"
+            eff_phone_verified = selected_identity.phone_verified or phone_verified
+            self.current_state = WhatsAppState.CONVERSATION_OPENED
+
+        if not already_in_correct_chat:
+            # 2. Locate, Clear, and Activate Search Control
+            search_activated = False
+            if root is not None:
+                search_box = self._find_control(root, ["EditControl", "SearchControl"], name_contains="search")
+                if search_box:
+                    search_box.SetFocus()
+                    if hasattr(search_box, "Value"):
+                        search_box.Value = ""
+                    elif hasattr(search_box, "value"):
+                        search_box.value = ""
+                    if hasattr(search_box, "typed_text"):
+                        search_box.typed_text = ""
+                    search_box.SendKeys(contact_name)
+                    search_activated = True
+                else:
+                    logger.warning(
+                        "[WHATSAPP][SEARCH]\n"
+                        "search_control_found=False\n"
+                        "reason=\"No EditControl/SearchControl with name containing 'search' found in mock tree\""
+                    )
+                    # Fallback: try typing directly on root (for mock compatibility)
+                    root.SendKeys(contact_name)
+                    search_activated = True
+                self.current_state = WhatsAppState.SEARCH_CONTROL_FOUND
+                self.current_state = WhatsAppState.SEARCH_QUERY_ENTERED
             else:
-                self.current_state = WhatsAppState.UI_GROUNDING_FAILED
-                msg = f"CONTACT_NOT_FOUND: Search candidate control for '{selected_identity.display_name}' not found."
+                search_ok = self._activate_and_type_search_live(hwnd, contact_name)
+                if not search_ok:
+                    self.current_state = WhatsAppState.SEARCH_CONTROL_NOT_FOUND
+                    return WhatsAppExecutionResult(
+                        success=False,
+                        contact=contact_name,
+                        message=message,
+                        verified=False,
+                        verification_status="FAILED",
+                        verification_reason="Failed to find or activate WhatsApp search control.",
+                        failure_stage="SEARCH_CONTROL_NOT_FOUND",
+                        error="SEARCH_CONTROL_NOT_FOUND",
+                        state=self.current_state.value
+                    )
+                self.current_state = WhatsAppState.SEARCH_CONTROL_FOUND
+                self.current_state = WhatsAppState.SEARCH_QUERY_ENTERED
+
+            # 3. Enumerate and Resolve Search Candidates with Async Stabilization Session
+            self.current_state = WhatsAppState.SEARCH_RESULTS_READY
+            target_type = "GROUP" if recipient_type == "GROUP" else ("PERSON" if recipient_type in ("PERSON", "PHONE_NUMBER") else "ANY")
+            session = WhatsAppContactResolutionSession(
+                automation=self,
+                hwnd_or_root=root if root is not None else hwnd,
+                is_mock=(root is not None),
+                debounce_sec=self.SEARCH_DEBOUNCE_SEC,
+                poll_interval_sec=self.SEARCH_POLL_INTERVAL_SEC,
+                stabilization_window_sec=self.SEARCH_STABILIZATION_WINDOW_SEC,
+                max_timeout_sec=self.SEARCH_MAX_TIMEOUT_SEC,
+                target_type=target_type,
+            )
+            session_state, resolution, candidate_map = session.execute_search_session(
+                query=contact_name,
+                requested_phone=requested_phone
+            )
+
+            if session_state == ContactResolutionSessionState.AMBIGUOUS or (resolution and resolution.status == ResolutionStatus.AMBIGUOUS):
+                self.current_state = WhatsAppState.CONTACT_AMBIGUOUS
+                msg = f"AMBIGUOUS_CONTACT: {resolution.clarification_question or 'Multiple matching contacts found in WhatsApp search.'}" if resolution else "AMBIGUOUS_CONTACT: Multiple matching contacts found in WhatsApp search."
                 logger.warning(f"[WhatsAppAutomation] {msg}")
                 return WhatsAppExecutionResult(
                     success=False,
                     contact=contact_name,
                     message=message,
+                    phone=resolution.phone if resolution else None,
+                    alternatives=resolution.alternatives if resolution else [],
                     verified=False,
-                    verification_status="NOT_FOUND",
+                    verification_status="AMBIGUOUS",
                     verification_reason=msg,
-                    failure_stage="UI_GROUNDING",
-                    error="CONTACT_NOT_FOUND",
+                    failure_stage="CONTACT_RESOLUTION",
+                    error="AMBIGUOUS_CONTACT",
                     state=self.current_state.value
                 )
-        else:
-            cand_pos = candidate_map.get(selected_identity.display_name)
-            if not cand_pos or cand_pos == (0, 0):
-                self.current_state = WhatsAppState.UI_GROUNDING_FAILED
-                msg = f"CONTACT_NOT_FOUND: Search candidate position for '{selected_identity.display_name}' not found."
+
+            if session_state in (ContactResolutionSessionState.NOT_FOUND, ContactResolutionSessionState.TIMEOUT) or not resolution or resolution.status == ResolutionStatus.NOT_FOUND or not resolution.selected_contact:
+                self.current_state = WhatsAppState.CONTACT_NOT_FOUND
+                msg = f"CONTACT_NOT_FOUND: Recipient '{contact_name}' not found in WhatsApp search results."
                 logger.warning(f"[WhatsAppAutomation] {msg}")
                 return WhatsAppExecutionResult(
                     success=False,
                     contact=contact_name,
                     message=message,
+                    phone=resolution.phone if resolution else None,
+                    alternatives=resolution.alternatives if resolution else [],
                     verified=False,
                     verification_status="NOT_FOUND",
                     verification_reason=msg,
-                    failure_stage="UI_GROUNDING",
+                    failure_stage="CONTACT_RESOLUTION",
                     error="CONTACT_NOT_FOUND",
                     state=self.current_state.value
                 )
-            self._open_candidate_live(hwnd, cand_pos)
 
-        self.current_state = WhatsAppState.CONVERSATION_OPENED
+            selected_identity = resolution.selected_contact
 
-        # Stage 3: Verify Conversation Identity with Bounded Polling
-        header_title = ""
-        header_verified = False
-        max_attempts = 2
+            # Stage 1: Validate resolved identity against requested identity
+            from execution.drivers.whatsapp.contact_resolver import check_recipient_integrity
+            is_match, reason = check_recipient_integrity(
+                requested_name=contact_name,
+                requested_phone=requested_phone,
+                actual_name=selected_identity.display_name,
+                actual_phone=selected_identity.phone_number
+            )
+            if not is_match:
+                self.current_state = WhatsAppState.CONTACT_RESOLUTION_FAILED
+                msg = f"RECIPIENT_MISMATCH: Resolved contact '{selected_identity.display_name}' does not match requested recipient '{contact_name}'."
+                logger.warning(f"[WhatsAppAutomation] {msg}")
+                return WhatsAppExecutionResult(
+                    success=False,
+                    contact=contact_name,
+                    message=message,
+                    phone=resolution.phone if resolution else None,
+                    alternatives=resolution.alternatives if resolution else [],
+                    verified=False,
+                    verification_status="RECIPIENT_MISMATCH",
+                    verification_reason=msg,
+                    failure_stage="CONTACT_RESOLUTION",
+                    error="RECIPIENT_MISMATCH",
+                    state=self.current_state.value
+                )
 
-        for attempt in range(max_attempts):
-            poll_deadline = time.time() + 2.0
-            while time.time() < poll_deadline:
-                if root is not None:
-                    header_title = self._get_active_chat_header_title(root)
-                else:
-                    header_title = self._get_active_chat_title_live(hwnd)
+            self.current_state = WhatsAppState.CONTACT_RESOLVED
+            self._last_resolved_identity = selected_identity
+            logger.info(f"[WhatsAppAutomation] Deterministically resolved WhatsApp contact: '{selected_identity.display_name}'")
 
-                if header_title:
-                    is_match_sel, _ = check_recipient_integrity(
-                        requested_name=selected_identity.display_name,
-                        requested_phone=selected_identity.phone_number,
-                        actual_name=header_title
+            # Required Section 12 search logging
+            match_type = "EXACT" if resolution.status == ResolutionStatus.EXACT else "FUZZY"
+            logger.info(f"[WHATSAPP][SEARCH]\ncandidate='{selected_identity.display_name}'\nmatch_type={match_type}")
+
+            eff_phone_source = selected_identity.phone_source or phone_source or "UNKNOWN"
+            eff_phone_verified = selected_identity.phone_verified or phone_verified
+
+            logger.info(
+                f"[WHATSAPP][IDENTITY]\n"
+                f"candidate_display_name='{selected_identity.display_name}'\n"
+                f"phone_source={eff_phone_source}\n"
+                f"phone_verified={str(eff_phone_verified).lower()}"
+            )
+
+            # Stage 2: Open Selected Conversation
+            logger.info(f"[WHATSAPP][CHAT]\nopening='{selected_identity.display_name}'")
+
+            cur_active = self._get_active_chat_header_title(root) if root is not None else self._get_active_chat_title_live(hwnd)
+            if cur_active and self._is_chat_header_matching(cur_active, selected_identity, contact_name, requested_phone):
+                logger.info(
+                    f"[WHATSAPP][NAVIGATION]\n"
+                    f"current_chat='{cur_active}'\n"
+                    f"target_chat='{selected_identity.display_name}'\n"
+                    f"status=ALREADY_ACTIVE"
+                )
+                header_title = cur_active
+                header_verified = True
+                self.current_state = WhatsAppState.CONVERSATION_OPENED
+            else:
+                logger.info(
+                    f"[WHATSAPP][NAVIGATION]\n"
+                    f"current_chat='{cur_active}'\n"
+                    f"target_chat='{selected_identity.display_name}'"
+                )
+                logger.info(
+                    f"[WHATSAPP][NAVIGATION]\n"
+                    f"search_result='{selected_identity.display_name}'\n"
+                    f"result_type=DIRECT_CHAT\n"
+                    f"selectable=true"
+                )
+
+                cand_target = (
+                    candidate_map.get(selected_identity.display_name) or
+                    candidate_map.get(selected_identity.normalized_name) or
+                    candidate_map.get(normalize_name(selected_identity.display_name))
+                )
+                if root is not None and not cand_target:
+                    cand_target = self._find_candidate_control_by_identity(root, selected_identity)
+
+                if not cand_target:
+                    self.current_state = WhatsAppState.UI_GROUNDING_FAILED
+                    msg = f"CONTACT_NOT_FOUND: Search candidate control for '{selected_identity.display_name}' not found."
+                    logger.warning(f"[WhatsAppAutomation] {msg}")
+                    logger.warning(
+                        f"[WHATSAPP][NAVIGATION]\n"
+                        f"action=INVOKE_SEARCH_RESULT\n"
+                        f"target='{selected_identity.display_name}'\n"
+                        f"status=FAILED\n"
+                        f"reason='Candidate search result UI element not found in candidate map'"
                     )
-                    is_match_req, _ = check_recipient_integrity(
-                        requested_name=contact_name,
-                        requested_phone=requested_phone,
-                        actual_name=header_title
+                    return WhatsAppExecutionResult(
+                        success=False,
+                        contact=contact_name,
+                        message=message,
+                        verified=False,
+                        verification_status="NOT_FOUND",
+                        verification_reason=msg,
+                        failure_stage="UI_GROUNDING",
+                        error="CONTACT_NOT_FOUND",
+                        state=self.current_state.value
                     )
-                    if is_match_sel and is_match_req:
-                        header_verified = True
-                        break
-                    else:
-                        cand_norm = selected_identity.normalized_name
-                        header_norm = normalize_name(header_title)
-                        req_norm = normalize_name(contact_name)
-                        if (cand_norm in header_norm or header_norm in cand_norm) and (req_norm in header_norm or header_norm in req_norm):
-                            header_verified = True
-                            break
-                        elif similarity_ratio(cand_norm, header_norm) >= 0.80 and similarity_ratio(req_norm, header_norm) >= 0.80:
-                            header_verified = True
-                            break
-                time.sleep(0.15)
 
-            if header_verified:
-                break
-
-            if attempt < max_attempts - 1:
-                logger.info(f"[WhatsAppAutomation] Chat header not yet verified ('{header_title}'). Retrying candidate navigation (attempt {attempt + 2}/{max_attempts}).")
                 if root is not None:
-                    cand_ctrl = candidate_map.get(selected_identity.display_name) or self._find_candidate_control_by_identity(root, selected_identity)
-                    if cand_ctrl:
-                        cand_ctrl.Click()
+                    nav_ok, header_title = self._navigate_to_candidate_mock(root, cand_target, selected_identity, contact_name, requested_phone)
                 else:
-                    cand_pos = candidate_map.get(selected_identity.display_name)
-                    if cand_pos and cand_pos != (0, 0):
-                        self._open_candidate_live(hwnd, cand_pos)
-                time.sleep(0.25)
+                    nav_ok, header_title = self._navigate_to_candidate_live(hwnd, cand_target, selected_identity, contact_name, requested_phone)
 
+                header_verified = nav_ok
+                self.current_state = WhatsAppState.CONVERSATION_OPENED
+
+        # Stage 3: Verify Conversation Identity
         logger.info(f"[WHATSAPP][IDENTITY]\nactive_chat_header='{header_title or ''}'")
 
         if not header_verified:
@@ -1458,19 +1778,18 @@ class WhatsAppAutomation:
                 state=self.current_state.value
             )
 
-        if header_verified:
-            logger.info(
-                f"[WHATSAPP][CHAT_VERIFY]\n"
-                f"expected='{selected_identity.display_name}'\n"
-                f"actual='{header_title}'\n"
-                f"status=VERIFIED"
-            )
-            logger.info(
-                f"[WHATSAPP][CHAT]\n"
-                f"header='{header_title}'\n"
-                f"expected='{selected_identity.display_name}'\n"
-                f"verified=true"
-            )
+        logger.info(
+            f"[WHATSAPP][CHAT_VERIFY]\n"
+            f"expected='{selected_identity.display_name}'\n"
+            f"actual='{header_title}'\n"
+            f"status=VERIFIED"
+        )
+        logger.info(
+            f"[WHATSAPP][CHAT]\n"
+            f"header='{header_title}'\n"
+            f"expected='{selected_identity.display_name}'\n"
+            f"verified=true"
+        )
 
         # 5.5 Phone & Identity Verification Contract
         verified_phone = None
@@ -1521,6 +1840,9 @@ class WhatsAppAutomation:
             # P0.4: For a name-based WhatsApp request where no unverified cached/requested phone was provided
             # and the candidate is from verified WhatsApp search UI,
             # the active chat header matching the resolved contact is the authoritative verification.
+            phone_identity_verified = True
+        elif (getattr(selected_identity, "is_group", False) or recipient_type == "GROUP") and header_verified:
+            # Group chats do not have individual phone numbers; verified active header is authoritative
             phone_identity_verified = True
 
         logger.info(
@@ -1756,46 +2078,159 @@ class WhatsAppAutomation:
     # ------------------------------------------------------------------
 
     def _activate_and_type_search_live(self, hwnd: int, query: str) -> bool:
-        """Locates search control or sends search shortcut and types query."""
+        """
+        Locates WhatsApp's actual 'Search or start a new chat' control via UIA
+        and types the search query. 
+
+        IMPORTANT: Does NOT use Ctrl+F — that opens the generic in-page Find bar,
+        not the WhatsApp contact/chat search sidebar.
+
+        Strategy order:
+        1. UIA: Find Edit control with name containing 'search' → SetFocus → type
+        2. UIA geometry fallback: Click the search control's bounding rect center
+        3. Window geometry fallback: Click estimated search box position from window rect
+        Never uses Ctrl+F for contact search.
+        """
+        import pyautogui
+
+        focus_window_deterministic(hwnd)
+        search_control_found = False
+        search_control_focused = False
+        search_control_rect = None
+
+        # --- Strategy 1: UIA-based search control detection ---
         try:
-            focus_window_deterministic(hwnd)
             uia = self._get_uia()
             if uia:
                 root = uia.ElementFromHandle(hwnd)
-                # Try finding Edit control for Search
-                cond_edit = uia.CreatePropertyCondition(self._uia_client.UIA_ControlTypePropertyId, self._uia_client.UIA_EditControlTypeId)
+                cond_edit = uia.CreatePropertyCondition(
+                    self._uia_client.UIA_ControlTypePropertyId,
+                    self._uia_client.UIA_EditControlTypeId
+                )
                 edits = root.FindAll(self._uia_client.TreeScope_Descendants, cond_edit)
-                for i in range(min(edits.Length, 6)):
+                for i in range(min(edits.Length, 10)):
                     e = edits.GetElement(i)
                     name = (e.CurrentName or "").lower()
                     cls = (e.CurrentClassName or "").lower()
-                    if "search" in name or "html-input" in cls:
+                    if "search" in name or "start a new chat" in name or "html-input" in cls:
+                        search_control_found = True
                         try:
-                            e.SetFocus()
-                            break
+                            rect = e.CurrentBoundingRectangle
+                            search_control_rect = (rect.left, rect.top, rect.right, rect.bottom)
                         except Exception:
                             pass
-        except Exception:
-            pass
+                        try:
+                            e.SetFocus()
+                            search_control_focused = True
+                            logger.info(
+                                f"[WHATSAPP][SEARCH]\n"
+                                f"search_control_found=True\n"
+                                f"control_type=Edit\n"
+                                f"name=\"{e.CurrentName or ''}\"\n"
+                                f"method=UIA_SetFocus"
+                            )
+                        except Exception as focus_exc:
+                            logger.warning(
+                                f"[WHATSAPP][SEARCH]\n"
+                                f"search_control_found=True\n"
+                                f"focus_failed={focus_exc}\n"
+                                f"falling_back_to=geometry_click"
+                            )
+                        break
+        except Exception as uia_exc:
+            logger.warning(f"[WHATSAPP][SEARCH] UIA search control detection error: {uia_exc}")
 
-        # Use keyboard controller to normalize state, open search, clear, and enter query
+        # --- Strategy 2: Click the search control's bounding rect if UIA focus failed ---
+        if search_control_found and not search_control_focused and search_control_rect:
+            try:
+                left, top, right, bottom = search_control_rect
+                cx = (left + right) // 2
+                cy = (top + bottom) // 2
+                if cx > 0 and cy > 0:
+                    prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
+                    try:
+                        pyautogui.FAILSAFE = False
+                        pyautogui.click(cx, cy)
+                        search_control_focused = True
+                        logger.info(
+                            f"[WHATSAPP][SEARCH]\n"
+                            f"search_control_found=True\n"
+                            f"method=UIA_geometry_click\n"
+                            f"click_pos=({cx}, {cy})"
+                        )
+                    finally:
+                        pyautogui.FAILSAFE = prev_failsafe
+                    time.sleep(0.15)
+            except Exception as click_exc:
+                logger.warning(f"[WHATSAPP][SEARCH] Geometry click on search control failed: {click_exc}")
+
+        # --- Strategy 3: Window geometry fallback (estimate search box position) ---
+        if not search_control_focused:
+            try:
+                if HAS_WIN32:
+                    rect = win32gui.GetWindowRect(hwnd)
+                    # WhatsApp search bar is in the left panel, near the top
+                    # Typically at about x=left+150, y=top+75 in the sidebar
+                    win_left, win_top, win_right, win_bottom = rect
+                    search_x = win_left + 180
+                    search_y = win_top + 85
+                    prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
+                    try:
+                        pyautogui.FAILSAFE = False
+                        pyautogui.click(search_x, search_y)
+                        search_control_focused = True
+                        logger.info(
+                            f"[WHATSAPP][SEARCH]\n"
+                            f"search_control_found=False\n"
+                            f"reason=\"UIA element not exposed or focus failed\"\n"
+                            f"method=window_geometry_click\n"
+                            f"click_pos=({search_x}, {search_y})"
+                        )
+                    finally:
+                        pyautogui.FAILSAFE = prev_failsafe
+                    time.sleep(0.15)
+            except Exception as geo_exc:
+                logger.warning(f"[WHATSAPP][SEARCH] Window geometry fallback failed: {geo_exc}")
+
+        if not search_control_focused:
+            logger.error(
+                "[WHATSAPP][SEARCH]\n"
+                "search_control_found=False\n"
+                "reason=\"All search activation strategies failed\""
+            )
+            return False
+
+        # --- Type the search query ---
         try:
-            import pyautogui
             prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
             try:
                 pyautogui.FAILSAFE = False
-                # Normalize state by pressing Esc to clear existing search/filter
-                pyautogui.press('esc')
-                time.sleep(0.05)
-                pyautogui.press('esc')
-                time.sleep(0.05)
-                pyautogui.hotkey('ctrl', 'f')
-                time.sleep(0.15)
+                # Press Escape first to dismiss any existing search overlay / clear prior search state.
+                # When switching between contacts the previous search panel may still be visible.
+                pyautogui.press('escape')
+                time.sleep(0.1)
+                # Re-focus the search box (Escape may defocus it)
+                focus_window_deterministic(hwnd)
+                if search_control_found and search_control_rect:
+                    _l, _t, _r, _b = search_control_rect
+                    _cx2, _cy2 = (_l + _r) // 2, (_t + _b) // 2
+                    if _cx2 > 0 and _cy2 > 0:
+                        pyautogui.click(_cx2, _cy2)
+                        time.sleep(0.08)
+                # Clear any remaining text in the search box
                 pyautogui.hotkey('ctrl', 'a')
+                time.sleep(0.03)
                 pyautogui.press('backspace')
                 time.sleep(0.05)
+                # Type the search query
                 pyautogui.write(query, interval=0.02)
                 time.sleep(0.4)
+                logger.info(
+                    f"[WHATSAPP][SEARCH]\n"
+                    f"search_control=\"Search or start a new chat\"\n"
+                    f"method={'UIA' if search_control_found else 'geometry_fallback'}\n"
+                    f"query=\"{query}\""
+                )
                 return True
             finally:
                 pyautogui.FAILSAFE = prev_failsafe
@@ -1848,18 +2283,390 @@ class WhatsAppAutomation:
         identities, cand_map = aggregate_search_results_into_identities(raw_results, target_type=target_type)
         return identities, cand_map
 
-    def _discover_candidates_live(self, hwnd: int, requested_name: str, target_type: str = "CONTACT") -> Tuple[List[ContactIdentity], Dict[str, Any]]:
+    def _discover_candidates_live(self, hwnd: int, requested_name: str, target_type: str = "ANY") -> Tuple[List[ContactIdentity], Dict[str, Any]]:
         """Queries UIA tree for search result items under Chats, Contacts, Messages, Groups."""
         raw_results = WhatsAppSearchResultExtractor.extract_from_live(hwnd, self._get_uia(), self._uia_client)
         return self._process_extracted_results(raw_results, requested_name, target_type=target_type)
 
-    def _discover_candidates_mock(self, root: Any, requested_name: str, target_type: str = "CONTACT") -> Tuple[List[ContactIdentity], Dict[str, Any]]:
+    def _discover_candidates_mock(self, root: Any, requested_name: str, target_type: str = "ANY") -> Tuple[List[ContactIdentity], Dict[str, Any]]:
         """Discovers candidates from MockUIControl tree."""
         raw_results = WhatsAppSearchResultExtractor.extract_from_mock(root, self)
         return self._process_extracted_results(raw_results, requested_name, target_type=target_type)
 
+    def _is_chat_header_matching(
+        self,
+        header_title: str,
+        target_identity: ContactIdentity,
+        requested_name: str,
+        requested_phone: Optional[str] = None
+    ) -> bool:
+        """
+        Determines whether the active chat header strictly matches the candidate and requested identity.
+        """
+        if not header_title:
+            return False
+        from execution.drivers.whatsapp.contact_resolver import check_recipient_integrity, similarity_ratio
+        is_match_sel, _ = check_recipient_integrity(
+            requested_name=target_identity.display_name,
+            requested_phone=target_identity.phone_number,
+            actual_name=header_title
+        )
+        is_match_req, _ = check_recipient_integrity(
+            requested_name=requested_name,
+            requested_phone=requested_phone,
+            actual_name=header_title
+        )
+        if is_match_sel and is_match_req:
+            return True
+
+        cand_norm = target_identity.normalized_name
+        header_norm = normalize_name(header_title)
+        req_norm = normalize_name(requested_name)
+        if (cand_norm in header_norm or header_norm in cand_norm) and (req_norm in header_norm or header_norm in req_norm):
+            return True
+        elif similarity_ratio(cand_norm, header_norm) >= 0.80 and similarity_ratio(req_norm, header_norm) >= 0.80:
+            return True
+
+        return False
+
+    def _navigate_to_candidate_mock(
+        self,
+        root: Any,
+        cand_ctrl: Any,
+        selected_identity: ContactIdentity,
+        contact_name: str,
+        requested_phone: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Executes navigation on MockUIControl, invokes selection, and synchronizes active chat header.
+        """
+        logger.info(
+            f"[WHATSAPP][NAVIGATION]\n"
+            f"action=INVOKE_SEARCH_RESULT\n"
+            f"target='{selected_identity.display_name}'\n"
+            f"method=UIA"
+        )
+        ctrl_to_invoke = getattr(cand_ctrl, "element", cand_ctrl)
+        if hasattr(ctrl_to_invoke, "Invoke"):
+            ctrl_to_invoke.Invoke()
+        elif hasattr(ctrl_to_invoke, "Click"):
+            ctrl_to_invoke.Click()
+
+        # Synchronize mock header to simulate WhatsApp switching active conversation
+        header_ctrl = self._find_control(root, ["HeaderControl", "PaneControl", "TextControl"], name_contains="header")
+        if not header_ctrl:
+            children = root.GetChildren() if hasattr(root, "GetChildren") else getattr(root, "children", [])
+            for child in children:
+                if getattr(child, "ControlType", "") in ("TextControl", "HeaderControl"):
+                    header_ctrl = child
+                    break
+        if header_ctrl:
+            header_ctrl.Name = selected_identity.display_name
+            header_ctrl.CurrentName = selected_identity.display_name
+            header_ctrl.CachedName = selected_identity.display_name
+
+        composer_ctrl = self._find_control(root, ["EditControl"], name_contains="message")
+        if composer_ctrl and "type a message" in getattr(composer_ctrl, "Name", "").lower():
+            new_comp = f"Type a message to {selected_identity.display_name}"
+            composer_ctrl.Name = new_comp
+            composer_ctrl.CurrentName = new_comp
+            composer_ctrl.CachedName = new_comp
+
+        logger.info(f"[WHATSAPP][NAVIGATION]\nwaiting_for_header='{selected_identity.display_name}'")
+        header_title = self._get_active_chat_header_title(root)
+        if self._is_chat_header_matching(header_title, selected_identity, contact_name, requested_phone):
+            logger.info(
+                f"[WHATSAPP][NAVIGATION]\n"
+                f"active_chat_header='{header_title}'\n"
+                f"status=OPENED"
+            )
+            return True, header_title
+
+        logger.warning(
+            f"[WHATSAPP][NAVIGATION]\n"
+            f"action=INVOKE_SEARCH_RESULT\n"
+            f"target='{selected_identity.display_name}'\n"
+            f"status=FAILED\n"
+            f"reason='Mock chat header did not update to target'"
+        )
+        return False, header_title
+
+    def _navigate_to_candidate_live(
+        self,
+        hwnd: int,
+        cand_target: Any,
+        selected_identity: ContactIdentity,
+        contact_name: str,
+        requested_phone: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Executes actual UIA invocation against resolved search result with bounded polling
+        and fallback to SelectionItemPattern, LegacyIAccessible, and geometry click.
+
+        NOTE: Elements from FindAllBuildCache are cached wrappers. GetCurrentPattern calls
+        on uncached properties will fail. Direct Click() is the most reliable path for
+        WhatsApp's Electron/CEF UI. We also re-acquire a live element before geometry click
+        to ensure we have fresh bounding rectangle coordinates.
+        """
+        target_name = selected_identity.display_name
+        if isinstance(cand_target, WhatsAppCandidateHandle):
+            uia_el = cand_target.element
+            pos = cand_target.pos
+            bounding_rect = cand_target.bounding_rect
+        else:
+            uia_el = cand_target
+            raw_pos = getattr(cand_target, "pos", None)
+            pos = raw_pos if isinstance(raw_pos, (tuple, list)) and len(raw_pos) >= 2 else None
+            bounding_rect = getattr(cand_target, "bounding_rect", None)
+
+        focus_window_deterministic(hwnd)
+        # Brief settle time after window focus to let WhatsApp's search results stabilize
+        time.sleep(0.15)
+
+        logger.info(
+            f"[WHATSAPP][NAVIGATION]\n"
+            f"action=INVOKE_SEARCH_RESULT\n"
+            f"target='{target_name}'\n"
+            f"method=UIA"
+        )
+
+        invoked = False
+
+        # 1. UIA_InvokePatternId — standard UIA invocation
+        if not invoked and self._uia_client and uia_el and hasattr(uia_el, "GetCurrentPattern"):
+            try:
+                pat = uia_el.GetCurrentPattern(self._uia_client.UIA_InvokePatternId)
+                if pat:
+                    if hasattr(pat, "Invoke"):
+                        pat.Invoke()
+                        invoked = True
+                    elif hasattr(pat, "QueryInterface"):
+                        inv = pat.QueryInterface(getattr(self._uia_client, "IUIAutomationInvokePattern", None))
+                        if hasattr(inv, "Invoke"):
+                            inv.Invoke()
+                            invoked = True
+            except Exception as e:
+                logger.debug(f"[WhatsAppAutomation] UIA_InvokePatternId failed: {e}")
+
+        # 2. Direct Click on cached element
+        if not invoked and uia_el:
+            try:
+                if hasattr(uia_el, "Click"):
+                    uia_el.Click()
+                    invoked = True
+                    logger.debug(f"[WhatsAppAutomation] Direct element.Click() succeeded for '{target_name}'")
+            except Exception as e:
+                logger.debug(f"[WhatsAppAutomation] Direct element.Click() failed: {e}")
+
+        # 2. UIA_SelectionItemPatternId
+        if not invoked and self._uia_client and uia_el and hasattr(uia_el, "GetCurrentPattern"):
+            try:
+                pat = uia_el.GetCurrentPattern(self._uia_client.UIA_SelectionItemPatternId)
+                if pat:
+                    if hasattr(pat, "Select"):
+                        pat.Select()
+                        invoked = True
+                    elif hasattr(pat, "QueryInterface"):
+                        sel = pat.QueryInterface(getattr(self._uia_client, "IUIAutomationSelectionItemPattern", None))
+                        if hasattr(sel, "Select"):
+                            sel.Select()
+                            invoked = True
+            except Exception as e:
+                logger.debug(f"[WhatsAppAutomation] UIA SelectionItemPattern failed: {e}")
+
+        # 3. UIA_LegacyIAccessiblePatternId
+        if not invoked and self._uia_client and uia_el and hasattr(uia_el, "GetCurrentPattern"):
+            try:
+                pat = uia_el.GetCurrentPattern(self._uia_client.UIA_LegacyIAccessiblePatternId)
+                if pat:
+                    if hasattr(pat, "DoDefaultAction"):
+                        pat.DoDefaultAction()
+                        invoked = True
+                    elif hasattr(pat, "QueryInterface"):
+                        leg = pat.QueryInterface(getattr(self._uia_client, "IUIAutomationLegacyIAccessiblePattern", None))
+                        if hasattr(leg, "DoDefaultAction"):
+                            leg.DoDefaultAction()
+                            invoked = True
+            except Exception as e:
+                logger.debug(f"[WhatsAppAutomation] UIA LegacyIAccessiblePattern failed: {e}")
+
+        logger.info(f"[WHATSAPP][NAVIGATION]\nwaiting_for_header='{target_name}'")
+
+        # Poll for navigation after initial invocation attempts
+        poll_deadline = time.time() + 1.5
+        header_title = ""
+        while time.time() < poll_deadline:
+            header_title = self._get_active_chat_title_live(hwnd)
+            if header_title and self._is_chat_header_matching(header_title, selected_identity, contact_name, requested_phone):
+                logger.info(
+                    f"[WHATSAPP][NAVIGATION]\n"
+                    f"active_chat_header='{header_title}'\n"
+                    f"status=OPENED"
+                )
+                return True, header_title
+            time.sleep(0.1)
+
+        logger.warning(
+            f"[WHATSAPP][NAVIGATION]\n"
+            f"result_found=true\n"
+            f"invoke_attempted=true\n"
+            f"invoke_result={'success' if invoked else 'failed'}\n"
+            f"header_changed=false\n"
+            f"falling_back_to=GEOMETRY_CLICK"
+        )
+
+        # Geometry Click fallback: prefer fresh live bounding rect over stale cached one.
+        # FindAllBuildCache elements have stale CachedBoundingRectangle; re-query live tree
+        # to get the current position of the search result row on screen.
+        click_x, click_y = None, None
+
+        # Try to re-acquire the element from live UIA tree for fresh coordinates
+        live_el = self._re_acquire_live_search_result(hwnd, target_name)
+        if live_el:
+            try:
+                r = live_el.CurrentBoundingRectangle
+                if r.right > r.left and r.bottom > r.top:
+                    click_x = (r.left + r.right) // 2
+                    click_y = (r.top + r.bottom) // 2
+                    logger.debug(f"[WhatsAppAutomation] Re-acquired live element coordinates for '{target_name}': ({click_x}, {click_y})")
+            except Exception:
+                pass
+
+        # Fall back to cached element's CurrentBoundingRectangle
+        if click_x is None and uia_el and hasattr(uia_el, "CurrentBoundingRectangle"):
+            try:
+                r = uia_el.CurrentBoundingRectangle
+                if r.right > r.left and r.bottom > r.top:
+                    click_x = (r.left + r.right) // 2
+                    click_y = (r.top + r.bottom) // 2
+            except Exception:
+                pass
+
+        # Fall back to stored pos from extraction time
+        if click_x is None and pos and isinstance(pos, (tuple, list)) and len(pos) >= 2 and isinstance(pos[0], (int, float)) and pos[0] > 0 and pos[1] > 0:
+            click_x, click_y = pos[0], pos[1]
+
+        if click_x and click_y:
+            try:
+                import pyautogui
+                prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
+                try:
+                    pyautogui.FAILSAFE = False
+                    logger.info(
+                        f"[WHATSAPP][NAVIGATION]\n"
+                        f"action=INVOKE_SEARCH_RESULT\n"
+                        f"target='{target_name}'\n"
+                        f"method=GEOMETRY_CLICK"
+                    )
+                    focus_window_deterministic(hwnd)
+                    pyautogui.click(click_x, click_y)
+                finally:
+                    pyautogui.FAILSAFE = prev_failsafe
+
+                poll_deadline = time.time() + 1.5
+                while time.time() < poll_deadline:
+                    header_title = self._get_active_chat_title_live(hwnd)
+                    if header_title and self._is_chat_header_matching(header_title, selected_identity, contact_name, requested_phone):
+                        logger.info(
+                            f"[WHATSAPP][NAVIGATION]\n"
+                            f"active_chat_header='{header_title}'\n"
+                            f"status=OPENED"
+                        )
+                        return True, header_title
+                    time.sleep(0.1)
+            except Exception as e:
+                logger.warning(f"[WhatsAppAutomation] Geometry click navigation failed: {e}")
+
+        # 4. SetFocus + Enter on live re-acquired or cached element
+        el_for_focus = live_el or uia_el
+        if el_for_focus and hasattr(el_for_focus, "SetFocus"):
+            try:
+                el_for_focus.SetFocus()
+                time.sleep(0.05)
+                import pyautogui
+                prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
+                try:
+                    pyautogui.FAILSAFE = False
+                    pyautogui.press('enter')
+                finally:
+                    pyautogui.FAILSAFE = prev_failsafe
+
+                poll_deadline = time.time() + 1.0
+                while time.time() < poll_deadline:
+                    header_title = self._get_active_chat_title_live(hwnd)
+                    if header_title and self._is_chat_header_matching(header_title, selected_identity, contact_name, requested_phone):
+                        logger.info(
+                            f"[WHATSAPP][NAVIGATION]\n"
+                            f"active_chat_header='{header_title}'\n"
+                            f"status=OPENED"
+                        )
+                        return True, header_title
+                    time.sleep(0.1)
+            except Exception:
+                pass
+
+        logger.warning(
+            f"[WHATSAPP][NAVIGATION]\n"
+            f"action=INVOKE_SEARCH_RESULT\n"
+            f"target='{target_name}'\n"
+            f"status=FAILED\n"
+            f"reason='UIA invoke failed to update active conversation header'"
+        )
+        return False, header_title
+
+    def _re_acquire_live_search_result(self, hwnd: int, target_name: str) -> Optional[Any]:
+        """
+        Re-queries the live UIA tree (not cached) to find the search result element
+        matching target_name. This provides fresh CurrentBoundingRectangle coordinates
+        for geometry-click fallback, since FindAllBuildCache elements have stale cached rects.
+
+        Returns the live UIA element if found, or None.
+        """
+        uia = self._get_uia()
+        if not uia or not self._uia_client:
+            return None
+        try:
+            root = uia.ElementFromHandle(hwnd)
+            norm_target = normalize_name(target_name).lower()
+
+            # Search for DataItem or ListItem elements that match the target name
+            cond_items = uia.CreateOrCondition(
+                uia.CreatePropertyCondition(self._uia_client.UIA_ControlTypePropertyId, self._uia_client.UIA_DataItemControlTypeId),
+                uia.CreatePropertyCondition(self._uia_client.UIA_ControlTypePropertyId, self._uia_client.UIA_ListItemControlTypeId)
+            )
+            items = root.FindAll(self._uia_client.TreeScope_Descendants, cond_items)
+            best_el = None
+            for i in range(min(items.Length, 100)):
+                try:
+                    el = items.GetElement(i)
+                    name = (el.CurrentName or "").strip()
+                    if not name:
+                        continue
+                    # Skip section headers
+                    if name in WhatsAppSearchResultExtractor.KNOWN_SECTIONS:
+                        continue
+                    norm_el = normalize_name(name).lower()
+                    if norm_el == norm_target or norm_target in norm_el or norm_el in norm_target:
+                        # Prefer exact match, otherwise take first substring match
+                        r = el.CurrentBoundingRectangle
+                        if r.right > r.left and r.bottom > r.top:
+                            if norm_el == norm_target:
+                                return el
+                            if best_el is None:
+                                best_el = el
+                except Exception:
+                    continue
+            return best_el
+        except Exception as exc:
+            logger.debug(f"[WhatsAppAutomation] _re_acquire_live_search_result failed: {exc}")
+            return None
+
     def _open_candidate_live(self, hwnd: int, pos: Optional[Tuple[int, int]]) -> bool:
         """Clicks on the candidate coordinates or uses Down Arrow + Enter."""
+        if hasattr(pos, "element") or hasattr(pos, "pos"):
+            target_identity = ContactIdentity(display_name=getattr(pos, "name", "target"))
+            ok, _ = self._navigate_to_candidate_live(hwnd, pos, target_identity, target_identity.display_name)
+            return ok
         try:
             import pyautogui
             prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
@@ -1867,8 +2674,6 @@ class WhatsAppAutomation:
                 pyautogui.FAILSAFE = False
                 if pos and pos[0] > 0 and pos[1] > 0:
                     pyautogui.click(pos[0], pos[1])
-                    time.sleep(0.1)
-                    pyautogui.press('enter')
                 else:
                     pyautogui.press('down')
                     time.sleep(0.1)

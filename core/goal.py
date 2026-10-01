@@ -154,6 +154,10 @@ class Goal:
         self._active_worker_thread: Optional[threading.Thread] = None
         self._active_worker_result: Dict[str, Any] = {}
 
+        self.execution_owner: str = "FOREGROUND"
+        self.terminal_reported: bool = False
+        self.terminal_at: Optional[float] = None
+
         self.execution_context: ExecutionContext = ExecutionContext()
         self.lock: threading.Lock = threading.Lock()
         self.completion_event: threading.Event = threading.Event()

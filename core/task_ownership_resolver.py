@@ -154,17 +154,25 @@ class TaskOwnershipResolver:
         is_cmd, cmd_reason, _ = orchestrator.is_new_command(clean)
 
         if is_cmd:
-            cand_ids = [getattr(c, "task_id", getattr(c, "goal_id", "unknown")) for c in active_candidates]
-            logger.info(
-                f"[TaskOwnership] input={clean!r} candidates={cand_ids} explicit_new_command=True "
-                f"reason={cmd_reason} decision=NEW_TASK"
+            is_generic_chat = (cmd_reason == "FAST_ROUTER_CHAT_QUERY")
+            has_pending_input = any(
+                getattr(c, "status", "") == "WAITING_FOR_USER"
+                or getattr(c, "waiting_for", None)
+                or getattr(c, "missing_slots", None)
+                for c in active_candidates
             )
-            return OwnershipResolutionResult(
-                decision=OwnershipDecision.NEW_TASK,
-                candidate_task_ids=cand_ids,
-                confidence=1.0,
-                reason=f"EXPLICIT_NEW_COMMAND_{cmd_reason}"
-            )
+            if not (is_generic_chat and has_pending_input):
+                cand_ids = [getattr(c, "task_id", getattr(c, "goal_id", "unknown")) for c in active_candidates]
+                logger.info(
+                    f"[TaskOwnership] input={clean!r} candidates={cand_ids} explicit_new_command=True "
+                    f"reason={cmd_reason} decision=NEW_TASK"
+                )
+                return OwnershipResolutionResult(
+                    decision=OwnershipDecision.NEW_TASK,
+                    candidate_task_ids=cand_ids,
+                    confidence=1.0,
+                    reason=f"EXPLICIT_NEW_COMMAND_{cmd_reason}"
+                )
 
         # Filter active candidates: must not be expired, resolved, or in terminal state
         valid_candidates = []
@@ -212,6 +220,136 @@ class TaskOwnershipResolver:
             )
 
         # ------------------------------------------------------------------
+        # LEVEL 1.5: AMBIGUOUS_CONTACT fast-path (deterministic, no LLM)
+        # ------------------------------------------------------------------
+        # When there is exactly one active pending interaction of type
+        # AMBIGUOUS_CONTACT (or question_type AMBIGUOUS_CONTACT), resolve
+        # the user's ordinal or name choice without semantic scoring.
+        # This handles: "2", "second", "Suhas Naik", "the first one", etc.
+        from core.pending_interaction import QUESTION_TYPE_AMBIGUOUS_CONTACT
+        ambiguous_pend = None
+        for cand in valid_candidates:
+            qt = getattr(cand, "question_type", "") or ""
+            wf = getattr(cand, "waiting_for", "") or ""
+            st = getattr(cand, "current_state", "") or getattr(cand, "status", "")
+            if (
+                qt == QUESTION_TYPE_AMBIGUOUS_CONTACT
+                or wf in ("contact_selection", "CONTACT_SELECTION")
+                or st == "WAITING_FOR_CONTACT_SELECTION"
+            ):
+                c_list = (
+                    getattr(cand, "candidates", None)
+                    or getattr(cand, "waiting_candidates", None)
+                    or (getattr(cand, "known_entities", {}).get("candidates") if hasattr(cand, "known_entities") else None)
+                )
+                if c_list:
+                    ambiguous_pend = cand
+                    break
+                if ambiguous_pend is None:
+                    ambiguous_pend = cand
+
+        if ambiguous_pend:
+            ac_candidates = list(
+                getattr(ambiguous_pend, "candidates", None)
+                or getattr(ambiguous_pend, "waiting_candidates", None)
+                or (getattr(ambiguous_pend, "known_entities", {}).get("candidates") if hasattr(ambiguous_pend, "known_entities") else None)
+                or []
+            )
+            ac_gid = getattr(ambiguous_pend, "goal_id", "")
+            ac_tid = getattr(ambiguous_pend, "task_id", "") or f"task_{ac_gid[:8]}"
+
+            ordinal_map = {
+                "1": 0, "1st": 0, "first": 0, "one": 0, "the first": 0, "the first one": 0, "first one": 0,
+                "2": 1, "2nd": 1, "second": 1, "two": 1, "the second": 1, "the second one": 1, "second one": 1,
+                "3": 2, "3rd": 2, "third": 2, "three": 2, "the third": 2, "the third one": 2, "third one": 2,
+                "4": 3, "4th": 3, "fourth": 3, "four": 3, "the fourth": 3, "the fourth one": 3, "fourth one": 3,
+                "5": 4, "5th": 4, "fifth": 4, "five": 4, "the fifth": 4, "the fifth one": 4, "fifth one": 4,
+                "option 1": 0, "option 2": 1, "option 3": 2, "option 4": 3, "option 5": 4,
+                "choice 1": 0, "choice 2": 1, "choice 3": 2,
+                "number 1": 0, "number 2": 1, "number 3": 2,
+            }
+
+            chosen_contact: Optional[str] = None
+            match_reason = ""
+
+            # 1. Numeric/ordinal
+            if lower in ordinal_map and ordinal_map[lower] < len(ac_candidates):
+                chosen_contact = ac_candidates[ordinal_map[lower]]
+                match_reason = "ORDINAL"
+            elif lower.strip().isdigit():
+                idx = int(lower.strip()) - 1
+                if 0 <= idx < len(ac_candidates):
+                    chosen_contact = ac_candidates[idx]
+                    match_reason = "NUMERIC_INDEX"
+            else:
+                m_opt = re.match(r"^(?:option|choice|number)\s+(\d+)$", lower)
+                if m_opt:
+                    idx = int(m_opt.group(1)) - 1
+                    if 0 <= idx < len(ac_candidates):
+                        chosen_contact = ac_candidates[idx]
+                        match_reason = "OPTION_NUMBER"
+
+            # 2. Exact or token match on candidate name
+            if not chosen_contact and ac_candidates:
+                input_tokens = [t for t in re.split(r'[\s\-_]+', lower) if t]
+                for cand_name in ac_candidates:
+                    cand_norm = cand_name.lower()
+                    if lower == cand_norm:
+                        chosen_contact = cand_name
+                        match_reason = "EXACT_NAME"
+                        break
+                    cand_tokens = [t for t in re.split(r'[\s\-_]+', cand_norm) if t]
+                    if input_tokens and all(
+                        any(it == ct or ct.startswith(it) for ct in cand_tokens)
+                        for it in input_tokens
+                    ):
+                        chosen_contact = cand_name
+                        match_reason = "TOKEN_NAME"
+                        break
+                    if lower in cand_norm or cand_norm in lower:
+                        chosen_contact = cand_name
+                        match_reason = "SUBSTRING_NAME"
+                        # Don't break — prefer exact/token match above
+
+            if chosen_contact:
+                ac_iid = getattr(ambiguous_pend, "interaction_id", "")
+                logger.info(
+                    f"[PENDING] response_received\n"
+                    f"interaction_id={ac_iid}\n"
+                    f"raw_response={clean!r}\n\n"
+                    f"[PENDING] candidate_selected\n"
+                    f"selected={chosen_contact!r}\n\n"
+                    f"[PENDING] task_resuming\n"
+                    f"goal_id={ac_gid}\n"
+                    f"task_id={ac_tid}"
+                )
+                logger.info(
+                    f"[TaskOwnership] AMBIGUOUS_CONTACT fast-path: "
+                    f"input={clean!r} resolved='{chosen_contact}' reason={match_reason} "
+                    f"goal_id={ac_gid} decision=CONTINUE_TASK"
+                )
+                return OwnershipResolutionResult(
+                    decision=OwnershipDecision.CONTINUE_TASK,
+                    target_task_id=ac_tid,
+                    target_goal_id=ac_gid,
+                    filled_slots={"selected_contact": chosen_contact, "contact": chosen_contact},
+                    matched_slot="selected_contact",
+                    slot_type="CONTACT_SELECTION",
+                    extracted_value=chosen_contact,
+                    confidence=1.0,
+                    evidence_score=1.0,
+                    candidate_task_ids=[ac_tid],
+                    reason=f"AMBIGUOUS_CONTACT_RESOLVED_{match_reason}"
+                )
+
+            # Could not deterministically resolve — fall through to generic scoring.
+            logger.info(
+                f"[TaskOwnership] AMBIGUOUS_CONTACT fast-path: "
+                f"input={clean!r} no match in candidates={ac_candidates}. "
+                f"Falling through to generic scoring."
+            )
+
+        # ------------------------------------------------------------------
         # LEVEL 2 & 3: Structured Slot Matching & Semantic Evidence Evaluation
         # ------------------------------------------------------------------
         candidate_evaluations: List[Dict[str, Any]] = []
@@ -241,27 +379,32 @@ class TaskOwnershipResolver:
                 "please do", "looks good"
             )
             if lower in affirmative_phrases:
-                suggested = known_entities.get("suggested_contact")
-                if not suggested and question:
-                    m_mean = re.search(r"Did you mean\s+([A-Za-z0-9_\s\.]+?)\??$", question, re.IGNORECASE)
-                    if m_mean:
-                        suggested = m_mean.group(1).strip()
-                if suggested:
-                    filled_slots["contact"] = suggested
-                    matched_slot = "contact"
-                    matched_type = "CONTACT"
-                    slot_match_score = 1.0
-                elif (
+                from core.pending_interaction import QUESTION_TYPE_CONFIRMATION
+                is_confirm = (
                     "confirmation" in missing_slots
                     or waiting_for in ("confirmation", "user_confirmation")
                     or cand_state in ("WAITING_CONFIRMATION", "WAITING_FOR_USER", "PAUSED")
+                    or getattr(cand, "question_type", "") == QUESTION_TYPE_CONFIRMATION
                     or "confirm" in question.lower()
                     or "send" in question.lower()
-                ):
+                )
+                if is_confirm:
                     filled_slots["confirmed"] = True
+                    filled_slots["confirmation"] = True
                     matched_slot = "confirmation"
                     matched_type = "CONFIRMATION"
                     slot_match_score = 1.0
+                else:
+                    suggested = known_entities.get("suggested_contact")
+                    if not suggested and question:
+                        m_mean = re.search(r"Did you mean\s+([A-Za-z0-9_\s\.]+?)\??$", question, re.IGNORECASE)
+                        if m_mean:
+                            suggested = m_mean.group(1).strip()
+                    if suggested:
+                        filled_slots["contact"] = suggested
+                        matched_slot = "contact"
+                        matched_type = "CONTACT"
+                        slot_match_score = 1.0
 
             # 2a.2 Retry Check
             if not filled_slots and lower in ("retry", "try again", "retry that", "retry action", "please retry", "retry it"):
@@ -287,28 +430,92 @@ class TaskOwnershipResolver:
                 for slot_name in target_slots:
                     # Determine expected type
                     exp_type = expected_types.get(slot_name) or SlotValidator.infer_slot_type(slot_name)
-                    is_valid, norm_val, type_name = SlotValidator.validate_and_normalize(
-                        clean, exp_type, base_date=base_date
-                    )
-                    if is_valid:
-                        # Extra guard for contact/text confusion
-                        if exp_type in (SlotType.TEXT, SlotType.MESSAGE_TEXT, "TEXT", "MESSAGE_TEXT") and "contact" in missing_slots and not known_entities.get("contact"):
-                            # Don't absorb arbitrary text into message if contact is missing first
+                    exp_type_str = exp_type.value if hasattr(exp_type, "value") else str(exp_type).upper()
+
+                    # RULE: When expected slot is CONTACT, strictly evaluate as CONTACT first
+                    if exp_type_str in ("CONTACT", "RECIPIENT", "PERSON") or slot_name in ("contact", "recipient", "person"):
+                        from core.slot_types import parse_contact
+                        c_res = parse_contact(clean)
+                        if c_res:
+                            norm_name, raw_seg = c_res
+                            # Check ambiguity in ContactsDB
+                            try:
+                                from execution.drivers.whatsapp.contacts_db import get_db
+                                db = get_db()
+                                cands = db.find_candidates(norm_name)
+                                if len(cands) > 1 and norm_name.lower() not in [c.name.lower() for c in cands]:
+                                    cand_names = [c.name for c in cands]
+                                    filled_slots["candidates"] = cand_names
+                                    filled_slots["ambiguous_contact"] = norm_name
+                                    matched_slot = slot_name
+                                    matched_type = "AMBIGUOUS_CONTACT"
+                                    slot_match_score = 1.0
+                                    logger.info(f"[TaskOwnership] Contact ambiguity for '{norm_name}': candidates={cand_names}")
+                                    break
+                            except Exception:
+                                pass
+
+                            filled_slots[slot_name] = norm_name
+                            matched_slot = slot_name
+                            matched_type = "CONTACT"
+                            slot_match_score = 1.0
+                            logger.info(
+                                f"[SLOT_FILLED]\n"
+                                f"workflow={getattr(cand, 'workflow_type', 'GENERIC')}\n"
+                                f"goal_id={cand_gid}\n"
+                                f"task_id={cand_tid}\n"
+                                f"slot={slot_name}\n"
+                                f"slot_type=CONTACT\n"
+                                f"value='{norm_name}'"
+                            )
+                            break
+                        else:
+                            # Contact expected but could not be parsed as contact; do NOT fall through to message
                             continue
-                        filled_slots[slot_name] = norm_val
-                        matched_slot = slot_name
-                        matched_type = type_name
-                        slot_match_score = 0.95
-                        cand_wf = getattr(cand, "workflow_type", "GENERIC")
-                        logger.info(
-                            f"[SLOT_FILLED]\n"
-                            f"workflow={cand_wf}\n"
-                            f"goal_id={cand_gid}\n"
-                            f"task_id={cand_tid}\n"
-                            f"slot={slot_name}\n"
-                            f"slot_type={type_name}"
+
+                    # RULE: When expected slot is MESSAGE_TEXT, accept response directly as message content
+                    elif exp_type_str in ("MESSAGE_TEXT", "MESSAGE") or slot_name in ("message", "message_text", "msg", "body"):
+                        is_valid, norm_val, type_name = SlotValidator.validate_and_normalize(
+                            clean, "MESSAGE_TEXT", base_date=base_date
                         )
-                        break
+                        if is_valid:
+                            filled_slots[slot_name] = norm_val
+                            matched_slot = slot_name
+                            matched_type = "MESSAGE_TEXT"
+                            slot_match_score = 0.95
+                            logger.info(
+                                f"[SLOT_FILLED]\n"
+                                f"workflow={getattr(cand, 'workflow_type', 'GENERIC')}\n"
+                                f"goal_id={cand_gid}\n"
+                                f"task_id={cand_tid}\n"
+                                f"slot={slot_name}\n"
+                                f"slot_type=MESSAGE_TEXT\n"
+                                f"value='{norm_val}'"
+                            )
+                            break
+
+                    else:
+                        is_valid, norm_val, type_name = SlotValidator.validate_and_normalize(
+                            clean, exp_type, base_date=base_date
+                        )
+                        if is_valid:
+                            # Extra guard for contact/text confusion
+                            if exp_type in (SlotType.TEXT, SlotType.MESSAGE_TEXT, "TEXT", "MESSAGE_TEXT") and "contact" in missing_slots and not known_entities.get("contact"):
+                                continue
+                            filled_slots[slot_name] = norm_val
+                            matched_slot = slot_name
+                            matched_type = type_name
+                            slot_match_score = 0.95
+                            cand_wf = getattr(cand, "workflow_type", "GENERIC")
+                            logger.info(
+                                f"[SLOT_FILLED]\n"
+                                f"workflow={cand_wf}\n"
+                                f"goal_id={cand_gid}\n"
+                                f"task_id={cand_tid}\n"
+                                f"slot={slot_name}\n"
+                                f"slot_type={type_name}"
+                            )
+                            break
 
             # 2c. Direct Task Feedback / Query Revision for active search/browser workflows
             if not filled_slots:

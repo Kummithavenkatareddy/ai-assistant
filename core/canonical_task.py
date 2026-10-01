@@ -265,7 +265,26 @@ def _infer_args_from_text(text: str, action: str) -> Dict[str, Any]:
         if m:
             args["query"] = m.group(1).strip()
     elif action == "whatsapp_send":
-        m = re.search(r"(?:send|message)\s+(?:to\s+)?([A-Za-z\s]+?)\s+(?:saying|that|:)\s+(.+)$", lower)
+        # Use the WhatsApp-specific deterministic parser first — it handles
+        # all variations correctly, unlike the generic regex below which
+        # misparses "send whatsapp message to harshith saying good night"
+        # as contact="whatsapp message to harshith" instead of contact="harshith".
+        try:
+            from orchestration.fast_path.whatsapp_parser import parse_whatsapp_intent
+            parsed = parse_whatsapp_intent(text)
+            if parsed and parsed.get("contact"):
+                args["contact"] = parsed["contact"]
+                if parsed.get("message"):
+                    args["message"] = parsed["message"]
+                if parsed.get("recipient_type"):
+                    args["recipient_type"] = parsed["recipient_type"]
+                if parsed.get("is_group"):
+                    args["is_group"] = parsed["is_group"]
+                return args
+        except Exception:
+            pass
+        # Generic fallback for edge cases not handled by the WhatsApp parser
+        m = re.search(r"(?:send|message)\s+(?:(?:a\s+)?(?:whatsapp\s+)?message\s+)?to\s+([A-Za-z\s]+?)\s+(?:saying|that|:)\s+(.+)$", lower)
         if m:
             args["contact"] = m.group(1).strip()
             args["message"] = m.group(2).strip()

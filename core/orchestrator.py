@@ -434,10 +434,8 @@ class Orchestrator:
         return self._harness
 
     def _get_pending_manager(self):
-        if self._pending_manager is None:
-            from core.pending_interaction import get_pending_interaction_manager
-            self._pending_manager = get_pending_interaction_manager()
-        return self._pending_manager
+        from core.pending_interaction import get_pending_interaction_manager
+        return get_pending_interaction_manager()
 
     # ------------------------------------------------------------------
     # Persistent Task Context Management & Inspection
@@ -1138,7 +1136,7 @@ class Orchestrator:
             else:
                 active_gid = getattr(active_pending, "goal_id", None) or res.target_goal_id or "active"
                 # Enforce Pending Interaction Precedence (Requirement Phase 10)
-                is_explicit_cmd, cmd_reason, _ = self._is_explicit_command(clean_text)
+                is_explicit_cmd, cmd_reason, _ = self.is_new_command(clean_text)
                 if not is_explicit_cmd and active_pending:
                     re_prompt = active_pending.prompt_question or active_pending.question or "Could you please provide the requested information?"
                     logger.info(
@@ -1281,7 +1279,26 @@ class Orchestrator:
             t_id = f"task_{uuid.uuid4().hex[:8]}"
             wf_type = "whatsapp_send" if ("whatsapp" in clean_text.lower() or "message" in clean_text.lower() or known_entities.get("contact")) else "GENERIC"
             slot_name = missing_slots[0] if missing_slots else "message"
-            slot_type = "MESSAGE_TEXT" if slot_name in ("message", "msg", "body") else "TEXT"
+            if slot_name in ("contact", "recipient", "person", "to"):
+                slot_type = "CONTACT"
+            elif slot_name in ("message", "message_text", "msg", "body"):
+                slot_type = "MESSAGE_TEXT"
+            elif slot_name in ("track", "song", "track_query"):
+                slot_type = "TRACK_QUERY"
+            else:
+                slot_type = "TEXT"
+
+            exp_types = {}
+            for s in missing_slots:
+                if s in ("contact", "recipient", "person", "to"):
+                    exp_types[s] = "CONTACT"
+                elif s in ("message", "message_text", "msg", "body"):
+                    exp_types[s] = "MESSAGE_TEXT"
+                elif s in ("track", "song", "track_query"):
+                    exp_types[s] = "TRACK_QUERY"
+                else:
+                    exp_types[s] = "TEXT"
+
             logger.info(
                 f"[PENDING_INTERACTION]\n"
                 f"workflow={wf_type}\n"
@@ -1302,7 +1319,7 @@ class Orchestrator:
                 prompt_question=q_text,
                 missing_slots=list(missing_slots),
                 missing_inputs=list(missing_slots),
-                expected_input_types={slot_name: slot_type},
+                expected_input_types=exp_types,
                 known_entities=dict(known_entities),
                 resolved_inputs=dict(known_entities),
                 workflow_type=wf_type,

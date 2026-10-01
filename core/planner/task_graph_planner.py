@@ -402,12 +402,16 @@ class TaskGraphPlanner:
             contact = "Rahul"
             message = "I'll reach home in 20 minutes"
 
-            # Check quotes: send Rahul 'message' or send Rahul: message
+            # Check quotes: send "msg" to Rahul or send Rahul: 'msg' or send Rahul 'msg'
+            m_quoted_before = re.search(r"send\s+[\'\"](.*?)[\'\"]\s+to\s+([A-Za-z0-9_\s]+?)$", command.strip(), re.IGNORECASE)
             m_colon = re.search(r"send\s+([A-Za-z0-9_\s]+?)\s*:\s*[\'\"]?(.*?)[\'\"]?$", command.strip(), re.IGNORECASE)
             m_quote = re.search(r"send\s+([A-Za-z0-9_\s]+?)\s+[\'\"](.*?)[\'\"]", command.strip(), re.IGNORECASE)
             m_to = re.search(r"send\s+(?:message\s+)?to\s+([A-Za-z0-9_\s]+?)\s+(?:saying\s+|that\s+)?[\'\"]?(.*?)[\'\"]?$", command.strip(), re.IGNORECASE)
 
-            if m_colon:
+            if m_quoted_before:
+                message = m_quoted_before.group(1).strip()
+                contact = m_quoted_before.group(2).strip()
+            elif m_colon:
                 contact = m_colon.group(1).strip()
                 message = m_colon.group(2).strip()
             elif m_quote:
