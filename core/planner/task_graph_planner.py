@@ -928,13 +928,26 @@ class TaskGraphPlanner:
                 origin = "Bangalore"
                 destination = "Nellore"
                 date_val = "tomorrow"
+                platform = "abhibus"
 
-                m_bus = re.search(r"buses\s+(?:from\s+)?([A-Za-z]+)\s+to\s+([A-Za-z]+)(?:\s+(?:for|on)\s+([A-Za-z0-9\s]+))?", clean_line, re.IGNORECASE)
-                if m_bus:
-                    origin = m_bus.group(1).strip()
-                    destination = m_bus.group(2).strip()
-                    if m_bus.group(3):
-                        date_val = m_bus.group(3).strip()
+                from core.canonical_task import extract_and_normalize_date_from_text, parse_and_normalize_date
+                norm_date = extract_and_normalize_date_from_text(clean_line)
+                if norm_date:
+                    date_val = norm_date
+
+                m_plat = re.search(r"\b(?:on|in|via)\s+([a-zA-Z0-9]+)\b", clean_line, re.IGNORECASE)
+                if m_plat and m_plat.group(1).lower() in ("abhibus", "redbus", "makemytrip", "ixigo"):
+                    platform = m_plat.group(1).lower()
+
+                m_route = re.search(r"from\s+([A-Za-z]+)\s+to\s+([A-Za-z]+)", clean_line, re.IGNORECASE)
+                if m_route:
+                    origin = m_route.group(1).strip().title()
+                    destination = m_route.group(2).strip().title()
+                else:
+                    m_bus = re.search(r"buses\s+(?:from\s+)?([A-Za-z]+)\s+to\s+([A-Za-z]+)", clean_line, re.IGNORECASE)
+                    if m_bus:
+                        origin = m_bus.group(1).strip().title()
+                        destination = m_bus.group(2).strip().title()
 
                 t_open = TaskNode(
                     task_id=f"browser_open_{idx}",
@@ -953,8 +966,8 @@ class TaskGraphPlanner:
                     goal_id=gid,
                     workflow_type=WorkflowType.BROWSER,
                     operation="search_buses",
-                    description=f"Search buses from {origin} to {destination} for {date_val}",
-                    inputs={"origin": origin, "destination": destination, "date": date_val},
+                    description=f"Search buses on {platform} from {origin} to {destination} for {date_val}",
+                    inputs={"origin": origin, "destination": destination, "date": date_val, "travel_date": date_val, "platform": platform, "site": platform},
                     dependencies=[TaskDependency(task_id=t_open.task_id)],
                     required_resources=["BROWSER"],
                     session_id=session_id,

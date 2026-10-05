@@ -142,7 +142,7 @@ class WhatsAppSendMessageTool(BaseTool):
             name="whatsapp.send_message",
             description="Send a WhatsApp message.",
             input_schema=schema,
-            permission_level=PermissionLevel.SAFE_WRITE,
+            permission_level=PermissionLevel.CONFIRMATION_REQUIRED,
             required_resources=["whatsapp.session"],
             timeout=30.0,
             retry_policy=RetryPolicy(max_retries=0),

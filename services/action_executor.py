@@ -457,97 +457,76 @@ class ActionExecutor:
             from capabilities.browser.url_normalizer import normalize_url
             url = normalize_url(url)
             parameters["url"] = url
-            logger.info(f"[FOREGROUND][ACTION] browser_open requested: url={url!r}")
-            ok = browser_controller.open_url(url)
-            if ok:
-                logger.info(f"[FOREGROUND][ACTION] browser_open opened url={url!r}")
-            verif_res = browser_controller.verify_url_opened(url)
-
-            # Defensive extraction: supports dict, BrowserVerificationResult, 2-tuple, or object
-            if isinstance(verif_res, dict):
-                verif_ok = bool(verif_res.get("verified", False))
-                verif_stat = str(verif_res.get("verification_status", "UNAVAILABLE"))
-            elif isinstance(verif_res, (tuple, list)):
-                verif_ok = bool(verif_res[0])
-                verif_stat = str(verif_res[1]) if len(verif_res) > 1 else ("OK" if verif_ok else "UNAVAILABLE")
-            else:
-                verif_ok = bool(getattr(verif_res, "verified", False))
-                verif_stat = str(getattr(verif_res, "verification_status", "UNAVAILABLE"))
-
-            parameters["_verified"] = verif_ok
-            parameters["_verification_status"] = verif_stat
-            parameters["_vision_result"] = f"Browser opened {url} (verification: {verif_stat})"
-            logger.info(f"[FOREGROUND][VERIFY] browser_open verified={str(verif_ok).lower()} status={verif_stat}")
-            logger.info(f"[FOREGROUND][ACTION] browser_open result={'SUCCESS' if ok else 'FAILED'}")
-            if not ok:
-                parameters["_error_type"] = "OPEN_FAILED"
-            return "success" if ok else "failure"
+            logger.info(f"[FOREGROUND][ACTION] browser_open requested via ToolCallingLayer: url={url!r}")
+            try:
+                from execution.tools.calling_layer import get_tool_calling_layer
+                from execution.tools.request import ToolCallRequest
+                tcl = get_tool_calling_layer()
+                req = ToolCallRequest(tool_name="browser.open", parameters={"url": url})
+                res = tcl.execute(req)
+                ok = res.success
+                parameters["_verified"] = res.verified
+                parameters["_verification_status"] = res.verification_status
+                parameters["_vision_result"] = res.message
+                if not ok:
+                    parameters["_error_type"] = res.error_type or "OPEN_FAILED"
+                return "success" if ok else "failure"
+            except Exception as exc:
+                logger.warning(f"[BROWSER_ROUTER] LEGACY_BYPASS_BLOCKED legacy fallback prevented in ActionExecutor for browser_open: {exc}")
+                parameters["_verified"] = False
+                parameters["_verification_status"] = "FAILED"
+                parameters["_error_type"] = "BrowserExecutionError"
+                return "failure"
 
         elif action == "browser_search":
             engine = parameters.get("engine", "google")
             query = parameters.get("query", "")
-            from capabilities.browser.website_resolver import resolve_website
-            site_key, conf = resolve_website(engine)
-            if conf >= 0.8 and site_key in ("youtube", "prime", "hotstar", "bookmyshow", "abhibus", "redbus"):
-                from capabilities.browser.intent import BrowserIntent
-                intent = BrowserIntent(
-                    action="SEARCH",
-                    site=site_key,
-                    query=query,
-                    parameters=parameters,
-                    raw_text=f"search {engine} for {query}"
-                )
-                res = browser_controller.execute_intent(intent)
-                ok = res.success if hasattr(res, "success") else (res == "success")
-                parameters["_verified"] = getattr(res, "verified", ok)
-                parameters["_verification_status"] = getattr(res, "verification_status", "OK" if ok else "FAILED")
-                parameters["_vision_result"] = getattr(res, "message", f"Searched {engine} for {query}")
+            logger.info(f"[FOREGROUND][ACTION] browser_search requested via ToolCallingLayer: query={query!r}")
+            try:
+                from execution.tools.calling_layer import get_tool_calling_layer
+                from execution.tools.request import ToolCallRequest
+                tcl = get_tool_calling_layer()
+                req = ToolCallRequest(tool_name="browser.search", parameters={"query": query, "site": engine})
+                res = tcl.execute(req)
+                ok = res.success
+                parameters["_verified"] = res.verified
+                parameters["_verification_status"] = res.verification_status
+                parameters["_vision_result"] = res.message
                 if not ok:
-                    parameters["_error_type"] = getattr(res, "error_type", "SEARCH_FAILED")
+                    parameters["_error_type"] = res.error_type or "SEARCH_FAILED"
                 return "success" if ok else "failure"
-            else:
-                ok = browser_controller.search(engine, query)
-                parameters["_verified"] = ok
-                parameters["_verification_status"] = "OK" if ok else "FAILED"
-                return "success" if ok else "failure"
+            except Exception as exc:
+                logger.warning(f"[BROWSER_ROUTER] LEGACY_BYPASS_BLOCKED legacy fallback prevented in ActionExecutor for browser_search: {exc}")
+                parameters["_verified"] = False
+                parameters["_verification_status"] = "FAILED"
+                parameters["_error_type"] = "BrowserExecutionError"
+                return "failure"
 
         elif action in ("browser_intent", "website_search", "movie_search", "bus_search", "browser_play", "play_video", "github_repo_search", "browser_navigate_section"):
-            from capabilities.browser.intent import BrowserIntent
-            site = parameters.get("site") or parameters.get("engine", "generic")
-            if action == "movie_search":
-                intent_action = "SEARCH_MOVIE"
-            elif action == "bus_search":
-                intent_action = "SEARCH_BUS"
-            elif action in ("browser_play", "play_video"):
-                intent_action = "PLAY"
-            elif action == "github_repo_search":
-                intent_action = "SEARCH_REPO"
-                site = "github"
-            elif action == "browser_navigate_section":
-                intent_action = "NAVIGATE_SECTION"
-            else:
-                intent_action = "SEARCH"
-
-            intent = BrowserIntent(
-                action=intent_action,
-                site=site,
-                query=parameters.get("query") or parameters.get("target"),
-                origin=parameters.get("origin") or parameters.get("from"),
-                destination=parameters.get("destination") or parameters.get("to"),
-                travel_date=parameters.get("travel_date") or parameters.get("date"),
-                city=parameters.get("city"),
-                channel=parameters.get("channel"),
-                parameters=parameters,
-                raw_text=parameters.get("raw_text", "")
-            )
-            res = browser_controller.execute_intent(intent)
-            ok = res.success if hasattr(res, "success") else (res == "success")
-            parameters["_verified"] = getattr(res, "verified", ok)
-            parameters["_verification_status"] = getattr(res, "verification_status", "OK" if ok else "FAILED")
-            parameters["_vision_result"] = getattr(res, "message", f"{action} completed")
-            if not ok:
-                parameters["_error_type"] = getattr(res, "error_type", "EXECUTION_FAILED")
-            return "success" if ok else "failure"
+            logger.info(f"[FOREGROUND][ACTION] {action} requested via ToolCallingLayer/GenericBrowser")
+            try:
+                from execution.tools.calling_layer import get_tool_calling_layer
+                from execution.tools.request import ToolCallRequest
+                tcl = get_tool_calling_layer()
+                if action == "bus_search":
+                    req = ToolCallRequest(tool_name="browser.search_buses", parameters=parameters)
+                else:
+                    goal = parameters.get("query") or parameters.get("target") or parameters.get("raw_text") or action
+                    req = ToolCallRequest(tool_name="browser.perform_web_task", parameters={"goal": goal, "url": parameters.get("url", "")})
+                res = tcl.execute(req)
+                ok = res.success
+                parameters["_verified"] = res.verified
+                parameters["_verification_status"] = res.verification_status
+                parameters["_vision_result"] = res.message
+                if not ok:
+                    parameters["_error_type"] = res.error_type or "EXECUTION_FAILED"
+                return "success" if ok else "failure"
+            except Exception as exc:
+                logger.warning(f"[BROWSER_ROUTER] LEGACY_BYPASS_BLOCKED legacy fallback prevented in ActionExecutor for {action}: {exc}")
+                parameters["_verified"] = False
+                parameters["_verification_status"] = "FAILED"
+                parameters["_error_type"] = "BrowserExecutionError"
+                return "failure"
 
         elif action == "whatsapp_send":
             contact_name = parameters.get("contact", "") or parameters.get("target", "")

@@ -13,6 +13,7 @@ Defines dependency-neutral contracts for:
 
 from __future__ import annotations
 
+import re
 import time
 from enum import Enum
 from typing import Dict, List, Optional, Any, Union
@@ -25,21 +26,57 @@ class BrowserActionType(str, Enum):
     INSPECT = "inspect"
     CLICK = "click"
     TYPE = "type"
+    FILL = "fill"
     SELECT = "select"
+    CHECK = "check"
+    UNCHECK = "uncheck"
     SCROLL = "scroll"
     PRESS_KEY = "press_key"
+    PRESS = "press"
+    WAIT = "wait"
     WAIT_FOR = "wait_for"
     EXTRACT = "extract"
     SCREENSHOT = "screenshot"
     REFRESH = "refresh"
     GO_BACK = "go_back"
+    SWITCH_TAB = "switch_tab"
+    SUBMIT = "submit"
+    REQUEST_USER = "request_user"
     COMPLETE = "complete"
+    HOVER = "hover"
+    CLEAR = "clear"
+    FOCUS = "focus"
+    UPLOAD = "upload"
+
+    @classmethod
+    def from_str(cls, val: Union[str, "BrowserActionType"]) -> "BrowserActionType":
+        if isinstance(val, cls):
+            return val
+        s = str(val).strip().lower()
+        if s == "fill":
+            return cls.FILL
+        if s == "press":
+            return cls.PRESS
+        for member in cls:
+            if member.value == s or member.name.lower() == s:
+                return member
+        raise ValueError(f"Unknown BrowserActionType: '{val}'")
+
+
+@dataclass
+class BrowserTimeouts:
+    """Configured timeouts separating observation, action, navigation, and goal lifecycles."""
+    dom_observation_s: float = 3.0
+    action_s: float = 10.0
+    navigation_s: float = 25.0
+    dynamic_ui_wait_s: float = 30.0
+    overall_goal_s: float = 180.0
 
 
 @dataclass
 class SemanticElement:
     """
-    Compact semantic representation of an interactive or informational DOM element.
+    Compact semantic representation of an interactive or informational DOM element (BrowserElementRef).
     Contains stable accessibility and human-readable metadata rather than raw HTML.
     """
     element_id: str
@@ -53,20 +90,44 @@ class SemanticElement:
     value: str = ""
     enabled: bool = True
     selected: bool = False
+    checked: bool = False
+    visible: bool = True
     href: Optional[str] = None
     selector: str = ""
     attributes: Dict[str, str] = field(default_factory=dict)
     is_sensitive: bool = False
+    locator_metadata: Dict[str, Any] = field(default_factory=dict)
+    parent_context: str = ""
+    semantic_hints: List[str] = field(default_factory=list)
+    _accessible_name: str = ""
+
+    @property
+    def accessible_name(self) -> str:
+        return self._accessible_name or self.name or self.label or self.placeholder
+
+    @accessible_name.setter
+    def accessible_name(self, val: str) -> None:
+        self._accessible_name = val
+        if not self.name:
+            self.name = val
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
+        d["accessible_name"] = self.accessible_name
         if self.is_sensitive:
             d["value"] = "[REDACTED]"
         return d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SemanticElement":
-        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+        fields = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        if "accessible_name" in data and not fields.get("name"):
+            fields["name"] = data["accessible_name"]
+        return cls(**fields)
+
+
+BrowserElementRef = SemanticElement
+BrowserInteractiveElement = SemanticElement
 
 
 @dataclass
@@ -108,52 +169,94 @@ class SemanticDOM:
         5. Stable DOM attributes (id, name)
         6. Selector fallback
         """
-        q = query.strip().lower()
+        q_raw = query.strip().lower()
+        if not q_raw:
+            return None
 
-        # 1. Role + Accessible Name
-        for el in self.elements:
-            if role and el.role.lower() != role.lower():
-                continue
-            if el.name and (q == el.name.lower() or q in el.name.lower()):
-                return el
+        # Clean query: strip leading prepositions and trailing qualifiers (e.g. "source button" -> "source")
+        q_clean = re.sub(r"^(?:on|click\s+on|click|tap\s+on|tap|press|in|into|to|the)\s+", "", q_raw).strip()
+        q_clean = re.sub(r"\s+(?:button|field|input|box|textbox|area|dropdown|selector|link)$", "", q_clean).strip()
 
-        # 2. Associated Label
-        for el in self.elements:
-            if role and el.role.lower() != role.lower():
-                continue
-            if el.label and (q == el.label.lower() or q in el.label.lower()):
-                return el
+        candidates: List[str] = [q_raw]
+        if q_clean and q_clean not in candidates:
+            candidates.append(q_clean)
 
-        # 3. Placeholder
-        for el in self.elements:
-            if role and el.role.lower() != role.lower():
-                continue
-            if el.placeholder and (q == el.placeholder.lower() or q in el.placeholder.lower()):
-                return el
+        # Domain synonyms for travel and generic web forms
+        SYNONYMS: Dict[str, List[str]] = {
+            "source": ["source", "from", "origin", "departure", "leaving from", "leaving", "boarding", "start city", "from station"],
+            "from": ["from", "source", "origin", "departure", "leaving from", "leaving", "boarding", "from station"],
+            "destination": ["destination", "to", "arrival", "going to", "drop", "arrival city", "to station"],
+            "to": ["to", "destination", "arrival", "going to", "drop", "to station"],
+            "date": ["date", "travel date", "journey date", "departure date", "when"],
+            "search": ["search", "find", "find buses", "search buses", "submit"],
+        }
+        for k, syn_list in SYNONYMS.items():
+            if k == q_clean or k in q_clean:
+                for s in syn_list:
+                    if s not in candidates:
+                        candidates.append(s)
+                break
 
-        # 4. Visible text
-        for el in self.elements:
-            if role and el.role.lower() != role.lower():
-                continue
-            if el.text and (q == el.text.lower() or q in el.text.lower()):
-                return el
+        def _sub_or_exact(target_val: Optional[str], cand: str) -> bool:
+            if not target_val or not cand:
+                return False
+            tv = target_val.strip().lower()
+            cv = cand.strip().lower()
+            if not tv or not cv:
+                return False
+            if cv == tv or cv in tv:
+                return True
+            if len(tv) >= 3 and tv in cv:
+                return True
+            return False
 
-        # 5. Stable DOM attributes
-        for el in self.elements:
-            if role and el.role.lower() != role.lower():
-                continue
-            attr_name = el.attributes.get("name", "").lower()
-            attr_id = el.attributes.get("id", "").lower()
-            aria_label = el.attributes.get("aria-label", "").lower()
-            if q in (attr_name, attr_id, aria_label):
-                return el
+        # Attempt element search with specified role/tag constraints, then relax if no match
+        for enforce_constraints in (True, False) if (role or tag) else (True,):
+            for cand in candidates:
+                # 1. Role + Accessible Name
+                for el in self.elements:
+                    if enforce_constraints and role and el.role.lower() != role.lower():
+                        continue
+                    if el.name and _sub_or_exact(el.name, cand):
+                        return el
 
-        # 6. Tag/Selector match fallback
-        for el in self.elements:
-            if tag and el.tag.lower() == tag.lower():
-                return el
-            if el.selector and q in el.selector.lower():
-                return el
+                # 2. Associated Label
+                for el in self.elements:
+                    if enforce_constraints and role and el.role.lower() != role.lower():
+                        continue
+                    if el.label and _sub_or_exact(el.label, cand):
+                        return el
+
+                # 3. Placeholder
+                for el in self.elements:
+                    if enforce_constraints and role and el.role.lower() != role.lower():
+                        continue
+                    if el.placeholder and _sub_or_exact(el.placeholder, cand):
+                        return el
+
+                # 4. Visible text
+                for el in self.elements:
+                    if enforce_constraints and role and el.role.lower() != role.lower():
+                        continue
+                    if el.text and _sub_or_exact(el.text, cand):
+                        return el
+
+                # 5. Stable DOM attributes
+                for el in self.elements:
+                    if enforce_constraints and role and el.role.lower() != role.lower():
+                        continue
+                    attr_name = el.attributes.get("name", "").lower()
+                    attr_id = el.attributes.get("id", "").lower()
+                    aria_label = el.attributes.get("aria-label", "").lower()
+                    if cand in (attr_name, attr_id, aria_label) or attr_id == cand or attr_name == cand:
+                        return el
+
+                # 6. Tag/Selector match fallback
+                for el in self.elements:
+                    if enforce_constraints and tag and el.tag.lower() == tag.lower():
+                        return el
+                    if el.selector and cand in el.selector.lower():
+                        return el
 
         return None
 
@@ -284,12 +387,543 @@ class BrowserTaskResult:
         return asdict(self)
 
 
+# ==============================================================================
+# 2. Context-Aware State Machine & Authoritative Task Context
+# ==============================================================================
+
+class PageInteractionMode(str, Enum):
+    """Authoritative interaction policy states for task-owned browser pages."""
+    AGENT_CONTROLLED = "AGENT_CONTROLLED"
+    USER_REQUIRED = "USER_REQUIRED"
+    USER_CONTROLLED = "USER_CONTROLLED"
+    RELEASED = "RELEASED"
+
+
+@dataclass
+class DestinationVerification:
+    """Structured result of generic destination and platform verification."""
+    status: str = "PENDING"  # VERIFIED, NOT_MATCHED, AMBIGUOUS, BLOCKED, REDIRECTED, PENDING
+    verified: bool = False
+    target_url: str = ""
+    actual_url: str = ""
+    target_domain: str = ""
+    actual_domain: str = ""
+    confidence: float = 0.0
+    reason: str = ""
+    page_identity: str = ""
+    timestamp: float = field(default_factory=time.time)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "DestinationVerification":
+        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+
+
+class BrowserTaskStateEnum(str, Enum):
+    """Authoritative state machine states for generic browser automation."""
+    CREATED = "CREATED"
+    PLANNING = "PLANNING"
+    OBSERVING = "OBSERVING"
+    DECIDING = "DECIDING"
+    ACTING = "ACTING"
+    VERIFYING = "VERIFYING"
+    CHECKPOINT = "CHECKPOINT"
+    WAITING_FOR_USER = "WAITING_FOR_USER"
+    RECOVERY = "RECOVERY"
+    BLOCKED = "BLOCKED"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+VALID_BROWSER_STATE_TRANSITIONS: Dict[BrowserTaskStateEnum, set[BrowserTaskStateEnum]] = {
+    BrowserTaskStateEnum.CREATED: {
+        BrowserTaskStateEnum.PLANNING,
+        BrowserTaskStateEnum.OBSERVING,
+        BrowserTaskStateEnum.CANCELLED,
+    },
+    BrowserTaskStateEnum.PLANNING: {
+        BrowserTaskStateEnum.OBSERVING,
+        BrowserTaskStateEnum.DECIDING,
+        BrowserTaskStateEnum.BLOCKED,
+        BrowserTaskStateEnum.FAILED,
+        BrowserTaskStateEnum.CANCELLED,
+    },
+    BrowserTaskStateEnum.OBSERVING: {
+        BrowserTaskStateEnum.DECIDING,
+        BrowserTaskStateEnum.PLANNING,
+        BrowserTaskStateEnum.CHECKPOINT,
+        BrowserTaskStateEnum.WAITING_FOR_USER,
+        BrowserTaskStateEnum.RECOVERY,
+        BrowserTaskStateEnum.BLOCKED,
+        BrowserTaskStateEnum.FAILED,
+        BrowserTaskStateEnum.CANCELLED,
+    },
+    BrowserTaskStateEnum.DECIDING: {
+        BrowserTaskStateEnum.ACTING,
+        BrowserTaskStateEnum.CHECKPOINT,
+        BrowserTaskStateEnum.WAITING_FOR_USER,
+        BrowserTaskStateEnum.OBSERVING,
+        BrowserTaskStateEnum.RECOVERY,
+        BrowserTaskStateEnum.SUCCEEDED,
+        BrowserTaskStateEnum.BLOCKED,
+        BrowserTaskStateEnum.FAILED,
+        BrowserTaskStateEnum.CANCELLED,
+    },
+    BrowserTaskStateEnum.ACTING: {
+        BrowserTaskStateEnum.VERIFYING,
+        BrowserTaskStateEnum.RECOVERY,
+        BrowserTaskStateEnum.FAILED,
+        BrowserTaskStateEnum.CANCELLED,
+    },
+    BrowserTaskStateEnum.VERIFYING: {
+        BrowserTaskStateEnum.CHECKPOINT,
+        BrowserTaskStateEnum.OBSERVING,
+        BrowserTaskStateEnum.RECOVERY,
+        BrowserTaskStateEnum.SUCCEEDED,
+        BrowserTaskStateEnum.FAILED,
+        BrowserTaskStateEnum.CANCELLED,
+    },
+    BrowserTaskStateEnum.CHECKPOINT: {
+        BrowserTaskStateEnum.OBSERVING,
+        BrowserTaskStateEnum.WAITING_FOR_USER,
+        BrowserTaskStateEnum.SUCCEEDED,
+        BrowserTaskStateEnum.FAILED,
+        BrowserTaskStateEnum.CANCELLED,
+    },
+    BrowserTaskStateEnum.WAITING_FOR_USER: {
+        BrowserTaskStateEnum.OBSERVING,
+        BrowserTaskStateEnum.FAILED,
+        BrowserTaskStateEnum.CANCELLED,
+    },
+    BrowserTaskStateEnum.RECOVERY: {
+        BrowserTaskStateEnum.OBSERVING,
+        BrowserTaskStateEnum.BLOCKED,
+        BrowserTaskStateEnum.FAILED,
+        BrowserTaskStateEnum.CANCELLED,
+    },
+    BrowserTaskStateEnum.BLOCKED: {
+        BrowserTaskStateEnum.OBSERVING,
+        BrowserTaskStateEnum.FAILED,
+        BrowserTaskStateEnum.CANCELLED,
+    },
+    BrowserTaskStateEnum.SUCCEEDED: set(),  # Terminal state
+    BrowserTaskStateEnum.FAILED: set(),     # Terminal state
+    BrowserTaskStateEnum.CANCELLED: set(),  # Terminal state
+}
+
+
+class InvalidBrowserStateTransitionError(Exception):
+    """Raised when a browser task attempts an illegal state transition."""
+    pass
+
+
+@dataclass
+class BrowserMilestone:
+    """Represents a high-level task goal milestone."""
+    milestone_id: str
+    name: str
+    description: str = ""
+    status: str = "PENDING"  # PENDING, IN_PROGRESS, COMPLETED, SKIPPED, FAILED
+    completed_at: Optional[float] = None
+    verification_criteria: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class BrowserObservation:
+    """
+    Compact semantic representation of current browser environment.
+    Avoids passing raw DOM nodes into reasoning contexts.
+    """
+    observation_id: str = ""
+    url: str = ""
+    title: str = ""
+    page_identity: str = ""
+    page_type: str = "generic"  # search, search_results, details, review, payment, confirmation, auth
+    visible_text_summary: str = ""
+    interactive_elements: List[SemanticElement] = field(default_factory=list)
+    forms: List[Dict[str, Any]] = field(default_factory=list)
+    selected_values: Dict[str, Any] = field(default_factory=dict)
+    dialogs: List[Dict[str, Any]] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    loading_state: str = "idle"  # idle, loading, interactive, complete
+    navigation_state: str = "stable"
+    fingerprint: str = ""
+    timestamp: float = field(default_factory=time.time)
+    semantic_dom: Optional[SemanticDOM] = None
+
+    def get_element_by_id(self, element_id: str) -> Optional[SemanticElement]:
+        for el in self.interactive_elements:
+            if el.element_id == element_id:
+                return el
+        for el in self.interactive_elements:
+            if el.element_id.endswith(f"_{element_id}"):
+                return el
+        return None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "observation_id": self.observation_id,
+            "url": self.url,
+            "title": self.title,
+            "page_identity": self.page_identity,
+            "page_type": self.page_type,
+            "visible_text_summary": self.visible_text_summary,
+            "interactive_elements": [el.to_dict() for el in self.interactive_elements],
+            "forms": self.forms,
+            "selected_values": self.selected_values,
+            "dialogs": self.dialogs,
+            "errors": self.errors,
+            "loading_state": self.loading_state,
+            "navigation_state": self.navigation_state,
+            "fingerprint": self.fingerprint,
+            "timestamp": self.timestamp,
+        }
+
+
+@dataclass
+class BrowserGoal:
+    """
+    High-level browser automation goal submitted to BrowserTaskManager.
+    ExecutiveAgent and adapters formulate goals; BrowserTaskManager executes them.
+    """
+    goal_type: str = "search"  # search, navigate, interact, custom
+    platform: str = "abhibus"
+    origin: Optional[str] = None
+    destination: Optional[str] = None
+    date: Optional[str] = None  # Normalized canonical ISO date YYYY-MM-DD
+    query: Optional[str] = None
+    url: Optional[str] = None
+    variables: Dict[str, Any] = field(default_factory=dict)
+    milestones: List[str] = field(default_factory=list)
+    raw_text: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class BrowserDecision:
+    """
+    Structured decision output from BrowserDecisionEngine / Providers.
+    INVARIANT: Exactly ONE executable action per decision.
+    Multi-action scripts are rejected.
+    """
+    decision: str  # ACT, SELECT, CLICK, TYPE, WAIT, RETRY, ASK_USER, ABORT, NO_MATCH, COMPLETE, BLOCKED
+    action_type: BrowserActionType
+    target_id: Optional[str] = None
+    value: Optional[str] = None
+    reason: str = ""
+    confidence: float = 1.0
+    parameters: Dict[str, Any] = field(default_factory=dict)
+    action: Optional[BrowserAction] = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.parameters.get("actions"), list) or isinstance(getattr(self, "actions", None), list):
+            raise ValueError("BrowserDecision must contain exactly ONE executable action. Multi-action scripts are forbidden.")
+        if self.action is None and self.action_type:
+            self.action = BrowserAction(
+                action=self.action_type,
+                target=self.target_id,
+                value=self.value,
+            )
+        elif self.action is not None:
+            self.action_type = self.action.action
+            if self.target_id is None:
+                self.target_id = str(self.action.target) if self.action.target is not None else None
+            if self.value is None:
+                self.value = self.action.value
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = {
+            "decision": self.decision,
+            "action_type": self.action_type.value if hasattr(self.action_type, "value") else str(self.action_type),
+            "target_id": self.target_id,
+            "value": "[REDACTED]" if (self.target_id and "password" in str(self.target_id).lower()) else self.value,
+            "reason": self.reason,
+            "confidence": self.confidence,
+            "parameters": self.parameters,
+        }
+        if self.action:
+            d["action"] = self.action.to_dict()
+        return d
+
+
+@dataclass
+class BrowserCheckpoint:
+    """Persistent milestone checkpoint capturing complete resumable execution state."""
+    checkpoint_id: Optional[int] = None
+    task_id: str = ""
+    milestone: str = ""
+    state: str = ""
+    variables: Dict[str, Any] = field(default_factory=dict)
+    current_url: str = ""
+    page_identity: str = ""
+    decision: Optional[Dict[str, Any]] = None
+    verification_result: Optional[Dict[str, Any]] = None
+    timestamp: float = field(default_factory=time.time)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class BrowserExecutionEvent:
+    """Fine-grained execution event for structured tracing."""
+    event_id: Optional[int] = None
+    task_id: str = ""
+    milestone: str = ""
+    action: str = ""
+    target: str = ""
+    result: str = ""
+    verification: Optional[Dict[str, Any]] = None
+    timestamp: float = field(default_factory=time.time)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class BrowserTaskContext:
+    """
+    Authoritative Execution Memory for ONE Browser Task.
+    Does NOT depend on LLM context window as source of truth.
+    Durable, serializable, and restored from SQLite.
+    """
+    task_id: str = ""
+    goal: str = ""
+    goal_id: str = ""
+    browser_session_id: str = ""
+    status: BrowserTaskStateEnum = BrowserTaskStateEnum.CREATED
+    current_milestone: Optional[str] = None
+    completed_milestones: List[str] = field(default_factory=list)
+    pending_milestones: List[str] = field(default_factory=list)
+    variables: Dict[str, Any] = field(default_factory=dict)
+    goal_parameters: Dict[str, Any] = field(default_factory=dict)
+    constraints: Dict[str, Any] = field(default_factory=dict)
+    decisions: List[Dict[str, Any]] = field(default_factory=list)
+    recent_actions: List[Dict[str, Any]] = field(default_factory=list)
+    last_action: Optional[Dict[str, Any]] = None
+    last_action_result: Optional[Dict[str, Any]] = None
+    last_verification: Optional[Dict[str, Any]] = None
+    last_observation_summary: str = ""
+    recent_observations_summary: List[str] = field(default_factory=list)
+    last_observation: Optional[BrowserObservation] = None
+    last_verified_state: Dict[str, Any] = field(default_factory=dict)
+    checkpoints: List[Dict[str, Any]] = field(default_factory=list)
+    pending_user_action: Optional[Dict[str, Any]] = None
+    recovery_state: Dict[str, Any] = field(default_factory=dict)
+    attempt_count: int = 0
+    current_url: str = ""
+    current_page_identity: str = ""
+    active_tab_id: Optional[str] = None
+    profile_id: Optional[str] = None
+    context_id: Optional[str] = None
+    task_tab_id: Optional[str] = None
+    page_id: Optional[str] = None
+    timestamps: Dict[str, float] = field(default_factory=dict)
+    page_interaction_mode: str = PageInteractionMode.AGENT_CONTROLLED.value
+    destination_verification: Optional[Dict[str, Any]] = None
+    platform_discovery: Optional[Dict[str, Any]] = None
+    observation_fingerprint: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.goal_id:
+            self.goal_id = f"goal_{self.task_id}"
+        if not self.browser_session_id:
+            self.browser_session_id = f"bsess_{self.task_id}"
+        if not self.task_tab_id and self.active_tab_id:
+            self.task_tab_id = self.active_tab_id
+        if isinstance(self.status, str):
+            try:
+                self.status = BrowserTaskStateEnum(self.status)
+            except ValueError:
+                self.status = BrowserTaskStateEnum.CREATED
+        # Synchronize goal_parameters and variables
+        if not self.goal_parameters and self.variables:
+            self.goal_parameters = dict(self.variables)
+        elif not self.variables and self.goal_parameters:
+            self.variables = dict(self.goal_parameters)
+        # Synchronize last_verification and last_verified_state
+        if not self.last_verification and self.last_verified_state:
+            self.last_verification = dict(self.last_verified_state)
+        elif not self.last_verified_state and self.last_verification:
+            self.last_verified_state = dict(self.last_verification)
+        now = time.time()
+        if "created_at" not in self.timestamps:
+            self.timestamps["created_at"] = now
+        if "updated_at" not in self.timestamps:
+            self.timestamps["updated_at"] = now
+
+    def transition_to(self, target_state: Union[str, BrowserTaskStateEnum], reason: str = "") -> None:
+        """
+        Transitions the task to target_state enforcing the state machine.
+        Raises InvalidBrowserStateTransitionError if transition is illegal.
+        """
+        if isinstance(target_state, str):
+            target_enum = BrowserTaskStateEnum(target_state)
+        else:
+            target_enum = target_state
+
+        valid_next = VALID_BROWSER_STATE_TRANSITIONS.get(self.status, set())
+        if target_enum not in valid_next and target_enum != self.status:
+            raise InvalidBrowserStateTransitionError(
+                f"Invalid browser task transition from {self.status.value} to {target_enum.value}. "
+                f"Allowed transitions: {[s.value for s in valid_next]}"
+            )
+
+        self.status = target_enum
+        self.timestamps["updated_at"] = time.time()
+        if target_enum in (BrowserTaskStateEnum.SUCCEEDED, BrowserTaskStateEnum.FAILED, BrowserTaskStateEnum.CANCELLED):
+            self.timestamps["terminal_at"] = time.time()
+
+    def advance_milestone(self, next_milestone: Optional[str] = None) -> None:
+        """Marks current milestone as completed and transitions to the next pending milestone."""
+        if self.current_milestone:
+            if self.current_milestone not in self.completed_milestones:
+                self.completed_milestones.append(self.current_milestone)
+            if self.current_milestone in self.pending_milestones:
+                self.pending_milestones.remove(self.current_milestone)
+
+        if next_milestone is not None:
+            self.current_milestone = next_milestone
+        elif self.pending_milestones:
+            self.current_milestone = self.pending_milestones[0]
+        else:
+            self.current_milestone = None
+        self.timestamps["updated_at"] = time.time()
+
+    def record_action(self, action_dict: Dict[str, Any]) -> None:
+        """Records an action in bounded recent_actions trace and updates last_action."""
+        self.last_action = dict(action_dict)
+        self.recent_actions.append(action_dict)
+        if len(self.recent_actions) > 10:
+            self.recent_actions.pop(0)
+        self.timestamps["updated_at"] = time.time()
+
+    @property
+    def actions_history(self) -> List[Dict[str, Any]]:
+        return self.recent_actions
+
+    def add_checkpoint(self, checkpoint: Union[BrowserCheckpoint, Dict[str, Any]]) -> None:
+        """Appends a checkpoint."""
+        cp_dict = checkpoint.to_dict() if hasattr(checkpoint, "to_dict") else checkpoint
+        self.checkpoints.append(cp_dict)
+        self.timestamps["updated_at"] = time.time()
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serializes context for persistence."""
+        return {
+            "goal_id": self.goal_id,
+            "task_id": self.task_id,
+            "browser_session_id": self.browser_session_id,
+            "profile_id": self.profile_id or "",
+            "context_id": self.context_id or "",
+            "task_tab_id": self.task_tab_id or "",
+            "page_id": self.page_id or "",
+            "goal": self.goal,
+            "status": self.status.value,
+            "current_milestone": self.current_milestone or "",
+            "completed_milestones": list(self.completed_milestones),
+            "pending_milestones": list(self.pending_milestones),
+            "variables": dict(self.variables),
+            "goal_parameters": dict(self.goal_parameters),
+            "constraints": dict(self.constraints),
+            "decisions": list(self.decisions),
+            "recent_actions": list(self.recent_actions),
+            "last_action": dict(self.last_action) if self.last_action else None,
+            "last_action_result": dict(self.last_action_result) if self.last_action_result else None,
+            "last_verification": dict(self.last_verification) if self.last_verification else None,
+            "last_observation_summary": self.last_observation_summary,
+            "recent_observations_summary": list(self.recent_observations_summary),
+            "last_verified_state": dict(self.last_verified_state),
+            "checkpoints": list(self.checkpoints),
+            "pending_user_action": dict(self.pending_user_action) if self.pending_user_action else None,
+            "recovery_state": dict(self.recovery_state),
+            "attempt_count": self.attempt_count,
+            "current_url": self.current_url,
+            "current_page_identity": self.current_page_identity,
+            "active_tab_id": self.active_tab_id or "",
+            "timestamps": dict(self.timestamps),
+            "page_interaction_mode": self.page_interaction_mode,
+            "destination_verification": dict(self.destination_verification) if self.destination_verification else None,
+            "platform_discovery": dict(self.platform_discovery) if self.platform_discovery else None,
+            "observation_fingerprint": self.observation_fingerprint,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "BrowserTaskContext":
+        status_val = data.get("status", BrowserTaskStateEnum.CREATED.value)
+        try:
+            status_enum = BrowserTaskStateEnum(status_val)
+        except ValueError:
+            status_enum = BrowserTaskStateEnum.CREATED
+
+        return cls(
+            goal_id=data.get("goal_id", ""),
+            task_id=data.get("task_id", ""),
+            browser_session_id=data.get("browser_session_id", ""),
+            profile_id=data.get("profile_id") or None,
+            context_id=data.get("context_id") or None,
+            task_tab_id=data.get("task_tab_id") or None,
+            page_id=data.get("page_id") or None,
+            goal=data.get("goal", ""),
+            status=status_enum,
+            current_milestone=data.get("current_milestone") or None,
+            completed_milestones=list(data.get("completed_milestones", [])),
+            pending_milestones=list(data.get("pending_milestones", [])),
+            variables=dict(data.get("variables", {})),
+            goal_parameters=dict(data.get("goal_parameters", data.get("variables", {}))),
+            constraints=dict(data.get("constraints", {})),
+            decisions=list(data.get("decisions", [])),
+            recent_actions=list(data.get("recent_actions", [])),
+            last_action=data.get("last_action"),
+            last_action_result=data.get("last_action_result"),
+            last_verification=data.get("last_verification", data.get("last_verified_state", {})),
+            last_observation_summary=data.get("last_observation_summary", ""),
+            recent_observations_summary=list(data.get("recent_observations_summary", [])),
+            last_verified_state=dict(data.get("last_verified_state", {})),
+            checkpoints=list(data.get("checkpoints", [])),
+            pending_user_action=data.get("pending_user_action"),
+            recovery_state=dict(data.get("recovery_state", {})),
+            attempt_count=int(data.get("attempt_count", 0)),
+            current_url=data.get("current_url", ""),
+            current_page_identity=data.get("current_page_identity", ""),
+            active_tab_id=data.get("active_tab_id"),
+            timestamps=dict(data.get("timestamps", {})),
+            page_interaction_mode=data.get("page_interaction_mode", PageInteractionMode.AGENT_CONTROLLED.value),
+            destination_verification=data.get("destination_verification"),
+            platform_discovery=data.get("platform_discovery"),
+            observation_fingerprint=data.get("observation_fingerprint", ""),
+        )
+
+
 __all__ = [
     "BrowserActionType",
+    "BrowserTimeouts",
+    "PageInteractionMode",
+    "DestinationVerification",
     "SemanticElement",
+    "BrowserElementRef",
     "SemanticDOM",
     "BrowserAction",
     "BrowserActionResult",
     "BrowserTaskState",
     "BrowserTaskResult",
+    "BrowserTaskStateEnum",
+    "VALID_BROWSER_STATE_TRANSITIONS",
+    "InvalidBrowserStateTransitionError",
+    "BrowserMilestone",
+    "BrowserGoal",
+    "BrowserObservation",
+    "BrowserDecision",
+    "BrowserCheckpoint",
+    "BrowserExecutionEvent",
+    "BrowserTaskContext",
 ]
+

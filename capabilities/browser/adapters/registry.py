@@ -8,9 +8,11 @@ from __future__ import annotations
 from typing import Dict, Any, Optional, Tuple, Type
 from logs.logger import logger
 from capabilities.browser.adapters.base import BaseWebsiteAdapter
-from capabilities.browser.adapters.youtube import YouTubeAdapter
-from capabilities.browser.adapters.github import GitHubAdapter
-from capabilities.browser.adapters.abhibus import AbhiBusAdapter
+try:
+    from capabilities.browser.adapters.youtube import YouTubeAdapter
+except ImportError:
+    YouTubeAdapter = None
+
 
 
 class WebsiteDefinition:
@@ -83,11 +85,11 @@ class WebsiteAdapterRegistry:
     """Dispatches website operations to specialized adapters."""
 
     def __init__(self) -> None:
-        self._adapters: Dict[str, BaseWebsiteAdapter] = {
-            "youtube": YouTubeAdapter(),
-            "github": GitHubAdapter(),
-            "abhibus": AbhiBusAdapter(),
-        }
+        self._adapters: Dict[str, BaseWebsiteAdapter] = {}
+        if YouTubeAdapter is not None:
+            self._adapters["youtube"] = YouTubeAdapter()
+
+
 
     def resolve_website(self, query: str) -> Tuple[Optional[str], float]:
         """

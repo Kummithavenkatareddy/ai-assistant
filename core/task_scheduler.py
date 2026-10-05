@@ -814,9 +814,26 @@ class TaskScheduler:
                 goal = inputs.get("goal") or node.description or "Perform web task"
                 url = inputs.get("url") or ""
                 max_steps = int(inputs.get("max_steps") or 10)
+                variables = inputs.get("variables")
+                constraints = inputs.get("constraints")
+                milestones = inputs.get("milestones")
                 from capabilities.browser.generic_engine import get_generic_browser_engine
                 engine = get_generic_browser_engine()
-                b_res = engine.run_web_task(goal=goal, initial_url=url or None, max_steps=max_steps, task_id=node.task_id)
+                is_multi_step = bool(inputs.get("context_aware") or variables or constraints or milestones) or any(
+                    w in goal.lower() for w in ("book", "buy", "reserve", "ticket", "checkout", "passenger", "payment")
+                )
+                if is_multi_step and hasattr(engine, "run_context_aware_task"):
+                    b_res = engine.run_context_aware_task(
+                        goal=goal,
+                        variables=variables,
+                        constraints=constraints,
+                        milestones=milestones,
+                        initial_url=url or None,
+                        max_steps=max_steps,
+                        task_id=node.task_id,
+                    )
+                else:
+                    b_res = engine.run_web_task(goal=goal, initial_url=url or None, max_steps=max_steps, task_id=node.task_id)
 
                 if b_res.data and b_res.data.get("waiting_for_user"):
                     return TaskResult(

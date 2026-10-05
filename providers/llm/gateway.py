@@ -49,28 +49,74 @@ def _sanitize_error_msg(msg: str) -> str:
             msg = msg.replace(val, f"{val[:3]}...{val[-3:]}")
     return msg
 
-def _classify_error(exc: Exception) -> str:
+def classify_provider_error(exc: Exception) -> Tuple[str, int]:
+    """
+    Centralized provider error classifier (Part 8).
+    Returns (error_type, http_status).
+    """
     err_str = str(exc).lower()
-    if "402" in err_str or "payment required" in err_str or "insufficient_credits" in err_str:
-        return "billing_402"
-    if "429" in err_str or "rate limit" in err_str or "quota exceeded" in err_str or "resource_exhausted" in err_str:
-        return "rate_limit_429"
-    if "401" in err_str or "unauthorized" in err_str or "invalid api key" in err_str or "permission_denied" in err_str:
-        return "auth_401"
+
+    # Determine HTTP status code
+    http_status = getattr(exc, "status_code", None)
+    if not http_status and hasattr(exc, "response") and getattr(exc, "response", None) is not None:
+        http_status = getattr(exc.response, "status_code", 0)
+    if not http_status:
+        for code in (401, 403, 404, 408, 429, 500, 502, 503, 504, 402):
+            if f" {code}" in err_str or f"http {code}" in err_str or f"{code} " in err_str:
+                http_status = code
+                break
+
+    if http_status == 401 or "unauthorized" in err_str or "invalid api key" in err_str or "permission_denied" in err_str:
+        return "AUTH_FAILURE", 401
+    if http_status == 403 or "forbidden" in err_str:
+        return "FORBIDDEN", 403
+    if http_status == 404 or "model_not_found" in err_str or "not found" in err_str:
+        return "MODEL_NOT_FOUND", 404
+    if http_status == 408:
+        return "TIMEOUT", 408
+    if http_status == 429 or "rate limit" in err_str or "quota exceeded" in err_str or "resource_exhausted" in err_str:
+        return "RATE_LIMIT", 429
+    if http_status == 500 or "internal server error" in err_str:
+        return "SERVER_ERROR", 500
+    if http_status == 502 or "bad gateway" in err_str:
+        return "BAD_GATEWAY", 502
+    if http_status == 503 or "service unavailable" in err_str or "unavailable" in err_str:
+        return "UNAVAILABLE", 503
+    if http_status == 504 or "gateway timeout" in err_str:
+        return "GATEWAY_TIMEOUT", 504
+    if "connection refused" in err_str or "10061" in err_str or "offline" in err_str or "endpoint_unavailable" in err_str:
+        return "ENDPOINT_UNAVAILABLE", 0
+    if "dns" in err_str or "network" in err_str or "name resolution" in err_str:
+        return "NETWORK_FAILURE", 0
     if "timeout" in err_str or "timed out" in err_str or "deadline_exceeded" in err_str:
-        return "timeout"
-    return "general_error"
+        return "TIMEOUT", 408
+    if "json" in err_str or "decode" in err_str or "parse error" in err_str or "invalid_response" in err_str:
+        return "INVALID_RESPONSE", 0
+    if http_status == 402 or "payment required" in err_str or "insufficient_credits" in err_str:
+        return "BILLING_402", 402
+
+    return "GENERAL_ERROR", http_status or 0
+
+
+def _classify_error(exc: Exception) -> str:
+    err_type, _ = classify_provider_error(exc)
+    return err_type.lower()
+
 
 def _get_fallback_queue(
     requested_provider: Optional[str] = None,
     policy: Optional[Union[RoutingPolicy, str]] = None,
 ) -> List[str]:
     """
-    Constructs provider fallback queue according to routing policy:
-    - CLOUD_AGENT: ['openrouter', 'gemini']. Strictly excludes 'local'.
-    - LOCAL_VISION_AGENT: ['local', 'gemini', 'openrouter'].
-    - EMBEDDING: ['gemini', 'openai', 'openrouter']. Strictly excludes 'local'.
+    Constructs provider fallback queue according to routing policy & global LLM mode.
+    Policies:
+      - CLOUD (default): ['openrouter', 'gemini', 'xai', 'openai']. Strictly NO local models.
+      - LOCAL_FIRST: local Qwen first, then cloud providers.
+      - CLOUD_FIRST: cloud providers first, local only as explicit fallback.
     """
+    from config.settings import get_llm_mode
+    llm_mode = get_llm_mode()  # "CLOUD", "LOCAL_FIRST", or "CLOUD_FIRST"
+
     if isinstance(policy, str):
         try:
             policy = RoutingPolicy(policy.lower().strip())
@@ -79,57 +125,50 @@ def _get_fallback_queue(
 
     req = requested_provider.lower().strip() if requested_provider else None
 
-    if policy == RoutingPolicy.CLOUD_AGENT:
-        if req == "gemini":
-            base_order = ["gemini", "openrouter", "openai"]
-        elif req == "openai":
-            base_order = ["openai", "openrouter", "gemini"]
-        else:
-            base_order = ["openrouter", "gemini", "openai"]
-    elif policy in (RoutingPolicy.FAST_LOCAL, RoutingPolicy.HEAVY_LOCAL):
-        if req == "gemini":
-            base_order = ["gemini", "local_1", "openrouter", "local_2"]
-        elif req == "openrouter":
-            base_order = ["openrouter", "local_1", "gemini", "local_2"]
-        else:
-            base_order = ["local_1", "local_2", "openrouter", "gemini"]
-    elif policy == RoutingPolicy.LOCAL_VISION_AGENT:
-        if req == "gemini":
-            base_order = ["gemini", "local_1", "openrouter", "local_2"]
-        elif req == "openrouter":
-            base_order = ["openrouter", "gemini", "local_1", "local_2"]
-        else:
-            base_order = ["local_1", "local_2", "gemini", "openrouter"]
-    elif policy == RoutingPolicy.EMBEDDING:
-        if req == "openai":
-            base_order = ["openai", "gemini", "openrouter"]
-        elif req == "openrouter":
-            base_order = ["openrouter", "gemini", "openai"]
-        else:
+    # Base ordering based on global mode policy
+    if llm_mode == "CLOUD":
+        # Strictly NO local model in CLOUD mode for chat, vision, or embedding
+        base_order = ["openrouter", "gemini", "xai", "openai"]
+        if policy == RoutingPolicy.LOCAL_VISION_AGENT:
+            # In CLOUD mode, vision must prioritize cloud vision models (Gemini -> OpenRouter -> xAI)
+            base_order = ["gemini", "openrouter", "xai", "openai"]
+        elif policy == RoutingPolicy.EMBEDDING:
             base_order = ["gemini", "openai", "openrouter"]
-    else:
-        # Fallback for unspecified policy: canonical 5-provider fallback order
-        try:
-            from config.settings import get_llm_fallback_order
-            configured_order = get_llm_fallback_order()
-        except Exception:
-            configured_order = ["openrouter", "gemini", "openai", "local_1", "local_2"]
-        base_order = list(configured_order)
-        if req and req in base_order:
+    elif llm_mode == "LOCAL_FIRST":
+        if policy == RoutingPolicy.LOCAL_VISION_AGENT:
+            base_order = ["local_1", "local_2", "gemini", "openrouter", "xai"]
+        elif policy == RoutingPolicy.EMBEDDING:
+            base_order = ["gemini", "openai", "openrouter"]
+        else:
+            base_order = ["local_1", "local_2", "openrouter", "gemini", "xai", "openai"]
+    else:  # CLOUD_FIRST
+        if policy == RoutingPolicy.LOCAL_VISION_AGENT:
+            base_order = ["gemini", "openrouter", "xai", "local_1", "local_2"]
+        elif policy == RoutingPolicy.EMBEDDING:
+            base_order = ["gemini", "openai", "openrouter"]
+        else:
+            base_order = ["openrouter", "gemini", "xai", "openai", "local_1", "local_2"]
+
+    # Reorder if requested_provider is provided
+    if req:
+        if req in ("grok", "xai"):
+            req = "xai"
+        if req in base_order:
             base_order.remove(req)
             base_order.insert(0, req)
-        elif req:
+        elif not (llm_mode == "CLOUD" and req in ("local", "local_1", "local_2", "ollama")):
             base_order.insert(0, req)
 
-    # Filter according to API key presence
+    # Filter according to API key presence & mode
     candidate_queue: List[str] = []
     for p in base_order:
-        if req and p == req:
-            candidate_queue.append(p)
+        if llm_mode == "CLOUD" and p in ("local", "local_1", "local_2", "offline", "ollama"):
             continue
         if p == "openrouter" and not os.getenv("OPENROUTER_API_KEY"):
             continue
         if p == "gemini" and not os.getenv("GEMINI_API_KEY"):
+            continue
+        if p in ("xai", "grok") and not os.getenv("XAI_API_KEY"):
             continue
         if p == "openai" and not os.getenv("OPENAI_API_KEY"):
             continue
@@ -140,8 +179,8 @@ def _get_fallback_queue(
     if available_queue:
         return available_queue
 
-    # If all candidates are currently in cooldown, attempt candidate_queue anyway
-    return candidate_queue or (["local_1"] if policy == RoutingPolicy.LOCAL_VISION_AGENT else ["openrouter"])
+    # If all candidates are in cooldown, return candidate_queue to attempt rather than failing outright
+    return candidate_queue or (["gemini"] if llm_mode == "CLOUD" else ["local_1"])
 
 
 def generate_chat(
@@ -204,6 +243,9 @@ def generate_chat(
         }
 
     for i, p_name in enumerate(fallback_queue):
+        t_attempt_start = time.time()
+        target_model = model or "default"
+        logger.info(f"[AI_GATEWAY] PROVIDER_ATTEMPT provider={p_name.upper()} model={target_model}")
         try:
             from core.latency_instrumentation import mark, mark_unavailable
             mark(latency_request_id, "MODEL_REQUEST_START")
@@ -220,32 +262,44 @@ def generate_chat(
             if not res.get("streamed", False):
                 mark_unavailable(latency_request_id, "MODEL_FIRST_TOKEN", "provider_chat_is_non_streaming")
             latency = time.time() - start_time
+            latency_ms = (time.time() - t_attempt_start) * 1000.0
             mark(latency_request_id, "MODEL_COMPLETE")
             usage = res.get("usage", {})
-            resp_model = res.get("model", "unknown")
+            resp_model = res.get("model", target_model)
 
             logger.info(
-                f"[AI Gateway] Provider={p_name.upper()} | Model={resp_model} | Latency={latency:.4f}s"
+                f"[AI_GATEWAY] PROVIDER_SUCCESS provider={p_name.upper()} model={resp_model} latency_ms={latency_ms:.1f}"
             )
-            res["provider"] = p_name
-            res["latency"] = latency
+            res.update({
+                "provider": p_name,
+                "model": resp_model,
+                "latency": latency,
+                "latency_ms": latency_ms,
+                "success": True,
+                "error_type": None,
+                "http_status": 200,
+                "retryable": False,
+            })
             return res
         except Exception as exc:
             last_exc = exc
-            err_type = _classify_error(exc)
+            err_type, http_status = classify_provider_error(exc)
             sanitized_err = _sanitize_error_msg(str(exc))
-            if err_type == "billing_402":
-                set_provider_cooldown(p_name, 60.0, reason=f"402 Payment Required: {sanitized_err}")
-            elif err_type == "rate_limit_429":
-                set_provider_cooldown(p_name, 60.0, reason=f"429 Rate Limit: {sanitized_err}")
-                logger.warning(f"[{p_name.upper()}_COOLDOWN] Entered 60.0s cooldown due to HTTP 429. Skipping {p_name.upper()}.")
-            elif err_type == "timeout":
+            logger.warning(
+                f"[AI_GATEWAY] PROVIDER_FAILURE provider={p_name.upper()} status={http_status} error={err_type}"
+            )
+
+            # Set cooldown for future requests (does not block immediate failover for current request)
+            if err_type in ("RATE_LIMIT", "BILLING_402"):
+                set_provider_cooldown(p_name, 60.0, reason=f"{err_type}: {sanitized_err}")
+            elif err_type in ("TIMEOUT", "GATEWAY_TIMEOUT"):
                 set_provider_cooldown(p_name, 15.0, reason="Timeout")
+            elif err_type in ("AUTH_FAILURE", "FORBIDDEN", "MODEL_NOT_FOUND", "SERVER_ERROR", "BAD_GATEWAY", "UNAVAILABLE", "ENDPOINT_UNAVAILABLE", "NETWORK_FAILURE"):
+                set_provider_cooldown(p_name, 30.0, reason=f"{err_type}: {sanitized_err}")
 
             next_provider = fallback_queue[i + 1] if i + 1 < len(fallback_queue) else None
             if next_provider:
-                logger.warning(f"[AI Gateway] {p_name.upper()} inference failed ({err_type}): {sanitized_err}")
-                logger.warning(f"[AI Gateway] Falling back to {next_provider.upper()}")
+                logger.info(f"[AI_GATEWAY] PROVIDER_FAILOVER from={p_name.upper()} to={next_provider.upper()}")
             else:
                 logger.error(f"[AI Gateway] {p_name.upper()} inference failed ({err_type}): {sanitized_err}")
 
@@ -308,6 +362,9 @@ def generate_vision(
         }
 
     for i, p_name in enumerate(fallback_queue):
+        t_attempt_start = time.time()
+        target_model = model or "default"
+        logger.info(f"[AI_GATEWAY] PROVIDER_ATTEMPT provider={p_name.upper()} model={target_model}")
         try:
             active_provider = get_provider(p_name)
             res = active_provider.vision(
@@ -317,31 +374,42 @@ def generate_vision(
                 **kwargs
             )
             latency = time.time() - start_time
+            latency_ms = (time.time() - t_attempt_start) * 1000.0
             usage = res.get("usage", {})
-            resp_model = res.get("model", "unknown")
+            resp_model = res.get("model", target_model)
 
             logger.info(
-                f"[AI Gateway] Provider={p_name.upper()} | Model={resp_model} | Latency={latency:.4f}s"
+                f"[AI_GATEWAY] PROVIDER_SUCCESS provider={p_name.upper()} model={resp_model} latency_ms={latency_ms:.1f}"
             )
-            res["provider"] = p_name
-            res["latency"] = latency
+            res.update({
+                "provider": p_name,
+                "model": resp_model,
+                "latency": latency,
+                "latency_ms": latency_ms,
+                "success": True,
+                "error_type": None,
+                "http_status": 200,
+                "retryable": False,
+            })
             return res
         except Exception as exc:
             last_exc = exc
-            err_type = _classify_error(exc)
+            err_type, http_status = classify_provider_error(exc)
             sanitized_err = _sanitize_error_msg(str(exc))
-            if err_type == "billing_402":
-                set_provider_cooldown(p_name, 60.0, reason=f"402 Payment Required: {sanitized_err}")
-            elif err_type == "rate_limit_429":
-                set_provider_cooldown(p_name, 60.0, reason=f"429 Rate Limit: {sanitized_err}")
-                logger.warning(f"[{p_name.upper()}_COOLDOWN] Entered 60.0s cooldown due to HTTP 429. Skipping {p_name.upper()}.")
-            elif err_type == "timeout":
+            logger.warning(
+                f"[AI_GATEWAY] PROVIDER_FAILURE provider={p_name.upper()} status={http_status} error={err_type}"
+            )
+
+            if err_type in ("RATE_LIMIT", "BILLING_402"):
+                set_provider_cooldown(p_name, 60.0, reason=f"{err_type}: {sanitized_err}")
+            elif err_type in ("TIMEOUT", "GATEWAY_TIMEOUT"):
                 set_provider_cooldown(p_name, 15.0, reason="Timeout")
+            elif err_type in ("AUTH_FAILURE", "FORBIDDEN", "MODEL_NOT_FOUND", "SERVER_ERROR", "BAD_GATEWAY", "UNAVAILABLE", "ENDPOINT_UNAVAILABLE", "NETWORK_FAILURE"):
+                set_provider_cooldown(p_name, 30.0, reason=f"{err_type}: {sanitized_err}")
 
             next_provider = fallback_queue[i + 1] if i + 1 < len(fallback_queue) else None
             if next_provider:
-                logger.warning(f"[AI Gateway] {p_name.upper()} vision inference failed ({err_type}): {sanitized_err}")
-                logger.warning(f"[AI Gateway] Falling back to {next_provider.upper()}")
+                logger.info(f"[AI_GATEWAY] PROVIDER_FAILOVER from={p_name.upper()} to={next_provider.upper()}")
             else:
                 logger.error(f"[AI Gateway] {p_name.upper()} vision inference failed ({err_type}): {sanitized_err}")
 
@@ -414,24 +482,31 @@ def generate_embeddings(
 
 def health_check() -> Dict[str, bool]:
     """
-    Runs health check across all supported providers:
-    fast_local, heavy_local, local, openrouter, gemini.
-    Probes external endpoints without in-process model loading.
+    Runs health check across supported providers.
+    In CLOUD mode, skips local model probe entirely (never queries 127.0.0.1:8000).
     """
     results = {}
-    try:
-        p_local = get_provider("local")
-        is_healthy = bool(p_local.health())
-        results["local"] = is_healthy
-        results["fast_local"] = is_healthy
-        results["heavy_local"] = is_healthy
-    except Exception as e:
-        logger.debug(f"[AI Gateway] Local model health check probe: {e}")
+    from config.settings import get_llm_mode
+    llm_mode = get_llm_mode()
+
+    if llm_mode != "CLOUD":
+        try:
+            p_local = get_provider("local")
+            is_healthy = bool(p_local.health())
+            results["local"] = is_healthy
+            results["fast_local"] = is_healthy
+            results["heavy_local"] = is_healthy
+        except Exception as e:
+            logger.debug(f"[AI Gateway] Local model health check probe: {e}")
+            results["fast_local"] = False
+            results["heavy_local"] = False
+            results["local"] = False
+    else:
+        results["local"] = False
         results["fast_local"] = False
         results["heavy_local"] = False
-        results["local"] = False
 
-    for name in ["openrouter", "gemini"]:
+    for name in ["openrouter", "gemini", "xai"]:
         try:
             p = get_provider(name)
             results[name] = bool(p.health())

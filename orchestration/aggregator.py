@@ -208,8 +208,12 @@ class TaskResultAggregator:
                 buses = data_dict.get("buses") if isinstance(data_dict, dict) else (r_dict.get("buses") if isinstance(r_dict, dict) else None)
                 orig = bus_task.inputs.get("origin", "Bangalore")
                 dest = bus_task.inputs.get("destination", "Nellore")
-                count = len(buses) if isinstance(buses, list) else 4
-                return f"Bus search: found {count} matching services from {orig} to {dest}."
+                if isinstance(buses, list) and len(buses) > 0:
+                    return f"Bus search: found {len(buses)} matching services from {orig} to {dest}."
+                elif isinstance(buses, list) and len(buses) == 0:
+                    return f"Bus search: found 0 matching services from {orig} to {dest}."
+                else:
+                    return f"Bus search: could not verify search results from {orig} to {dest}."
             elif any(t.status == TaskStatus.FAILED for t in tasks):
                 f_task = next(t for t in tasks if t.status == TaskStatus.FAILED)
                 return f"Bus search: failed ({f_task.error or 'search unsuccessful'})."

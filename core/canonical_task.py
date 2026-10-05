@@ -115,6 +115,7 @@ _KNOWN_ACTIONS = frozenset({
     "spotify_pause", "spotify_resume", "spotify_next", "spotify_prev", "spotify_previous",
     "whatsapp_send", "whatsapp_send_message", "whatsapp_search", "whatsapp_search_contact",
     "browser_open", "browser_search", "browser_switch_tab", "browser_new_tab",
+    "browser_click", "browser_type", "browser_input", "browser_select", "search_buses",
     "weather_query", "get_weather", "query_weather",
     "terminal_run", "terminal_execute",
     "focus_window", "close_window", "maximize_window", "minimize_window", "restore_window",
@@ -135,7 +136,12 @@ _META_KEYS = frozenset({
 })
 
 
-def normalize_task(raw: Any, goal_id: Optional[str] = None, session_id: str = "default_session") -> CanonicalTask:
+def normalize_task(
+    raw: Any,
+    goal_id: Optional[str] = None,
+    session_id: str = "default_session",
+    is_browser_task: bool = False,
+) -> CanonicalTask:
     """
     Normalizes any raw planner output into a CanonicalTask.
     Called ONCE at the planner boundary. After this point, only CanonicalTask.action is read.
@@ -144,11 +150,22 @@ def normalize_task(raw: Any, goal_id: Optional[str] = None, session_id: str = "d
     if isinstance(raw, CanonicalTask):
         return raw
 
+    # Detect browser context from raw dict if present
+    if isinstance(raw, dict):
+        if (
+            is_browser_task
+            or raw.get("task_type") == "BROWSER"
+            or raw.get("domain") == "browser"
+            or "browser" in str(raw.get("workflow_type", "")).lower()
+            or "browser" in str(raw.get("action", "")).lower()
+        ):
+            is_browser_task = True
+
     if isinstance(raw, str):
         task_text = raw.strip()
         if not task_text:
             raise TaskNormalizationError("Empty string task cannot be normalized", FailureCategory.TASK_SCHEMA_INVALID)
-        action = _infer_action_from_text(task_text)
+        action = _infer_action_from_text(task_text, is_browser_context=is_browser_task)
         args = _infer_args_from_text(task_text, action)
         logger.info(f"[TASK_NORMALIZER] String task normalized: '{task_text}' -> action='{action}' args={args}")
         return CanonicalTask(
@@ -210,6 +227,28 @@ def normalize_task(raw: Any, goal_id: Optional[str] = None, session_id: str = "d
     if not isinstance(resources, list):
         resources = []
 
+    if action in ("bus_search", "search_bus", "browser_search_buses"):
+        action = "search_buses"
+
+    if action == "search_buses":
+        date_cand = arguments.get("date") or arguments.get("travel_date") or raw.get("date") or raw.get("travel_date") or ""
+        norm_date = parse_and_normalize_date(str(date_cand)) or extract_and_normalize_date_from_text(str(date_cand))
+        if not norm_date:
+            norm_date = extract_and_normalize_date_from_text(str(raw.get("description", ""))) or extract_and_normalize_date_from_text(str(raw.get("raw_text", "")))
+        if norm_date:
+            arguments["date"] = norm_date
+            arguments["travel_date"] = norm_date
+        origin_val = arguments.get("origin") or raw.get("origin")
+        if origin_val and isinstance(origin_val, str):
+            arguments["origin"] = origin_val.strip().title()
+        dest_val = arguments.get("destination") or raw.get("destination")
+        if dest_val and isinstance(dest_val, str):
+            arguments["destination"] = dest_val.strip().title()
+        if "site" not in arguments:
+            arguments["site"] = raw.get("site", "abhibus")
+        arguments["domain"] = "browser"
+        arguments["goal"] = "search_bus"
+
     canonical = CanonicalTask(
         task_id=task_id,
         action=action,
@@ -225,16 +264,68 @@ def normalize_task(raw: Any, goal_id: Optional[str] = None, session_id: str = "d
     return canonical
 
 
-def _infer_action_from_text(text: str) -> str:
+def _infer_action_from_text(text: str, is_browser_context: bool = False) -> str:
     """Best-effort action inference from a free-text task string."""
     lower = text.lower().strip()
     if lower in _KNOWN_ACTIONS:
         return lower
+
+    # 1. Navigation / URLs
+    if lower.startswith(("navigate to ", "navigate ", "browse to ", "go to ", "visit ")):
+        return "browser_open"
+    if re.search(r"\b(?:https?://|(?:www\.)?[a-zA-Z0-9-]+\.(?:com|org|in|net|io|co|ai|edu|gov))\b", lower):
+        return "browser_open"
+
+    # 2. Date selection / Pickers - Must NEVER become open_app
+    MONTH_NAMES = r"(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)"
+    if (
+        re.search(r"\b(?:select|choose|pick|set|enter|type)?\s*date\b", lower)
+        or re.search(r"\bdate\s+(?:is|to|as|for|on)?\s*\d+", lower)
+        or ("date" in lower and re.search(rf"\d{{1,2}}\s+{MONTH_NAMES}\s+\d{{4}}", lower))
+        or (is_browser_context and re.search(rf"\d{{1,2}}\s+{MONTH_NAMES}", lower))
+    ):
+        return "browser_select"
+
+    # 3. Known web platforms / discovery
+    KNOWN_WEB_SERVICES = ("abhibus", "redbus", "bookmyshow", "youtube", "amazon", "flipkart", "makemytrip", "irctc", "wikipedia", "google")
     if lower.startswith(("open ", "launch ", "start ")):
         app = lower.split(None, 1)[-1].strip()
-        if any(b in app for b in ("chrome", "browser", "firefox")):
+        if any(b in app for b in ("chrome", "browser", "firefox", "edge")):
+            return "browser_open"
+        if re.search(r"\b(?:https?://|(?:www\.)?[a-zA-Z0-9-]+\.(?:com|org|in|net|io|co|ai|edu|gov))\b", app):
+            return "browser_open"
+        if any(w in app.lower() for w in KNOWN_WEB_SERVICES):
+            return "browser_open"
+        if is_browser_context:
             return "browser_open"
         return "open_app"
+
+    # 4. Bus searches
+    if any(lower.startswith(p) for p in ("search buses", "find buses", "search for buses", "search bus", "book bus", "book buses")) or (re.search(r"\bbus(?:es)?\b", lower) and "from " in lower and " to " in lower):
+        return "search_buses"
+
+    # 5. Selection actions in browser context
+    if lower.startswith(("select ", "choose ", "pick ")):
+        if is_browser_context or any(w in lower for w in ("date", "bus", "seat", "option", "ticket", "flight", "train", "hotel", "result", "item")):
+            return "browser_select"
+
+    # 6. Click / Input
+    if is_browser_context:
+        if ("click" in lower or "tap" in lower) and any(w in lower for w in ("enter", "type", "input", "fill")):
+            return "browser_type"
+        if lower.startswith(("click ", "click on ", "tap ", "tap on ", "press ")):
+            return "browser_click"
+        if lower.startswith(("input ", "type ", "enter ", "fill ", "write ")):
+            return "browser_type"
+    else:
+        if ("click" in lower or "tap" in lower) and any(w in lower for w in ("enter", "type", "input", "fill")):
+            return "input_text"
+        if lower.startswith(("click ", "click on ", "tap ", "tap on ", "press ")):
+            return "click_element"
+        if lower.startswith(("input ", "type ", "enter ", "fill ", "write ")):
+            return "input_text"
+
+    # 7. Specialized domain apps (spotify, whatsapp)
     if "spotify" in lower:
         if any(w in lower for w in ("play", "listen")):
             return "spotify_play"
@@ -243,11 +334,142 @@ def _infer_action_from_text(text: str) -> str:
         return "open_app"
     if "whatsapp" in lower or "message" in lower or "send" in lower:
         return "whatsapp_send"
-    if any(w in lower for w in ("browse", "google", "search online", "website")):
+
+    if any(w in lower for w in ("browse", "google", "search online", "website")) or lower.startswith("search "):
         return "browser_search"
+
     if lower.startswith("run ") or lower.startswith("execute "):
         return "terminal_run"
+
+    # Boundary enforcement: inside a browser context, NEVER escape to open_app
+    if is_browser_context:
+        return "browser_click" if any(w in lower for w in ("click", "tap", "press", "button", "link")) else "browser_type"
+
     return "open_app"
+
+
+MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+
+def parse_and_normalize_date(date_text: str, default_year: Optional[int] = None) -> Optional[str]:
+    """
+    Deterministically normalizes an explicit user date into ISO format (YYYY-MM-DD).
+    Supported formats:
+      - '10 October 2026', '10th October 2026'
+      - '10 October', '10th October'
+      - 'October 10 2026', 'October 10, 2026'
+      - 'October 10'
+      - '10/10/2026', '10-10-2026', '2026-10-10'
+      - 'tomorrow', 'today', 'day after tomorrow'
+    """
+    if not date_text:
+        return None
+    import datetime
+    s = str(date_text).strip().lower()
+    s = re.sub(r"[,;.]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+
+    now = datetime.date.today()
+    cur_year = default_year or now.year
+
+    if s == "today":
+        return now.isoformat()
+    if s == "tomorrow":
+        return (now + datetime.timedelta(days=1)).isoformat()
+    if s in ("day after tomorrow", "overmorrow"):
+        return (now + datetime.timedelta(days=2)).isoformat()
+
+    # ISO format YYYY-MM-DD
+    m_iso = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$", s)
+    if m_iso:
+        y, m, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        try:
+            return datetime.date(y, m, d).isoformat()
+        except ValueError:
+            return None
+
+    # DD/MM/YYYY or DD-MM-YYYY
+    m_dmy = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$", s)
+    if m_dmy:
+        d, m, y = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
+        if y < 100:
+            y += 2000
+        try:
+            return datetime.date(y, m, d).isoformat()
+        except ValueError:
+            return None
+
+    # Pattern: 10 [th] October [2026]
+    m_day_month = re.match(r"^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)(?:\s+(\d{4}))?$", s)
+    if m_day_month:
+        d = int(m_day_month.group(1))
+        month_str = m_day_month.group(2)
+        y = int(m_day_month.group(3)) if m_day_month.group(3) else cur_year
+        m = MONTH_MAP.get(month_str) or MONTH_MAP.get(month_str[:3])
+        if m:
+            try:
+                return datetime.date(y, m, d).isoformat()
+            except ValueError:
+                return None
+
+    # Pattern: October 10 [th] [2026]
+    m_month_day = re.match(r"^([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s+(\d{4}))?$", s)
+    if m_month_day:
+        month_str = m_month_day.group(1)
+        d = int(m_month_day.group(2))
+        y = int(m_month_day.group(3)) if m_month_day.group(3) else cur_year
+        m = MONTH_MAP.get(month_str) or MONTH_MAP.get(month_str[:3])
+        if m:
+            try:
+                return datetime.date(y, m, d).isoformat()
+            except ValueError:
+                return None
+
+    return None
+
+
+def extract_and_normalize_date_from_text(text: str) -> Optional[str]:
+    """
+    Extracts an explicit date expression from natural-language task text
+    and normalizes it to ISO YYYY-MM-DD.
+    Ensures that sentence fragments or 'buses from X to Y...' never enter date field.
+    """
+    if not text:
+        return None
+    month_names = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
+    patterns = [
+        # 10 October 2026 / 10th October 2026 / 10 October
+        rf"\b(\d{{1,2}}(?:st|nd|rd|th)?\s+{month_names}(?:[,\s]+\d{{4}})?)\b",
+        # October 10 2026 / October 10, 2026 / October 10th / October 10
+        rf"\b({month_names}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:[,\s]+\d{{4}})?)\b",
+        # 10/10/2026 or 10-10-2026
+        r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b",
+        # 2026-10-10
+        r"\b(\d{4}[/-]\d{1,2}[/-]\d{1,2})\b",
+        # relative words
+        r"\b(tomorrow|today|day after tomorrow)\b",
+    ]
+    for pat in patterns:
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            raw_match = m.group(1).strip()
+            norm = parse_and_normalize_date(raw_match)
+            if norm:
+                return norm
+    return None
 
 
 def _infer_args_from_text(text: str, action: str) -> Dict[str, Any]:
@@ -260,6 +482,11 @@ def _infer_args_from_text(text: str, action: str) -> Dict[str, Any]:
                 args["target"] = text[len(prefix):].strip()
                 args["app_name"] = args["target"]
                 break
+        if "app_name" not in args:
+            parts = text.split(None, 1)
+            app = parts[1].strip() if len(parts) > 1 else parts[0].strip()
+            args["target"] = app
+            args["app_name"] = app
     elif action in ("spotify_search", "spotify_play"):
         m = re.search(r"(?:play|search(?:\s+for)?|listen\s+to)\s+(.+?)(?:\s+on\s+spotify)?$", lower)
         if m:
@@ -289,10 +516,95 @@ def _infer_args_from_text(text: str, action: str) -> Dict[str, Any]:
             args["contact"] = m.group(1).strip()
             args["message"] = m.group(2).strip()
     elif action == "browser_search":
-        m = re.search(r"(?:search|browse|google)\s+(?:for\s+)?(.+)$", lower)
+        m = re.search(r"(?:search(?:\s+for)?|browse|google)\s+(.+?)(?:\s+(?:in\s+chrome|in\s+browser|on\s+the\s+web|on\s+google|online))?$", text, re.IGNORECASE)
         if m:
-            args["query"] = m.group(1).strip()
+            clean_q = m.group(1).strip().strip("'\"")
+            clean_q = re.sub(r"\s+(?:in\s+chrome|in\s+browser|on\s+the\s+web|on\s+google|online)$", "", clean_q, flags=re.IGNORECASE).strip().strip("'\"")
+            args["query"] = clean_q
+        else:
+            args["query"] = text.strip()
+    elif action == "browser_open":
+        for prefix in ("open ", "launch ", "start ", "go to ", "visit ", "navigate to ", "navigate ", "browse to "):
+            if lower.startswith(prefix):
+                target = text[len(prefix):].strip()
+                if target.lower() in ("chrome", "browser", "google chrome", "web browser", "internet"):
+                    args["url"] = "https://www.google.com"
+                elif target:
+                    args["url"] = target if "://" in target else f"https://{target}"
+                break
+        if "url" not in args:
+            m = re.search(r"(https?://\S+|(?:www\.)?[a-zA-Z0-9-]+\.(?:com|org|in|net|io|co|ai|edu|gov)\S*)", text, re.IGNORECASE)
+            if m:
+                u = m.group(0).rstrip(".,;")
+                args["url"] = u if "://" in u else f"https://{u}"
+            else:
+                args["url"] = "https://www.google.com"
+        args["target"] = args["url"]
+    elif action in ("click_element", "browser_click"):
+        m = re.match(r"^(?:click(?:\s+on)?|tap(?:\s+on)?|press)\s+(?:the\s+)?(.+?)$", text, re.IGNORECASE)
+        if m:
+            args["target"] = m.group(1).strip().rstrip(".,;")
+        else:
+            args["target"] = text.strip()
+    elif action in ("input_text", "browser_type", "browser_input"):
+        m_comp = re.search(
+            r"(?:click(?:\s+on)?\s+(?:the\s+)?(.+?)\s+(?:and\s+)?(?:then\s+)?)?(?:input|type|enter|fill|write)\s+(?:text\s+(?:as\s+)?)?['\"]?([^'\"\n]+?)['\"]?(?:\s+(?:in|into|to|on)\s+(?:the\s+)?(.+?))?$",
+            text,
+            re.IGNORECASE,
+        )
+        if m_comp:
+            btn_target = (m_comp.group(1) or "").strip().rstrip(".,;")
+            val = (m_comp.group(2) or "").strip().rstrip(".,;")
+            field_target = (m_comp.group(3) or "").strip().rstrip(".,;")
+            target = field_target or btn_target or "textbox"
+            args["target"] = target
+            args["text"] = val
+            args["value"] = val
+            if btn_target:
+                args["button_target"] = btn_target
+        else:
+            args["target"] = "textbox"
+            args["text"] = text.strip()
+            args["value"] = text.strip()
+    elif action == "browser_select":
+        m_date = re.search(r"(?:select|choose|pick|set|enter|type)?\s*(?:the\s+)?date\s+(?:is|to|as|for|on)?\s*(.+)$", text, re.IGNORECASE)
+        if m_date:
+            val = m_date.group(1).strip().rstrip(".,;")
+            args["target"] = "date"
+            args["value"] = val
+            args["text"] = val
+        else:
+            m_sel = re.search(r"(?:select|choose|pick)\s+(?:the\s+)?(.+?)(?:\s+(?:from|in)\s+(?:the\s+)?(.+))?$", text, re.IGNORECASE)
+            if m_sel:
+                val = m_sel.group(1).strip().rstrip(".,;")
+                tgt = (m_sel.group(2) or "option").strip().rstrip(".,;")
+                args["target"] = tgt
+                args["value"] = val
+                args["text"] = val
+            else:
+                args["target"] = "option"
+                args["value"] = text.strip()
+                args["text"] = text.strip()
+    elif action == "search_buses":
+        m_route = re.search(r"from\s+([A-Za-z]+)\s+to\s+([A-Za-z]+)", text, re.IGNORECASE)
+        if m_route:
+            args["origin"] = m_route.group(1).strip().title()
+            args["destination"] = m_route.group(2).strip().title()
+        m_site = re.search(r"\b(?:on|in|at)\s+(abhibus|redbus|makemytrip|goibibo|ixigo)\b", text, re.IGNORECASE)
+        args["site"] = m_site.group(1).lower() if m_site else "abhibus"
+        args["domain"] = "browser"
+        args["goal"] = "search_bus"
+
+        norm_date = extract_and_normalize_date_from_text(text)
+        if norm_date:
+            args["date"] = norm_date
+            args["travel_date"] = norm_date
+        elif "date" in args:
+            d_val = parse_and_normalize_date(args["date"]) or extract_and_normalize_date_from_text(args["date"]) or args["date"]
+            args["date"] = d_val
+            args["travel_date"] = d_val
     return args
+
 
 
 class CapabilityValidationError(ValueError):

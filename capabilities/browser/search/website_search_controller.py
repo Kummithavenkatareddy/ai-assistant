@@ -62,19 +62,19 @@ class WebsiteSearchController:
         Executes a deterministic search on the target website.
         """
         adapter = self.get_adapter(site)
-        if not adapter:
-            logger.warning(f"[WebsiteSearchController] No adapter found for site: '{site}'")
-            return ActionResult(
-                success=False,
-                action="website_search",
-                message=f"Website '{site}' is not supported for search.",
-                verified=False,
-                verification_status="WEBSITE_NOT_SUPPORTED",
-                error_type="WEBSITE_NOT_SUPPORTED"
-            )
+        if adapter:
+            logger.info(f"[WebsiteSearchController] Routing search to {adapter.site_id} for query='{query}'")
+            return adapter.search(query, **kwargs)
 
-        logger.info(f"[WebsiteSearchController] Routing search to {adapter.site_id} for query='{query}'")
-        return adapter.search(query, **kwargs)
+        logger.info(f"[WebsiteSearchController] No specialized adapter for '{site}'. Routing via generic search.")
+        from execution.drivers.browser.chrome_window import ChromeController
+        import urllib.parse
+        chrome = ChromeController.get()
+        clean_site = site.strip() if site else ""
+        search_term = f"{clean_site} {query}".strip() if clean_site not in ("google", "search", "web") else query.strip()
+        encoded = urllib.parse.quote_plus(search_term)
+        return chrome.navigate_url(f"https://www.google.com/search?q={encoded}")
+
 
     def get_supported_sites(self) -> List[str]:
         """Returns unique supported site IDs."""

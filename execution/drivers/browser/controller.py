@@ -1,9 +1,14 @@
 """
 Browser Controller for Sam V2.
-Consolidated into execution/drivers/browser/controller.py during Phase E5.
+consolidated into execution/drivers/browser/controller.py during Phase E5.
 
-Uses Playwright's sync API to control a Chromium/Chrome browser.
-Manages CDP sessions, persistent browser processes, tab management, and intent execution.
+RUNTIME_BROWSER_MODE:
+  Attaches to the user's existing Chrome via CDP (async_playwright connect_over_cdp).
+  Never launches a separate Playwright-managed Chromium for user tasks.
+  Use ChromeCDPSessionManager for async runtime paths.
+
+This module provides sync wrappers around the async Chrome CDPSessionManager
+for the rest of SAM's sync adapter layer.
 """
 
 from __future__ import annotations
@@ -19,13 +24,20 @@ import urllib.request
 from datetime import datetime
 from typing import Optional, Any, Dict, Tuple, List
 
-from playwright.sync_api import (
-    Browser,
-    BrowserContext,
-    Page,
-    Playwright,
-    sync_playwright,
-)
+# RUNTIME_BROWSER_MODE: Only sync_playwright used here to connect_over_cdp.
+# chromium.launch() is FORBIDDEN in runtime paths.
+try:
+    from playwright.sync_api import (
+        Browser,
+        BrowserContext,
+        Page,
+        Playwright,
+        sync_playwright,
+    )
+    _HAS_PLAYWRIGHT_SYNC = True
+except ImportError:
+    _HAS_PLAYWRIGHT_SYNC = False
+    Browser = BrowserContext = Page = Playwright = sync_playwright = None  # type: ignore
 
 from logs.logger import logger
 from capabilities.browser.url_normalizer import normalize_url
@@ -175,71 +187,112 @@ class BrowserController:
         return self.run_on_thread(self._start_impl)
 
     def _start_impl(self) -> bool:
+        """
+        RUNTIME_BROWSER_MODE: connects to existing Chrome via CDP.
+        Never launches a separate Playwright-managed Chromium.
+
+        Case A: Chrome exposes CDP -> connect.
+        Case B: Chrome running, no CDP -> launch with CDP, preserve profile.
+        Case C: Chrome not running -> launch Chrome (user's exe) with CDP.
+        """
         if self._started:
             return True
         try:
+            if not _HAS_PLAYWRIGHT_SYNC:
+                logger.error("[Browser] Playwright not installed.")
+                return False
+
             self._playwright = sync_playwright().start()
-            
-            # 1. Try to connect to an existing Chrome instance via CDP
+
+            # Case A: Try to connect to an existing Chrome via CDP
             if self._try_cdp_connect():
                 logger.info("[Browser] Connected to existing Chrome via CDP.")
                 self._via_cdp = True
                 self._started = True
                 return True
 
-            # 2. Check for existing Chrome windows/tabs before spawning new processes
-            try:
-                from execution.drivers.browser.deduplication import open_or_deduplicate_browser_target
-                dedup_result = open_or_deduplicate_browser_target("chrome")
-                if not dedup_result["new_process_spawned"]:
-                    logger.info(f"[Browser] Reused existing Chrome window/tab ({dedup_result['action_taken']}). No new process spawned.")
-                    self._started = True
-                    return True
-            except Exception as exc:
-                logger.warning(f"[Browser] Deduplication check warning: {exc}")
+            # Cases B/C: Chrome may or may not be running — launch with CDP
+            # preserving the user's actual Chrome profile
+            from execution.drivers.browser.chrome_cdp_manager import (
+                _is_chrome_running,
+                _discover_active_profile,
+                _launch_chrome_with_cdp,
+            )
 
-            try:
-                from execution.drivers.desktop.app_actions import find_pids_by_name
-                chrome_running = len(find_pids_by_name("chrome.exe")) > 0
-            except Exception as e:
-                logger.warning(f"[Browser] Error checking running Chrome processes: {e}")
-                chrome_running = False
+            chrome_running = _is_chrome_running()
+            profile_dir = _discover_active_profile() or "Default"
 
-            # 3. Locate Chrome executable
-            chrome_path = self._find_chrome_exe()
+            if chrome_running:
+                logger.error(
+                    f"[Browser] RUNTIME_BROWSER_MODE: Existing Chrome process found running without "
+                    f"remote debugging enabled. Cannot safely attach to CDP without restarting Chrome with --remote-debugging-port=9222. "
+                    f"Refusing to launch a second browser."
+                )
+                self._started = False
+                if self._playwright:
+                    try:
+                        self._playwright.stop()
+                    except Exception:
+                        pass
+                    self._playwright = None
+                return False
 
-            # 4. If Chrome is not running and we found the executable, launch it with chosen profile
-            if not chrome_running and chrome_path:
-                profiles = self._get_chrome_profiles()
-                profile_key = self._select_chrome_profile(profiles)
-                logger.info(f"[Browser] Launching Google Chrome from {chrome_path} with profile: {profile_key}")
-                
-                subprocess.Popen([chrome_path, "--remote-debugging-port=9222", f"--profile-directory={profile_key}"])
-                
-                # Wait/Poll for connection
-                connected = False
-                import time
-                for _ in range(10):
-                    time.sleep(0.5)
-                    if self._try_cdp_connect():
-                        connected = True
-                        break
-                
-                if connected:
-                    logger.info("[Browser] Connected to newly launched Chrome via CDP.")
+            logger.info(
+                f"[Browser] Chrome not running. "
+                f"Launching Chrome with CDP (profile={profile_dir!r})."
+            )
+
+            launched = _launch_chrome_with_cdp(profile_dir=profile_dir)
+            if not launched:
+                logger.error(
+                    "[Browser] RUNTIME_BROWSER_MODE: Could not launch Chrome with CDP. "
+                    "Browser automation unavailable."
+                )
+                self._started = False
+                if self._playwright:
+                    try:
+                        self._playwright.stop()
+                    except Exception:
+                        pass
+                    self._playwright = None
+                return False
+
+            # Poll for CDP
+            import time as _time
+            for _ in range(12):
+                _time.sleep(0.5)
+                if self._try_cdp_connect():
+                    logger.info("[Browser] Connected to Chrome via CDP after launch.")
                     self._via_cdp = True
                     self._started = True
                     return True
-                else:
-                    logger.warning("[Browser] Failed to connect to launched Chrome via CDP.")
 
-            # 5. Fallback: Launch Playwright's default Chromium
-            self._launch_new_browser()
-            logger.info("[Browser] Launched new Playwright Chromium instance.")
-            self._started = True
-            return True
+            # CDP still unreachable — RUNTIME_BROWSER_MODE does NOT fall back to chromium.launch()
+            logger.error(
+                "[Browser] RUNTIME_BROWSER_MODE: CDP not reachable after Chrome launch. "
+                "Refusing to launch a separate Playwright Chromium (TEST_BROWSER_MODE guard). "
+                "Check that Chrome can accept --remote-debugging-port=9222."
+            )
+            self._started = False
+            if self._playwright:
+                try:
+                    self._playwright.stop()
+                except Exception:
+                    pass
+                self._playwright = None
+            return False
+
         except Exception as exc:
             logger.error(f"[Browser] Failed to start browser: {exc}")
+            self._started = False
+            self._context = None
+            self._browser = None
+            if self._playwright:
+                try:
+                    self._playwright.stop()
+                except Exception:
+                    pass
+                self._playwright = None
             return False
 
     def stop(self) -> None:
@@ -287,25 +340,10 @@ class BrowserController:
     def _open_url_impl(self, url: str) -> bool:
         resolved = normalize_url(url)
         logger.info(f"[FOREGROUND][ACTION] browser_open requested url={resolved!r}")
-        try:
-            from execution.drivers.browser.automation_controller import BrowserAutomationController
-            auto_res = BrowserAutomationController.get().open_url(resolved)
-            if auto_res.success:
-                logger.info(f"[FOREGROUND][ACTION] browser_open opened url={resolved!r} OK")
-                return True
-        except Exception as exc:
-            logger.debug(f"[Browser] BrowserAutomationController open_url exception: {exc}")
-
-        # Fallback to direct OS browser launch if needed
         page = self._get_active_page()
         if page is None:
-            try:
-                os.startfile(resolved)
-                logger.info(f"[FOREGROUND][ACTION] browser_open opened url={resolved!r} via OS launch")
-                return True
-            except Exception as exc:
-                logger.error(f"[Browser] open_url failed for {resolved!r}: {exc}")
-                return False
+            logger.error(f"[BROWSER_ROUTER] LEGACY_BYPASS_BLOCKED open_url cannot proceed without active CDP page for {resolved!r}")
+            return False
         try:
             page.goto(resolved, wait_until="domcontentloaded", timeout=15_000)
             logger.info(f"[FOREGROUND][ACTION] browser_open opened url={resolved!r} OK")
@@ -577,30 +615,59 @@ class BrowserController:
             return False
 
     def _launch_new_browser(self) -> None:
-        """Launch a new Playwright-managed Chromium browser."""
-        self._browser = self._playwright.chromium.launch(
-            headless=False,
-            args=["--start-maximized"],
-        )
-        self._context = self._browser.new_context(no_viewport=True)
+        """
+        RUNTIME_BROWSER_MODE guard: launching an isolated Playwright Chromium
+        for normal user tasks is forbidden.
 
-    def _get_active_page(self) -> Optional[Page]:
+        This method is intentionally disabled in production.
+        TEST_BROWSER_MODE paths may call this directly in test fixtures only.
+        """
+        raise RuntimeError(
+            "[RUNTIME_GUARD] chromium.launch() is forbidden in RUNTIME_BROWSER_MODE. "
+            "Browser tasks must attach to the user's existing Chrome via CDP. "
+            "Use TEST_BROWSER_MODE fixtures for isolated test browsers."
+        )
+
+    def _get_active_page(self, tab_id: Optional[str] = None) -> Optional[Page]:
         """
         Return the active page, creating a new one if necessary.
+        Prioritizes task-owned pages from BrowserAutomationSession.
         Ensures the browser is started first.
         """
-        if not self._started:
+        if not self._started or self._context is None:
             if not self._start_impl():
                 logger.error("[Browser] Cannot get page — browser not started.")
                 return None
 
         try:
-            pages = self._context.pages
-            if pages:
-                page = pages[-1]   # use the most-recently-opened tab
-            else:
-                page = self._context.new_page()
-            return page
+            from capabilities.browser.automation_session import get_session_registry
+            reg = get_session_registry()
+            if tab_id:
+                for s in reg._sessions.values():
+                    p = s.get_page(tab_id)
+                    if p and hasattr(p, "goto"):
+                        return p
+            for s in reg._sessions.values():
+                p = s.get_active_page()
+                if p and hasattr(p, "goto"):
+                    return p
+        except Exception:
+            pass
+
+        if self._context is None:
+            logger.error("[Browser] Cannot get page — self._context is None.")
+            return None
+
+        try:
+            from capabilities.browser.automation_session import get_session_registry
+            sess = get_session_registry().get_active_session()
+            if sess:
+                p = sess.get_active_page()
+                if p and hasattr(p, "goto"):
+                    return p
+            if self._context.pages:
+                return self._context.pages[-1]
+            return self._context.new_page()
         except Exception as exc:
             logger.error(f"[Browser] Failed to get active page: {exc}")
             return None
@@ -717,15 +784,9 @@ class BrowserController:
                         destination=intent.destination or intent.parameters.get("destination", ""),
                         travel_date=intent.travel_date or intent.parameters.get("travel_date", "today")
                     )
-            elif intent.action in ("SEARCH", "OPEN_WEBSITE") and intent.site in ("youtube", "github", "abhibus"):
-                adapter = bam.adapter_registry.get_adapter(intent.site)
-                if adapter:
-                    if intent.action == "SEARCH":
-                        return adapter.search(intent.query or "")
-                    else:
-                        return adapter.open_site()
         except Exception as exc:
             logger.debug(f"[BrowserController] BrowserAutomationManager delegation fallback: {exc}")
+
 
         session = BrowserSession.get_instance()
         registry = BrowserCapabilityRegistry.get_instance()

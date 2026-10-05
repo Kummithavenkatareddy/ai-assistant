@@ -109,28 +109,15 @@ class BrowserActionPlanner:
         if url_match:
             return url_match.group(0).rstrip(".,;")
 
-        # Named domain shortcuts
-        lower = goal.lower()
-        if "redbus" in lower:
-            return "https://www.redbus.in"
-        if "makemytrip" in lower:
-            return "https://www.makemytrip.com"
-        if "abhibus" in lower:
-            return "https://www.abhibus.com"
-        if "amazon" in lower:
-            return "https://www.amazon.com"
-        if "weather" in lower:
-            loc_match = re.search(r"weather\s+(?:in|for|at)\s+([A-Za-z\s]+)", goal, re.IGNORECASE)
-            loc = loc_match.group(1).strip() if loc_match else "Bangalore"
-            return f"https://www.google.com/search?q={urllib.parse.quote_plus(f'weather in {loc}')}"
-        if "bus" in lower:
-            b_match = re.search(r"buses?\s+(?:from\s+)?([A-Za-z]+)\s+to\s+([A-Za-z]+)", goal, re.IGNORECASE)
-            if b_match:
-                orig, dest = b_match.group(1).strip(), b_match.group(2).strip()
-                return f"https://www.google.com/search?q={urllib.parse.quote_plus(f'buses from {orig} to {dest}')}"
+        # Check for bare domain format (e.g. example.com or www.example.com)
+        domain_match = re.search(r"\b(?:www\.)?[a-zA-Z0-9-]+\.(?:com|org|in|net|edu|gov|io|co|ai)\b", goal, re.IGNORECASE)
+        if domain_match:
+            return f"https://{domain_match.group(0)}"
 
+        # Dynamically build search engine query for user goal
         clean_goal = re.sub(r"^(?:search|find|look up|open|check)\s+", "", goal, flags=re.IGNORECASE).strip()
         return f"https://www.google.com/search?q={urllib.parse.quote_plus(clean_goal)}"
+
 
     def _plan_form_or_search_interaction(
         self,
@@ -361,12 +348,35 @@ class GenericBrowserEngine:
                 page = self.controller._get_active_page()
                 if not page:
                     return False
+                # DOM-first interaction priority:
+                # 1. Accessibility tree (role + name)
+                if element.role and element.name:
+                    try:
+                        page.get_by_role(element.role, name=element.name).click(timeout=3000)
+                        return True
+                    except Exception:
+                        pass
+                # 2. Accessible label
+                if element.label:
+                    try:
+                        page.get_by_label(element.label).click(timeout=3000)
+                        return True
+                    except Exception:
+                        pass
+                # 3. Visible text
+                if element.text and len(element.text) < 50:
+                    try:
+                        page.get_by_text(element.text).click(timeout=3000)
+                        return True
+                    except Exception:
+                        pass
+                # 4. Semantic selector fallback
                 if element.selector:
-                    page.click(element.selector, timeout=5000)
-                    return True
-                elif element.name:
-                    page.get_by_role(element.role, name=element.name).click(timeout=5000)
-                    return True
+                    try:
+                        page.click(element.selector, timeout=5000)
+                        return True
+                    except Exception:
+                        pass
                 return False
 
             ok = self.controller.run_on_thread(_click_impl)
@@ -433,12 +443,35 @@ class GenericBrowserEngine:
                 page = self.controller._get_active_page()
                 if not page:
                     return False
+                # DOM-first interaction priority for input:
+                # 1. Accessibility tree (textbox role + name)
+                if element.name:
+                    try:
+                        page.get_by_role("textbox", name=element.name).fill(value, timeout=3000)
+                        return True
+                    except Exception:
+                        pass
+                # 2. Accessible label
+                if element.label:
+                    try:
+                        page.get_by_label(element.label).fill(value, timeout=3000)
+                        return True
+                    except Exception:
+                        pass
+                # 3. Placeholder
+                if element.placeholder:
+                    try:
+                        page.get_by_placeholder(element.placeholder).fill(value, timeout=3000)
+                        return True
+                    except Exception:
+                        pass
+                # 4. Semantic selector fallback
                 if element.selector:
-                    page.fill(element.selector, value, timeout=5000)
-                    return True
-                elif element.placeholder:
-                    page.get_by_placeholder(element.placeholder).fill(value, timeout=5000)
-                    return True
+                    try:
+                        page.fill(element.selector, value, timeout=5000)
+                        return True
+                    except Exception:
+                        pass
                 return False
 
             ok = self.controller.run_on_thread(_type_impl)
@@ -743,6 +776,41 @@ class GenericBrowserEngine:
         )
 
     execute_task = run_web_task
+
+    def run_context_aware_task(
+        self,
+        goal: str,
+        variables: Optional[Dict[str, Any]] = None,
+        constraints: Optional[Dict[str, Any]] = None,
+        milestones: Optional[List[str]] = None,
+        initial_url: Optional[str] = None,
+        max_steps: int = 15,
+        task_id: Optional[str] = None,
+        cancellation_token: Optional[Any] = None,
+    ) -> BrowserTaskResult:
+        """
+        Executes a long multi-step web task using the context-aware BrowserTaskManager,
+        persisting checkpoints and supporting user interaction pause/resume.
+        """
+        from capabilities.browser.task_manager import get_browser_task_manager
+        mgr = get_browser_task_manager()
+        vars_dict = dict(variables or {})
+        if initial_url and "url" not in vars_dict:
+            vars_dict["url"] = initial_url
+
+        ctx = mgr.create_task(
+            goal=goal,
+            variables=vars_dict,
+            constraints=constraints,
+            milestones=milestones,
+            task_id=task_id,
+        )
+        return mgr.execute_task_loop(
+            context=ctx,
+            max_steps=max_steps,
+            cancellation_token=cancellation_token,
+            engine=self,
+        )
 
     def _execute_action(self, action: BrowserAction, dom: SemanticDOM) -> BrowserActionResult:
         act_type = action.action

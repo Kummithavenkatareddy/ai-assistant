@@ -1184,6 +1184,24 @@ Respond ONLY with a valid JSON object in the following format:
                     if desktop_ctx.get("browser_url") and desktop_ctx.get("browser_url") != "None":
                         goal.execution_context.last_browser_tab = desktop_ctx.get("browser_title", "")
                         goal.execution_context.current_page = desktop_ctx.get("browser_url", "")
+
+                # Authoritative live BrowserAutomationSession synchronization
+                try:
+                    from capabilities.browser.automation_session import get_session_registry
+                    session = get_session_registry().get_session_for_task(goal.goal_id)
+                    if session:
+                        page = session.active_page
+                        if page:
+                            live_url = session.current_url or getattr(page, "url", "")
+                            if live_url:
+                                goal.execution_context.browser_url = live_url
+                                goal.execution_context.current_page = live_url
+                            live_title = getattr(page, "title", lambda: "")() if callable(getattr(page, "title", None)) else str(getattr(page, "title", "") or "")
+                            if live_title:
+                                goal.execution_context.browser_tab = live_title
+                                goal.execution_context.last_browser_tab = live_title
+                except Exception as exc:
+                    logger.debug(f"[GoalExecutor] Live session sync error: {exc}")
                 
                 # Fetch browser open tabs
                 open_tabs = desktop_ctx.get("open_tabs", [])
@@ -1689,7 +1707,23 @@ Respond ONLY with a valid JSON object in the following format:
         elif isinstance(task, str):
             act_check = task.split()[0].lower().strip() if task else ""
 
-        max_automation_timeout = 15.0 if act_check in ("open_app", "launch_app", "spotify_compound_play", "spotify_search", "spotify_play", "whatsapp_send") else 10.0
+        from contracts.browser import BrowserTimeouts
+        browser_actions = {
+            "browser_open", "browser_search", "browser_click", "browser_type",
+            "browser_select", "browser_input", "search_buses", "browser.open",
+            "browser.search", "browser.click", "browser.type", "browser.select",
+            "browser.perform_web_task", "browser.search_buses", "browser_intent",
+            "website_search", "bus_search"
+        }
+        if act_check in browser_actions or "browser" in act_check:
+            if any(w in act_check for w in ("open", "search", "perform_web_task", "bus")):
+                max_automation_timeout = BrowserTimeouts.dynamic_ui_wait_s  # 30.0s
+            else:
+                max_automation_timeout = BrowserTimeouts.action_s  # 15.0s
+        elif act_check in ("open_app", "launch_app", "spotify_compound_play", "spotify_search", "spotify_play", "whatsapp_send"):
+            max_automation_timeout = 15.0
+        else:
+            max_automation_timeout = 10.0
         elapsed_automation = 0.0
 
         while worker_thread.is_alive():
@@ -1830,8 +1864,11 @@ Respond ONLY with a valid JSON object in the following format:
 
         elif clean_act == "browser_open":
             url = target or args.get("url") or ""
+            if not url or url.lower() in ("chrome", "browser", "google chrome", "web browser", "open chrome"):
+                url = "https://www.google.com"
             args["url"] = url
             return "browser.open", args
+
 
         elif clean_act == "browser_search":
             query = args.get("query") or (target if target and target.lower() not in ("browser", "chrome", "google", "web") else "")
@@ -1871,6 +1908,22 @@ Respond ONLY with a valid JSON object in the following format:
             cmd = args.get("command") or target or ""
             args["command"] = cmd
             return "terminal.execute", args
+
+        elif clean_act in ("click_element", "browser_click", "click"):
+            target_el = target or args.get("target") or args.get("element_id") or ""
+            args["target"] = target_el
+            return "browser.click", args
+
+        elif clean_act in ("input_text", "browser_type", "browser_input", "type_text"):
+            target_el = target or args.get("target") or args.get("element_id") or args.get("field") or ""
+            text_val = args.get("text") or args.get("value") or ""
+            args["target"] = target_el
+            args["text"] = text_val
+            args["value"] = text_val
+            return "browser.type", args
+
+        elif clean_act in ("search_buses", "browser_search_buses"):
+            return "browser.search_buses", args
 
         from execution.tools.registry import get_tool_registry
         reg = get_tool_registry()

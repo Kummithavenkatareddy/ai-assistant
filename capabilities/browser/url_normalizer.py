@@ -11,30 +11,6 @@ import re
 import urllib.parse
 from typing import Optional
 
-# Registry of named shortcuts
-_NAMED_URLS: dict[str, str] = {
-    "youtube":     "https://www.youtube.com",
-    "github":      "https://www.github.com",
-    "google":      "https://www.google.com",
-    "gmail":       "https://mail.google.com",
-    "maps":        "https://maps.google.com",
-    "reddit":      "https://www.reddit.com",
-    "twitter":     "https://www.twitter.com",
-    "linkedin":    "https://www.linkedin.com",
-    "prime":       "https://www.primevideo.com",
-    "prime video": "https://www.primevideo.com",
-    "primevideo":  "https://www.primevideo.com",
-    "hotstar":     "https://www.hotstar.com",
-    "jio hotstar": "https://www.hotstar.com",
-    "jiohotstar":  "https://www.hotstar.com",
-    "bookmyshow":  "https://in.bookmyshow.com",
-    "bms":         "https://in.bookmyshow.com",
-    "abhibus":     "https://www.abhibus.com",
-    "redbus":      "https://www.redbus.in",
-    "irctc":       "https://www.irctc.co.in",
-}
-
-
 def normalize_url(value: str) -> str:
     """
     Normalizes a given URL or web query string into a canonical URL.
@@ -45,7 +21,7 @@ def normalize_url(value: str) -> str:
     - Angle brackets: `<https://example.com>` -> `https://example.com`
     - Quoted URLs: `"https://example.com"` or `'https://example.com'` -> `https://example.com`
     - Bare domains: `example.com` or `www.example.com` -> `https://example.com`
-    - Named shortcuts: `youtube` -> `https://www.youtube.com`, `github` -> `https://www.github.com`
+    - Bare search terms or platform names: dynamically routed to search engine
     - Trailing safe punctuation and surrounding whitespace.
 
     Args:
@@ -84,27 +60,21 @@ def normalize_url(value: str) -> str:
     raw = raw.strip("\"'` ")
 
     # 4. Strip trailing punctuation that is not part of a valid URL path
-    # e.g., trailing period, comma, semicolon, closing paren if unbalanced
     while raw and raw[-1] in ".,;:":
         raw = raw[:-1].strip()
 
     if raw.endswith(")") and "(" not in raw:
         raw = raw[:-1].strip()
 
-    # 5. Check named shortcuts (case-insensitive)
-    lower_raw = raw.lower()
-    if lower_raw in _NAMED_URLS:
-        return _NAMED_URLS[lower_raw]
-
-    # 6. Prepend scheme if missing
+    # 5. Prepend scheme if missing or route bare named platforms to search engine
     if not raw.startswith(("http://", "https://", "about:", "chrome://", "file://")):
-        # If it looks like a domain (e.g. example.com, www.zeoranger.co.uk)
+        # If it looks like a domain (e.g. example.com, www.example.co.uk)
         if "." in raw and not raw.startswith("/"):
             raw = "https://" + raw
         else:
-            # If no dot, check named urls again or default to https
-            if lower_raw in _NAMED_URLS:
-                return _NAMED_URLS[lower_raw]
-            raw = "https://" + raw
+            # If no dot and no protocol, route to search engine query
+            clean_term = urllib.parse.quote_plus(raw)
+            return f"https://www.google.com/search?q={clean_term}"
 
     return raw
+

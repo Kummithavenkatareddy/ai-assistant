@@ -29,6 +29,9 @@ def get_provider(provider_name: Optional[str] = None) -> BaseProvider:
         return GeminiProvider()
     elif provider_name == "openrouter":
         return OpenRouterProvider()
+    elif provider_name in ("xai", "grok"):
+        from providers.llm.xai_provider import XAIProvider
+        return XAIProvider()
     elif provider_name == "openai":
         return OpenAIProvider()
     else:

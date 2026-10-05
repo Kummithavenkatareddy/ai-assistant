@@ -16,6 +16,9 @@ from execution.adapters.browser import (
     BrowserSearchTool,
     BrowserBusSearchTool,
     BrowserExtractResultsTool,
+    BrowserClickTool,
+    BrowserTypeTool,
+    BrowserSelectTool,
 )
 from execution.adapters.terminal import TerminalExecuteTool
 from execution.adapters.files import (
@@ -59,6 +62,9 @@ def create_default_tool_registry() -> ToolRegistry:
     registry.register(BrowserSearchTool())
     registry.register(BrowserBusSearchTool())
     registry.register(BrowserExtractResultsTool())
+    registry.register(BrowserClickTool())
+    registry.register(BrowserTypeTool())
+    registry.register(BrowserSelectTool())
 
     # Weather
     from execution.adapters.weather import WeatherQueryTool

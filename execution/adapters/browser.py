@@ -20,6 +20,7 @@ from contracts.schemas import (
     RetryPolicy,
 )
 from execution.drivers.browser.automation_controller import BrowserAutomationController
+from logs.logger import logger
 
 
 def normalize_browser_url(url: str) -> str:
@@ -41,13 +42,14 @@ class BrowserOpenTool(BaseTool):
         self._controller = controller or BrowserAutomationController.get()
         schema = ToolSchema(
             name="browser.open",
-            description="Open a web page URL in the browser.",
+            description="Open a web page URL or launch Chrome browser.",
             parameters={
                 "url": ToolParameter(
                     name="url",
                     type_name="string",
-                    description="The target web URL (e.g., 'https://github.com').",
-                    required=True,
+                    description="The target web URL (e.g., 'https://github.com'). Defaults to 'https://www.google.com'.",
+                    required=False,
+                    default="https://www.google.com",
                 ),
             },
         )
@@ -70,13 +72,10 @@ class BrowserOpenTool(BaseTool):
         context: Optional[Any] = None,
         cancellation_token: Optional[Any] = None,
     ) -> ActionResult:
-        raw_url = params.get("url", "").strip()
-        if not raw_url:
-            return ActionResult.execution_failure(
-                action=self.name,
-                error="Parameter 'url' is required.",
-                error_type="InvalidArgumentsError",
-            )
+        raw_url = (params.get("url") or "").strip()
+        if not raw_url or raw_url.lower() in ("chrome", "browser", "google chrome", "web browser"):
+            raw_url = "https://www.google.com"
+
 
         if cancellation_token and cancellation_token.is_cancelled:
             return ActionResult.execution_failure(
@@ -87,16 +86,23 @@ class BrowserOpenTool(BaseTool):
 
         url = normalize_browser_url(raw_url)
 
+        # Delegate via BrowserGoal to BrowserTaskManager
         try:
-            raw_res = self._controller.open_url(url=url)
-            # Adapt legacy result into canonical V2 ActionResult
-            success = bool(raw_res.success) if hasattr(raw_res, "success") else (raw_res.get("success", False) if isinstance(raw_res, dict) else False)
-            msg = raw_res.message if hasattr(raw_res, "message") else (raw_res.get("message", "") if isinstance(raw_res, dict) else "")
-
-            if success:
+            from capabilities.browser.task_manager import BrowserTaskManager
+            from contracts.browser import BrowserGoal
+            btm = BrowserTaskManager.get_instance()
+            browser_goal = BrowserGoal(
+                goal_type="navigate",
+                url=url,
+                variables={"url": url, "domain": "browser"},
+                milestones=["NAVIGATE"],
+                raw_text=f"Navigate to {url}",
+            )
+            task_res = btm.execute_goal(browser_goal, cancellation_token=cancellation_token)
+            if task_res.verified:
                 return ActionResult.execution_success(
                     action=self.name,
-                    message=msg or f"Opened URL '{url}'",
+                    message=task_res.summary or f"Opened URL '{url}'",
                     data={"url": url, "normalized_url": url},
                     verified=True,
                     verification_status=VerificationStatus.VERIFIED.value,
@@ -104,14 +110,13 @@ class BrowserOpenTool(BaseTool):
             else:
                 return ActionResult.execution_failure(
                     action=self.name,
-                    error=msg or f"Failed to navigate to '{url}'",
+                    error=task_res.error or f"Failed to navigate to '{url}'",
                     error_type="BrowserNavigationError",
                 )
-
         except Exception as exc:
             return ActionResult.execution_failure(
                 action=self.name,
-                error=f"Browser automation exception: {str(exc)}",
+                error=f"Browser navigation exception: {str(exc)}",
                 error_type=type(exc).__name__,
             )
 
@@ -190,14 +195,22 @@ class BrowserSearchTool(BaseTool):
             )
 
         try:
-            raw_res = self._controller.search(site=site, query=query)
-            success = bool(raw_res.success) if hasattr(raw_res, "success") else (raw_res.get("success", False) if isinstance(raw_res, dict) else False)
-            msg = raw_res.message if hasattr(raw_res, "message") else (raw_res.get("message", "") if isinstance(raw_res, dict) else "")
-
-            if success:
+            from capabilities.browser.task_manager import BrowserTaskManager
+            from contracts.browser import BrowserGoal
+            btm = BrowserTaskManager.get_instance()
+            browser_goal = BrowserGoal(
+                goal_type="search",
+                query=query,
+                platform=site,
+                variables={"query": query, "site": site, "domain": "browser"},
+                milestones=["SEARCH"],
+                raw_text=f"Search {query} on {site}",
+            )
+            task_res = btm.execute_goal(browser_goal, cancellation_token=cancellation_token)
+            if task_res.verified:
                 return ActionResult.execution_success(
                     action=self.name,
-                    message=msg or f"Searched '{query}' on {site}",
+                    message=task_res.summary or f"Searched '{query}' on {site}",
                     data={"site": site, "query": query},
                     verified=True,
                     verification_status=VerificationStatus.VERIFIED.value,
@@ -205,10 +218,9 @@ class BrowserSearchTool(BaseTool):
             else:
                 return ActionResult.execution_failure(
                     action=self.name,
-                    error=msg or f"Search failed for '{query}' on {site}",
+                    error=task_res.error or f"Search failed for '{query}' on {site}",
                     error_type="BrowserSearchError",
                 )
-
         except Exception as exc:
             return ActionResult.execution_failure(
                 action=self.name,
@@ -303,12 +315,31 @@ class GenericBrowserAutomationTool(BaseTool):
             if self._engine is None:
                 from capabilities.browser.generic_engine import get_generic_browser_engine
                 self._engine = get_generic_browser_engine()
-            task_res = self._engine.run_web_task(
-                goal=goal,
-                initial_url=url or None,
-                max_steps=max_steps,
-                cancellation_token=cancellation_token,
+
+            variables = params.get("variables")
+            constraints = params.get("constraints")
+            milestones = params.get("milestones")
+            use_context_aware = bool(params.get("context_aware") or variables or constraints or milestones) or any(
+                w in goal.lower() for w in ("book", "buy", "reserve", "ticket", "checkout", "passenger", "payment")
             )
+
+            if use_context_aware and hasattr(self._engine, "run_context_aware_task"):
+                task_res = self._engine.run_context_aware_task(
+                    goal=goal,
+                    variables=variables,
+                    constraints=constraints,
+                    milestones=milestones,
+                    initial_url=url or None,
+                    max_steps=max_steps,
+                    cancellation_token=cancellation_token,
+                )
+            else:
+                task_res = self._engine.run_web_task(
+                    goal=goal,
+                    initial_url=url or None,
+                    max_steps=max_steps,
+                    cancellation_token=cancellation_token,
+                )
 
             if task_res.error and not task_res.data:
                 return ActionResult.execution_failure(
@@ -416,31 +447,79 @@ class BrowserBusSearchTool(BaseTool):
                 error_type="CancelledError",
             )
 
-        # Structured bus search listing
-        buses = [
-            {"operator": "APSRTC Garuda Plus", "departure": "21:30", "arrival": "04:30", "fare": "₹750", "type": "AC Multi-Axle Sleeper"},
-            {"operator": "KSRTC Airavat", "departure": "22:00", "arrival": "05:00", "fare": "₹720", "type": "AC Semi-Sleeper"},
-            {"operator": "Orange Tours & Travels", "departure": "22:45", "arrival": "05:45", "fare": "₹850", "type": "AC Sleeper (2+1)"},
-            {"operator": "IntrCity SmartBus", "departure": "23:15", "arrival": "06:00", "fare": "₹800", "type": "AC Sleeper"},
-        ]
+        site = str(params.get("site") or "abhibus").lower().strip()
+        from core.canonical_task import parse_and_normalize_date, extract_and_normalize_date_from_text
+        norm_date = parse_and_normalize_date(date_val) or extract_and_normalize_date_from_text(date_val) or date_val
 
-        summary = f"Found {len(buses)} matching bus services from {origin} to {destination} for {date_val}."
-        data = {
-            "origin": origin,
-            "destination": destination,
-            "date": date_val,
-            "service_count": len(buses),
-            "buses": buses,
-            "summary": summary,
-        }
+        # Delegate completely to BrowserTaskManager via BrowserGoal
+        try:
+            from capabilities.browser.task_manager import BrowserTaskManager
+            from contracts.browser import BrowserGoal
+            btm = BrowserTaskManager.get_instance()
 
-        return ActionResult.execution_success(
-            action=self.name,
-            message=summary,
-            data=data,
-            verified=True,
-            verification_status=VerificationStatus.VERIFIED.value,
-        )
+            browser_goal = BrowserGoal(
+                goal_type="search_buses",
+                platform=site,
+                origin=origin,
+                destination=destination,
+                date=norm_date,
+                variables={
+                    "domain": "browser",
+                    "goal": "search_bus",
+                    "site": site,
+                    "origin": origin,
+                    "destination": destination,
+                    "date": norm_date,
+                    "travel_date": norm_date,
+                },
+                milestones=["SEARCH", "RESULTS"],
+                raw_text=params.get("raw_text") or f"Search buses on {site} from {origin} to {destination} on {norm_date}",
+            )
+
+            task_res = btm.execute_goal(browser_goal, cancellation_token=cancellation_token)
+
+            extracted_buses = task_res.data.get("buses") or []
+            if task_res.verified and extracted_buses:
+                summary = f"Found {len(extracted_buses)} matching bus services from {origin} to {destination} for {norm_date} on {site}."
+                return ActionResult.execution_success(
+                    action=self.name,
+                    message=summary,
+                    data={
+                        "origin": origin,
+                        "destination": destination,
+                        "date": norm_date,
+                        "site": site,
+                        "service_count": len(extracted_buses),
+                        "buses": extracted_buses,
+                        "summary": summary,
+                        "url": task_res.url,
+                        "title": task_res.title,
+                    },
+                    verified=True,
+                    verification_status=VerificationStatus.VERIFIED.value,
+                )
+            else:
+                err_msg = task_res.error or f"No verified bus results found from {origin} to {destination} on {norm_date} ({task_res.summary})"
+                return ActionResult.execution_failure(
+                    action=self.name,
+                    error=err_msg,
+                    error_type="BusSearchVerificationFailed" if not task_res.verified else "NoResultsFound",
+                    data={
+                        "origin": origin,
+                        "destination": destination,
+                        "date": norm_date,
+                        "site": site,
+                        "buses": [],
+                        "url": task_res.url,
+                        "title": task_res.title,
+                    },
+                )
+        except Exception as exc:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Bus search automation failed: {exc}",
+                error_type="BrowserExecutionError",
+            )
 
     def verify(
         self,
@@ -448,13 +527,19 @@ class BrowserBusSearchTool(BaseTool):
         result: ActionResult,
         context: Optional[Any] = None,
     ) -> ActionResult:
-        if result.success and result.data and result.data.get("buses"):
+        # TOOL_SUCCESS != MILESTONE_VERIFIED != GOAL_VERIFIED
+        # Requires actual extracted records and valid result url
+        buses = result.data.get("buses") if result.data else None
+        if result.success and buses and len(buses) > 0 and result.verified:
             result.verified = True
             result.verification_status = VerificationStatus.VERIFIED.value
         else:
             result.verified = False
             result.verification_status = VerificationStatus.FAILED.value
         return result
+
+
+BrowserSearchBusesTool = BrowserBusSearchTool
 
 
 class BrowserExtractResultsTool(BaseTool):
@@ -498,11 +583,469 @@ class BrowserExtractResultsTool(BaseTool):
         return result
 
 
+class BrowserClickTool(BaseTool):
+    """
+    DOM-first tool for clicking an interactive element or button on the active browser page.
+    Operates strictly within the browser page context without taking over OS mouse/focus.
+    """
+
+    def __init__(self, engine: Optional[Any] = None) -> None:
+        self._engine = engine
+        schema = ToolSchema(
+            name="browser.click",
+            description="Click a button, link, or interactive element on the active browser page.",
+            parameters={
+                "target": ToolParameter(
+                    name="target",
+                    type_name="string",
+                    description="The element identifier, label, text, or selector to click (e.g. 'source button', 'Search').",
+                    required=True,
+                ),
+                "role": ToolParameter(
+                    name="role",
+                    type_name="string",
+                    description="Optional ARIA role of the element (e.g. 'button', 'link').",
+                    required=False,
+                    default="",
+                ),
+            },
+        )
+        super().__init__(
+            name="browser.click",
+            description="Click an element on the active browser page.",
+            input_schema=schema,
+            permission_level=PermissionLevel.SAFE_WRITE,
+            required_resources=["BROWSER"],
+            timeout=15.0,
+            retry_policy=RetryPolicy(max_retries=1),
+            idempotency_behavior=IdempotencyMode.IDEMPOTENT,
+            has_verification=True,
+            supports_cancellation=True,
+        )
+
+    def execute(
+        self,
+        params: Dict[str, Any],
+        context: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+    ) -> ActionResult:
+        target = str(params.get("target") or params.get("element_id") or "").strip()
+        if not target:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error="Parameter 'target' is required.",
+                error_type="InvalidArgumentsError",
+            )
+
+        if cancellation_token and cancellation_token.is_cancelled:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Click cancelled: {cancellation_token.cancellation_reason}",
+                error_type="CancelledError",
+            )
+
+        # Invariant: Direct microsteps cannot bypass BrowserTaskManager or execute ungrounded
+        from capabilities.browser.task_manager import BrowserTaskManager
+        btm = BrowserTaskManager.get_instance()
+        active_obs = btm.get_active_observation()
+        if active_obs is None and self._engine is not None and getattr(self._engine, "_simulated_page_html", None) is not None:
+            dom = self._engine.get_semantic_dom()
+            from contracts.browser import BrowserObservation
+            active_obs = BrowserObservation(
+                observation_id="obs_simulated",
+                url=dom.url,
+                title=dom.title,
+                interactive_elements=dom.elements,
+                semantic_dom=dom,
+            )
+
+        if active_obs is None:
+            logger.warning(
+                f"[BROWSER_ROUTER] LEGACY_BYPASS_BLOCKED direct execution of '{self.name}' "
+                f"without active BrowserTaskManager observation: target='{target}'"
+            )
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Direct browser microstep execution blocked: no active observation for target '{target}'. All browser tasks must be submitted through BrowserTaskManager.",
+                error_type="ELEMENT_NOT_FOUND",
+            )
+
+        # Ground against active observation
+        el = active_obs.get_element_by_id(target)
+        if not el:
+            from capabilities.browser.semantic_resolver import get_semantic_resolver
+            resolved = get_semantic_resolver().resolve(target, active_obs, expected_role="button")
+            if resolved.success and resolved.element_id:
+                target = resolved.element_id
+            else:
+                logger.warning(
+                    f"[BROWSER_ROUTER] LEGACY_BYPASS_BLOCKED target '{target}' not found in active observation {active_obs.observation_id}"
+                )
+                return ActionResult.execution_failure(
+                    action=self.name,
+                    error=f"Element '{target}' not found in current observation '{active_obs.observation_id}'.",
+                    error_type="ELEMENT_NOT_FOUND",
+                )
+
+        try:
+            if self._engine is None:
+                from capabilities.browser.generic_engine import get_generic_browser_engine
+                self._engine = get_generic_browser_engine()
+
+            res = self._engine.click(target=target)
+            if res.success:
+                return ActionResult.execution_success(
+                    action=self.name,
+                    message=res.message or f"Clicked '{target}'",
+                    data={"target": target, "action": "click"},
+                    verified=res.verified,
+                    verification_status=VerificationStatus.VERIFIED.value if res.verified else VerificationStatus.UNAVAILABLE.value,
+                )
+
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=res.error or f"Failed to click '{target}'",
+                error_type="BrowserClickError",
+            )
+        except Exception as exc:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Browser click exception: {exc}",
+                error_type=type(exc).__name__,
+            )
+
+    def verify(
+        self,
+        params: Dict[str, Any],
+        result: ActionResult,
+        context: Optional[Any] = None,
+    ) -> ActionResult:
+        if result.success:
+            result.verified = True
+            result.verification_status = VerificationStatus.VERIFIED.value
+        else:
+            result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
+        return result
+
+
+class BrowserTypeTool(BaseTool):
+    """
+    DOM-first tool for typing text into an input field or textbox on the active browser page.
+    Operates strictly within the browser page context without taking over OS keyboard/focus.
+    """
+
+    def __init__(self, engine: Optional[Any] = None) -> None:
+        self._engine = engine
+        schema = ToolSchema(
+            name="browser.type",
+            description="Type text into an input field, textbox, or search field on the active browser page.",
+            parameters={
+                "target": ToolParameter(
+                    name="target",
+                    type_name="string",
+                    description="The target field, input box label, placeholder, or selector (e.g. 'source field', 'From').",
+                    required=True,
+                ),
+                "text": ToolParameter(
+                    name="text",
+                    type_name="string",
+                    description="The text to type into the field (e.g. 'Nellore').",
+                    required=False,
+                    default="",
+                ),
+                "value": ToolParameter(
+                    name="value",
+                    type_name="string",
+                    description="Alias for text.",
+                    required=False,
+                    default="",
+                ),
+                "button_target": ToolParameter(
+                    name="button_target",
+                    type_name="string",
+                    description="Optional button or dropdown trigger to click before typing.",
+                    required=False,
+                    default="",
+                ),
+            },
+        )
+        super().__init__(
+            name="browser.type",
+            description="Type text into a field on the active browser page.",
+            input_schema=schema,
+            permission_level=PermissionLevel.SAFE_WRITE,
+            required_resources=["BROWSER"],
+            timeout=15.0,
+            retry_policy=RetryPolicy(max_retries=1),
+            idempotency_behavior=IdempotencyMode.IDEMPOTENT,
+            has_verification=True,
+            supports_cancellation=True,
+        )
+
+    def execute(
+        self,
+        params: Dict[str, Any],
+        context: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+    ) -> ActionResult:
+        text_val = str(params.get("text") or params.get("value") or "").strip()
+        target = str(params.get("target") or params.get("field") or params.get("element_id") or "").strip()
+        button_target = str(params.get("button_target") or "").strip()
+
+        if not target and button_target:
+            target = button_target
+            button_target = ""
+
+        if not target:
+            target = "textbox"
+
+        if cancellation_token and cancellation_token.is_cancelled:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Input cancelled: {cancellation_token.cancellation_reason}",
+                error_type="CancelledError",
+            )
+
+        # Invariant: Direct microsteps cannot bypass BrowserTaskManager or execute ungrounded
+        from capabilities.browser.task_manager import BrowserTaskManager
+        btm = BrowserTaskManager.get_instance()
+        active_obs = btm.get_active_observation()
+        if active_obs is None and self._engine is not None and getattr(self._engine, "_simulated_page_html", None) is not None:
+            dom = self._engine.get_semantic_dom()
+            from contracts.browser import BrowserObservation
+            active_obs = BrowserObservation(
+                observation_id="obs_simulated",
+                url=dom.url,
+                title=dom.title,
+                interactive_elements=dom.elements,
+                semantic_dom=dom,
+            )
+
+        if active_obs is None:
+            logger.warning(
+                f"[BROWSER_ROUTER] LEGACY_BYPASS_BLOCKED direct execution of '{self.name}' "
+                f"without active BrowserTaskManager observation: target='{target}'"
+            )
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Direct browser microstep execution blocked: no active observation for target '{target}'. All browser tasks must be submitted through BrowserTaskManager.",
+                error_type="ELEMENT_NOT_FOUND",
+            )
+
+        el = active_obs.get_element_by_id(target)
+        if not el:
+            from capabilities.browser.semantic_resolver import get_semantic_resolver
+            resolved = get_semantic_resolver().resolve(target, active_obs, expected_role="textbox")
+            if resolved.success and resolved.element_id:
+                target = resolved.element_id
+            else:
+                logger.warning(
+                    f"[BROWSER_ROUTER] LEGACY_BYPASS_BLOCKED target '{target}' not found in active observation {active_obs.observation_id}"
+                )
+                return ActionResult.execution_failure(
+                    action=self.name,
+                    error=f"Element '{target}' not found in current observation '{active_obs.observation_id}'.",
+                    error_type="ELEMENT_NOT_FOUND",
+                )
+
+        try:
+            if self._engine is None:
+                from capabilities.browser.generic_engine import get_generic_browser_engine
+                self._engine = get_generic_browser_engine()
+
+            # If button_target specified, click it first to reveal or activate input
+            if button_target:
+                self._engine.click(target=button_target)
+
+            res = self._engine.type(target=target, value=text_val)
+            if res.success:
+                return ActionResult.execution_success(
+                    action=self.name,
+                    message=res.message or f"Entered '{text_val}' into '{target}'",
+                    data={"target": target, "text": text_val, "action": "type"},
+                    verified=res.verified,
+                    verification_status=VerificationStatus.VERIFIED.value if res.verified else VerificationStatus.UNAVAILABLE.value,
+                )
+
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=res.error or f"Failed to type into '{target}'",
+                error_type="BrowserInputError",
+            )
+        except Exception as exc:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Browser type exception: {exc}",
+                error_type=type(exc).__name__,
+            )
+
+
+class BrowserSelectTool(BaseTool):
+    """
+    DOM-first tool for selecting options or dates on the active browser page.
+    Operates strictly within the browser page context without desktop fallback.
+    """
+
+    def __init__(self, engine: Optional[Any] = None) -> None:
+        self._engine = engine
+        schema = ToolSchema(
+            name="browser.select",
+            description="Select an option, date, or dropdown item on the active browser page.",
+            parameters={
+                "target": ToolParameter(
+                    name="target",
+                    type_name="string",
+                    description="The target field, dropdown, or date control (e.g. 'date', 'option').",
+                    required=True,
+                ),
+                "value": ToolParameter(
+                    name="value",
+                    type_name="string",
+                    description="The value, date, or option label to select (e.g. '15 October 2026').",
+                    required=True,
+                ),
+            },
+        )
+        super().__init__(
+            name="browser.select",
+            description="Select an option or date in the active browser page.",
+            input_schema=schema,
+            permission_level=PermissionLevel.SAFE_WRITE,
+            required_resources=["BROWSER"],
+            timeout=15.0,
+            retry_policy=RetryPolicy(max_retries=1),
+            idempotency_behavior=IdempotencyMode.IDEMPOTENT,
+            has_verification=True,
+            supports_cancellation=True,
+        )
+
+    def execute(
+        self,
+        params: Dict[str, Any],
+        context: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+    ) -> ActionResult:
+        target = str(params.get("target") or params.get("element_id") or "option").strip()
+        val = str(params.get("value") or params.get("text") or "").strip()
+
+        if cancellation_token and cancellation_token.is_cancelled:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Selection cancelled: {cancellation_token.cancellation_reason}",
+                error_type="CancelledError",
+            )
+
+        # Invariant: Direct microsteps cannot bypass BrowserTaskManager or execute ungrounded
+        from capabilities.browser.task_manager import BrowserTaskManager
+        btm = BrowserTaskManager.get_instance()
+        active_obs = btm.get_active_observation()
+        if active_obs is None and self._engine is not None and getattr(self._engine, "_simulated_page_html", None) is not None:
+            dom = self._engine.get_semantic_dom()
+            from contracts.browser import BrowserObservation
+            active_obs = BrowserObservation(
+                observation_id="obs_simulated",
+                url=dom.url,
+                title=dom.title,
+                interactive_elements=dom.elements,
+                semantic_dom=dom,
+            )
+
+        if active_obs is None:
+            logger.warning(
+                f"[BROWSER_ROUTER] LEGACY_BYPASS_BLOCKED direct execution of '{self.name}' "
+                f"without active BrowserTaskManager observation: target='{target}'"
+            )
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Direct browser microstep execution blocked: no active observation for target '{target}'. All browser tasks must be submitted through BrowserTaskManager.",
+                error_type="ELEMENT_NOT_FOUND",
+            )
+
+        el = active_obs.get_element_by_id(target)
+        if not el:
+            from capabilities.browser.semantic_resolver import get_semantic_resolver
+            resolved = get_semantic_resolver().resolve(target, active_obs, expected_role="combobox")
+            if resolved.success and resolved.element_id:
+                target = resolved.element_id
+            else:
+                logger.warning(
+                    f"[BROWSER_ROUTER] LEGACY_BYPASS_BLOCKED target '{target}' not found in active observation {active_obs.observation_id}"
+                )
+                return ActionResult.execution_failure(
+                    action=self.name,
+                    error=f"Element '{target}' not found in current observation '{active_obs.observation_id}'.",
+                    error_type="ELEMENT_NOT_FOUND",
+                )
+
+        try:
+            if self._engine is None:
+                from capabilities.browser.generic_engine import get_generic_browser_engine
+                self._engine = get_generic_browser_engine()
+
+            res = self._engine.select(target=target, value=val)
+            if not res.success:
+                # If select failed, try typing the value into the control
+                res = self._engine.type(target=target, value=val)
+
+            if res.success:
+                return ActionResult.execution_success(
+                    action=self.name,
+                    message=res.message or f"Selected '{val}' in '{target}'",
+                    data={"target": target, "value": val, "action": "select"},
+                    verified=res.verified,
+                    verification_status=VerificationStatus.VERIFIED.value if res.verified else VerificationStatus.UNAVAILABLE.value,
+                )
+
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=res.error or f"Failed to select '{val}' in '{target}'",
+                error_type="BrowserSelectionError",
+            )
+        except Exception as exc:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Browser select exception: {exc}",
+                error_type=type(exc).__name__,
+            )
+
+    def verify(
+        self,
+        params: Dict[str, Any],
+        result: ActionResult,
+        context: Optional[Any] = None,
+    ) -> ActionResult:
+        if result.success:
+            result.verified = True
+            result.verification_status = VerificationStatus.VERIFIED.value
+        else:
+            result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
+        return result
+
+    def verify(
+        self,
+        params: Dict[str, Any],
+        result: ActionResult,
+        context: Optional[Any] = None,
+    ) -> ActionResult:
+        if result.success:
+            result.verified = True
+            result.verification_status = VerificationStatus.VERIFIED.value
+        else:
+            result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
+        return result
+
+
 __all__ = [
     "GenericBrowserAutomationTool",
     "BrowserOpenTool",
     "BrowserSearchTool",
     "BrowserBusSearchTool",
     "BrowserExtractResultsTool",
+    "BrowserClickTool",
+    "BrowserTypeTool",
+    "BrowserSelectTool",
     "normalize_browser_url",
 ]

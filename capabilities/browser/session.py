@@ -71,7 +71,11 @@ class BrowserSession:
     def ensure_connected(self) -> bool:
         """
         Ensures a Playwright/CDP session is active.
-        Prioritizes connecting to an already open Chrome instance via CDP.
+
+        RUNTIME_BROWSER_MODE:
+          Only connects to Chrome via CDP (connect_over_cdp).
+          Never calls chromium.launch() — that is TEST_BROWSER_MODE.
+          Returns False if CDP is not reachable; caller must surface a controlled error.
         """
         if self.context:
             try:
@@ -81,7 +85,7 @@ class BrowserSession:
             except Exception:
                 logger.debug("[BROWSER][SESSION] Active page disconnected, re-establishing session.")
 
-        # 1. Try connecting via Playwright connect_over_cdp
+        # Connect via Playwright connect_over_cdp (RUNTIME_BROWSER_MODE only)
         try:
             from playwright.sync_api import sync_playwright
             if not self.playwright:
@@ -92,36 +96,50 @@ class BrowserSession:
                 contexts = self.browser.contexts
                 self.context = contexts[0] if contexts else self.browser.new_context()
                 pages = self.context.pages
-                self.active_page = pages[-1] if pages else self.context.new_page()
+                # Use last visible page — never pages[0] blindly; prefer non-blank
+                for p in reversed(pages):
+                    try:
+                        if p.url not in ("about:blank", "", "data:,"):
+                            self.active_page = p
+                            break
+                    except Exception:
+                        pass
+                if not self.active_page and pages:
+                    self.active_page = pages[-1]
+                if not self.active_page:
+                    self.active_page = self.context.new_page()
                 self.is_cdp_connected = True
                 logger.info("[BROWSER][SESSION] Connected to Chrome via CDP.")
                 return True
             except Exception as cdp_err:
                 logger.debug(f"[BROWSER][SESSION] Direct CDP connect failed: {cdp_err}")
 
-            # 2. Check deduplication via existing Windows Chrome processes
-            try:
-                from execution.drivers.browser.deduplication import find_existing_browser_target
-                target_info = find_existing_browser_target("")
-                if target_info.get("found") and target_info.get("hwnd"):
-                    self.hwnd = target_info["hwnd"]
-            except Exception:
-                pass
-
-            # 3. Fallback: Launch Playwright managed browser
-            if not self.browser:
-                logger.info("[BROWSER][SESSION] Launching managed Chromium instance.")
-                self.browser = self.playwright.chromium.launch(headless=False, args=["--start-maximized"])
-                self.context = self.browser.new_context(no_viewport=True)
-                self.active_page = self.context.new_page()
-                self.is_cdp_connected = False
-                return True
+            # RUNTIME_BROWSER_MODE: Do NOT fall back to chromium.launch().
+            # If CDP is unavailable, the caller should surface the failure
+            # and let ChromeCDPSessionManager handle Case B/C recovery.
+            logger.error(
+                "[BROWSER][SESSION] RUNTIME_BROWSER_MODE: CDP not available. "
+                "Not launching a separate Playwright Chromium. "
+                "Ensure Chrome is running with --remote-debugging-port=9222 "
+                f"or set CHROME_CDP_URL (currently: {CDP_ENDPOINT})."
+            )
+            if self.playwright:
+                try:
+                    self.playwright.stop()
+                except Exception:
+                    pass
+                self.playwright = None
+            return False
 
         except Exception as exc:
             logger.error(f"[BROWSER][SESSION] Failed to ensure browser connection: {exc}")
+            if self.playwright:
+                try:
+                    self.playwright.stop()
+                except Exception:
+                    pass
+                self.playwright = None
             return False
-
-        return True
 
     def find_or_reuse_tab(self, target_domain: str) -> Tuple[Any, bool]:
         """

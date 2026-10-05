@@ -222,12 +222,30 @@ def test_g_cross_workflow_isolation():
 # Test H: Bus search ("search buses from Bangalore to Nellore for 29 September")
 # ==============================================================================
 def test_h_bus_search():
-    orch = get_orchestrator()
-    graph = orch.plan_task_graph("search buses from Bangalore to Nellore for 29 September")
-    res = orch.execute_task_graph(graph, timeout=10.0)
-    assert res["status"] == "COMPLETED"
-    assert any(a["artifact_type"] == "structured_bus_results" for a in res["artifacts"])
-    assert "Bangalore to Nellore" in res["response_text"]
+    from capabilities.browser.task_manager import BrowserTaskManager
+    btm = BrowserTaskManager.get_instance()
+    mock_bus_html = """
+    <html>
+      <body>
+        <div class="service-card">
+          <span class="operator">APSRTC Garuda Plus</span>
+          <span class="fare">₹750</span>
+          <span class="departure">21:30</span>
+          <span class="arrival">04:30</span>
+        </div>
+      </body>
+    </html>
+    """
+    btm.set_mock_environment(mock_bus_html, url="https://www.abhibus.com/bus_search/Bangalore/Nellore/2026-09-29", title="AbhiBus Results")
+    try:
+        orch = get_orchestrator()
+        graph = orch.plan_task_graph("search buses from Bangalore to Nellore for 29 September")
+        res = orch.execute_task_graph(graph, timeout=10.0)
+        assert res["status"] == "COMPLETED"
+        assert any(a["artifact_type"] == "structured_bus_results" for a in res["artifacts"])
+        assert "Bangalore to Nellore" in res["response_text"]
+    finally:
+        btm.clear_mock_environment()
 
 
 # ==============================================================================

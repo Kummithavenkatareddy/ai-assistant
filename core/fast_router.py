@@ -231,8 +231,8 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
                 "required_resources": ["chrome_window", "DESKTOP_INPUT", "NETWORK"]
             }
 
-    # Match raw URLs e.g. "open https://..." or "open www...."
-    url_match = re.match(r"^(?:open|go to|visit)\s+(https?://\S+|www\.\S+|[\w-]+\.(?:com|org|io|dev|net|edu))\b", clean_text)
+    # Match raw URLs e.g. "open https://..." or "open www...." or "navigate to abhibus.com"
+    url_match = re.match(r"^(?:open|go to|visit|navigate to|browse to)\s+(https?://\S+|www\.\S+|[\w-]+\.(?:com|org|io|dev|net|edu|in|ai|co))\b", clean_text)
     if url_match:
         url_target = url_match.group(1)
         if not url_target.startswith("http"):
@@ -279,10 +279,11 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
         "play music", "unpause", "unpause spotify",
     }
     SPOTIFY_GENERIC_MUSIC_COMMANDS = {
-        "play songs", "play some songs", "play music", "play some music",
+        "play some songs", "play music", "play some music",
         "put on some music", "put on music", "play something",
         "play a song", "play any song", "start music", "start playing music"
     }
+
     SPOTIFY_NEXT_COMMANDS = {
         "next", "next song", "next track",
         "play next", "play next song", "play next track",
@@ -397,8 +398,9 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
         "spotify", "music", "the music", "result", "the first result", "first result", "the result",
         "next", "next song", "next track", "play next", "play next song", "play next track",
         "previous", "previous song", "previous track", "play previous", "play previous song", "play previous track", "prev",
-        "pause", "resume", "songs", "some songs", "something", "some music", "a song", "any song", "tracks"
+        "pause", "resume", "some songs", "something", "some music", "a song", "any song", "tracks"
     )
+
 
     query = None
     if m_spotify_compound:

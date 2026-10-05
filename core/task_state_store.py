@@ -114,7 +114,96 @@ class TaskStateStore:
                         state         TEXT NOT NULL DEFAULT 'WAITING_FOR_USER',
                         updated_at    REAL NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS browser_task_contexts (
+                        task_id                  TEXT PRIMARY KEY,
+                        goal_id                  TEXT NOT NULL DEFAULT '',
+                        browser_session_id       TEXT NOT NULL DEFAULT '',
+                        profile_id               TEXT NOT NULL DEFAULT '',
+                        context_id               TEXT NOT NULL DEFAULT '',
+                        task_tab_id              TEXT NOT NULL DEFAULT '',
+                        page_id                  TEXT NOT NULL DEFAULT '',
+                        goal                     TEXT NOT NULL DEFAULT '',
+                        status                   TEXT NOT NULL DEFAULT 'CREATED',
+                        current_milestone        TEXT NOT NULL DEFAULT '',
+                        completed_milestones     TEXT NOT NULL DEFAULT '[]',
+                        pending_milestones       TEXT NOT NULL DEFAULT '[]',
+                        variables                TEXT NOT NULL DEFAULT '{}',
+                        constraints              TEXT NOT NULL DEFAULT '{}',
+                        decisions                TEXT NOT NULL DEFAULT '[]',
+                        recent_actions           TEXT NOT NULL DEFAULT '[]',
+                        last_observation_summary TEXT NOT NULL DEFAULT '',
+                        last_verified_state      TEXT NOT NULL DEFAULT '{}',
+                        checkpoints              TEXT NOT NULL DEFAULT '[]',
+                        pending_user_action      TEXT NOT NULL DEFAULT '{}',
+                        recovery_state           TEXT NOT NULL DEFAULT '{}',
+                        current_url              TEXT NOT NULL DEFAULT '',
+                        current_page_identity    TEXT NOT NULL DEFAULT '',
+                        active_tab_id            TEXT NOT NULL DEFAULT '',
+                        timestamps               TEXT NOT NULL DEFAULT '{}',
+                        page_interaction_mode    TEXT NOT NULL DEFAULT 'AGENT_CONTROLLED',
+                        destination_verification TEXT NOT NULL DEFAULT '{}',
+                        platform_discovery       TEXT NOT NULL DEFAULT '{}',
+                        observation_fingerprint  TEXT NOT NULL DEFAULT '',
+                        created_at               REAL NOT NULL,
+                        updated_at               REAL NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_btc_status
+                        ON browser_task_contexts(status);
+
+
+
+                    CREATE TABLE IF NOT EXISTS browser_task_checkpoints (
+                        checkpoint_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                        task_id             TEXT NOT NULL,
+                        milestone           TEXT NOT NULL DEFAULT '',
+                        state               TEXT NOT NULL DEFAULT '',
+                        variables           TEXT NOT NULL DEFAULT '{}',
+                        current_url         TEXT NOT NULL DEFAULT '',
+                        page_identity       TEXT NOT NULL DEFAULT '',
+                        decision            TEXT NOT NULL DEFAULT '{}',
+                        verification_result TEXT NOT NULL DEFAULT '{}',
+                        timestamp           REAL NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_btc_checkpoints_task
+                        ON browser_task_checkpoints(task_id);
+
+                    CREATE TABLE IF NOT EXISTS browser_task_events (
+                        event_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+                        task_id      TEXT NOT NULL,
+                        milestone    TEXT NOT NULL DEFAULT '',
+                        action       TEXT NOT NULL DEFAULT '',
+                        target       TEXT NOT NULL DEFAULT '',
+                        result       TEXT NOT NULL DEFAULT '',
+                        verification TEXT NOT NULL DEFAULT '{}',
+                        timestamp    REAL NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_bte_task
+                        ON browser_task_events(task_id);
                 """)
+                # Safe column migration for existing databases
+                try:
+                    cur = conn.execute("PRAGMA table_info(browser_task_contexts)")
+                    existing_cols = {row["name"] for row in cur.fetchall()}
+                    new_cols = {
+                        "profile_id": "TEXT NOT NULL DEFAULT ''",
+                        "context_id": "TEXT NOT NULL DEFAULT ''",
+                        "task_tab_id": "TEXT NOT NULL DEFAULT ''",
+                        "page_id": "TEXT NOT NULL DEFAULT ''",
+                        "page_interaction_mode": "TEXT NOT NULL DEFAULT 'AGENT_CONTROLLED'",
+                        "destination_verification": "TEXT NOT NULL DEFAULT '{}'",
+                        "platform_discovery": "TEXT NOT NULL DEFAULT '{}'",
+                        "observation_fingerprint": "TEXT NOT NULL DEFAULT ''",
+                    }
+                    for col_name, col_def in new_cols.items():
+                        if col_name not in existing_cols:
+                            conn.execute(f"ALTER TABLE browser_task_contexts ADD COLUMN {col_name} {col_def}")
+                except Exception as mig_err:
+                    logger.debug(f"[TaskStateStore] Column migration notice: {mig_err}")
+
                 logger.info(f"[TaskStateStore] Task lifecycle tables initialized at {self.db_path}")
 
     def record_task_created(
@@ -360,6 +449,288 @@ class TaskStateStore:
                     conn.execute("DELETE FROM pending_workflows WHERE workflow_id = ? OR task_id = ?", (workflow_id, workflow_id))
             except Exception as e:
                 logger.debug(f"[TaskStateStore] Failed to clear pending workflow: {e}")
+
+    # ----------------------------------------------------------------------
+    # Browser Task Context, Checkpoints, and Execution Events Persistence
+    # ----------------------------------------------------------------------
+
+    def save_browser_task_context(self, context: Any) -> bool:
+        """Persists or updates an authoritative BrowserTaskContext in SQLite."""
+        from contracts.browser import BrowserTaskContext
+        d = context.to_dict() if hasattr(context, "to_dict") else dict(context)
+        now = time.time()
+        task_id = d.get("task_id", "")
+        if not task_id:
+            logger.error("[TaskStateStore] Cannot save browser task context without task_id")
+            return False
+
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    conn.execute("""
+                        INSERT INTO browser_task_contexts (
+                            task_id, goal_id, browser_session_id, profile_id, context_id,
+                            task_tab_id, page_id, goal, status,
+                            current_milestone, completed_milestones, pending_milestones,
+                            variables, constraints, decisions, recent_actions,
+                            last_observation_summary, last_verified_state, checkpoints,
+                            pending_user_action, recovery_state, current_url,
+                            current_page_identity, active_tab_id, timestamps,
+                            page_interaction_mode, destination_verification, platform_discovery,
+                            observation_fingerprint, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(task_id) DO UPDATE SET
+                            goal_id = excluded.goal_id,
+                            browser_session_id = excluded.browser_session_id,
+                            profile_id = excluded.profile_id,
+                            context_id = excluded.context_id,
+                            task_tab_id = excluded.task_tab_id,
+                            page_id = excluded.page_id,
+                            goal = excluded.goal,
+                            status = excluded.status,
+                            current_milestone = excluded.current_milestone,
+                            completed_milestones = excluded.completed_milestones,
+                            pending_milestones = excluded.pending_milestones,
+                            variables = excluded.variables,
+                            constraints = excluded.constraints,
+                            decisions = excluded.decisions,
+                            recent_actions = excluded.recent_actions,
+                            last_observation_summary = excluded.last_observation_summary,
+                            last_verified_state = excluded.last_verified_state,
+                            checkpoints = excluded.checkpoints,
+                            pending_user_action = excluded.pending_user_action,
+                            recovery_state = excluded.recovery_state,
+                            current_url = excluded.current_url,
+                            current_page_identity = excluded.current_page_identity,
+                            active_tab_id = excluded.active_tab_id,
+                            timestamps = excluded.timestamps,
+                            page_interaction_mode = excluded.page_interaction_mode,
+                            destination_verification = excluded.destination_verification,
+                            platform_discovery = excluded.platform_discovery,
+                            observation_fingerprint = excluded.observation_fingerprint,
+                            updated_at = excluded.updated_at
+                    """, (
+                        task_id,
+                        d.get("goal_id", ""),
+                        d.get("browser_session_id", ""),
+                        d.get("profile_id", ""),
+                        d.get("context_id", ""),
+                        d.get("task_tab_id", ""),
+                        d.get("page_id", ""),
+                        d.get("goal", ""),
+                        d.get("status", "CREATED"),
+                        d.get("current_milestone", ""),
+                        json.dumps(d.get("completed_milestones", []), default=str),
+                        json.dumps(d.get("pending_milestones", []), default=str),
+                        json.dumps(d.get("variables", {}), default=str),
+                        json.dumps(d.get("constraints", {}), default=str),
+                        json.dumps(d.get("decisions", []), default=str),
+                        json.dumps(d.get("recent_actions", []), default=str),
+                        d.get("last_observation_summary", ""),
+                        json.dumps(d.get("last_verification") or d.get("last_verified_state", {}), default=str),
+                        json.dumps(d.get("checkpoints", []), default=str),
+                        json.dumps(d.get("pending_user_action") or {}, default=str),
+                        json.dumps({
+                            **d.get("recovery_state", {}),
+                            "_last_action": d.get("last_action"),
+                            "_last_action_result": d.get("last_action_result"),
+                            "_last_verification": d.get("last_verification"),
+                        }, default=str),
+                        d.get("current_url", ""),
+                        d.get("current_page_identity", ""),
+                        d.get("active_tab_id", ""),
+                        json.dumps(d.get("timestamps", {}), default=str),
+                        d.get("page_interaction_mode", "AGENT_CONTROLLED"),
+                        json.dumps(d.get("destination_verification") or {}, default=str),
+                        json.dumps(d.get("platform_discovery") or {}, default=str),
+                        d.get("observation_fingerprint", ""),
+                        d.get("timestamps", {}).get("created_at", now),
+                        now,
+                    ))
+                return True
+            except Exception as exc:
+                logger.error(f"[TaskStateStore] Failed to save browser task context {task_id}: {exc}", exc_info=True)
+                return False
+
+    def load_browser_task_context(self, task_id: str) -> Optional[Any]:
+        """Loads and reconstructs an authoritative BrowserTaskContext from SQLite."""
+        from contracts.browser import BrowserTaskContext
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute("SELECT * FROM browser_task_contexts WHERE task_id = ?", (task_id,))
+                    row = cur.fetchone()
+                    if not row:
+                        return None
+
+                    keys = row.keys()
+                    d = {
+                        "task_id": row["task_id"],
+                        "goal_id": row["goal_id"],
+                        "browser_session_id": row["browser_session_id"],
+                        "profile_id": row["profile_id"] if "profile_id" in keys and row["profile_id"] else None,
+                        "context_id": row["context_id"] if "context_id" in keys and row["context_id"] else None,
+                        "task_tab_id": row["task_tab_id"] if "task_tab_id" in keys and row["task_tab_id"] else None,
+                        "page_id": row["page_id"] if "page_id" in keys and row["page_id"] else None,
+                        "goal": row["goal"],
+                        "status": row["status"],
+                        "current_milestone": row["current_milestone"] or None,
+                        "completed_milestones": json.loads(row["completed_milestones"] or "[]"),
+                        "pending_milestones": json.loads(row["pending_milestones"] or "[]"),
+                        "variables": json.loads(row["variables"] or "{}"),
+                        "constraints": json.loads(row["constraints"] or "{}"),
+                        "decisions": json.loads(row["decisions"] or "[]"),
+                        "recent_actions": json.loads(row["recent_actions"] or "[]"),
+                        "last_observation_summary": row["last_observation_summary"] or "",
+                        "last_verified_state": json.loads(row["last_verified_state"] or "{}"),
+                        "last_verification": json.loads(row["last_verified_state"] or "{}"),
+                        "last_action": json.loads(row["recovery_state"] or "{}").get("_last_action"),
+                        "last_action_result": json.loads(row["recovery_state"] or "{}").get("_last_action_result"),
+                        "checkpoints": json.loads(row["checkpoints"] or "[]"),
+                        "pending_user_action": json.loads(row["pending_user_action"] or "{}") or None,
+                        "recovery_state": json.loads(row["recovery_state"] or "{}"),
+                        "current_url": row["current_url"] or "",
+                        "current_page_identity": row["current_page_identity"] or "",
+                        "active_tab_id": row["active_tab_id"] or "",
+                        "timestamps": json.loads(row["timestamps"] or "{}"),
+                        "page_interaction_mode": row["page_interaction_mode"] if "page_interaction_mode" in keys else "AGENT_CONTROLLED",
+                        "destination_verification": json.loads(row["destination_verification"] or "{}") if "destination_verification" in keys and row["destination_verification"] else None,
+                        "platform_discovery": json.loads(row["platform_discovery"] or "{}") if "platform_discovery" in keys and row["platform_discovery"] else None,
+                        "observation_fingerprint": row["observation_fingerprint"] if "observation_fingerprint" in keys else "",
+                    }
+                    return BrowserTaskContext.from_dict(d)
+
+            except Exception as exc:
+                logger.error(f"[TaskStateStore] Failed to load browser task context {task_id}: {exc}", exc_info=True)
+                return None
+
+    def record_browser_checkpoint(
+        self,
+        task_id: str,
+        milestone: str,
+        state: str,
+        variables: Optional[Dict[str, Any]] = None,
+        current_url: str = "",
+        page_identity: str = "",
+        decision: Optional[Dict[str, Any]] = None,
+        verification_result: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Records a persistent milestone checkpoint."""
+        now = time.time()
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute("""
+                        INSERT INTO browser_task_checkpoints (
+                            task_id, milestone, state, variables,
+                            current_url, page_identity, decision,
+                            verification_result, timestamp
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        task_id,
+                        milestone,
+                        state,
+                        json.dumps(variables or {}, default=str),
+                        current_url,
+                        page_identity,
+                        json.dumps(decision or {}, default=str),
+                        json.dumps(verification_result or {}, default=str),
+                        now,
+                    ))
+                    return cur.lastrowid
+            except Exception as exc:
+                logger.error(f"[TaskStateStore] Failed to record browser checkpoint for task {task_id}: {exc}", exc_info=True)
+                return -1
+
+    def get_browser_checkpoints(self, task_id: str) -> List[Dict[str, Any]]:
+        """Retrieves all checkpoints for a browser task ordered chronologically."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute("""
+                        SELECT * FROM browser_task_checkpoints
+                        WHERE task_id = ?
+                        ORDER BY checkpoint_id ASC
+                    """, (task_id,))
+                    rows = cur.fetchall()
+                    result = []
+                    for r in rows:
+                        result.append({
+                            "checkpoint_id": r["checkpoint_id"],
+                            "task_id": r["task_id"],
+                            "milestone": r["milestone"],
+                            "state": r["state"],
+                            "variables": json.loads(r["variables"] or "{}"),
+                            "current_url": r["current_url"],
+                            "page_identity": r["page_identity"],
+                            "decision": json.loads(r["decision"] or "{}"),
+                            "verification_result": json.loads(r["verification_result"] or "{}"),
+                            "timestamp": r["timestamp"],
+                        })
+                    return result
+            except Exception as exc:
+                logger.error(f"[TaskStateStore] Failed to get browser checkpoints for task {task_id}: {exc}")
+                return []
+
+    def record_browser_event(
+        self,
+        task_id: str,
+        milestone: str,
+        action: str,
+        target: str,
+        result: str,
+        verification: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Records a fine-grained execution event for browser task tracing."""
+        now = time.time()
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute("""
+                        INSERT INTO browser_task_events (
+                            task_id, milestone, action, target, result, verification, timestamp
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        task_id,
+                        milestone,
+                        action,
+                        target,
+                        result,
+                        json.dumps(verification or {}, default=str),
+                        now,
+                    ))
+                    return cur.lastrowid
+            except Exception as exc:
+                logger.debug(f"[TaskStateStore] Failed to record browser event: {exc}")
+                return -1
+
+    def get_browser_events(self, task_id: str) -> List[Dict[str, Any]]:
+        """Retrieves all execution events for a browser task ordered chronologically."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute("""
+                        SELECT * FROM browser_task_events
+                        WHERE task_id = ?
+                        ORDER BY event_id ASC
+                    """, (task_id,))
+                    rows = cur.fetchall()
+                    result = []
+                    for r in rows:
+                        result.append({
+                            "event_id": r["event_id"],
+                            "task_id": r["task_id"],
+                            "milestone": r["milestone"],
+                            "action": r["action"],
+                            "target": r["target"],
+                            "result": r["result"],
+                            "verification": json.loads(r["verification"] or "{}"),
+                            "timestamp": r["timestamp"],
+                        })
+                    return result
+            except Exception as exc:
+                logger.debug(f"[TaskStateStore] Failed to get browser events for task {task_id}: {exc}")
+                return []
 
 
 def get_task_state_store(db_path: Optional[str] = None) -> TaskStateStore:

@@ -11,14 +11,25 @@ from __future__ import annotations
 
 import re
 import html
+import html.parser
 import time
+import hashlib
 from typing import Dict, List, Optional, Any, Tuple
-from bs4 import BeautifulSoup, Tag, NavigableString
+
+try:
+    from bs4 import BeautifulSoup, Tag, NavigableString
+    HAS_BS4 = True
+except ImportError:
+    HAS_BS4 = False
+    BeautifulSoup = None
+    Tag = None
+    NavigableString = None
 
 from logs.logger import logger
 from contracts.browser import (
     SemanticElement,
     SemanticDOM,
+    BrowserObservation,
 )
 
 SENSITIVE_PATTERNS = re.compile(
@@ -26,11 +37,88 @@ SENSITIVE_PATTERNS = re.compile(
     re.IGNORECASE
 )
 
+# SAM agent overlay attribute — elements bearing this attribute MUST be excluded
+# from all interactive element extraction, accessibility candidates, and semantic matching.
+# This prevents SAM from accidentally clicking/typing into its own overlay.
+SAM_OVERLAY_ATTR = "data-sam-agent-overlay"
+
 INTERACTIVE_TAGS = {"input", "button", "select", "textarea", "a"}
 INTERACTIVE_ROLES = {
     "button", "textbox", "searchbox", "combobox", "link", "checkbox",
     "radio", "menuitem", "tab", "switch", "option"
 }
+
+
+class _StandardDOMParser(html.parser.HTMLParser):
+    """Zero-dependency HTML parser fallback when bs4 is unavailable."""
+    def __init__(self) -> None:
+        super().__init__()
+        self.elements: List[SemanticElement] = []
+        self.title: str = ""
+        self._in_title = False
+        self._in_skip = False
+        self._counter = 1
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        tag_l = tag.lower()
+        if tag_l in ("script", "style", "noscript", "svg", "path", "meta", "link"):
+            self._in_skip = True
+            return
+        if tag_l == "title":
+            self._in_title = True
+            return
+
+        attr_dict = {k: v or "" for k, v in attrs}
+
+        # Exclude SAM agent overlay elements from all processing
+        if attr_dict.get(SAM_OVERLAY_ATTR):
+            return
+
+        role = attr_dict.get("role", "").lower()
+        input_type = attr_dict.get("type", "").lower() if tag_l == "input" else ""
+        is_interactive = (
+            tag_l in INTERACTIVE_TAGS
+            or role in INTERACTIVE_ROLES
+            or attr_dict.get("onclick") is not None
+            or attr_dict.get("tabindex") in ("0", 0)
+        )
+        if is_interactive:
+            el_id_attr = attr_dict.get("id", "")
+            name_attr = attr_dict.get("name", "")
+            placeholder = attr_dict.get("placeholder", "").strip()
+            aria_label = attr_dict.get("aria-label", "").strip()
+            inferred_role = role or ("button" if tag_l == "button" else ("textbox" if tag_l == "input" else tag_l))
+            sel = f"#{el_id_attr}" if el_id_attr else (f"[name='{name_attr}']" if name_attr else tag_l)
+            is_sens = bool(SENSITIVE_PATTERNS.search(f"{el_id_attr} {name_attr} {placeholder}"))
+            val = "[REDACTED]" if is_sens else attr_dict.get("value", "")
+            el = SemanticElement(
+                element_id=f"e{self._counter}",
+                tag=tag_l,
+                role=inferred_role,
+                name=aria_label or placeholder or name_attr or el_id_attr,
+                label="",
+                placeholder=placeholder,
+                text="",
+                value=val,
+                selector=sel,
+                attributes=attr_dict,
+                is_sensitive=is_sens,
+            )
+            self._counter += 1
+            self.elements.append(el)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if tag_l in ("script", "style", "noscript", "svg", "path", "meta", "link"):
+            self._in_skip = False
+        elif tag_l == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_skip:
+            return
+        if self._in_title:
+            self.title += data
 
 
 class DOMAnalyzer:
@@ -48,6 +136,20 @@ class DOMAnalyzer:
         """
         if not html_content:
             return SemanticDOM(url=url, title=title, elements=[], raw_summary="Empty page")
+
+        if not HAS_BS4:
+            parser = _StandardDOMParser()
+            try:
+                parser.feed(html_content)
+            except Exception as pe:
+                logger.warning(f"[DOMAnalyzer] Standard parser warning: {pe}")
+            page_title = title or parser.title.strip()
+            return SemanticDOM(
+                url=url,
+                title=page_title,
+                elements=parser.elements,
+                raw_summary=f"Page with title '{page_title}' containing {len(parser.elements)} interactive elements.",
+            )
 
         soup = BeautifulSoup(html_content, "html.parser")
 
@@ -73,6 +175,14 @@ class DOMAnalyzer:
         # Find all interactive elements and relevant containers
         for tag in soup.find_all(True):
             if not isinstance(tag, Tag):
+                continue
+
+            # Exclude SAM agent overlay elements from all processing
+            # (data-sam-agent-overlay="true" marks the overlay host and its children)
+            if tag.get(SAM_OVERLAY_ATTR):
+                continue
+            # Also skip elements whose ancestor has the overlay attribute
+            if any(parent.get(SAM_OVERLAY_ATTR) for parent in tag.parents if hasattr(parent, 'get')):
                 continue
 
             tag_name = tag.name.lower()
@@ -228,7 +338,7 @@ class DOMAnalyzer:
 
         # 2. Extract repeated result cards / listings
         candidates: List[Tag] = []
-        for parent in soup.find_all(["ul", "ol", "div", "section"]):
+        for parent in soup.find_all(["ul", "ol", "div", "section", "main", "body"]):
             children = [c for c in parent.find_all(recursive=False) if isinstance(c, Tag) and len(c.get_text(strip=True)) > 10]
             if len(children) >= 2 and all(c.name in ("li", "div", "article", "section") for c in children[:2]):
                 candidates.append(parent)
@@ -324,6 +434,168 @@ class DOMAnalyzer:
                 parts.append("." + ".".join(valid_classes[:2]))
 
         return "".join(parts)
+
+    def analyze_observation(self, html_content: str, url: str = "", title: str = "", obs_id: Optional[str] = None) -> BrowserObservation:
+        """
+        Parses live web content into a compact, semantic BrowserObservation.
+        Infers page_type, extracts forms, selected values, dialogs, errors, and stable fingerprint.
+        Optionally scopes interactive elements with an authoritative obs_id.
+        """
+        dom = self.analyze(html_content, url=url, title=title)
+        soup = BeautifulSoup(html_content, "html.parser") if html_content else None
+
+        body_text = soup.get_text(" ", strip=True) if soup else ""
+        body_text_lower = body_text.lower()
+        title_lower = dom.title.lower()
+        url_lower = dom.url.lower()
+
+        # 1. Auth/Login detection
+        is_auth = (
+            any(w in title_lower or w in url_lower for w in ("login", "signin", "sign-in", "auth"))
+            or any(el.is_sensitive or el.input_type == "password" for el in dom.elements)
+        )
+
+        # 2. Confirmation detection
+        is_confirmation = (
+            any(w in body_text_lower or w in title_lower for w in (
+                "booking confirmed", "ticket confirmed", "booking successful",
+                "payment successful", "congratulations, your ticket", "booking id",
+                "pnr number", "pnr:", "reservation confirmed"
+            ))
+        )
+
+        # 3. Payment detection
+        is_payment = (
+            not is_confirmation and (
+                any(w in url_lower for w in ("payment", "checkout", "pay"))
+                or any(w in body_text_lower for w in (
+                    "enter upi", "credit card", "debit card", "cvv", "pay now",
+                    "proceed to pay", "payment options", "net banking", "order summary"
+                ))
+            )
+        )
+
+        # 4. Review page detection
+        is_review = (
+            not is_confirmation and not is_payment and (
+                any(w in body_text_lower or w in title_lower for w in (
+                    "review booking", "booking review", "traveller details summary",
+                    "fare summary", "itinerary review", "trip summary"
+                ))
+                or any("pay" in el.text.lower() or "proceed to payment" in el.text.lower() for el in dom.elements if el.role in ("button", "link"))
+            )
+        )
+
+        # 5. Search results detection
+        structured = self.extract_structured_data(html_content) if html_content else {}
+        records = structured.get("records", [])
+        tables = structured.get("tables", [])
+        is_search_results = bool(records or tables) and not is_review and not is_payment and not is_confirmation
+
+        # 6. Search form detection
+        has_search_inputs = any(
+            any(w in (el.name.lower() + " " + el.label.lower() + " " + el.placeholder.lower()) for w in ("from", "source", "origin", "to", "destination", "date", "depart"))
+            for el in dom.elements if el.role in ("textbox", "combobox", "searchbox") or el.tag == "input"
+        )
+        is_search = has_search_inputs and not is_search_results and not is_review and not is_payment
+
+        # 7. Details form detection
+        is_details = (
+            not is_search and not is_search_results and not is_review and not is_payment and not is_confirmation and (
+                any(any(w in (el.name.lower() + " " + el.label.lower() + " " + el.placeholder.lower()) for w in (
+                    "passenger", "traveller", "full name", "first name", "gender", "age", "mobile", "phone", "email"
+                )) for el in dom.elements if el.tag in ("input", "select") or el.role in ("textbox", "combobox"))
+            )
+        )
+
+        page_type = "generic"
+        if is_confirmation:
+            page_type = "confirmation"
+        elif is_payment:
+            page_type = "payment"
+        elif is_review:
+            page_type = "review"
+        elif is_details:
+            page_type = "details_form"
+        elif is_search_results:
+            page_type = "search_results"
+        elif is_search:
+            page_type = "search"
+        elif is_auth:
+            page_type = "auth"
+
+        # Forms extraction
+        forms: List[Dict[str, Any]] = []
+        if soup:
+            for form_tag in soup.find_all("form"):
+                inputs = []
+                for inp in form_tag.find_all(["input", "select", "textarea"]):
+                    inp_name = inp.get("name", "")
+                    inp_id = inp.get("id", "")
+                    is_sens = bool(SENSITIVE_PATTERNS.search(inp_name + " " + inp_id))
+                    inputs.append({
+                        "name": inp_name,
+                        "type": inp.get("type", ""),
+                        "id": inp_id,
+                        "value": "[REDACTED]" if is_sens else inp.get("value", ""),
+                    })
+                forms.append({"action": form_tag.get("action", ""), "inputs": inputs})
+
+        # Selected values
+        selected_values: Dict[str, Any] = {}
+        for el in dom.elements:
+            if el.selected or (el.attributes.get("checked") is not None):
+                selected_values[el.element_id] = el.name or el.label or el.value or el.text
+
+        # Dialogs / popups
+        dialogs: List[Dict[str, Any]] = []
+        if soup:
+            for dlg in soup.find_all(["dialog", lambda t: isinstance(t, Tag) and t.get("role") == "dialog"]):
+                dialogs.append({
+                    "text": dlg.get_text(" ", strip=True)[:200],
+                    "id": dlg.get("id", ""),
+                })
+
+        # Errors / alerts
+        errors: List[str] = []
+        if soup:
+            for alert in soup.find_all(lambda t: isinstance(t, Tag) and (any("error" in c or "alert" in c for c in t.get("class", [])) or t.get("role") == "alert")):
+                err_txt = alert.get_text(" ", strip=True)
+                if err_txt and len(err_txt) < 300:
+                    errors.append(err_txt)
+
+        # Stable fingerprint
+        fp_basis = f"{url}|{title}|" + ",".join(
+            f"{el.role}:{el.name}:{el.text[:20]}:{el.enabled}:{el.selected}" for el in dom.elements
+        )
+        fingerprint = hashlib.sha256(fp_basis.encode("utf-8")).hexdigest()[:16]
+        page_id = f"{page_type}_{fingerprint[:8]}"
+        resolved_obs_id = obs_id or f"obs_{fingerprint[:8]}"
+
+        # Prefix elements with obs_id if provided
+        if obs_id:
+            for el in dom.elements:
+                if not el.element_id.startswith(f"{obs_id}_"):
+                    el.element_id = f"{obs_id}_{el.element_id}"
+
+        return BrowserObservation(
+            observation_id=resolved_obs_id,
+            url=dom.url,
+            title=dom.title,
+            page_identity=page_id,
+            page_type=page_type,
+            visible_text_summary=body_text[:1000] if body_text else dom.raw_summary[:1000],
+            interactive_elements=dom.elements,
+            forms=forms,
+            selected_values=selected_values,
+            dialogs=dialogs,
+            errors=errors,
+            loading_state="complete" if html_content else "idle",
+            navigation_state="stable",
+            fingerprint=fingerprint,
+            timestamp=time.time(),
+            semantic_dom=dom,
+        )
 
 
 _analyzer_instance: Optional[DOMAnalyzer] = None
