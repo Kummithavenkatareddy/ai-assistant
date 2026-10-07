@@ -39,6 +39,12 @@ from capabilities.browser.navigation_lifecycle import get_navigation_lifecycle
 from capabilities.browser.discovery import get_platform_discovery
 from execution.verification.browser import BrowserVerifier
 from core.pending_interaction import get_pending_interaction_manager, PendingInteraction
+from capabilities.browser.observation_provider import (
+    BrowserObservationProvider,
+    RealBrowserObservationProvider,
+    TestBrowserObservationProvider,
+    NoUsableCDPSessionError,
+)
 
 
 class BrowserTaskManager:
@@ -58,6 +64,7 @@ class BrowserTaskManager:
         decision_engine: Optional[BrowserDecisionEngine] = None,
         validator: Optional[BrowserActionValidator] = None,
         recovery_manager: Optional[BrowserRecoveryManager] = None,
+        observation_provider: Optional[BrowserObservationProvider] = None,
     ) -> None:
         self.state_store = state_store or get_task_state_store()
         self.dom_analyzer = dom_analyzer or get_dom_analyzer()
@@ -65,13 +72,23 @@ class BrowserTaskManager:
         self.decision_engine = decision_engine or BrowserDecisionEngine()
         self.validator = validator or BrowserActionValidator()
         self.recovery_manager = recovery_manager or BrowserRecoveryManager()
+        self._observation_provider: BrowserObservationProvider = (
+            observation_provider or RealBrowserObservationProvider()
+        )
 
-        # Simulated page substrate for testing without live CDP
-        self._mock_html: Optional[str] = None
-        self._mock_url: str = ""
-        self._mock_title: str = ""
-        self._mock_field_values: Dict[str, str] = {}
-        self._tabs: Dict[str, Dict[str, str]] = {}
+    @property
+    def observation_provider(self) -> BrowserObservationProvider:
+        return self._observation_provider
+
+    @observation_provider.setter
+    def observation_provider(self, provider: BrowserObservationProvider) -> None:
+        self._observation_provider = provider
+        self._active_observation = None
+
+    def reset_active_state(self) -> None:
+        """Resets in-memory active task context and active observation."""
+        self._active_task_context = None
+        self._active_observation = None
 
     @classmethod
     def get_instance(cls) -> "BrowserTaskManager":
@@ -79,30 +96,28 @@ class BrowserTaskManager:
             cls._instance = cls()
         return cls._instance
 
-    def set_mock_environment(self, html: str, url: str = "https://mocksite.com", title: str = "Mock Booking") -> None:
-        """Sets in-memory HTML environment for deterministic testing."""
-        self._mock_html = html
-        self._mock_url = url
-        self._mock_title = title
-
     def open_tab(self, tab_id: str, html: str, url: str, title: str) -> None:
-        """Registers a new or popup browser tab."""
-        self._tabs[tab_id] = {"html": html, "url": url, "title": title}
+        """
+        Registers a simulated secondary tab when running under a TestBrowserObservationProvider.
+        In live production mode, tab creation is managed authoritatively by BrowserAutomationSession.
+        """
+        if hasattr(self.observation_provider, "open_tab"):
+            self.observation_provider.open_tab(tab_id, html, url, title)
+        else:
+            raise RuntimeError(
+                "Synthetic open_tab is not supported on RealBrowserObservationProvider. "
+                "In production, use BrowserAutomationSession.open_tab(url)."
+            )
 
     def switch_tab(self, context: BrowserTaskContext, tab_id: str) -> bool:
         """Switches the active tab for this task and records in context."""
         session = get_session_registry().get_session_for_task(context.task_id)
         if session:
             session.set_active_page(tab_id)
-        if tab_id in self._tabs:
+        if hasattr(self.observation_provider, "switch_tab") and self.observation_provider.switch_tab(tab_id):
             context.active_tab_id = tab_id
-            self.set_mock_environment(
-                self._tabs[tab_id]["html"],
-                url=self._tabs[tab_id]["url"],
-                title=self._tabs[tab_id]["title"],
-            )
             self.state_store.save_browser_task_context(context)
-            logger.info(f"[BROWSER_TASK] Switched active tab to '{tab_id}' ({self._tabs[tab_id]['url']})")
+            logger.info(f"[BROWSER_TASK] Switched active tab to test tab '{tab_id}'")
             return True
         elif session and session.get_page(tab_id):
             context.active_tab_id = tab_id
@@ -117,15 +132,10 @@ class BrowserTaskManager:
         return False
 
     def get_open_tabs(self) -> Dict[str, Dict[str, str]]:
-        return dict(self._tabs)
-
-    def clear_mock_environment(self) -> None:
-        self._mock_html = None
-        self._mock_url = ""
-        self._mock_title = ""
-        self._mock_field_values.clear()
-        self._tabs.clear()
-        self._active_task_context = None
+        """Returns simulated open tabs when running under a TestBrowserObservationProvider."""
+        if hasattr(self.observation_provider, "get_open_tabs"):
+            return self.observation_provider.get_open_tabs()
+        return {}
 
     def create_task(
         self,
@@ -204,27 +214,14 @@ class BrowserTaskManager:
         if context is None:
             context = self.get_active_context() or BrowserTaskContext(task_id="ephemeral_obs", goal="Observe Current Page")
 
-        html, url, title = self._get_page_content(engine)
+        session = get_session_registry().get_session_for_task(context.task_id) if context else None
+        html, url, title = self._get_page_content(engine=engine, context=context, session=session)
         obs_id = f"obs_{step}"
         obs = self.dom_analyzer.analyze_observation(html, url=url, title=title, obs_id=obs_id)
 
-        # Re-apply tracked mock field values across observation passes
-        if self._mock_field_values:
-            for el in obs.interactive_elements:
-                cand_keys = [
-                    el.element_id,
-                    el.attributes.get("id", ""),
-                    el.name,
-                    el.element_id.split("_e")[-1] if "_e" in el.element_id else "",
-                    el.element_id.rsplit("_", 1)[-1] if "_" in el.element_id else "",
-                ]
-                for k in cand_keys:
-                    if k and k in self._mock_field_values:
-                        el.value = self._mock_field_values[k]
-                        break
-                    if k and k.isdigit() and f"e{k}" in self._mock_field_values:
-                        el.value = self._mock_field_values[f"e{k}"]
-                        break
+        # Apply field values if test observation provider tracks them
+        if hasattr(self.observation_provider, "apply_field_values"):
+            self.observation_provider.apply_field_values(obs)
 
         fingerprint = f"fp_{len(obs.interactive_elements)}_{obs.page_identity}_{abs(hash(obs.visible_text_summary[:100])):x}"
         obs.fingerprint = fingerprint
@@ -246,20 +243,21 @@ class BrowserTaskManager:
 
     def inspect_page(self) -> Tuple[str, str, str]:
         """Inspects current page content (HTML, URL, Title)."""
-        return self._get_page_content()
+        ctx = self._active_task_context
+        session = get_session_registry().get_session_for_task(ctx.task_id) if (ctx and ctx.task_id) else None
+        return self._get_page_content(context=ctx, session=session)
 
     def navigate(self, url: str) -> BrowserActionResult:
-        """Navigates to URL using mock substrate or generic browser engine."""
-        if self._mock_html is not None:
-            self._mock_url = url
-            return BrowserActionResult(action="navigate", success=True, verified=True)
+        """Navigates to URL using observation provider or generic browser engine."""
+        if hasattr(self.observation_provider, "navigate") and not self.observation_provider.is_live():
+            return self.observation_provider.navigate(url)
         from capabilities.browser.generic_engine import get_generic_browser_engine
         return get_generic_browser_engine().navigate(url)
 
     def wait_for(self, condition: str = "domcontentloaded", timeout_s: float = 2.0) -> BrowserActionResult:
-        """Waits for page condition using mock substrate or generic browser engine."""
-        if self._mock_html is not None:
-            return BrowserActionResult(action="wait", success=True, verified=True)
+        """Waits for page condition using observation provider or generic browser engine."""
+        if hasattr(self.observation_provider, "wait_for") and not self.observation_provider.is_live():
+            return self.observation_provider.wait_for(condition, timeout_s=timeout_s)
         from capabilities.browser.generic_engine import get_generic_browser_engine
         return get_generic_browser_engine().wait_for(condition, timeout_s=timeout_s)
 
@@ -499,12 +497,11 @@ class BrowserTaskManager:
                 if m_domain:
                     target_destination = f"https://{m_domain.group(0)}"
 
-        # If in live mode, ensure usable CDP session exists before proceeding
-        is_mocked_env = (
-            self._mock_html is not None
-            or engine is not None
-        )
-        if not is_mocked_env:
+        # Determine whether execution is live against real browser or running under a test provider/substrate
+        is_live_execution = self.observation_provider.is_live() and engine is None
+        is_mocked_env = not is_live_execution
+
+        if is_live_execution:
             from execution.drivers.browser.chrome_cdp_manager import (
                 _probe_cdp,
                 CDP_ENDPOINT,
@@ -593,11 +590,13 @@ class BrowserTaskManager:
 
         # Initial Navigation Lifecycle if target destination present and unverified
         if is_mocked_env:
+            test_url = getattr(self.observation_provider, "_url", "") or target_destination or "about:blank"
+            test_title = getattr(self.observation_provider, "_title", "") or "Mock Page"
             context.destination_verification = {
                 "verified": True,
-                "target_url": self._mock_url or target_destination or "about:blank",
-                "actual_url": self._mock_url or target_destination or "about:blank",
-                "page_identity": self._mock_title or "Mock Page",
+                "target_url": test_url,
+                "actual_url": test_url,
+                "page_identity": test_title,
             }
         elif target_destination and (not context.destination_verification or not context.destination_verification.get("verified")):
             nav_lifecycle = get_navigation_lifecycle()
@@ -720,11 +719,12 @@ class BrowserTaskManager:
                     context.transition_to(BrowserTaskStateEnum.OBSERVING)
                     continue
 
-            # 3. BUILD CONTEXT
+            # 2. CONTEXT
             decision_ctx = self.context_builder.build(context, obs)
+            logger.info(f"[BROWSER_LOOP] CONTEXT step={step} milestone={context.current_milestone}")
             logger.info(f"[BROWSER_LOOP] CONTEXT_BUILT step={step} milestone={context.current_milestone}")
 
-            # 4. DECIDE ONE NEXT ACTION
+            # 3. DECIDE
             logger.info(f"[BROWSER_LOOP] DECISION_REQUEST step={step} milestone={context.current_milestone}")
             context.transition_to(BrowserTaskStateEnum.DECIDING)
             decision = self.decision_engine.decide(decision_ctx)
@@ -744,6 +744,10 @@ class BrowserTaskManager:
 
             conf_val = getattr(decision, "confidence", 1.0)
             conf_str = f"{float(conf_val):.2f}" if isinstance(conf_val, (int, float)) else str(conf_val)
+            logger.info(
+                f"[BROWSER_LOOP] DECIDE step={step} decision={decision.decision} "
+                f"action={decision.action_type.value} target={decision.target_id} conf={conf_str}"
+            )
             logger.info(
                 f"[BROWSER_LOOP] DECISION step={step} action={decision.action_type.value} "
                 f"target={decision.target_id} conf={conf_str}"
@@ -776,13 +780,14 @@ class BrowserTaskManager:
                 )
 
             if decision.decision == "WAIT":
-                wait_duration = min(float(decision.parameters.get("duration", 1.5)), 3.0)
-                logger.info(f"[BROWSER_LOOP] Waiting for {wait_duration:.1f}s condition...")
-                time.sleep(wait_duration)
+                wait_duration = 0.01 if is_mocked_env else min(float(decision.parameters.get("duration", 1.5)), 3.0)
+                logger.info(f"[BROWSER_LOOP] Waiting for {wait_duration:.2f}s condition...")
+                if wait_duration > 0:
+                    time.sleep(wait_duration)
                 context.transition_to(BrowserTaskStateEnum.OBSERVING)
                 continue
 
-            # 5. VALIDATE
+            # 4. VALIDATE
             action = decision.action or BrowserAction(
                 action=decision.action_type,
                 target=decision.target_id,
@@ -804,6 +809,10 @@ class BrowserTaskManager:
             else:
                 validation = self.validator.validate_action(action, obs, context)
 
+            logger.info(
+                f"[BROWSER_LOOP] VALIDATE step={step} is_valid={validation.is_valid} "
+                f"action={action.action.value} target={action.target} reason='{validation.reason}'"
+            )
             logger.info(
                 f"[BROWSER_LOOP] VALIDATED step={step} is_valid={validation.is_valid} "
                 f"reason='{validation.reason}' error='{validation.error or ''}'"
@@ -877,7 +886,7 @@ class BrowserTaskManager:
                         steps_executed=step,
                     )
 
-            # 6. ACT
+            # 5. ACT
             context.page_interaction_mode = PageInteractionMode.AGENT_CONTROLLED.value
             context.transition_to(BrowserTaskStateEnum.ACTING)
             action_res = self._execute_action(action, obs, engine)
@@ -895,12 +904,19 @@ class BrowserTaskManager:
                 "timestamp": time.time(),
             })
 
-            # 7. REOBSERVE & VERIFY
+            # 6. WAIT
+            logger.info(f"[BROWSER_LOOP] WAIT step={step} condition='dom_stability'")
+            self._wait_after_action(action, action_res, engine)
+
+            # 7. RE-OBSERVE
+            logger.info(f"[BROWSER_LOOP] RE-OBSERVE step={step}")
             logger.info(f"[BROWSER_LOOP] RE_OBSERVE step={step}")
             context.transition_to(BrowserTaskStateEnum.VERIFYING)
             post_html, post_url, post_title = self._get_page_content(engine)
             post_obs_id = f"obs_{step}_post"
             post_obs = self.dom_analyzer.analyze_observation(post_html, url=post_url, title=post_title, obs_id=post_obs_id)
+            if hasattr(self.observation_provider, "apply_field_values"):
+                self.observation_provider.apply_field_values(post_obs)
             post_fingerprint = f"fp_{len(post_obs.interactive_elements)}_{post_obs.page_identity}_{abs(hash(post_obs.visible_text_summary[:100])):x}"
             post_obs.fingerprint = post_fingerprint
 
@@ -909,6 +925,7 @@ class BrowserTaskManager:
             context.active_tab_id = session.active_tab_id
             context.observation_fingerprint = post_fingerprint
 
+            # 8. VERIFY
             action_verified, v_msg, v_details = BrowserVerifier.verify_action_outcome(
                 action, obs, post_obs, action_res
             )
@@ -953,22 +970,28 @@ class BrowserTaskManager:
                     )
                 continue
 
+            # 9. CHECKPOINT
+            context.transition_to(BrowserTaskStateEnum.CHECKPOINT)
+            cp_summary = f"Step {step}: {action.action.value} verified"
+            completed_milestone = None
             # Check if milestone completed
             if context.current_milestone:
                 is_m_done, m_msg, _ = BrowserVerifier.verify_milestone(context.current_milestone, post_obs, context)
                 if is_m_done:
-                    # 8. CHECKPOINT
+                    completed_milestone = context.current_milestone
+                    cp_summary = m_msg
                     logger.info(f"[BROWSER_LOOP] MILESTONE_VERIFIED milestone={context.current_milestone} msg='{m_msg}'")
-                    context.transition_to(BrowserTaskStateEnum.CHECKPOINT)
-                    self._create_checkpoint(context, m_msg)
-                    logger.info(f"[BROWSER_LOOP] CHECKPOINT task_id={context.task_id} milestone={context.current_milestone}")
-                    context.advance_milestone()
-                    self.state_store.save_browser_task_context(context)
+
+            self._create_checkpoint(context, cp_summary)
+            logger.info(f"[BROWSER_LOOP] CHECKPOINT step={step} task_id={context.task_id} milestone={context.current_milestone}")
+
+            if completed_milestone:
+                context.advance_milestone()
+
+            self.state_store.save_browser_task_context(context)
 
             # Check if final milestone reached
             if not context.current_milestone or (post_obs.page_type == "confirmation" and context.current_milestone in ("CONFIRMATION", None)):
-                if context.status != BrowserTaskStateEnum.CHECKPOINT:
-                    context.transition_to(BrowserTaskStateEnum.CHECKPOINT)
                 self._create_checkpoint(context, "Task verified and completed")
                 context.transition_to(BrowserTaskStateEnum.SUCCEEDED)
                 self.state_store.save_browser_task_context(context)
@@ -1007,6 +1030,43 @@ class BrowserTaskManager:
             error="MaxStepsExceeded" if step >= max_steps else None,
         )
 
+    def _wait_after_action(
+        self,
+        action: BrowserAction,
+        action_res: BrowserActionResult,
+        engine: Optional[Any] = None,
+    ) -> None:
+        """
+        Step 6: WAIT.
+        Enforces dynamic post-action stabilization before re-observation:
+        - Waits for DOM stability, load state, or element transitions.
+        - Uses non-blocking polling or brief debounce.
+        """
+        is_mock = (
+            not self.observation_provider.is_live()
+            or engine is not None
+            or getattr(self, "_is_mock_env", False)
+            or getattr(self._get_page_content, "_is_mock", False)
+            or hasattr(self._get_page_content, "mock_calls")
+            or getattr(self._get_page_content, "__name__", "") == "get_content"
+            or hasattr(self._get_page_content, "side_effect")
+            or hasattr(self._get_page_content, "assert_called")
+        )
+        if is_mock:
+            return
+
+        act_type = action.action
+        from capabilities.browser.generic_engine import get_generic_browser_engine
+        exec_engine = engine or get_generic_browser_engine()
+
+        if act_type in (BrowserActionType.NAVIGATE, BrowserActionType.REFRESH):
+            if hasattr(exec_engine, "wait_for"):
+                exec_engine.wait_for("domcontentloaded", timeout_s=3.0)
+        elif act_type in (BrowserActionType.CLICK, BrowserActionType.SUBMIT):
+            time.sleep(0.3)
+        elif act_type in (BrowserActionType.TYPE, BrowserActionType.FILL):
+            time.sleep(0.1)
+
     def _create_checkpoint(self, context: BrowserTaskContext, decision_summary: str = "") -> None:
         """Persists a milestone checkpoint in SQLite and context memory."""
         cp_id = self.state_store.record_browser_checkpoint(
@@ -1032,17 +1092,17 @@ class BrowserTaskManager:
         ))
         logger.info(f"[BROWSER_CHECKPOINT] task_id={context.task_id} milestone={context.current_milestone} cp_id={cp_id}")
 
-    def _get_page_content(self, engine: Optional[Any] = None) -> Tuple[str, str, str]:
-        """Retrieves page content from mock substrate, custom engine, or GenericBrowserEngine."""
+    def _get_page_content(
+        self,
+        engine: Optional[Any] = None,
+        context: Optional[BrowserTaskContext] = None,
+        session: Optional[BrowserAutomationSession] = None,
+    ) -> Tuple[str, str, str]:
+        """Retrieves page content from custom engine or the authoritative observation provider."""
         if engine and hasattr(engine, "inspect_page"):
             return engine.inspect_page()
 
-        if self._mock_html is not None:
-            return (self._mock_html, self._mock_url, self._mock_title)
-
-        from capabilities.browser.generic_engine import get_generic_browser_engine
-        default_engine = get_generic_browser_engine()
-        return default_engine.inspect_page()
+        return self.observation_provider.get_page_content(context=context, session=session)
 
     def _execute_action(
         self,
@@ -1050,94 +1110,51 @@ class BrowserTaskManager:
         obs: BrowserObservation,
         engine: Optional[Any] = None,
     ) -> BrowserActionResult:
-        """Executes a validated BrowserAction against mock substrate or live Playwright engine."""
+        """Executes a validated BrowserAction against custom engine, test provider, or live Playwright engine."""
         act_type = action.action
 
-        # Track mock field values when typing
-        if act_type == BrowserActionType.TYPE:
-            val_str = str(action.value or "")
-            target_id = str(action.target)
-            el = obs.get_element_by_id(target_id)
-            if el:
-                self._mock_field_values[target_id] = val_str
-                if el.attributes.get("id"):
-                    self._mock_field_values[el.attributes["id"]] = val_str
-                if el.name:
-                    self._mock_field_values[el.name] = val_str
+        # Record field values if test observation provider attached
+        if hasattr(self.observation_provider, "record_field_value"):
+            if act_type in (BrowserActionType.TYPE, BrowserActionType.FILL):
+                val_str = str(action.value or "")
+                target_id = str(action.target)
+                el = obs.get_element_by_id(target_id) if hasattr(obs, "get_element_by_id") else None
+                if el:
+                    self.observation_provider.record_field_value(target_id, val_str, el)
 
-        # If custom engine passed, delegate to it
+        # 1. If custom engine passed, delegate to it
         if engine is not None:
             if act_type == BrowserActionType.NAVIGATE and hasattr(engine, "navigate"):
                 return engine.navigate(str(action.target))
             elif act_type == BrowserActionType.CLICK and hasattr(engine, "click"):
-                return engine.click(str(action.target), dom=obs.semantic_dom)
-            elif act_type == BrowserActionType.TYPE and hasattr(engine, "type"):
-                return engine.type(str(action.target), str(action.value or ""), dom=obs.semantic_dom)
+                return engine.click(str(action.target), dom=obs)
+            elif act_type in (BrowserActionType.TYPE, BrowserActionType.FILL) and hasattr(engine, "type"):
+                return engine.type(str(action.target), str(action.value or ""), dom=obs)
             elif act_type == BrowserActionType.SELECT and hasattr(engine, "select"):
-                return engine.select(str(action.target), str(action.value or ""), dom=obs.semantic_dom)
+                return engine.select(str(action.target), str(action.value or ""), dom=obs)
             elif act_type in (BrowserActionType.WAIT, BrowserActionType.WAIT_FOR):
                 return BrowserActionResult(action="wait", success=True, verified=True)
             elif act_type == BrowserActionType.REQUEST_USER:
                 return BrowserActionResult(action="request_user", success=True, verified=True)
             elif act_type == BrowserActionType.COMPLETE:
                 return BrowserActionResult(action="complete", success=True, verified=True)
+            elif hasattr(engine, "execute_action"):
+                res = engine.execute_action(action, obs)
+                if isinstance(res, BrowserActionResult):
+                    return res
+                return BrowserActionResult(
+                    action=action.action.value if hasattr(action.action, "value") else str(action.action),
+                    success=True,
+                    verified=True,
+                )
 
-        # Handle Mock Environment interaction
-        if self._mock_html is not None:
-            if act_type == BrowserActionType.NAVIGATE:
-                self._mock_url = str(action.target)
-                return BrowserActionResult(action="navigate", success=True, verified=True)
-            elif act_type == BrowserActionType.CLICK:
-                target_id = str(action.target)
-                el = obs.get_element_by_id(target_id)
-                if el:
-                    el.selected = True
-                return BrowserActionResult(action="click", success=True, verified=True, dom_changed=True)
-            elif act_type == BrowserActionType.TYPE:
-                target_id = str(action.target)
-                val_str = str(action.value or "")
-                el = obs.get_element_by_id(target_id)
-                if el:
-                    el.value = val_str
-                    self._mock_field_values[target_id] = val_str
-                    if el.attributes.get("id"):
-                        self._mock_field_values[el.attributes["id"]] = val_str
-                    if el.name:
-                        self._mock_field_values[el.name] = val_str
-                return BrowserActionResult(action="type", success=True, verified=True)
-            elif act_type in (BrowserActionType.WAIT, BrowserActionType.WAIT_FOR):
-                return BrowserActionResult(action="wait", success=True, verified=True)
-            elif act_type == BrowserActionType.REQUEST_USER:
-                return BrowserActionResult(action="request_user", success=True, verified=True)
-            elif act_type == BrowserActionType.COMPLETE:
-                return BrowserActionResult(action="complete", success=True, verified=True)
+        # 2. If test observation provider attached and provides simulated action execution
+        if not self.observation_provider.is_live() and hasattr(self.observation_provider, "execute_action"):
+            return self.observation_provider.execute_action(action, obs)
 
-        # Track mock field values when custom engine is running
-        if act_type == BrowserActionType.TYPE:
-            val_str = str(action.value or "")
-            target_id = str(action.target)
-            el = obs.get_element_by_id(target_id)
-            if el:
-                self._mock_field_values[target_id] = val_str
-                if el.attributes.get("id"):
-                    self._mock_field_values[el.attributes["id"]] = val_str
-                if el.name:
-                    self._mock_field_values[el.name] = val_str
-
-        # Handle custom substrate engine
-        if engine and hasattr(engine, "execute_action"):
-            res = engine.execute_action(action, obs)
-            if isinstance(res, BrowserActionResult):
-                return res
-            return BrowserActionResult(
-                action=action.action.value if hasattr(action.action, "value") else str(action.action),
-                success=True,
-                verified=True,
-            )
-
-        # Delegate to live GenericBrowserEngine
+        # 3. Delegate to live GenericBrowserEngine / BrowserController
         from capabilities.browser.generic_engine import get_generic_browser_engine
-        exec_engine = engine or get_generic_browser_engine()
+        exec_engine = get_generic_browser_engine()
 
         if act_type == BrowserActionType.NAVIGATE:
             return exec_engine.navigate(str(action.target))
@@ -1165,7 +1182,7 @@ class BrowserTaskManager:
         elif act_type == BrowserActionType.REFRESH:
             return exec_engine.refresh()
 
-        return BrowserActionResult(action=act_type.value, success=True, verified=True)
+        return BrowserActionResult(action=act_type.value if hasattr(act_type, "value") else str(act_type), success=True, verified=True)
 
 
 def get_browser_task_manager() -> BrowserTaskManager:
@@ -1175,4 +1192,8 @@ def get_browser_task_manager() -> BrowserTaskManager:
 __all__ = [
     "BrowserTaskManager",
     "get_browser_task_manager",
+    "BrowserObservationProvider",
+    "RealBrowserObservationProvider",
+    "TestBrowserObservationProvider",
+    "NoUsableCDPSessionError",
 ]

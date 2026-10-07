@@ -155,8 +155,9 @@ class OpenRouterProvider(BaseProvider):
                             choices = chunk.get("choices", [])
                             if choices:
                                 delta = choices[0].get("delta", {})
+                                # Plain text delta (standard OpenAI format)
                                 token = delta.get("content", "")
-                                if token:
+                                if isinstance(token, str) and token:
                                     if not first_token_marked:
                                         first_token_marked = True
                                         if latency_request_id:
@@ -166,6 +167,21 @@ class OpenRouterProvider(BaseProvider):
                                             except Exception:
                                                 pass
                                     accumulated_content.append(token)
+                                # Claude extended-thinking: content may be a list of typed blocks
+                                elif isinstance(token, list):
+                                    for block in token:
+                                        if isinstance(block, dict) and block.get("type") == "text":
+                                            t = block.get("text", "")
+                                            if t:
+                                                if not first_token_marked:
+                                                    first_token_marked = True
+                                                    if latency_request_id:
+                                                        try:
+                                                            from core.latency_instrumentation import mark
+                                                            mark(latency_request_id, "MODEL_FIRST_TOKEN")
+                                                        except Exception:
+                                                            pass
+                                                accumulated_content.append(t)
                             if chunk.get("usage"):
                                 usage = chunk.get("usage")
                         except Exception:
@@ -193,7 +209,30 @@ class OpenRouterProvider(BaseProvider):
                 response.raise_for_status()
 
                 data = response.json()
-                content = data["choices"][0]["message"]["content"]
+                raw_content = data["choices"][0]["message"].get("content") or ""
+                # Claude extended-thinking: content may be a list of typed blocks
+                if isinstance(raw_content, list):
+                    text_parts = [
+                        block.get("text", "")
+                        for block in raw_content
+                        if isinstance(block, dict) and block.get("type") == "text"
+                    ]
+                    content = " ".join(text_parts).strip()
+                else:
+                    content = str(raw_content).strip()
+
+                if not content:
+                    logger.warning(
+                        f"[OpenRouterProvider] Non-streaming response returned empty content "
+                        f"for {model_name}. Trying next model if available."
+                    )
+                    if i < len(models_to_try) - 1:
+                        continue
+                    raise RuntimeError(
+                        f"model output error: model output must contain either output text or tool calls, "
+                        f"these cannot both be empty (model={model_name})"
+                    )
+
                 usage = data.get("usage", {
                     "prompt_tokens": 0,
                     "completion_tokens": 0,

@@ -19,7 +19,6 @@ from capabilities.browser.task_manager import get_browser_task_manager
 def main():
     print("=== PRODUCTION BROWSER SMOKE TEST START ===")
     btm = get_browser_task_manager()
-    btm.clear_mock_environment()
 
     goal = BrowserGoal(
         goal_type="search",

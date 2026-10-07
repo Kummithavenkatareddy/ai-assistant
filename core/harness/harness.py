@@ -76,14 +76,16 @@ def is_valid_contact_name(text: str) -> bool:
 
 class SamHarness:
     """
-    Execution capability helper for deterministic application actions (e.g., open_app).
+    Compatibility Router Facade for deterministic application actions (e.g., open_app).
 
-    ARCHITECTURAL BOUNDARY (Phase A):
-    - SamHarness is strictly an execution capability and helper.
-    - SamHarness must NOT decide global task ownership.
-    - SamHarness must NOT decide whether a request is a new task.
-    - SamHarness must NOT independently classify arbitrary user intent.
-    - SamHarness must NOT bypass the central Orchestrator.
+    ARCHITECTURAL BOUNDARIES & INVARIANTS (Phase G2 Hardening):
+    - SamHarness is strictly a routing & compatibility facade helper.
+    - SamHarness does NOT execute tools, launch processes, or interact directly with the OS.
+    - SamHarness does NOT speak or output TTS responses.
+    - SamHarness does NOT own task execution or task state; execution is owned
+      strictly and authoritatively by AgentHarness via TaskScheduler.
+    - All canonical execution passes through:
+      UnifiedInputPipeline -> ConversationTaskRouter -> Orchestrator -> TaskScheduler -> AgentHarness
     """
 
     def __init__(self, scheduler=None) -> None:
@@ -196,7 +198,7 @@ class SamHarness:
         task_metadata["harness_managed"] = True
         task_metadata["execution_route"] = "DETERMINISTIC_COMMAND"
         task_metadata["execution_mode"] = "DIRECT"
-        task_metadata["delegate"] = "SamHarness"
+        task_metadata["delegate"] = "TaskScheduler"
 
         task = self._get_scheduler().create_task(
             command=ctx["command"],
@@ -211,19 +213,21 @@ class SamHarness:
         return task
 
     # ------------------------------------------------------------------
-    # Lifecycle Stage 5: Verify
+    # Lifecycle Stage 5: Verify (Deprecated Compatibility Helper)
+    # Canonical verification is performed by AgentHarness via desktop verifier.
     # ------------------------------------------------------------------
     def verify(self, execution_result: Dict[str, Any]) -> bool:
-        """Verifies whether the app launch succeeded."""
+        """[DEPRECATED] Compatibility helper. Real verification is executed inside AgentHarness."""
         if not isinstance(execution_result, dict):
             return False
         return bool(execution_result.get("success", False) or execution_result.get("verified", False))
 
     # ------------------------------------------------------------------
-    # Lifecycle Stage 6: Respond
+    # Lifecycle Stage 6: Respond (Deprecated Compatibility Helper)
+    # Canonical user response & speech is produced by TaskScheduler / AgentHarness.
     # ------------------------------------------------------------------
     def respond(self, plan_data: Dict[str, Any], success: bool = True) -> str:
-        """Produces the final deterministic spoken response."""
+        """[DEPRECATED] Compatibility helper. Real response emission is managed by TaskScheduler."""
         if success:
             return plan_data.get("deterministic_response", "App opened.")
         app_name = plan_data.get("display_name", "App")

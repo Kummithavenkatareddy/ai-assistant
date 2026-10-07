@@ -236,7 +236,8 @@ def test_h_bus_search():
       </body>
     </html>
     """
-    btm.set_mock_environment(mock_bus_html, url="https://www.abhibus.com/bus_search/Bangalore/Nellore/2026-09-29", title="AbhiBus Results")
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider, RealBrowserObservationProvider
+    btm.observation_provider = TestBrowserObservationProvider(mock_bus_html, url="https://www.abhibus.com/bus_search/Bangalore/Nellore/2026-09-29", title="AbhiBus Results")
     try:
         orch = get_orchestrator()
         graph = orch.plan_task_graph("search buses from Bangalore to Nellore for 29 September")
@@ -245,7 +246,8 @@ def test_h_bus_search():
         assert any(a["artifact_type"] == "structured_bus_results" for a in res["artifacts"])
         assert "Bangalore to Nellore" in res["response_text"]
     finally:
-        btm.clear_mock_environment()
+        btm.observation_provider = RealBrowserObservationProvider()
+
 
 
 # ==============================================================================

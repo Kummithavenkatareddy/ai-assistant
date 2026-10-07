@@ -166,10 +166,9 @@ def fresh_store(tmp_path):
 @pytest.fixture
 def task_manager(fresh_store):
     """Provides a BrowserTaskManager configured with the fresh isolated store."""
-    mgr = BrowserTaskManager(state_store=fresh_store)
-    mgr.clear_mock_environment()
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider
+    mgr = BrowserTaskManager(state_store=fresh_store, observation_provider=TestBrowserObservationProvider())
     yield mgr
-    mgr.clear_mock_environment()
 
 
 # ==============================================================================
@@ -301,8 +300,6 @@ def test_multi_step_booking_workflow_complete(task_manager, fresh_store):
     assert task.status == BrowserTaskStateEnum.CREATED
     assert task.current_milestone == "SEARCH"
 
-    task_manager.clear_mock_environment()
-
     # Mock dynamic page progression on interaction
     current_page = [PAGE_1_SEARCH]
 
@@ -318,16 +315,16 @@ def test_multi_step_booking_workflow_complete(task_manager, fresh_store):
 
         if "search" in target_name or "btn_search" in t:
             current_page[0] = PAGE_2_RESULTS
-            task_manager._mock_field_values.clear()
+            task_manager.observation_provider.clear_field_values()
         elif "202" in target_name or "book" in target_name:
             current_page[0] = PAGE_3_DETAILS
-            task_manager._mock_field_values.clear()
+            task_manager.observation_provider.clear_field_values()
         elif "submit_details" in target_name or "continue" in target_name or "review" in target_name:
             current_page[0] = PAGE_4_REVIEW
-            task_manager._mock_field_values.clear()
+            task_manager.observation_provider.clear_field_values()
         elif "payment" in target_name or "proceed" in target_name or "pay" in target_name:
             current_page[0] = PAGE_5_PAYMENT
-            task_manager._mock_field_values.clear()
+            task_manager.observation_provider.clear_field_values()
         return BrowserActionResult(action="click", success=True, verified=True, dom_changed=True)
 
     def mock_type(target, val, dom=None):
@@ -543,8 +540,9 @@ def test_payment_waiting_for_user_verification_rejection(tmp_path):
         milestones=["SEARCH", "SELECT_OPTION", "PAYMENT", "CONFIRMATION"],
     )
 
-    # Set mock environment to payment page
-    mgr.set_mock_environment(PAGE_5_PAYMENT, url="https://payment.example.com", title="Payment Gateway")
+    # Set test observation provider to payment page
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider
+    mgr.observation_provider = TestBrowserObservationProvider(PAGE_5_PAYMENT, url="https://payment.example.com", title="Payment Gateway")
     task.current_milestone = "PAYMENT"
     task.transition_to(BrowserTaskStateEnum.OBSERVING)
     task.transition_to(BrowserTaskStateEnum.DECIDING)
@@ -705,7 +703,8 @@ def test_sam_restart_persistence_and_resume(tmp_path):
     assert len(loaded.checkpoints) >= 1
 
     # 5. User completes payment on screen -> Confirmation page appears
-    mgr2.set_mock_environment(PAGE_6_CONFIRMATION, url="https://booking.example.com/confirmation", title="Booking Confirmed")
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider
+    mgr2.observation_provider = TestBrowserObservationProvider(PAGE_6_CONFIRMATION, url="https://booking.example.com/confirmation", title="Booking Confirmed")
 
     # 6. Resume task
     res = mgr2.resume_task(task_id=task_id, user_input="Done")
@@ -729,7 +728,8 @@ def test_multi_tab_tracking_and_isolation(tmp_path):
     """
     db_file = tmp_path / "test_tabs.db"
     store = TaskStateStore(str(db_file))
-    mgr = BrowserTaskManager(state_store=store)
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider
+    mgr = BrowserTaskManager(state_store=store, observation_provider=TestBrowserObservationProvider())
 
     task = mgr.create_task(
         goal="Multi-tab checkout flow",

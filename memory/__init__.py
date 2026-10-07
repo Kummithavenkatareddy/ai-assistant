@@ -37,6 +37,21 @@ from memory.service.memory_service import (
     MemoryService,
     get_memory_service,
 )
+from memory.memory_layers import (
+    MemoryLayerType,
+    MemoryLayerSpec,
+    ConversationSessionMemory,
+    TaskWorkingMemory,
+    EpisodicMemoryRecord,
+    SemanticMemoryRecord,
+    UserPreferenceMemoryRecord,
+    ALL_MEMORY_LAYER_SPECS,
+)
+from memory.layered_memory_manager import (
+    LayeredMemoryManager,
+    MemoryContextBundle,
+    get_layered_memory_manager,
+)
 
 __all__ = [
     "MemoryType",
@@ -60,4 +75,16 @@ __all__ = [
     "get_memory_policy",
     "MemoryService",
     "get_memory_service",
+    # Layered Memory Architecture (Phase 3)
+    "MemoryLayerType",
+    "MemoryLayerSpec",
+    "ConversationSessionMemory",
+    "TaskWorkingMemory",
+    "EpisodicMemoryRecord",
+    "SemanticMemoryRecord",
+    "UserPreferenceMemoryRecord",
+    "ALL_MEMORY_LAYER_SPECS",
+    "LayeredMemoryManager",
+    "MemoryContextBundle",
+    "get_layered_memory_manager",
 ]

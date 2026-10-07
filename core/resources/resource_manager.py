@@ -95,7 +95,7 @@ class ResourceManager:
             return ResourceGrant(owner_id=effective_owner, lock_mode=effective_mode, acquired_resources=[])
 
         # Canonical normalization & alphabetical sorting to prevent deadlocks
-        ordered_ids = sorted(list(set(r.strip() for r in raw_ids if r and r.strip())), key=lambda s: s.lower())
+        ordered_ids = sorted(list(set(r.strip().lower() for r in raw_ids if r and r.strip())))
         individual_grants: List[ResourceGrant] = []
 
         try:
@@ -186,6 +186,35 @@ class ResourceManager:
 
         if errors:
             raise errors[0]
+
+    def release_all_for_owner(self, owner_id: str) -> None:
+        """
+        Forcefully releases all active resource grants and locks held by owner_id.
+        Guarantees that no locks remain held after task failure, completion, or error.
+        """
+        effective_owner = (owner_id or "").strip()
+        if not effective_owner:
+            return
+
+        with self._admin_lock:
+            grants = list(self._active_grants.get(effective_owner, []))
+
+        for grant in grants:
+            try:
+                self.release(grant)
+            except Exception:
+                pass
+
+        # Defensive sweep: ensure any individual lock held by this owner is released
+        with self._admin_lock:
+            all_locks = list(self._locks.values())
+
+        for lock in all_locks:
+            try:
+                if lock.exclusive_owner == effective_owner or effective_owner in lock.shared_owners:
+                    lock.release(effective_owner)
+            except Exception:
+                pass
 
     def try_acquire(
         self,

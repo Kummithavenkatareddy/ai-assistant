@@ -37,7 +37,7 @@ class CapabilityActionSpec:
     required_inputs: List[str] = field(default_factory=list)
     optional_inputs: List[str] = field(default_factory=list)
     output_fields: List[str] = field(default_factory=list)
-    executor_delegate: str = "SamHarness"  # e.g., ActionExecutor, DesktopAutomationRouter, SamHarness
+    executor_delegate: str = "TaskScheduler"  # e.g., ActionExecutor, DesktopAutomationRouter, TaskScheduler
     verification_strategy: str = "process_window_check"
     requires_confirmation: bool = False
     is_critical: bool = True
@@ -136,13 +136,13 @@ class CapabilityRegistry:
         word.register_action(CapabilityActionSpec(
             action_name="open",
             description="Launch Microsoft Word",
-            executor_delegate="SamHarness",
+            executor_delegate="TaskScheduler",
             verification_strategy="process_window_check",
         ))
         word.register_action(CapabilityActionSpec(
             action_name="close",
             description="Close Microsoft Word",
-            executor_delegate="SamHarness",
+            executor_delegate="TaskScheduler",
             verification_strategy="process_closed_check",
         ))
         word.register_action(CapabilityActionSpec(
@@ -166,13 +166,13 @@ class CapabilityRegistry:
         notepad.register_action(CapabilityActionSpec(
             action_name="open",
             description="Launch Notepad",
-            executor_delegate="SamHarness",
+            executor_delegate="TaskScheduler",
             verification_strategy="process_window_check",
         ))
         notepad.register_action(CapabilityActionSpec(
             action_name="close",
             description="Close Notepad",
-            executor_delegate="SamHarness",
+            executor_delegate="TaskScheduler",
             verification_strategy="process_closed_check",
         ))
         notepad.register_action(CapabilityActionSpec(
@@ -196,13 +196,13 @@ class CapabilityRegistry:
         calc.register_action(CapabilityActionSpec(
             action_name="open",
             description="Launch Calculator",
-            executor_delegate="SamHarness",
+            executor_delegate="TaskScheduler",
             verification_strategy="process_window_check",
         ))
         calc.register_action(CapabilityActionSpec(
             action_name="close",
             description="Close Calculator",
-            executor_delegate="SamHarness",
+            executor_delegate="TaskScheduler",
             verification_strategy="process_closed_check",
         ))
         self.register_application(calc)
@@ -221,13 +221,13 @@ class CapabilityRegistry:
             cap.register_action(CapabilityActionSpec(
                 action_name="open",
                 description=f"Launch {g_app}",
-                executor_delegate="SamHarness",
+                executor_delegate="TaskScheduler",
                 verification_strategy="process_window_check",
             ))
             cap.register_action(CapabilityActionSpec(
                 action_name="close",
                 description=f"Close {g_app}",
-                executor_delegate="SamHarness",
+                executor_delegate="TaskScheduler",
                 verification_strategy="process_closed_check",
             ))
             self.register_application(cap)
@@ -293,7 +293,7 @@ class CapabilityRegistry:
                 unregistered_cap.register_action(CapabilityActionSpec(
                     action_name="open",
                     description=f"Generic launch of unregistered application {raw}",
-                    executor_delegate="SamHarness",
+                    executor_delegate="TaskScheduler",
                     verification_strategy="process_window_check",
                     is_critical=False,
                 ))

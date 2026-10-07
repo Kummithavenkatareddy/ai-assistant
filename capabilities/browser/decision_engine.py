@@ -78,12 +78,12 @@ class DeterministicDecisionProvider(DecisionProvider):
         milestone = (ctx.current_milestone or "").upper().strip()
         page_type = ctx.page_type
 
-        # 1. Confirmation milestone / Confirmation page
-        if milestone in ("CONFIRMATION", "COMPLETE") or page_type == "confirmation":
+        # 1. Confirmation milestone / Confirmation page / Open Page
+        if milestone in ("CONFIRMATION", "COMPLETE", "OPEN_PAGE") or page_type == "confirmation":
             return BrowserDecision(
                 decision="COMPLETE",
                 action_type=BrowserActionType.COMPLETE,
-                reason="Confirmation page verified. Booking complete.",
+                reason="Confirmation or target page verified. Milestone complete.",
                 confidence=1.0,
             )
 
@@ -150,7 +150,7 @@ class DeterministicDecisionProvider(DecisionProvider):
                 return select_dec
 
         # 7. Search milestone
-        if milestone == "SEARCH" or page_type == "search":
+        if milestone in ("SEARCH", "SUBMIT_SEARCH", "BUS_SEARCH", "SEARCH_BUSES", "SET_ORIGIN", "SET_DESTINATION", "SET_DATE") or page_type == "search":
             type_dec = self._match_search_inputs(ctx.candidate_elements, ctx.relevant_variables)
             if type_dec:
                 return type_dec
@@ -224,8 +224,14 @@ class DeterministicDecisionProvider(DecisionProvider):
             "destination": ["to", "destination", "dest", "going"],
             "date": ["date", "depart", "journey", "when"],
         }
+        var_values = {
+            "origin": variables.get("origin") or variables.get("from") or variables.get("source"),
+            "destination": variables.get("destination") or variables.get("to") or variables.get("dest"),
+            "date": variables.get("date") or variables.get("travel_date") or variables.get("journey_date"),
+            "query": variables.get("query") or variables.get("search_query") or variables.get("q"),
+        }
         for var_key, aliases in mappings.items():
-            val = variables.get(var_key)
+            val = var_values.get(var_key)
             if not val:
                 continue
             val_str = str(val).strip()
@@ -825,24 +831,57 @@ class BrowserDecisionEngine:
         """
         Evaluates providers in order and returns the first authoritative decision.
         Falls back to NO_MATCH if no provider can decide.
+        Records structured telemetry for every decision.
         """
+        t0 = time.time()
         for provider in self.providers:
             decision = provider.decide(ctx)
             if decision is not None:
+                lat = time.time() - t0
                 logger.info(
                     f"[BROWSER_DECISION] provider={provider.name} "
                     f"decision={decision.decision} action={decision.action_type.value} "
                     f"target={decision.target_id} confidence={decision.confidence:.2f}"
                 )
+                self._record_telemetry(ctx, provider.name, decision, lat)
                 return decision
 
+        lat = time.time() - t0
         logger.warning(f"[BROWSER_DECISION] All providers returned None for milestone={ctx.current_milestone}")
-        return BrowserDecision(
+        no_match = BrowserDecision(
             decision="NO_MATCH",
             action_type=BrowserActionType.WAIT,
             reason="No decision provider found a matching action for current observation.",
             confidence=0.0,
         )
+        self._record_telemetry(ctx, "none", no_match, lat)
+        return no_match
+
+    def _record_telemetry(self, ctx: BrowserDecisionContext, provider_name: str, decision: BrowserDecision, latency: float) -> None:
+        try:
+            from contracts.decision_routing import DecisionRecord, DecisionType, DecisionLevel, get_decision_telemetry_store
+            p_low = provider_name.lower()
+            if p_low == "deterministic":
+                level = DecisionLevel.LEVEL_0.value
+            elif p_low in ("laya", "semantic"):
+                level = DecisionLevel.LEVEL_1.value
+            else:
+                level = DecisionLevel.LEVEL_2.value
+
+            rec = DecisionRecord(
+                task_id=getattr(ctx, "task_id", "") or "browser_task",
+                current_state=getattr(ctx, "current_milestone", "") or "RUNNING",
+                context_version=getattr(ctx, "context_version", 1),
+                model=provider_name,
+                decision_type=DecisionType.BROWSER_ACTION.value,
+                confidence=decision.confidence,
+                latency=latency,
+                result=decision.to_dict(),
+                level=level,
+            )
+            get_decision_telemetry_store().record(rec)
+        except Exception as e:
+            logger.debug(f"[BrowserDecisionEngine] Telemetry recording skipped: {e}")
 
 
 __all__ = [

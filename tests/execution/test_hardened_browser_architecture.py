@@ -544,7 +544,8 @@ def test_done_is_not_proof_and_user_resumption(fresh_store, dom_analyzer):
     # --------------------------------------------------------------------------
     # Scenario A: User says "Done", but current page is STILL PAYMENT_GATEWAY
     # --------------------------------------------------------------------------
-    tm.set_mock_environment(
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider
+    tm.observation_provider = TestBrowserObservationProvider(
         PAYMENT_GATEWAY_HTML,
         url="https://payment-gateway.bhibus.com/checkout",
         title="Secure Payment Checkout",
@@ -567,11 +568,12 @@ def test_done_is_not_proof_and_user_resumption(fresh_store, dom_analyzer):
     # --------------------------------------------------------------------------
     # Scenario B: User actually completes payment -> page is CONFIRMATION_TICKET
     # --------------------------------------------------------------------------
-    tm.set_mock_environment(
+    tm.observation_provider = TestBrowserObservationProvider(
         CONFIRMATION_TICKET_HTML,
         url="https://bhibus.com/booking-success",
         title="Booking Confirmed",
     )
+
 
     resume_res_success = tm.resume_task(
         task_id=task_id,

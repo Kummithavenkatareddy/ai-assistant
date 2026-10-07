@@ -144,7 +144,7 @@ class OrchestrationDecision:
     classification: str = "ACTION"  # ACTION | CHAT | COMPLEX
     execution_route: ExecutionRoute = ExecutionRoute.DETERMINISTIC_COMMAND
     execution_mode: ExecutionMode = ExecutionMode.DIRECT
-    delegate: str = "SamHarness"  # SamHarness | ActionExecutor | TaskScheduler | ExecutiveAgent | ConversationManager | SystemControl | PendingInteractionManager
+    delegate: str = "TaskScheduler"  # TaskScheduler | ActionExecutor | ExecutiveAgent | ConversationManager | SystemControl | PendingInteractionManager
     plan: List[Dict[str, Any]] = field(default_factory=list)
     deterministic_response: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -214,10 +214,11 @@ class Orchestrator:
     Single decision point for all normalized user inputs and task ownership.
     """
 
-    def __init__(self, scheduler=None, harness=None, pending_manager=None) -> None:
+    def __init__(self, scheduler=None, harness=None, pending_manager=None, task_store=None) -> None:
         self._scheduler = scheduler
         self._harness = harness
         self._pending_manager = pending_manager
+        self._task_store = task_store
         self._retryable_task: Optional[Dict[str, Any]] = None
         self._retry_lock = threading.Lock()
 
@@ -995,27 +996,40 @@ class Orchestrator:
                 metadata=turn_meta
             )
 
-        # 2. Immediate speech interrupt check
-        lower_t = clean_text.lower().rstrip(".!?")
-        if lower_t in ("stop", "cancel", "never mind", "abort", "quiet", "shut up", "be quiet"):
-            pim = self._get_pending_manager()
+        # 2. Authoritative Conversation Task Arbitration (Single Primary Authority)
+        ctr_meta = turn_meta.get("conversation_task_routing")
+        if not ctr_meta:
+            from core.conversation_task_router import get_conversation_task_router
             turn_session_id = turn_meta.get("session_id", "default_session")
-            active_pending = pim.get_active(session_id=turn_session_id)
-            if active_pending:
-                logger.info(f"[Orchestrator] Turn '{clean_text}' cancels active pending interaction for goal_id={active_pending.goal_id}.")
-                pim.cancel(active_pending.goal_id, session_id=turn_session_id)
-                return OrchestrationDecision(
-                    decision_type=OrchestrationDecisionType.CANCEL_TASK,
-                    execution_route=ExecutionRoute.TASK_CONTROL,
-                    execution_mode=ExecutionMode.CONTROL,
-                    delegate="PendingInteractionManager",
-                    command=clean_text,
-                    source=norm_source,
-                    request_id=req_id,
-                    target_goal_id=active_pending.goal_id,
-                    reason=f"INTERRUPT_WORD_{lower_t}",
-                    metadata=turn_meta
-                )
+            turn_conv_id = turn_meta.get("conversation_id", "default_conversation")
+            router = get_conversation_task_router(task_store=self._task_store)
+            routing_decision = router.route_message(
+                text=clean_text,
+                session_id=turn_session_id,
+                conversation_id=turn_conv_id,
+                metadata=turn_meta
+            )
+            turn_meta["conversation_task_routing"] = routing_decision.to_dict()
+            ctr_meta = turn_meta["conversation_task_routing"]
+
+        ctr_decision = ctr_meta.get("decision") or ctr_meta.get("classification")
+        target_tid = ctr_meta.get("task_id")
+        slot_updates = ctr_meta.get("slot_updates", {})
+        norm_intent = ctr_meta.get("normalized_intent") or "unknown"
+        intent_plan = ctr_meta.get("intent_plan") or []
+        fast_res = ctr_meta.get("metadata", {}).get("fast_res") or {}
+        missing_slots = ctr_meta.get("missing_slots") or []
+        known_entities = ctr_meta.get("entities") or {}
+        pim = self._get_pending_manager()
+        turn_session_id = turn_meta.get("session_id", "default_session")
+        active_pending = pim.get_active(session_id=turn_session_id)
+
+        # ------------------------------------------------------------------
+        # Decision: INTERRUPT_TASK
+        # ------------------------------------------------------------------
+        if ctr_decision == "INTERRUPT_TASK":
+            logger.info(f"[ROUTING] arbitration action=INTERRUPT_TASK target=SystemControl")
+            logger.info(f"[ROUTING] destination delegate=SystemControl route=TASK_CONTROL")
             return OrchestrationDecision(
                 decision_type=OrchestrationDecisionType.INTERRUPT_TASK,
                 execution_route=ExecutionRoute.TASK_CONTROL,
@@ -1024,313 +1038,109 @@ class Orchestrator:
                 command=clean_text,
                 source=norm_source,
                 request_id=req_id,
-                reason=f"INTERRUPT_WORD_{lower_t}",
+                reason=ctr_meta.get("reason", "INTERRUPT_COMMAND"),
                 metadata=turn_meta
             )
 
-        # 3. Subordinate PendingInteraction / Task Ownership arbitration
-        # The Orchestrator explicitly decides whether input belongs to the pending task BEFORE slot filling occurs.
-        pim = self._get_pending_manager()
-        turn_session_id = turn_meta.get("session_id", "default_session")
-        active_pending = pim.get_active(session_id=turn_session_id)
-
-        active_candidates = []
-        if active_pending:
-            active_candidates.append(active_pending)
-
-        # Include any currently executing/waiting goals from ExecutiveAgent
-        try:
-            from core.executive_agent import get_executive_agent
-            exec_agent = get_executive_agent()
-            for g in exec_agent.get_active_goals():
-                if g not in active_candidates and getattr(g, "goal_id", None) != getattr(active_pending, "goal_id", None):
-                    active_candidates.append(g)
-        except Exception:
-            pass
-
-        if active_candidates:
-            from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
-            resolver = get_task_ownership_resolver()
-            res = resolver.resolve_ownership(
-                clean_text,
-                active_candidates,
-                session_id=turn_meta.get("session_id", "default_session"),
-                base_date=turn_meta.get("base_date")
-            )
-
-            if res.decision == OwnershipDecision.CONTINUE_TASK:
-                target_gid = res.target_goal_id or (active_pending.goal_id if active_pending else None) or "goal_active"
-                target_tid = res.target_task_id or (active_pending.task_id if active_pending else None) or f"task_{target_gid[:8]}"
-
-                # If this is a continuation fragment (e.g. "and", "then"), do not trigger an independent task
-                if res.reason.startswith("ACTIVE_GOAL_CONTINUATION_FRAGMENT"):
-                    logger.info(
-                        f"[Orchestrator] Input '{clean_text}' is a continuation fragment for active goal {target_gid}. "
-                        f"Associating with active goal without creating a new independent task."
+        # ------------------------------------------------------------------
+        # Decision: CANCEL_TASK
+        # ------------------------------------------------------------------
+        if ctr_decision == "CANCEL_TASK":
+            logger.info(f"[ROUTING] arbitration action=CANCEL_TASK target={target_tid or (active_pending.goal_id if active_pending else 'none')}")
+            logger.info(f"[ROUTING] destination delegate={'PendingInteractionManager' if active_pending else 'SystemControl'} route=TASK_CONTROL")
+            if active_pending:
+                pim.cancel(active_pending.goal_id, session_id=turn_session_id)
+            if target_tid:
+                try:
+                    from core.task_state_store import get_task_state_store
+                    active_store = turn_meta.get("task_store") or self._task_store or get_task_state_store()
+                    active_store.transition_canonical_task(
+                        target_tid, target_state="CANCELLED", reason=ctr_meta.get("reason", "User cancelled")
                     )
-                    return OrchestrationDecision(
-                        decision_type=OrchestrationDecisionType.NO_ACTION,
-                        execution_route=ExecutionRoute.TASK_CONTROL,
-                        execution_mode=ExecutionMode.CONTROL,
-                        delegate="PendingInteractionManager",
-                        command=clean_text,
-                        source=norm_source,
-                        request_id=req_id,
-                        target_goal_id=target_gid,
-                        target_task_id=target_tid,
-                        reason="ACTIVE_GOAL_CONTINUATION_FRAGMENT",
-                        metadata=dict(turn_meta, continuation_fragment=clean_text, active_goal_id=target_gid)
-                    )
-
-                if res.filled_slots:
-                    logger.info(
-                        f"[Orchestrator] Input '{clean_text}' matched active pending interaction for "
-                        f"goal_id={target_gid}: filled_slots={res.filled_slots} (reason={res.reason})"
-                    )
-                    return OrchestrationDecision(
-                        decision_type=OrchestrationDecisionType.CONTINUE_TASK,
-                        execution_route=ExecutionRoute.WORKFLOW,
-                        execution_mode=ExecutionMode.PLANNED,
-                        delegate="ExecutiveAgent",
-                        command=clean_text,
-                        source=norm_source,
-                        request_id=req_id,
-                        target_goal_id=target_gid,
-                        target_task_id=target_tid,
-                        filled_slots=res.filled_slots,
-                        reason=f"SLOT_MATCHED_{res.reason}",
-                        metadata=turn_meta
-                    )
-            elif res.decision == OwnershipDecision.CANCEL_TASK:
-                target_gid = res.target_goal_id or active_pending.goal_id
-                logger.info(f"[Orchestrator] User explicitly cancelled pending interaction for goal_id={target_gid}.")
-                pim.cancel(target_gid, session_id=turn_session_id)
-                return OrchestrationDecision(
-                    decision_type=OrchestrationDecisionType.CANCEL_TASK,
-                    execution_route=ExecutionRoute.TASK_CONTROL,
-                    execution_mode=ExecutionMode.CONTROL,
-                    delegate="PendingInteractionManager",
-                    command=clean_text,
-                    source=norm_source,
-                    request_id=req_id,
-                    target_goal_id=target_gid,
-                    reason="USER_CANCELLED_PENDING",
-                    metadata=turn_meta
-                )
-            elif res.decision == OwnershipDecision.CLARIFICATION_REQUIRED:
-                q_text = res.clarification_question or "Which task did you mean to continue?"
-                return OrchestrationDecision(
-                    decision_type=OrchestrationDecisionType.CLARIFICATION_REQUIRED,
-                    execution_route=ExecutionRoute.CLARIFICATION_REQUIRED,
-                    execution_mode=ExecutionMode.PLANNED,
-                    delegate="PendingInteractionManager",
-                    command=clean_text,
-                    source=norm_source,
-                    request_id=req_id,
-                    classification="ACTION",
-                    intent_type="clarification_needed",
-                    reason="AMBIGUOUS_TASK_OWNERSHIP",
-                    deterministic_response=q_text,
-                    metadata=turn_meta
-                )
-            else:
-                active_gid = getattr(active_pending, "goal_id", None) or res.target_goal_id or "active"
-                # Enforce Pending Interaction Precedence (Requirement Phase 10)
-                is_explicit_cmd, cmd_reason, _ = self.is_new_command(clean_text)
-                if not is_explicit_cmd and active_pending:
-                    re_prompt = active_pending.prompt_question or active_pending.question or "Could you please provide the requested information?"
-                    logger.info(
-                        f"[Orchestrator] Input '{clean_text}' does not resolve pending slot {active_pending.missing_slots} "
-                        f"and is not an explicit command ({res.reason}). Keeping pending interaction {active_gid} and re-prompting."
-                    )
-                    return OrchestrationDecision(
-                        decision_type=OrchestrationDecisionType.CLARIFICATION_REQUIRED,
-                        execution_route=ExecutionRoute.CLARIFICATION_REQUIRED,
-                        execution_mode=ExecutionMode.PLANNED,
-                        delegate="PendingInteractionManager",
-                        command=clean_text,
-                        source=norm_source,
-                        request_id=req_id,
-                        target_goal_id=active_gid,
-                        target_task_id=active_pending.task_id,
-                        classification="ACTION",
-                        intent_type="clarification_needed",
-                        reason="INVALID_SLOT_INPUT_PRESERVE_PENDING",
-                        deterministic_response=re_prompt,
-                        metadata=turn_meta
-                    )
-                logger.info(
-                    f"[Orchestrator] Input '{clean_text}' does NOT belong to active goal {active_gid} "
-                    f"(reason={res.reason}). Routing independently as a NEW_TASK without absorbing slots."
-                )
-                if active_pending and is_explicit_cmd:
-                    pim.cancel(active_pending.goal_id, session_id=turn_session_id)
-
-        # 4. Intent Classification & Deterministic Routing (FastRouter & Harness Delegate)
-        clean_addressed = normalize_addressing(clean_text).strip()
-        fast_res = fast_classify_intent(clean_addressed)
-        turn_meta["fast_res"] = fast_res
-        classification = fast_res.get("classification", "ACTION")
-        intent_type = fast_res.get("intent_type", "unknown")
-        plan = fast_res.get("plan", [])
-
-        # Check if user requested a retry of a previous failed task
-        if intent_type == "retry" or clean_addressed.lower() in ("retry", "retry that", "try again", "retry action", "retry task"):
-            retryable = self.get_retryable_task()
-            if retryable and not retryable.get("retried", False):
-                self.mark_retryable_task_retried()
-                target_gid = retryable.get("goal_id", "")
-                target_tid = retryable.get("task_id", "")
-                retry_plan = retryable.get("plan", [])
-                retry_act = retryable.get("action", {})
-                logger.info(f"[Orchestrator] RETRY_REQUEST: Retrying task {target_tid} (goal {target_gid})")
-                return OrchestrationDecision(
-                    decision_type=OrchestrationDecisionType.CONTINUE_TASK,
-                    execution_route=ExecutionRoute.WORKFLOW if len(retry_plan) > 1 else ExecutionRoute.APPLICATION_ACTION,
-                    execution_mode=ExecutionMode.PLANNED if len(retry_plan) > 1 else ExecutionMode.DIRECT,
-                    delegate="ExecutiveAgent" if len(retry_plan) > 1 else "ActionExecutor",
-                    command=clean_text,
-                    source=norm_source,
-                    request_id=req_id,
-                    target_goal_id=target_gid,
-                    target_task_id=target_tid,
-                    plan=retry_plan if retry_plan else ([retry_act] if retry_act else []),
-                    reason="RETRY_PREVIOUS_FAILED_TASK",
-                    metadata=dict(turn_meta, retry_task=retryable, is_retry=True)
-                )
-            else:
-                logger.info("[Orchestrator] RETRY_REQUEST: No retryable task available.")
-                return OrchestrationDecision(
-                    decision_type=OrchestrationDecisionType.CONVERSATION,
-                    execution_route=ExecutionRoute.CONVERSATION,
-                    execution_mode=ExecutionMode.CONVERSATIONAL,
-                    delegate="ConversationManager",
-                    command=clean_text,
-                    source=norm_source,
-                    request_id=req_id,
-                    classification="CHAT",
-                    intent_type="retry",
-                    plan=[],
-                    deterministic_response="There is nothing available to retry.",
-                    reason="NO_RETRYABLE_TASK",
-                    metadata=turn_meta
-                )
-
-        # Check if SamHarness can deterministically handle this command (e.g. open_app)
-        harness = self._get_harness()
-        if harness.can_handle(clean_text, fast_res=fast_res):
-            ctx = harness.context(command=clean_text, metadata=turn_meta, source=norm_source, request_id=req_id, fast_res=fast_res)
-            intent_data = harness.intent(ctx, fast_res=fast_res)
-            plan_data = harness.plan(intent_data)
-            det_resp = plan_data.get("deterministic_response")
-            logger.info(
-                f"[SamHarness] Handling open_app for '{plan_data.get('display_name')}' "
-                f"(deterministic_response='{det_resp}')"
-            )
+                except Exception:
+                    pass
             return OrchestrationDecision(
-                decision_type=OrchestrationDecisionType.NEW_TASK,
-                execution_route=ExecutionRoute.DETERMINISTIC_COMMAND,
-                execution_mode=ExecutionMode.DIRECT,
-                delegate="SamHarness",
+                decision_type=OrchestrationDecisionType.CANCEL_TASK,
+                execution_route=ExecutionRoute.TASK_CONTROL,
+                execution_mode=ExecutionMode.CONTROL,
+                delegate="PendingInteractionManager" if active_pending else "SystemControl",
                 command=clean_text,
                 source=norm_source,
                 request_id=req_id,
-                classification="ACTION",
-                intent_type="open_app",
-                plan=plan_data.get("plan", plan),
-                deterministic_response=det_resp,
-                reason="DETERMINISTIC_HARNESS_OPEN_APP",
+                target_task_id=target_tid,
+                target_goal_id=active_pending.goal_id if active_pending else None,
+                reason=ctr_meta.get("reason", "CANCEL_COMMAND"),
                 metadata=turn_meta
             )
 
-        # Check if FastRouter matched WhatsApp send workflow
-        if intent_type == "whatsapp_send":
-            logger.info(f"[Orchestrator] FastRouter matched WhatsApp workflow")
+        # ------------------------------------------------------------------
+        # Decision: PAUSE_TASK
+        # ------------------------------------------------------------------
+        if ctr_decision == "PAUSE_TASK":
+            logger.info(f"[ROUTING] arbitration action=PAUSE_TASK target={target_tid}")
+            logger.info(f"[ROUTING] destination delegate=SystemControl route=TASK_CONTROL")
+            if target_tid:
+                try:
+                    from core.task_state_store import get_task_state_store
+                    active_store = turn_meta.get("task_store") or self._task_store or get_task_state_store()
+                    active_store.transition_canonical_task(
+                        target_tid, target_state="PAUSED", reason=ctr_meta.get("reason", "User paused")
+                    )
+                except Exception:
+                    pass
             return OrchestrationDecision(
-                decision_type=OrchestrationDecisionType.NEW_TASK,
-                execution_route=ExecutionRoute.WORKFLOW,
-                execution_mode=ExecutionMode.PLANNED,
-                delegate="ExecutiveAgent",
+                decision_type=OrchestrationDecisionType.INTERRUPT_TASK,
+                execution_route=ExecutionRoute.TASK_CONTROL,
+                execution_mode=ExecutionMode.CONTROL,
+                delegate="SystemControl",
                 command=clean_text,
                 source=norm_source,
                 request_id=req_id,
-                classification="ACTION",
-                intent_type=intent_type,
-                plan=plan,
-                reason="FAST_ROUTER_WHATSAPP_SEND",
+                target_task_id=target_tid,
+                reason=ctr_meta.get("reason", "PAUSE_COMMAND"),
                 metadata=turn_meta
             )
 
-        # Check if FastRouter identified an ambiguous action requiring clarification
-        if intent_type == "clarification_needed":
-            q_text = fast_res.get("question") or "Who would you like to message?"
-            missing_slots = fast_res.get("missing_slots", ["message"])
-            known_entities = fast_res.get("known_entities", {})
-            logger.info(
-                f"[WHATSAPP_SLOTS]\n"
-                f"recipient_slot='{known_entities.get('contact', '')}'\n"
-                f"message_slot='{known_entities.get('message', '')}'\n"
-                f"missing_slots={missing_slots}\n"
-                f"workflow_state=WAITING_FOR_USER"
-            )
-            logger.info(f"[Orchestrator] Incomplete action requiring clarification: '{clean_text}' (missing_slots={missing_slots})")
+        # ------------------------------------------------------------------
+        # Decision: CLARIFICATION_REQUIRED
+        # ------------------------------------------------------------------
+        if ctr_decision == "CLARIFICATION_REQUIRED":
+            q_text = ctr_meta.get("clarification_prompt") or "Could you please clarify what you would like me to do?"
+            target_gid = None
+            target_tid_clarify = None
 
-            g_id = f"goal_{uuid.uuid4().hex[:8]}"
-            t_id = f"task_{uuid.uuid4().hex[:8]}"
-            wf_type = "whatsapp_send" if ("whatsapp" in clean_text.lower() or "message" in clean_text.lower() or known_entities.get("contact")) else "GENERIC"
-            slot_name = missing_slots[0] if missing_slots else "message"
-            if slot_name in ("contact", "recipient", "person", "to"):
-                slot_type = "CONTACT"
-            elif slot_name in ("message", "message_text", "msg", "body"):
-                slot_type = "MESSAGE_TEXT"
-            elif slot_name in ("track", "song", "track_query"):
-                slot_type = "TRACK_QUERY"
-            else:
-                slot_type = "TEXT"
+            if missing_slots:
+                g_id = f"goal_{uuid.uuid4().hex[:8]}"
+                t_id = f"task_{uuid.uuid4().hex[:8]}"
+                target_gid = g_id
+                target_tid_clarify = t_id
+                wf_type = "whatsapp_send" if ("whatsapp" in clean_text.lower() or "message" in clean_text.lower() or known_entities.get("contact")) else "GENERIC"
+                slot_name = missing_slots[0]
+                exp_types = {s: ("CONTACT" if s in ("contact", "recipient", "person", "to") else "MESSAGE_TEXT" if s in ("message", "message_text", "msg") else "TEXT") for s in missing_slots}
 
-            exp_types = {}
-            for s in missing_slots:
-                if s in ("contact", "recipient", "person", "to"):
-                    exp_types[s] = "CONTACT"
-                elif s in ("message", "message_text", "msg", "body"):
-                    exp_types[s] = "MESSAGE_TEXT"
-                elif s in ("track", "song", "track_query"):
-                    exp_types[s] = "TRACK_QUERY"
-                else:
-                    exp_types[s] = "TEXT"
+                from core.pending_interaction import PendingInteraction
+                pending_obj = PendingInteraction(
+                    goal_id=g_id,
+                    task_id=t_id,
+                    request_id=req_id,
+                    question=q_text,
+                    prompt_question=q_text,
+                    missing_slots=list(missing_slots),
+                    missing_inputs=list(missing_slots),
+                    expected_input_types=exp_types,
+                    known_entities=dict(known_entities),
+                    resolved_inputs=dict(known_entities),
+                    workflow_type=wf_type,
+                    action="whatsapp_send" if wf_type == "whatsapp_send" else None,
+                    waiting_for=slot_name,
+                    next_expected_input=slot_name,
+                    session_id=turn_session_id,
+                    created_at=time.time()
+                )
+                pim.register(pending_obj)
 
-            logger.info(
-                f"[PENDING_INTERACTION]\n"
-                f"workflow={wf_type}\n"
-                f"goal_id={g_id}\n"
-                f"task_id={t_id}\n"
-                f"slot={slot_name}\n"
-                f"slot_type={slot_type}"
-            )
-
-            # Register PendingInteraction so subsequent user utterance resumes this exact task/session context
-            pim = self._get_pending_manager()
-            from core.pending_interaction import PendingInteraction
-            pending_obj = PendingInteraction(
-                goal_id=g_id,
-                task_id=t_id,
-                request_id=req_id,
-                question=q_text,
-                prompt_question=q_text,
-                missing_slots=list(missing_slots),
-                missing_inputs=list(missing_slots),
-                expected_input_types=exp_types,
-                known_entities=dict(known_entities),
-                resolved_inputs=dict(known_entities),
-                workflow_type=wf_type,
-                action="whatsapp_send" if wf_type == "whatsapp_send" else None,
-                waiting_for=slot_name,
-                next_expected_input=slot_name,
-                session_id=turn_meta.get("session_id", "default_session"),
-                created_at=time.time()
-            )
-            pim.register(pending_obj)
-
+            logger.info(f"[ROUTING] arbitration action=CLARIFICATION_REQUIRED target=PendingInteractionManager")
+            logger.info(f"[ROUTING] destination delegate=PendingInteractionManager route=CLARIFICATION_REQUIRED")
             return OrchestrationDecision(
                 decision_type=OrchestrationDecisionType.CLARIFICATION_REQUIRED,
                 execution_route=ExecutionRoute.CLARIFICATION_REQUIRED,
@@ -1339,56 +1149,21 @@ class Orchestrator:
                 command=clean_text,
                 source=norm_source,
                 request_id=req_id,
-                target_goal_id=g_id,
-                target_task_id=t_id,
+                target_goal_id=target_gid,
+                target_task_id=target_tid_clarify,
                 classification="ACTION",
-                intent_type=intent_type,
-                reason="MISSING_REQUIRED_ACTION_PARAMETERS",
+                intent_type=norm_intent if norm_intent != "unknown" else "clarification_needed",
+                reason=ctr_meta.get("reason", "AMBIGUOUS_TASK_OWNERSHIP"),
                 deterministic_response=q_text,
                 metadata=dict(turn_meta, missing_slots=missing_slots, known_entities=known_entities)
             )
 
-
-        # Check if FastRouter matched compound application actions requiring multi-step planning
-        if intent_type in ("spotify_compound_play", "browser_compound_search", "spotify_search"):
-            logger.info(f"[Orchestrator] FastRouter compound planned action matched: {intent_type}")
-            return OrchestrationDecision(
-                decision_type=OrchestrationDecisionType.NEW_TASK,
-                execution_route=ExecutionRoute.APPLICATION_ACTION,
-                execution_mode=ExecutionMode.PLANNED,
-                delegate="TaskScheduler",
-                command=clean_text,
-                source=norm_source,
-                request_id=req_id,
-                classification="ACTION",
-                intent_type=intent_type,
-                plan=plan,
-                reason=f"FAST_ROUTER_{intent_type.upper()}",
-                metadata=turn_meta
-            )
-
-        # Check if FastRouter matched single direct application actions
-        if intent_type in ("spotify_play", "browser_open", "system_action"):
-            logger.info(f"[Orchestrator] FastRouter direct single-step action matched: {intent_type}")
-            return OrchestrationDecision(
-                decision_type=OrchestrationDecisionType.NEW_TASK,
-                execution_route=ExecutionRoute.APPLICATION_ACTION,
-                execution_mode=ExecutionMode.DIRECT,
-                delegate="TaskScheduler",
-                command=clean_text,
-                source=norm_source,
-                request_id=req_id,
-                classification="ACTION",
-                intent_type=intent_type,
-                plan=plan,
-                reason=f"FAST_ROUTER_{intent_type.upper()}",
-                metadata=turn_meta
-            )
-
-        # Check if conversational CHAT query or generic acknowledgement
-        if classification == "CHAT" or intent_type in ("chat_query", "acknowledgement", "empty"):
-            det_response = fast_res.get("response") or ("Understood." if intent_type == "acknowledgement" else None)
-            logger.info(f"[Orchestrator] Conversational query matched for: '{clean_text}' (intent={intent_type})")
+        # ------------------------------------------------------------------
+        # Decision: CONVERSATION
+        # ------------------------------------------------------------------
+        if ctr_decision == "CONVERSATION":
+            logger.info(f"[ROUTING] arbitration action=CONVERSATION target=ConversationManager")
+            logger.info(f"[ROUTING] destination delegate=ConversationManager route=CONVERSATION")
             return OrchestrationDecision(
                 decision_type=OrchestrationDecisionType.CONVERSATION,
                 execution_route=ExecutionRoute.CONVERSATION,
@@ -1398,27 +1173,244 @@ class Orchestrator:
                 source=norm_source,
                 request_id=req_id,
                 classification="CHAT",
-                intent_type=intent_type,
-                plan=[],
-                deterministic_response=det_response,
-                reason="GENERIC_ACKNOWLEDGEMENT" if intent_type == "acknowledgement" else "CONVERSATIONAL_CHAT",
+                intent_type="conversation",
+                reason=ctr_meta.get("reason", "NORMAL_CONVERSATION"),
                 metadata=turn_meta
             )
 
-        # Fallback to general / complex goal
-        logger.info(f"[Orchestrator] Complex / general task classified for: '{clean_text}'")
+        # ------------------------------------------------------------------
+        # Decision: Task Continuations (MODIFY_TASK, ANSWER_PENDING_INPUT, CONTINUE_TASK, RESUME_TASK)
+        # ------------------------------------------------------------------
+        if ctr_decision in ("MODIFY_TASK", "ANSWER_PENDING_INPUT", "CONTINUE_TASK", "RESUME_TASK"):
+            logger.info(f"[ROUTING] arbitration action=CONTINUE_TASK target={target_tid or (active_pending.goal_id if active_pending else 'none')}")
+            logger.info(f"[ROUTING] destination delegate=ExecutiveAgent route=WORKFLOW")
+            # Update canonical task store atomically if target task exists
+            if target_tid:
+                try:
+                    from core.task_state_store import get_task_state_store
+                    active_store = turn_meta.get("task_store") or self._task_store or get_task_state_store()
+                    if ctr_decision == "MODIFY_TASK":
+                        active_store.modify_canonical_task(
+                            task_id=target_tid,
+                            variable_updates=slot_updates,
+                            invalidate_milestones=True,
+                            reason=ctr_meta.get("reason", "User task modification")
+                        )
+                    elif ctr_decision in ("ANSWER_PENDING_INPUT", "RESUME_TASK"):
+                        active_store.resume_canonical_task_from_user(
+                            task_id=target_tid,
+                            user_input=slot_updates or clean_text
+                        )
+                except Exception as e:
+                    logger.debug(f"[Orchestrator] TaskStateStore update notice: {e}")
+
+            target_gid = active_pending.goal_id if active_pending else (f"goal_{target_tid[:8]}" if target_tid else None)
+            filled_slots = dict(slot_updates) if isinstance(slot_updates, dict) else {}
+
+            if active_pending and active_pending.missing_slots:
+                first_missing = active_pending.missing_slots[0]
+                if first_missing not in filled_slots:
+                    val = filled_slots.get("selection") or filled_slots.get("answer") or clean_text
+                    filled_slots[first_missing] = val
+
+            return OrchestrationDecision(
+                decision_type=OrchestrationDecisionType.CONTINUE_TASK,
+                execution_route=ExecutionRoute.WORKFLOW,
+                execution_mode=ExecutionMode.PLANNED,
+                delegate="ExecutiveAgent",
+                command=clean_text,
+                source=norm_source,
+                request_id=req_id,
+                target_task_id=target_tid,
+                target_goal_id=target_gid,
+                filled_slots=filled_slots,
+                reason=f"ARBITRATION_{ctr_decision}",
+                metadata=turn_meta
+            )
+
+        # ------------------------------------------------------------------
+        # Decision: NEW_TASK
+        # ------------------------------------------------------------------
+        if ctr_decision == "NEW_TASK":
+            # Arbitrate pending interaction precedence: user started a new task -> cancel pending
+            if active_pending:
+                logger.info(
+                    f"[Orchestrator] Input '{clean_text}' starts NEW_TASK ({norm_intent}). "
+                    f"Cancelling pending interaction for goal_id={active_pending.goal_id}."
+                )
+                pim.cancel(active_pending.goal_id, session_id=turn_session_id)
+
+            # 1. Retry request
+            if norm_intent == "retry" or clean_text.lower() in ("retry", "retry that", "try again", "retry action", "retry task"):
+                retryable = self.get_retryable_task()
+                if retryable and not retryable.get("retried", False):
+                    self.mark_retryable_task_retried()
+                    target_gid = retryable.get("goal_id", "")
+                    target_tid_retry = retryable.get("task_id", "")
+                    retry_plan = retryable.get("plan", [])
+                    retry_act = retryable.get("action", {})
+                    logger.info(f"[Orchestrator] RETRY_REQUEST: Retrying task {target_tid_retry} (goal {target_gid})")
+                    logger.info(f"[ROUTING] arbitration action=RETRY_TASK target={target_tid_retry}")
+                    logger.info(f"[ROUTING] destination delegate={'ExecutiveAgent' if len(retry_plan) > 1 else 'ActionExecutor'} route={'WORKFLOW' if len(retry_plan) > 1 else 'APPLICATION_ACTION'}")
+                    return OrchestrationDecision(
+                        decision_type=OrchestrationDecisionType.CONTINUE_TASK,
+                        execution_route=ExecutionRoute.WORKFLOW if len(retry_plan) > 1 else ExecutionRoute.APPLICATION_ACTION,
+                        execution_mode=ExecutionMode.PLANNED if len(retry_plan) > 1 else ExecutionMode.DIRECT,
+                        delegate="ExecutiveAgent" if len(retry_plan) > 1 else "ActionExecutor",
+                        command=clean_text,
+                        source=norm_source,
+                        request_id=req_id,
+                        target_goal_id=target_gid,
+                        target_task_id=target_tid_retry,
+                        plan=retry_plan if retry_plan else ([retry_act] if retry_act else []),
+                        reason="RETRY_PREVIOUS_FAILED_TASK",
+                        metadata=dict(turn_meta, retry_task=retryable, is_retry=True)
+                    )
+                else:
+                    logger.info("[Orchestrator] RETRY_REQUEST: No retryable task available.")
+                    logger.info(f"[ROUTING] arbitration action=NO_RETRYABLE_TASK target=ConversationManager")
+                    logger.info(f"[ROUTING] destination delegate=ConversationManager route=CONVERSATION")
+                    return OrchestrationDecision(
+                        decision_type=OrchestrationDecisionType.CONVERSATION,
+                        execution_route=ExecutionRoute.CONVERSATION,
+                        execution_mode=ExecutionMode.CONVERSATIONAL,
+                        delegate="ConversationManager",
+                        command=clean_text,
+                        source=norm_source,
+                        request_id=req_id,
+                        classification="CHAT",
+                        intent_type="retry",
+                        plan=[],
+                        deterministic_response="There is nothing available to retry.",
+                        reason="NO_RETRYABLE_TASK",
+                        metadata=turn_meta
+                    )
+
+            # 2. Deterministic AgentHarness (e.g. open_app)
+            harness = self._get_harness()
+            if norm_intent == "open_app" or harness.can_handle(clean_text, fast_res=fast_res):
+                ctx = harness.context(command=clean_text, metadata=turn_meta, source=norm_source, request_id=req_id, fast_res=fast_res)
+                intent_data = harness.intent(ctx, fast_res=fast_res)
+                plan_data = harness.plan(intent_data)
+                det_resp = plan_data.get("deterministic_response")
+                logger.info(
+                    f"[CanonicalExecution] Routing open_app for '{plan_data.get('display_name')}' to TaskScheduler "
+                    f"(deterministic_response='{det_resp}')"
+                )
+                logger.info(f"[ROUTING] arbitration action=DETERMINISTIC_HARNESS_OPEN_APP target=TaskScheduler")
+                logger.info(f"[ROUTING] destination delegate=TaskScheduler route=DETERMINISTIC_COMMAND")
+                return OrchestrationDecision(
+                    decision_type=OrchestrationDecisionType.NEW_TASK,
+                    execution_route=ExecutionRoute.DETERMINISTIC_COMMAND,
+                    execution_mode=ExecutionMode.DIRECT,
+                    delegate="TaskScheduler",
+                    command=clean_text,
+                    source=norm_source,
+                    request_id=req_id,
+                    classification="ACTION",
+                    intent_type="open_app",
+                    plan=plan_data.get("plan", intent_plan),
+                    deterministic_response=det_resp,
+                    reason="DETERMINISTIC_HARNESS_OPEN_APP",
+                    metadata=turn_meta
+                )
+
+            # 3. WhatsApp actions
+            if norm_intent in ("whatsapp_send", "whatsapp_read", "whatsapp_reply"):
+                logger.info(f"[Orchestrator] Canonical router matched WhatsApp workflow ({norm_intent})")
+                logger.info(f"[ROUTING] arbitration action=WHATSAPP_WORKFLOW target=ExecutiveAgent")
+                logger.info(f"[ROUTING] destination delegate=ExecutiveAgent route=WORKFLOW")
+                return OrchestrationDecision(
+                    decision_type=OrchestrationDecisionType.NEW_TASK,
+                    execution_route=ExecutionRoute.WORKFLOW,
+                    execution_mode=ExecutionMode.PLANNED,
+                    delegate="ExecutiveAgent",
+                    command=clean_text,
+                    source=norm_source,
+                    request_id=req_id,
+                    classification="ACTION",
+                    intent_type=norm_intent,
+                    plan=intent_plan,
+                    reason=f"CANONICAL_ROUTER_{norm_intent.upper()}",
+                    metadata=turn_meta
+                )
+
+            # 4. Compound application actions requiring multi-step planning
+            if norm_intent in ("spotify_compound_play", "browser_compound_search", "spotify_search"):
+                logger.info(f"[Orchestrator] Canonical router compound planned action matched: {norm_intent}")
+                logger.info(f"[ROUTING] arbitration action=COMPOUND_ACTION target=TaskScheduler")
+                logger.info(f"[ROUTING] destination delegate=TaskScheduler route=APPLICATION_ACTION")
+                return OrchestrationDecision(
+                    decision_type=OrchestrationDecisionType.NEW_TASK,
+                    execution_route=ExecutionRoute.APPLICATION_ACTION,
+                    execution_mode=ExecutionMode.PLANNED,
+                    delegate="TaskScheduler",
+                    command=clean_text,
+                    source=norm_source,
+                    request_id=req_id,
+                    classification="ACTION",
+                    intent_type=norm_intent,
+                    plan=intent_plan,
+                    reason=f"CANONICAL_ROUTER_{norm_intent.upper()}",
+                    metadata=turn_meta
+                )
+
+            # 5. Direct single application actions
+            if norm_intent in ("spotify_play", "browser_open", "system_action"):
+                logger.info(f"[Orchestrator] Canonical router direct action matched: {norm_intent}")
+                logger.info(f"[ROUTING] arbitration action=DIRECT_ACTION target=TaskScheduler")
+                logger.info(f"[ROUTING] destination delegate=TaskScheduler route=APPLICATION_ACTION")
+                return OrchestrationDecision(
+                    decision_type=OrchestrationDecisionType.NEW_TASK,
+                    execution_route=ExecutionRoute.APPLICATION_ACTION,
+                    execution_mode=ExecutionMode.DIRECT,
+                    delegate="TaskScheduler",
+                    command=clean_text,
+                    source=norm_source,
+                    request_id=req_id,
+                    classification="ACTION",
+                    intent_type=norm_intent,
+                    plan=intent_plan,
+                    reason=f"CANONICAL_ROUTER_{norm_intent.upper()}",
+                    metadata=turn_meta
+                )
+
+            # 6. General / Complex Goal (ExecutiveAgent / task graph planning)
+            logger.info(f"[Orchestrator] Canonical router complex/general task for: '{clean_text}'")
+            logger.info(f"[ROUTING] arbitration action=COMPLEX_TASK target=ExecutiveAgent")
+            logger.info(f"[ROUTING] destination delegate=ExecutiveAgent route=WORKFLOW")
+            return OrchestrationDecision(
+                decision_type=OrchestrationDecisionType.NEW_TASK,
+                execution_route=ExecutionRoute.WORKFLOW,
+                execution_mode=ExecutionMode.PLANNED,
+                delegate="ExecutiveAgent",
+                command=clean_text,
+                source=norm_source,
+                request_id=req_id,
+                classification="ACTION",
+                intent_type=norm_intent if norm_intent != "unknown" else "complex_task",
+                plan=intent_plan,
+                reason="CANONICAL_ROUTER_COMPLEX_TASK",
+                metadata=turn_meta
+            )
+
+        # ------------------------------------------------------------------
+        # Decision: NO_ACTION / Fallback
+        # ------------------------------------------------------------------
+        logger.warning(f"[Orchestrator] Turn fell through canonical arbitration: '{clean_text}' (ctr_meta={ctr_meta})")
+        logger.info(f"[ROUTING] arbitration action=FALLTHROUGH_CONVERSATION target=ConversationManager")
+        logger.info(f"[ROUTING] destination delegate=ConversationManager route=CONVERSATION")
         return OrchestrationDecision(
-            decision_type=OrchestrationDecisionType.NEW_TASK,
-            execution_route=ExecutionRoute.COMPLEX_TASK,
-            execution_mode=ExecutionMode.PLANNED,
-            delegate="ExecutiveAgent",
+            decision_type=OrchestrationDecisionType.CONVERSATION,
+            execution_route=ExecutionRoute.CONVERSATION,
+            execution_mode=ExecutionMode.CONVERSATIONAL,
+            delegate="ConversationManager",
             command=clean_text,
             source=norm_source,
             request_id=req_id,
-            classification="COMPLEX",
-            intent_type=intent_type,
-            plan=plan,
-            reason="COMPLEX_TASK",
+            classification="CHAT",
+            intent_type="conversation",
+            reason="FALLTHROUGH_CONVERSATION",
             metadata=turn_meta
         )
 

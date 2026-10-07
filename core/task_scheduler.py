@@ -19,6 +19,7 @@ from typing import Optional, Dict, Any, List, Callable
 from logs.logger import logger
 from core.events import emit_event
 from core.fast_router import fast_classify_intent
+from contracts.task_state import TaskStateEnum
 
 
 class TaskPriority(int, Enum):
@@ -216,6 +217,8 @@ class TaskScheduler:
         self._running = True
         self._workers: List[threading.Thread] = []
         self._num_workers = num_workers
+        self._last_waiting_sweep = 0.0
+        self._waiting_sweep_lock = threading.Lock()
 
         for i in range(num_workers):
             t = threading.Thread(
@@ -386,8 +389,26 @@ class TaskScheduler:
             self._tasks[task_id] = task
             self._requests_to_tasks[req_id] = task_id
 
+        # Save CanonicalTaskState in TaskStateStore with status=CREATED at creation time
+        try:
+            from core.task_state_store import TaskStateStore
+            from contracts.task_state import CanonicalTaskState, TaskStateEnum
+            store = TaskStateStore.get_instance()
+            if not store.get_canonical_task(task_id):
+                can_task = CanonicalTaskState(
+                    task_id=task_id,
+                    session_id=meta.get("session_id", "default_session"),
+                    goal=command,
+                    intent=intent_type,
+                    status=TaskStateEnum.CREATED.value,
+                    variables=dict(meta) if meta else {},
+                )
+                store.save_canonical_task(can_task)
+        except Exception as store_err:
+            logger.debug(f"[TaskScheduler] Notice saving canonical task at creation: {store_err}")
+
         logger.info(f"[UNDERSTANDING] intent={intent_type} command='{command}'")
-        logger.debug(f"[TASK] CREATED task_id={task_id} request_id={req_id} command='{command}' source={source.upper()}")
+        logger.info(f"[TASK] CREATED task_id={task_id} request_id={req_id} command='{command}' source={source.upper()}")
         logger.debug(
             f"[TASK] task_id={task_id} request_id={req_id} "
             f"intent={intent_type} classification={classification} "
@@ -500,7 +521,7 @@ class TaskScheduler:
                 )
             ]
 
-    def cancel_task(self, task_id: str, reason: str = "User cancelled") -> bool:
+    def cancel_task(self, task_id: str, reason: str = "User cancelled", store: Optional[Any] = None) -> bool:
         with self._tasks_lock:
             task = self._tasks.get(task_id)
             if task and task.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
@@ -523,6 +544,21 @@ class TaskScheduler:
                         except Exception:
                             pass
                 self._agent_pool.cancel_task(task_id, reason=reason)
+                try:
+                    from core.pending_interaction import get_pending_interaction_manager
+                    get_pending_interaction_manager().cancel(task_id=task_id, reason=reason)
+                except Exception:
+                    pass
+                try:
+                    state_store = store
+                    if state_store is None:
+                        from core.task_state_store import get_task_state_store
+                        state_store = get_task_state_store()
+                    c_task = state_store.get_canonical_task(task_id)
+                    if c_task and c_task.status in (TaskStateEnum.WAITING_FOR_USER.value, "WAITING_FOR_USER"):
+                        state_store.transition_canonical_task(task_id=task_id, to_state="CANCELLED", reason=reason)
+                except Exception as e:
+                    logger.debug(f"[TaskScheduler] Notice updating canonical task on cancel: {e}")
                 emit_event("TASK_CANCELLED", task.to_dict())
                 return True
         return False
@@ -538,10 +574,63 @@ class TaskScheduler:
                     task.completed_at = time.time()
                     emit_event("TASK_CANCELLED", task.to_dict())
 
+    def stop(self) -> None:
+        """Stops the scheduler worker loops."""
+        self._running = False
+
+    def check_expired_waiting_tasks(
+        self,
+        store: Optional[Any] = None,
+        dm: Optional[Any] = None,
+        now: Optional[float] = None,
+    ) -> List[str]:
+        """
+        Sweeps tasks in WAITING_FOR_USER status and expires any whose
+        UserResponseTimeout or overall TaskExecutionDeadline has elapsed.
+        Returns list of expired task_ids.
+        """
+        expired_ids: List[str] = []
+        try:
+            if store is None:
+                from core.task_state_store import get_task_state_store
+                store = get_task_state_store()
+            if dm is None:
+                from core.deadline_manager import get_deadline_manager
+                dm = get_deadline_manager()
+            waiting_tasks = store.get_waiting_for_user_canonical_tasks()
+            curr_time = now if now is not None else time.time()
+            for task_state in waiting_tasks:
+                if dm.is_user_response_expired(task_state, now=curr_time):
+                    success, _ = dm.handle_user_response_timeout(
+                        task_state,
+                        store=store,
+                        reason="User response timeout expired"
+                    )
+                    if success:
+                        expired_ids.append(task_state.task_id)
+                        with self._tasks_lock:
+                            sched_task = self._tasks.get(task_state.task_id)
+                            if sched_task and sched_task.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+                                sched_task.status = TaskStatus.FAILED
+                                sched_task.error = "User response timeout expired"
+                                sched_task.completed_at = curr_time
+        except Exception as e:
+            logger.debug(f"[TaskScheduler] Notice in check_expired_waiting_tasks: {e}")
+        return expired_ids
+
     def _worker_loop(self) -> None:
-        """Worker loop continuously checking for runnable queued tasks."""
+        """Worker loop continuously checking for runnable queued tasks and expired waiting tasks."""
         while self._running:
             try:
+                now = time.time()
+                if now - self._last_waiting_sweep > 1.0:
+                    if self._waiting_sweep_lock.acquire(blocking=False):
+                        try:
+                            self._last_waiting_sweep = now
+                            self.check_expired_waiting_tasks()
+                        finally:
+                            self._waiting_sweep_lock.release()
+
                 self.dispatch_next_queued_task()
                 time.sleep(0.05)
             except Exception as exc:
@@ -1291,12 +1380,268 @@ class TaskScheduler:
             from services.voice.speak import speak
             speak(response_text)
 
+    def _execute_deterministic_harness_task(self, task: Task, det_resp: Optional[str] = None, intent: Optional[str] = None) -> None:
+        """
+        Executes deterministic action task through canonical AgentHarness lifecycle:
+        OBSERVE (desktop context) -> CONTEXT -> L0 DECIDE -> VALIDATE -> ACT (ToolCallingLayer/PermissionManager)
+        -> RE-OBSERVE -> VERIFY (verify_active_app) -> CHECKPOINT -> COMPLETE.
+        """
+        import json
+        from core.agent_harness import AgentHarness, HarnessStepDecision, CancellationToken, VerificationResult
+        from core.task_state_store import TaskStateStore
+        from contracts.task_state import CanonicalTaskState, TaskStateEnum
+        from execution.tools.calling_layer import get_tool_calling_layer
+        from core.resources.resource_manager import ResourceManager
+        from core.multi_level_decision_router import DeterministicDecisionHead
+
+        store = TaskStateStore.get_instance()
+        can_task = store.get_canonical_task(task.task_id)
+        if not can_task:
+            can_task = CanonicalTaskState(
+                task_id=task.task_id,
+                session_id=task.session_id or "default_session",
+                goal=task.command,
+                intent=intent or "open_app",
+                status=TaskStateEnum.RUNNING.value,
+            )
+            store.save_canonical_task(can_task)
+        elif can_task.status != TaskStateEnum.RUNNING.value:
+            store.transition_canonical_task(task.task_id, TaskStateEnum.RUNNING.value, "Execution started by TaskScheduler")
+
+        target_app = ""
+        if task.plan and isinstance(task.plan, list):
+            for step in task.plan:
+                if isinstance(step, dict):
+                    target_app = step.get("target") or step.get("app_name") or step.get("app") or ""
+                    if target_app:
+                        break
+        if not target_app:
+            parts = task.command.lower().split()
+            if len(parts) >= 2 and parts[0] in ("open", "launch", "start"):
+                target_app = parts[1]
+
+        # Record target_app in canonical task variables
+        if target_app:
+            can_task.variables["target_app"] = target_app
+            store.save_canonical_task(can_task)
+
+        # 1. Desktop Observation Adapter
+        def desktop_observer(task_state: CanonicalTaskState) -> Dict[str, Any]:
+            from core.desktop_context_manager import get_desktop_context_manager
+            ctx_mgr = get_desktop_context_manager()
+            try:
+                desktop_ctx = ctx_mgr.refresh_context()
+            except Exception:
+                desktop_ctx = ctx_mgr.get_desktop_context()
+            obs_id = f"obs_{int(time.time() * 1000) % 100000}"
+            return {
+                "observation_id": obs_id,
+                "foreground_app": desktop_ctx.get("foreground_app", ""),
+                "window_title": desktop_ctx.get("window_title", ""),
+                "target_app": target_app,
+                "context": desktop_ctx,
+            }
+
+        # 2. Level 0 Deterministic Decision Engine (Zero LLM calls)
+        det_head = DeterministicDecisionHead()
+
+        def deterministic_decision_engine(prompt: str) -> str:
+            fresh_task = store.get_canonical_task(task.task_id) or can_task
+            det_out = det_head.select_next_action(
+                context={
+                    "goal": task.command,
+                    "intent": intent or "open_app",
+                    "target_app": target_app,
+                    "task_id": task.task_id,
+                },
+                task_state=fresh_task,
+            )
+            if det_out:
+                action_name = det_out.get("action")
+                params = dict(det_out.get("parameters") or {})
+                thought = det_out.get("reason") or f"Action {action_name}"
+                return json.dumps({
+                    "thought": thought,
+                    "action": action_name,
+                    "parameters": params,
+                    "expected_outcome": f"{target_app} open and verified",
+                })
+            return json.dumps({
+                "thought": f"Application {target_app} deterministic flow completed",
+                "action": "complete",
+                "parameters": {},
+                "expected_outcome": "Goal fulfilled",
+            })
+
+        # 3. Environment Desktop Verifier (Separates tool success from actual environment state)
+        def desktop_app_verifier(
+            action: Any,
+            pre_obs: Any,
+            post_obs: Any,
+            task_state: CanonicalTaskState,
+            tool_result: Dict[str, Any],
+        ) -> VerificationResult:
+            tool_success = bool(tool_result.get("success", False))
+            action_name = getattr(action, "action", "") if hasattr(action, "action") else str(action)
+
+            from core.agent_harness import FailureClassification
+
+            if not tool_success:
+                fresh = store.get_canonical_task(task.task_id)
+                if fresh:
+                    fresh.failure_classification = FailureClassification.TERMINAL_GOAL_FAILURE.value
+                    store.save_canonical_task(fresh)
+                return VerificationResult(
+                    tool_success=False,
+                    milestone_success=False,
+                    goal_success=False,
+                    verified=False,
+                    failure_classification=FailureClassification.TERMINAL_GOAL_FAILURE,
+                    reason=tool_result.get("error") or "Tool execution failed",
+                )
+
+            if action_name == "complete":
+                milestones = [(cp.get("milestone") if isinstance(cp, dict) else getattr(cp, "milestone", "")) for cp in task_state.checkpoints]
+                is_verified = "APP_LAUNCHED_AND_VERIFIED" in milestones
+                return VerificationResult(
+                    tool_success=True,
+                    milestone_success=is_verified,
+                    goal_success=is_verified,
+                    verified=is_verified,
+                    reason="Goal completion verified" if is_verified else "App was never verified as running",
+                )
+
+            # Verification for desktop.open_app
+            from execution.drivers.desktop.app_actions import verify_active_app
+            app_to_check = (
+                (getattr(action, "parameters", {}) or {}).get("app_name")
+                or (getattr(action, "parameters", {}) or {}).get("target")
+                or (post_obs.get("target_app") if isinstance(post_obs, dict) else "")
+                or target_app
+            )
+
+            is_active = False
+
+            # Environmental Verification 1: post-action observation
+            if isinstance(post_obs, dict):
+                obs_app = str(post_obs.get("foreground_app", "")).lower()
+                obs_title = str(post_obs.get("window_title", "")).lower()
+                app_lower = app_to_check.lower()
+                if app_lower and (app_lower in obs_app or app_lower in obs_title):
+                    is_active = True
+
+            # Environmental Verification 2: process and window handle check
+            if not is_active:
+                try:
+                    is_active = verify_active_app(app_to_check, timeout=1.5)
+                except Exception as ve:
+                    logger.debug(f"[Verifier] verify_active_app exception: {ve}")
+                    is_active = False
+
+            if is_active:
+                return VerificationResult(
+                    tool_success=True,
+                    milestone_success=True,
+                    goal_success=True,
+                    verified=True,
+                    new_milestone="APP_LAUNCHED_AND_VERIFIED",
+                    reason=f"Application '{app_to_check}' verified running and active in environment.",
+                )
+            else:
+                fresh = store.get_canonical_task(task.task_id)
+                if fresh:
+                    fresh.failure_classification = FailureClassification.TERMINAL_GOAL_FAILURE.value
+                    store.save_canonical_task(fresh)
+                return VerificationResult(
+                    tool_success=True,
+                    milestone_success=False,
+                    goal_success=False,
+                    verified=False,
+                    failure_classification=FailureClassification.TERMINAL_GOAL_FAILURE,
+                    reason=f"Tool executed successfully, but application '{app_to_check}' was not detected in active windows or processes.",
+                )
+
+        # 4. Cancellation Bridge
+        class TaskSchedulerCancellationToken(CancellationToken):
+            def __init__(self, task_event: threading.Event, task_id_str: str):
+                super().__init__()
+                self._task_event = task_event
+                self._task_id_str = task_id_str
+
+            @property
+            def is_cancelled(self) -> bool:
+                return self._task_event.is_set() or self._cancelled.is_set()
+
+            @property
+            def reason(self) -> str:
+                return self._reason or "User cancelled task"
+
+        harness_token = TaskSchedulerCancellationToken(task.cancellation_token, task.task_id)
+
+        # 5. Authoritative AgentHarness Execution
+        tcl = get_tool_calling_layer()
+        rm = ResourceManager.get_instance()
+        harness = AgentHarness(task_store=store, tool_calling_layer=tcl, resource_manager=rm)
+
+        h_result = harness.run_loop(
+            task_id=task.task_id,
+            observer=desktop_observer,
+            decision_engine=deterministic_decision_engine,
+            tool_executor=tcl,
+            verifier=desktop_app_verifier,
+            available_tools=["desktop.open_app", "complete"],
+            cancellation_token=harness_token,
+            max_cycles=3,
+        )
+
+        resp_text = det_resp or f"{target_app.title() if target_app else 'App'} opened."
+        fresh_state = store.get_canonical_task(task.task_id)
+        if h_result.completed:
+            task.status = TaskStatus.COMPLETED
+            task.result = {"success": True, "message": resp_text, "app": target_app}
+            emit_event("TASK_COMPLETED", task.to_dict())
+            try:
+                from core.user_event_stream import emit_user_event
+                emit_user_event("SAM_RESPONSE", resp_text)
+            except Exception:
+                pass
+            try:
+                from core.event_bus import get_event_bus
+                get_event_bus().publish("assistant_response", {"role": "sam", "content": resp_text})
+            except Exception:
+                pass
+            from services.voice.speak import speak
+            speak(resp_text)
+        elif harness_token.is_cancelled or (fresh_state and fresh_state.status == TaskStateEnum.CANCELLED.value):
+            task.status = TaskStatus.CANCELLED
+            task.error = "Task cancelled by user"
+            emit_event("TASK_CANCELLED", task.to_dict())
+            if fresh_state and fresh_state.status != TaskStateEnum.CANCELLED.value:
+                store.transition_canonical_task(task.task_id, TaskStateEnum.CANCELLED.value, "Task cancelled")
+        else:
+            task.status = TaskStatus.FAILED
+            task.error = h_result.error or "Deterministic harness execution failed"
+            emit_event("TASK_FAILED", task.to_dict())
+            if fresh_state and fresh_state.status != TaskStateEnum.FAILED.value:
+                store.transition_canonical_task(task.task_id, TaskStateEnum.FAILED.value, task.error)
+
     def _handle_action_task(self, task: Task) -> None:
         """Executes direct action plan steps awaiting terminal goal completion."""
-        from core.executive_agent import get_executive_agent
-        agent = get_executive_agent()
         det_resp = task.metadata.get("deterministic_response") if hasattr(task, "metadata") and isinstance(task.metadata, dict) else None
         intent = getattr(task, "pre_classified_intent", None) or getattr(task, "intent", None)
+        exec_route = task.metadata.get("execution_route") if hasattr(task, "metadata") and isinstance(task.metadata, dict) else ""
+        delegate = task.metadata.get("delegate") if hasattr(task, "metadata") and isinstance(task.metadata, dict) else ""
+
+        # Phase 11 & G2: Authoritative AgentHarness execution for deterministic commands
+        if exec_route == "DETERMINISTIC_COMMAND" or delegate in ("SamHarness", "TaskScheduler") or intent in ("open_app", "launch_app"):
+            try:
+                self._execute_deterministic_harness_task(task, det_resp=det_resp, intent=intent)
+                return
+            except Exception as h_err:
+                logger.warning(f"[TaskScheduler] AgentHarness deterministic execution failed: {h_err}. Falling back to ExecutiveAgent.", exc_info=True)
+
+        from core.executive_agent import get_executive_agent
+        agent = get_executive_agent()
         goal = agent.set_goal(task.command, plan=task.plan, request_id=task.request_id, deterministic_response=det_resp, intent=intent)
         # Explicit task claim: record goal_id and owner on the task
         task.goal_id = goal.goal_id

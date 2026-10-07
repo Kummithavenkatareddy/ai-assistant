@@ -356,7 +356,8 @@ def test_unexpected_navigation_triggers_recovery_and_rejects_stale_action(clean_
     assert val_res.requires_reobserve is True
 
     # 2. Process recovery / re-observation
-    tm.set_mock_environment(LOGIN_GATE_HTML, url="https://abhibus.com/login", title="User Login")
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider
+    tm.observation_provider = TestBrowserObservationProvider(LOGIN_GATE_HTML, url="https://abhibus.com/login", title="User Login")
     res_task = tm.step(ctx)
 
     # 3. Must recognize login gate and enter WAITING_FOR_USER or pause, NOT execute stale book_btn_1
@@ -420,11 +421,15 @@ def test_persistence_restart_and_resume(temp_store, clean_registry):
     assert reconnected_session.task_id == reloaded_ctx.task_id
 
     # 5. User completes payment and resumes
-    fresh_tm = BrowserTaskManager(state_store=fresh_store, dom_analyzer=analyzer)
-    fresh_tm.set_mock_environment(
-        "<html><head><title>Booking Confirmed</title></head><body><h1>Ticket Confirmed</h1></body></html>",
-        url="https://abhibus.com/confirmation",
-        title="Booking Confirmed"
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider
+    fresh_tm = BrowserTaskManager(
+        state_store=fresh_store,
+        dom_analyzer=analyzer,
+        observation_provider=TestBrowserObservationProvider(
+            "<html><head><title>Booking Confirmed</title></head><body><h1>Ticket Confirmed</h1></body></html>",
+            url="https://abhibus.com/confirmation",
+            title="Booking Confirmed"
+        )
     )
 
     resume_res = fresh_tm.resume_task(reloaded_ctx)
@@ -491,7 +496,8 @@ def test_done_causes_reobservation_not_blind_success():
     ctx.current_milestone = "PAYMENT"
 
     # User says "Done", but browser is still showing the payment form (not confirmation)
-    tm.set_mock_environment(
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider
+    tm.observation_provider = TestBrowserObservationProvider(
         "<html><body><h2>Still on Payment Gateway</h2><button id='pay'>Pay</button></body></html>",
         url="https://gateway.com/pay",
         title="Payment Gateway"
@@ -514,7 +520,8 @@ def test_multi_tab_safety_and_ownership(clean_registry):
     Maintains task_tab_id and active_tab_id separately.
     Switching or opening a popup does not destroy task tab ownership.
     """
-    tm = BrowserTaskManager()
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider
+    tm = BrowserTaskManager(observation_provider=TestBrowserObservationProvider())
     ctx = tm.create_task(
         goal="Search and book",
         milestones=["SEARCH", "SELECT_OPTION"],

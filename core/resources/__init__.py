@@ -20,6 +20,11 @@ from core.resources.errors import (
     DoubleReleaseError,
     ResourceConflictError,
 )
+from core.resources.desktop_focus import (
+    DesktopFocusManager,
+    get_desktop_focus_manager,
+    reset_desktop_focus_manager,
+)
 
 __all__ = [
     "Resource",
@@ -32,4 +37,7 @@ __all__ = [
     "LockNotOwnedError",
     "DoubleReleaseError",
     "ResourceConflictError",
+    "DesktopFocusManager",
+    "get_desktop_focus_manager",
+    "reset_desktop_focus_manager",
 ]

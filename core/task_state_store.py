@@ -19,8 +19,14 @@ import time
 import json
 import threading
 from contextlib import contextmanager
-from typing import Optional, Dict, Any, Tuple, List
+from typing import Optional, Dict, Any, Tuple, List, Union
 from logs.logger import logger
+from contracts.task_state import (
+    CanonicalTaskState,
+    TaskStateEnum,
+    TERMINAL_TASK_STATES,
+    VALID_TASK_TRANSITIONS,
+)
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _DEFAULT_DB_PATH = os.path.join(_REPO_ROOT, "database", "memory.db")
@@ -38,8 +44,10 @@ class TaskStateStore:
 
     def __init__(self, db_path: Optional[str] = None) -> None:
         self.db_path = db_path or _DEFAULT_DB_PATH
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-        self._db_lock = threading.Lock()
+        db_dir = os.path.dirname(self.db_path)
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
+        self._db_lock = threading.RLock()
         self._bootstrap()
 
     @classmethod
@@ -48,6 +56,11 @@ class TaskStateStore:
             if cls._instance is None:
                 cls._instance = cls(db_path)
             return cls._instance
+
+    @classmethod
+    def set_instance(cls, instance: Optional["TaskStateStore"]) -> None:
+        with cls._lock:
+            cls._instance = instance
 
     @contextmanager
     def _conn(self):
@@ -81,6 +94,49 @@ class TaskStateStore:
 
                     CREATE INDEX IF NOT EXISTS idx_tasks_status
                         ON tasks(status);
+
+                    CREATE TABLE IF NOT EXISTS canonical_tasks (
+                        task_id             TEXT PRIMARY KEY,
+                        session_id          TEXT NOT NULL DEFAULT '',
+                        conversation_id     TEXT NOT NULL DEFAULT '',
+                        parent_task_id      TEXT,
+                        goal                TEXT NOT NULL DEFAULT '',
+                        intent              TEXT NOT NULL DEFAULT '',
+                        status              TEXT NOT NULL DEFAULT 'CREATED',
+                        priority            TEXT NOT NULL DEFAULT 'NORMAL',
+                        current_milestone   TEXT,
+                        current_state       TEXT NOT NULL DEFAULT 'CREATED',
+                        variables           TEXT NOT NULL DEFAULT '{}',
+                        constraints         TEXT NOT NULL DEFAULT '[]',
+                        required_resources  TEXT NOT NULL DEFAULT '[]',
+                        active_agent        TEXT,
+                        active_tool         TEXT,
+                        pending_question    TEXT,
+                        pending_user_input  TEXT,
+                        pending_input_schema TEXT NOT NULL DEFAULT '{}',
+                        waiting_reason      TEXT,
+                        waiting_since       REAL,
+                        resumable           INTEGER NOT NULL DEFAULT 1,
+                        checkpoints         TEXT NOT NULL DEFAULT '[]',
+                        verified_artifacts  TEXT NOT NULL DEFAULT '[]',
+                        recovery_state      TEXT NOT NULL DEFAULT '{}',
+                        retry_count         INTEGER NOT NULL DEFAULT 0,
+                        task_deadline       REAL,
+                        context_version     INTEGER NOT NULL DEFAULT 1,
+                        task_version        INTEGER NOT NULL DEFAULT 1,
+                        created_at          REAL NOT NULL,
+                        updated_at          REAL NOT NULL,
+                        completed_at        REAL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_canonical_tasks_status
+                        ON canonical_tasks(status);
+
+                    CREATE INDEX IF NOT EXISTS idx_canonical_tasks_session
+                        ON canonical_tasks(session_id);
+
+                    CREATE INDEX IF NOT EXISTS idx_canonical_tasks_conversation
+                        ON canonical_tasks(conversation_id);
 
                     CREATE TABLE IF NOT EXISTS task_executions (
                         execution_id    TEXT PRIMARY KEY,
@@ -201,6 +257,20 @@ class TaskStateStore:
                     for col_name, col_def in new_cols.items():
                         if col_name not in existing_cols:
                             conn.execute(f"ALTER TABLE browser_task_contexts ADD COLUMN {col_name} {col_def}")
+
+                    # Check for context_version, pending_input_schema, waiting_since, resumable on canonical_tasks
+                    cur = conn.execute("PRAGMA table_info(canonical_tasks)")
+                    ct_cols = {r["name"] for r in cur.fetchall()}
+                    if "context_version" not in ct_cols:
+                        conn.execute("ALTER TABLE canonical_tasks ADD COLUMN context_version INTEGER NOT NULL DEFAULT 1")
+                    if "task_version" not in ct_cols:
+                        conn.execute("ALTER TABLE canonical_tasks ADD COLUMN task_version INTEGER NOT NULL DEFAULT 1")
+                    if "pending_input_schema" not in ct_cols:
+                        conn.execute("ALTER TABLE canonical_tasks ADD COLUMN pending_input_schema TEXT NOT NULL DEFAULT '{}'")
+                    if "waiting_since" not in ct_cols:
+                        conn.execute("ALTER TABLE canonical_tasks ADD COLUMN waiting_since REAL")
+                    if "resumable" not in ct_cols:
+                        conn.execute("ALTER TABLE canonical_tasks ADD COLUMN resumable INTEGER NOT NULL DEFAULT 1")
                 except Exception as mig_err:
                     logger.debug(f"[TaskStateStore] Column migration notice: {mig_err}")
 
@@ -226,6 +296,15 @@ class TaskStateStore:
                             action = excluded.action,
                             updated_at = excluded.updated_at
                     """, (task_id, workflow_id, action, status, now, now))
+
+                    # Ensure canonical task entry also exists
+                    cur = conn.execute("SELECT task_id FROM canonical_tasks WHERE task_id = ?", (task_id,))
+                    if not cur.fetchone():
+                        conn.execute("""
+                            INSERT INTO canonical_tasks (
+                                task_id, goal, status, current_state, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?)
+                        """, (task_id, action, status, status, now, now))
                 return True
             except Exception as e:
                 logger.error(f"[TaskStateStore] Failed to record task {task_id}: {e}")
@@ -401,6 +480,12 @@ class TaskStateStore:
                             SET status = ?, finished_at = ?
                             WHERE task_id = ? AND status = 'RUNNING'
                         """, (norm_target, now, task_id))
+                        # Update canonical task record if present
+                        conn.execute("""
+                            UPDATE canonical_tasks
+                            SET status = ?, current_state = ?, updated_at = ?, completed_at = ?
+                            WHERE task_id = ? AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                        """, (norm_target, norm_target, now, now, task_id))
                         logger.info(
                             f"[TaskStateStore] Atomically transitioned task {task_id}: "
                             f"{current_status} -> {norm_target} (reason={reason})"
@@ -449,6 +534,598 @@ class TaskStateStore:
                     conn.execute("DELETE FROM pending_workflows WHERE workflow_id = ? OR task_id = ?", (workflow_id, workflow_id))
             except Exception as e:
                 logger.debug(f"[TaskStateStore] Failed to clear pending workflow: {e}")
+
+    # ----------------------------------------------------------------------
+    # Canonical Task State Persistence, State Machine & Atomic Transitions
+    # ----------------------------------------------------------------------
+
+    def save_canonical_task(self, state: CanonicalTaskState) -> bool:
+        """
+        Durably persists or updates a CanonicalTaskState in SQLite.
+        Atomic and thread-safe.
+        """
+        d = state.to_dict()
+        now = time.time()
+        d["updated_at"] = now
+        state.updated_at = now
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    conn.execute("""
+                        INSERT INTO canonical_tasks (
+                            task_id, session_id, conversation_id, parent_task_id,
+                            goal, intent, status, priority, current_milestone, current_state,
+                            variables, constraints, required_resources, active_agent, active_tool,
+                            pending_question, pending_user_input, pending_input_schema, waiting_reason,
+                            waiting_since, resumable, checkpoints, verified_artifacts, recovery_state, retry_count,
+                            task_deadline, context_version, task_version, created_at, updated_at, completed_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(task_id) DO UPDATE SET
+                            session_id = excluded.session_id,
+                            conversation_id = excluded.conversation_id,
+                            parent_task_id = excluded.parent_task_id,
+                            goal = excluded.goal,
+                            intent = excluded.intent,
+                            status = excluded.status,
+                            priority = excluded.priority,
+                            current_milestone = excluded.current_milestone,
+                            current_state = excluded.current_state,
+                            variables = excluded.variables,
+                            constraints = excluded.constraints,
+                            required_resources = excluded.required_resources,
+                            active_agent = excluded.active_agent,
+                            active_tool = excluded.active_tool,
+                            pending_question = excluded.pending_question,
+                            pending_user_input = excluded.pending_user_input,
+                            pending_input_schema = excluded.pending_input_schema,
+                            waiting_reason = excluded.waiting_reason,
+                            waiting_since = excluded.waiting_since,
+                            resumable = excluded.resumable,
+                            checkpoints = excluded.checkpoints,
+                            verified_artifacts = excluded.verified_artifacts,
+                            recovery_state = excluded.recovery_state,
+                            retry_count = excluded.retry_count,
+                            task_deadline = excluded.task_deadline,
+                            context_version = excluded.context_version,
+                            task_version = excluded.task_version,
+                            updated_at = excluded.updated_at,
+                            completed_at = excluded.completed_at
+                    """, (
+                        d["task_id"],
+                        d["session_id"],
+                        d["conversation_id"],
+                        d["parent_task_id"],
+                        d["goal"],
+                        d["intent"],
+                        d["status"],
+                        d["priority"],
+                        d["current_milestone"],
+                        d["current_state"],
+                        json.dumps(d["variables"], default=str),
+                        json.dumps(d["constraints"], default=str),
+                        json.dumps(d["required_resources"], default=str),
+                        d["active_agent"],
+                        d["active_tool"],
+                        d["pending_question"],
+                        json.dumps(d["pending_user_input"], default=str) if isinstance(d["pending_user_input"], (dict, list)) else (str(d["pending_user_input"]) if d["pending_user_input"] is not None else None),
+                        json.dumps(d.get("pending_input_schema") or {}, default=str),
+                        d["waiting_reason"],
+                        d.get("waiting_since"),
+                        1 if d.get("resumable", True) else 0,
+                        json.dumps(d["checkpoints"], default=str),
+                        json.dumps(d["verified_artifacts"], default=str),
+                        json.dumps(d["recovery_state"], default=str),
+                        d["retry_count"],
+                        d["task_deadline"],
+                        d.get("context_version", 1),
+                        d.get("task_version", 1),
+                        d["created_at"],
+                        d["updated_at"],
+                        d["completed_at"],
+                    ))
+
+                    # Sync legacy tasks table
+                    conn.execute("""
+                        INSERT INTO tasks (task_id, status, created_at, updated_at, terminal_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(task_id) DO UPDATE SET
+                            status = excluded.status,
+                            updated_at = excluded.updated_at,
+                            terminal_at = excluded.terminal_at
+                    """, (d["task_id"], d["status"], d["created_at"], d["updated_at"], d["completed_at"]))
+
+                return True
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to save canonical task {state.task_id}: {e}")
+                return False
+
+    def get_canonical_task(self, task_id: str) -> Optional[CanonicalTaskState]:
+        """Loads authoritative CanonicalTaskState from SQLite."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute("SELECT * FROM canonical_tasks WHERE task_id = ?", (task_id,))
+                    row = cur.fetchone()
+                    if not row:
+                        return None
+                    return CanonicalTaskState.from_dict(dict(row))
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to load canonical task {task_id}: {e}")
+                return None
+
+    def transition_canonical_task(
+        self,
+        task_id: str,
+        to_state: Union[str, TaskStateEnum],
+        from_state: Optional[Union[str, TaskStateEnum]] = None,
+        reason: str = "",
+        updates: Optional[Dict[str, Any]] = None
+    ) -> Tuple[bool, str, Optional[CanonicalTaskState]]:
+        """
+        Atomically validates and applies a state transition to an executing CanonicalTaskState.
+
+        Guarantees:
+        - Stale transitions are rejected: If from_state is provided, fails if DB status != from_state.
+        - Terminal states (COMPLETED, FAILED, CANCELLED) remain terminal: any further transition is rejected.
+        - Atomic SQLite conditional UPDATE prevents concurrent race overwrites.
+        - Validates transitions against the authoritative state machine.
+        - Records a task_event detailing the transition.
+        - Synchronizes legacy tasks record.
+
+        Returns:
+            (success, message_or_status, updated_task_state)
+        """
+        norm_to = to_state.value if isinstance(to_state, TaskStateEnum) else str(to_state).upper().strip()
+        if norm_to == "SUCCEEDED":
+            norm_to = TaskStateEnum.COMPLETED.value
+
+        norm_from: Optional[str] = None
+        if from_state is not None:
+            norm_from = from_state.value if isinstance(from_state, TaskStateEnum) else str(from_state).upper().strip()
+            if norm_from == "SUCCEEDED":
+                norm_from = TaskStateEnum.COMPLETED.value
+
+        now = time.time()
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute("SELECT * FROM canonical_tasks WHERE task_id = ?", (task_id,))
+                    row = cur.fetchone()
+                    if not row:
+                        return False, f"Task '{task_id}' not found in canonical store", None
+
+                    current_dict = dict(row)
+                    current_status = current_dict["status"]
+                    current_state_obj = CanonicalTaskState.from_dict(current_dict)
+
+                    # 1. Terminal states remain terminal
+                    if current_status in TERMINAL_TASK_STATES:
+                        logger.warning(
+                            f"[TaskStateStore] Task {task_id} is already in terminal state '{current_status}'. "
+                            f"Rejecting transition to '{norm_to}' (reason: {reason})."
+                        )
+                        return False, f"Task '{task_id}' is already in terminal state '{current_status}'. Transition rejected.", current_state_obj
+
+                    # 2. Reject stale transitions if caller specified expected source state
+                    if norm_from and current_status != norm_from:
+                        logger.warning(
+                            f"[TaskStateStore] Stale transition for task {task_id}: expected '{norm_from}', "
+                            f"found '{current_status}'. Transition to '{norm_to}' rejected."
+                        )
+                        return False, f"Stale transition: expected '{norm_from}', but current state is '{current_status}'.", current_state_obj
+
+                    # 3. Validate state machine legality
+                    allowed = VALID_TASK_TRANSITIONS.get(current_status, set())
+                    if norm_to not in allowed:
+                        logger.warning(
+                            f"[TaskStateStore] Invalid state transition: {current_status} -> {norm_to} "
+                            f"not permitted for task {task_id}."
+                        )
+                        return False, f"Invalid transition: cannot transition from '{current_status}' to '{norm_to}'.", current_state_obj
+
+                    # 4. Prepare conditional atomic UPDATE
+                    completed_at_val = now if norm_to in TERMINAL_TASK_STATES else current_dict.get("completed_at")
+                    upd_fields = ["status = ?", "current_state = ?", "updated_at = ?", "completed_at = ?", "task_version = task_version + 1"]
+                    upd_vals: List[Any] = [norm_to, norm_to, now, completed_at_val]
+
+                    if updates:
+                        for k, v in updates.items():
+                            if k in ("status", "current_state", "updated_at", "completed_at", "task_id"):
+                                continue
+                            if k in ("variables", "recovery_state", "pending_input_schema"):
+                                upd_fields.append(f"{k} = ?")
+                                upd_vals.append(json.dumps(v, default=str) if isinstance(v, dict) else (json.dumps({}) if v is None else str(v)))
+                            elif k in ("constraints", "required_resources", "checkpoints", "verified_artifacts"):
+                                upd_fields.append(f"{k} = ?")
+                                upd_vals.append(json.dumps(v, default=str) if isinstance(v, list) else str(v))
+                            elif k == "pending_user_input":
+                                upd_fields.append(f"{k} = ?")
+                                upd_vals.append(json.dumps(v, default=str) if isinstance(v, (dict, list)) else (str(v) if v is not None else None))
+                            elif k in ("pending_question", "waiting_reason", "active_agent", "active_tool", "current_milestone", "priority", "task_deadline", "waiting_since", "resumable"):
+                                upd_fields.append(f"{k} = ?")
+                                upd_vals.append(v)
+                            elif k == "retry_count":
+                                upd_fields.append(f"{k} = ?")
+                                upd_vals.append(int(v))
+
+                    # Atomic conditional WHERE
+                    where_clause = " WHERE task_id = ? AND status = ? AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')"
+                    upd_vals.extend([task_id, current_status])
+
+                    query = f"UPDATE canonical_tasks SET {', '.join(upd_fields)}{where_clause}"
+                    upd = conn.execute(query, tuple(upd_vals))
+
+                    if upd.rowcount == 0:
+                        cur2 = conn.execute("SELECT * FROM canonical_tasks WHERE task_id = ?", (task_id,))
+                        r2 = cur2.fetchone()
+                        st2 = r2["status"] if r2 else current_status
+                        return False, f"Atomic conflict: status became '{st2}'", CanonicalTaskState.from_dict(dict(r2)) if r2 else None
+
+                    # Log task event
+                    event_payload = json.dumps({"from": current_status, "to": norm_to, "reason": reason, "timestamp": now})
+                    conn.execute("""
+                        INSERT INTO task_events (task_id, execution_id, event_type, timestamp, payload)
+                        VALUES (?, '', ?, ?, ?)
+                    """, (task_id, f"STATE_TRANSITION_{norm_to}", now, event_payload))
+
+                    # Sync legacy tasks table
+                    conn.execute("""
+                        UPDATE tasks
+                        SET status = ?, updated_at = ?, terminal_at = ?
+                        WHERE task_id = ? AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')
+                    """, (norm_to, now, completed_at_val, task_id))
+
+                    # Fetch and return updated task state
+                    cur_new = conn.execute("SELECT * FROM canonical_tasks WHERE task_id = ?", (task_id,))
+                    updated_state = CanonicalTaskState.from_dict(dict(cur_new.fetchone()))
+                    logger.info(
+                        f"[TaskStateStore] Atomically transitioned canonical task {task_id}: "
+                        f"{current_status} -> {norm_to} (reason: {reason})"
+                    )
+                    return True, norm_to, updated_state
+
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Atomic transition failed for canonical task {task_id}: {e}", exc_info=True)
+                return False, f"Internal error: {e}", None
+
+    def park_canonical_task_waiting_for_user(
+        self,
+        task_id: str,
+        question: str,
+        reason: str = "",
+        input_schema: Optional[Dict[str, Any]] = None,
+        waiting_since: Optional[float] = None,
+        resumable: bool = True,
+        schema: Optional[Dict[str, Any]] = None,
+        timeout_seconds: Optional[float] = None
+    ) -> Tuple[bool, str, Optional[CanonicalTaskState]]:
+        """Parks a task waiting for user clarification or input with a bounded response timeout."""
+        now = time.time()
+        final_schema = input_schema or schema
+        start_wait = waiting_since if waiting_since is not None else now
+
+        from contracts.timeouts import get_default_user_response_timeout
+        eff_timeout = timeout_seconds if timeout_seconds is not None else get_default_user_response_timeout()
+        waiting_deadline = (start_wait + eff_timeout) if eff_timeout is not None else None
+
+        existing_task = self.get_canonical_task(task_id)
+        vars_dict = dict(existing_task.variables) if existing_task and existing_task.variables else {}
+        vars_dict["user_response_timeout_seconds"] = eff_timeout
+        vars_dict["waiting_deadline"] = waiting_deadline
+        vars_dict["waiting_since"] = start_wait
+
+        updates = {
+            "pending_question": question,
+            "waiting_reason": reason or "Clarification required from user",
+            "pending_user_input": None,
+            "pending_input_schema": dict(final_schema) if final_schema else {},
+            "waiting_since": start_wait,
+            "resumable": resumable,
+            "variables": vars_dict,
+        }
+
+        logger.info(
+            f"[USER_WAIT] task_id={task_id} waiting_since={start_wait:.2f} "
+            f"timeout_seconds={eff_timeout} deadline={waiting_deadline}"
+        )
+
+        return self.transition_canonical_task(
+            task_id=task_id,
+            to_state=TaskStateEnum.WAITING_FOR_USER.value,
+            reason=f"Parked for user clarification: {question[:50]}",
+            updates=updates
+        )
+
+    def resume_canonical_task_from_user(
+        self,
+        task_id: str,
+        user_input: Any,
+        next_state: Union[str, TaskStateEnum] = TaskStateEnum.RUNNING.value
+    ) -> Tuple[bool, str, Optional[CanonicalTaskState]]:
+        """Resumes a parked task with user input and updates task variables."""
+        target_st = next_state.value if isinstance(next_state, TaskStateEnum) else str(next_state).upper()
+        task = self.get_canonical_task(task_id)
+        updates: Dict[str, Any] = {
+            "pending_user_input": user_input,
+            "pending_question": None,
+            "waiting_reason": None,
+            "pending_input_schema": {},
+            "waiting_since": None,
+        }
+        if task and isinstance(user_input, dict):
+            updated_vars = dict(task.variables or {})
+            for k, v in user_input.items():
+                old_val = updated_vars.get(k)
+                logger.info(f"[PENDING_INPUT_UPDATE] task_id={task_id} slot={k} old_value={old_val} new_value={v} task_version={task.task_version + 1}")
+            updated_vars.update(user_input)
+            updates["variables"] = updated_vars
+
+        logger.info(f"[USER_WAIT] resumed task_id={task_id}")
+
+        return self.transition_canonical_task(
+            task_id=task_id,
+            to_state=target_st,
+            from_state=TaskStateEnum.WAITING_FOR_USER.value,
+            reason="Resumed with user input",
+            updates=updates
+        )
+
+    def expire_canonical_task(
+        self,
+        task_id: str,
+        reason: str = "User response timeout expired"
+    ) -> Tuple[bool, str, Optional[CanonicalTaskState]]:
+        """Transitions a waiting task to EXPIRED upon timeout."""
+        logger.info(f"[USER_WAIT] expired task_id={task_id} reason='{reason}'")
+        logger.info(f"[WAITING_TASK_EXPIRE] task_id={task_id}")
+        updates = {
+            "waiting_reason": reason,
+        }
+        return self.transition_canonical_task(
+            task_id=task_id,
+            to_state="EXPIRED",
+            from_state=TaskStateEnum.WAITING_FOR_USER.value,
+            reason=reason,
+            updates=updates
+        )
+
+    def get_waiting_for_user_canonical_tasks(self, limit: int = 50) -> List[CanonicalTaskState]:
+        """Retrieves all canonical tasks currently in WAITING_FOR_USER status."""
+        with self._db_lock:
+            try:
+                tasks: List[CanonicalTaskState] = []
+                with self._conn() as conn:
+                    cur = conn.execute("""
+                        SELECT * FROM canonical_tasks
+                        WHERE status = 'WAITING_FOR_USER'
+                        ORDER BY waiting_since ASC LIMIT ?
+                    """, (limit,))
+                    for r in cur.fetchall():
+                        tasks.append(CanonicalTaskState.from_dict(dict(r)))
+                return tasks
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Error retrieving waiting tasks: {e}", exc_info=True)
+                return []
+
+    def recover_canonical_task(
+        self,
+        task_id: str,
+        reason: str,
+        error_details: Optional[Dict[str, Any]] = None
+    ) -> Tuple[bool, str, Optional[CanonicalTaskState]]:
+        """Transitions task to RECOVERING and updates retry and recovery telemetry."""
+        task = self.get_canonical_task(task_id)
+        if not task:
+            return False, f"Task '{task_id}' not found", None
+
+        now = time.time()
+        new_retry = task.retry_count + 1
+        recovery_payload = {
+            "last_recovery_at": now,
+            "reason": reason,
+            "retry_count": new_retry,
+            "details": error_details or {},
+        }
+        updates = {
+            "retry_count": new_retry,
+            "recovery_state": recovery_payload,
+        }
+        return self.transition_canonical_task(
+            task_id=task_id,
+            to_state=TaskStateEnum.RECOVERING.value,
+            reason=f"Recovery triggered: {reason}",
+            updates=updates
+        )
+
+    def add_canonical_task_checkpoint(
+        self,
+        task_id: str,
+        milestone: str,
+        summary: str = "",
+        metadata: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically appends a milestone checkpoint to the canonical task."""
+        with self._db_lock:
+            task = self.get_canonical_task(task_id)
+            if not task:
+                return None
+            cp = task.add_checkpoint(milestone, summary, metadata)
+            if self.save_canonical_task(task):
+                return cp
+            return None
+
+    def add_canonical_task_artifact(
+        self,
+        task_id: str,
+        artifact_type: str,
+        content: Any,
+        metadata: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically appends a verified artifact to the canonical task."""
+        with self._db_lock:
+            task = self.get_canonical_task(task_id)
+            if not task:
+                return None
+            art = task.add_verified_artifact(artifact_type, content, metadata)
+            if self.save_canonical_task(task):
+                return art
+            return None
+
+    def get_active_canonical_task_for_session(self, session_id: str) -> Optional[CanonicalTaskState]:
+        """Retrieves most recent active (non-terminal) task for a session."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute("""
+                        SELECT * FROM canonical_tasks
+                        WHERE session_id = ? AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                        ORDER BY updated_at DESC LIMIT 1
+                    """, (session_id,))
+                    row = cur.fetchone()
+                    if not row:
+                        return None
+                    return CanonicalTaskState.from_dict(dict(row))
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to query active task for session {session_id}: {e}")
+                return None
+
+    def get_recent_active_canonical_tasks(self, limit: int = 5) -> List[CanonicalTaskState]:
+        """Retrieves most recent active (non-terminal) canonical tasks across the store."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute("""
+                        SELECT * FROM canonical_tasks
+                        WHERE status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                        ORDER BY updated_at DESC LIMIT ?
+                    """, (limit,))
+                    rows = cur.fetchall()
+                    return [CanonicalTaskState.from_dict(dict(r)) for r in rows]
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to query recent active tasks: {e}")
+                return []
+
+    def get_canonical_tasks_for_conversation(self, conversation_id: str) -> List[CanonicalTaskState]:
+        """Retrieves all tasks linked to a conversation_id."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute("""
+                        SELECT * FROM canonical_tasks
+                        WHERE conversation_id = ?
+                        ORDER BY created_at ASC
+                    """, (conversation_id,))
+                    rows = cur.fetchall()
+                    return [CanonicalTaskState.from_dict(dict(r)) for r in rows]
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to query tasks for conversation {conversation_id}: {e}")
+                return []
+
+    def modify_canonical_task(
+        self,
+        task_id: str,
+        variable_updates: Dict[str, Any],
+        invalidate_milestones: bool = True,
+        reason: str = "",
+    ) -> Optional[CanonicalTaskState]:
+        """
+        Atomically updates canonical task variables, invalidates affected downstream assumptions,
+        increments context_version, and records an authoritative checkpoint.
+        """
+        with self._db_lock:
+            task = self.get_canonical_task(task_id)
+            if not task:
+                logger.warning(f"[TaskStateStore] Cannot modify non-existent task '{task_id}'")
+                return None
+            if task.is_terminal:
+                logger.warning(f"[TaskStateStore] Cannot modify terminal task '{task_id}' (status={task.status})")
+                return None
+
+            now = time.time()
+            task.modify_task(variable_updates, invalidate_milestones=invalidate_milestones, reason=reason)
+            cp = {
+                "checkpoint_id": f"cp_{len(task.checkpoints) + 1}",
+                "milestone": "TASK_MODIFIED",
+                "summary": f"Task variables modified: {variable_updates} (reason: {reason})",
+                "timestamp": now,
+                "metadata": {"slot_updates": variable_updates, "context_version": task.context_version},
+            }
+            task.checkpoints.append(cp)
+            task.updated_at = now
+            if self.save_canonical_task(task):
+                logger.info(
+                    f"[TASK_STATE_VERSION] task_id={task_id} version={task.context_version} "
+                    f"action=MODIFY_TASK updates={variable_updates} reason='{reason}'"
+                )
+                return task
+            return None
+
+    def get_candidate_tasks(
+        self,
+        session_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        include_recently_completed_seconds: float = 120.0,
+        limit: int = 5,
+    ) -> List[CanonicalTaskState]:
+        """
+        Retrieves a bounded candidate set of tasks for conversation/task arbitration:
+        - RUNNING
+        - WAITING_FOR_USER
+        - PAUSED
+        - RECOVERING
+        - Recently completed tasks within include_recently_completed_seconds window
+        """
+        with self._db_lock:
+            try:
+                candidates: List[CanonicalTaskState] = []
+                seen_ids: Set[str] = set()
+                now = time.time()
+                cutoff = now - include_recently_completed_seconds
+
+                with self._conn() as conn:
+                    # 1. Non-terminal active tasks (prioritized per Requirement 3)
+                    cur = conn.execute("""
+                        SELECT * FROM canonical_tasks
+                        WHERE status IN ('RUNNING', 'WAITING_FOR_USER', 'PAUSED', 'RECOVERING')
+                        ORDER BY updated_at DESC LIMIT ?
+                    """, (limit,))
+                    for r in cur.fetchall():
+                        t = CanonicalTaskState.from_dict(dict(r))
+                        candidates.append(t)
+                        seen_ids.add(t.task_id)
+
+                    # 2. Recently completed tasks for conversational referent resolution
+                    if len(candidates) < limit:
+                        remaining = limit - len(candidates)
+                        cur2 = conn.execute("""
+                            SELECT * FROM canonical_tasks
+                            WHERE status IN ('COMPLETED', 'SUCCEEDED')
+                              AND (completed_at >= ? OR updated_at >= ?)
+                            ORDER BY updated_at DESC LIMIT ?
+                        """, (cutoff, cutoff, remaining))
+                        for r in cur2.fetchall():
+                            t = CanonicalTaskState.from_dict(dict(r))
+                            if t.task_id not in seen_ids:
+                                candidates.append(t)
+                                seen_ids.add(t.task_id)
+
+                return candidates
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to query candidate tasks: {e}")
+                return []
+
+
+    # Semantic Aliases
+    save_task_state = save_canonical_task
+    load_task_state = get_canonical_task
+    transition_task_state = transition_canonical_task
+    park_task_waiting_for_user = park_canonical_task_waiting_for_user
+    resume_task_from_user = resume_canonical_task_from_user
+    recover_task = recover_canonical_task
+    record_task_checkpoint = add_canonical_task_checkpoint
+    record_task_artifact = add_canonical_task_artifact
+    get_active_task_for_session = get_active_canonical_task_for_session
+    get_tasks_for_conversation = get_canonical_tasks_for_conversation
 
     # ----------------------------------------------------------------------
     # Browser Task Context, Checkpoints, and Execution Events Persistence

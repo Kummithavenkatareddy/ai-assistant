@@ -37,6 +37,10 @@ from contracts.browser import (
     SemanticElement,
 )
 from capabilities.browser.task_manager import BrowserTaskManager, get_browser_task_manager
+from capabilities.browser.observation_provider import (
+    RealBrowserObservationProvider,
+    TestBrowserObservationProvider,
+)
 from execution.adapters.browser import (
     BrowserBusSearchTool,
     BrowserClickTool,
@@ -115,7 +119,8 @@ def test_production_browser_routing_bus_search():
       </body>
     </html>
     """
-    btm.set_mock_environment(
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider, RealBrowserObservationProvider
+    btm.observation_provider = TestBrowserObservationProvider(
         mock_bus_html,
         url="https://www.abhibus.com/bus_search/Nellore/Bangalore/2026-10-10",
         title="AbhiBus Search Results",
@@ -177,7 +182,7 @@ def test_production_browser_routing_bus_search():
     assert "found 2 matching services" in res["response_text"].lower()
     assert "found 4" not in res["response_text"].lower()
 
-    btm.clear_mock_environment()
+    btm.observation_provider = RealBrowserObservationProvider()
 
 
 def test_browser_microstep_bypass_rejected():
@@ -188,8 +193,10 @@ def test_browser_microstep_bypass_rejected():
     2. Ungrounded targets not present in active observation are rejected.
     3. Model cannot invent element IDs or use stale IDs from previous observations.
     """
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider, RealBrowserObservationProvider
     btm = get_browser_task_manager()
-    btm.clear_mock_environment()
+    btm.observation_provider = RealBrowserObservationProvider()
+    btm.reset_active_state()
 
     click_tool = BrowserClickTool()
     type_tool = BrowserTypeTool()
@@ -214,7 +221,7 @@ def test_browser_microstep_bypass_rejected():
     </html>
     """
     task_ctx = btm.create_task("Test ungrounded action")
-    btm.set_mock_environment(mock_html, url="https://example.com", title="Test")
+    btm.observation_provider = TestBrowserObservationProvider(mock_html, url="https://example.com", title="Test")
     # Run one step so active observation is populated with obs_1
     btm.step(task_ctx)
 
@@ -238,7 +245,7 @@ def test_browser_microstep_bypass_rejected():
     assert val_res.is_valid is False
     assert val_res.reason == "DOM_CHANGED_STALE_ELEMENT"
 
-    btm.clear_mock_environment()
+    btm.observation_provider = RealBrowserObservationProvider()
 
 
 def test_final_success_requires_goal_verified():
@@ -271,8 +278,9 @@ def test_navigation_task_reaches_initial_observation_without_attribute_error():
     from execution.adapters.browser import BrowserOpenTool
     from contracts.browser import BrowserGoal
 
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider, RealBrowserObservationProvider
     btm = get_browser_task_manager()
-    btm.clear_mock_environment()
+    btm.observation_provider = RealBrowserObservationProvider()
 
     # 1. Invariant: _observe_current_page and observe are first-class methods
     assert hasattr(btm, "_observe_current_page")
@@ -290,7 +298,7 @@ def test_navigation_task_reaches_initial_observation_without_attribute_error():
       </body>
     </html>
     """
-    btm.set_mock_environment(google_html, url="https://www.google.com", title="Google")
+    btm.observation_provider = TestBrowserObservationProvider(google_html, url="https://www.google.com", title="Google")
 
     # 3. Direct _observe_current_page invocation must succeed
     obs_direct = btm._observe_current_page()
@@ -313,7 +321,7 @@ def test_navigation_task_reaches_initial_observation_without_attribute_error():
     assert active_obs.title == "Google"
     assert len(active_obs.interactive_elements) >= 1
 
-    btm.clear_mock_environment()
+    btm.observation_provider = RealBrowserObservationProvider()
 
 
 def test_cdp_attachment_existing_chrome_with_cdp():
@@ -322,7 +330,7 @@ def test_cdp_attachment_existing_chrome_with_cdp():
     from capabilities.browser.automation_session import get_session_registry
     
     btm = get_browser_task_manager()
-    btm.clear_mock_environment()
+    btm.observation_provider = RealBrowserObservationProvider()
 
     mock_page = MagicMock()
     mock_page.url = "https://www.google.com"
@@ -354,13 +362,13 @@ def test_cdp_attachment_existing_chrome_with_cdp():
         # Successfully attached without failing with NoUsableCDPSession
         assert res.error != "NoUsableCDPSession"
 
-    btm.clear_mock_environment()
+    btm.observation_provider = RealBrowserObservationProvider()
 
 
 def test_cdp_failure_existing_chrome_without_cdp_fails_explicitly():
     """Existing Chrome running without remote debugging -> explicit NoUsableCDPSession and no silent second Chrome launch."""
     btm = get_browser_task_manager()
-    btm.clear_mock_environment()
+    btm.observation_provider = RealBrowserObservationProvider()
 
     with patch("execution.drivers.browser.chrome_cdp_manager._probe_cdp", return_value=None), \
          patch("execution.drivers.browser.chrome_cdp_manager._is_chrome_running", return_value=True), \
@@ -386,7 +394,7 @@ def test_no_silent_second_chrome_launch():
          patch("execution.drivers.browser.chrome_cdp_manager._launch_chrome_with_cdp") as mock_launch:
 
         btm = get_browser_task_manager()
-        btm.clear_mock_environment()
+        btm.observation_provider = RealBrowserObservationProvider()
 
         goal = BrowserGoal(goal_type="navigate", url="https://www.google.com")
         res = btm.execute_goal(goal, max_steps=1)
@@ -398,7 +406,7 @@ def test_no_silent_second_chrome_launch():
 def test_browser_task_manager_does_not_begin_execution_before_usable_cdp_session():
     """BrowserTaskManager must not begin OBSERVE loop before a usable CDP session exists."""
     btm = get_browser_task_manager()
-    btm.clear_mock_environment()
+    btm.observation_provider = RealBrowserObservationProvider()
 
     with patch("execution.drivers.browser.chrome_cdp_manager._probe_cdp", return_value=None), \
          patch("execution.drivers.browser.chrome_cdp_manager._is_chrome_running", return_value=True), \

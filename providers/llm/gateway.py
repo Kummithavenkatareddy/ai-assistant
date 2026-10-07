@@ -1,7 +1,7 @@
 import os
 import time
 from enum import Enum
-from typing import Optional, Dict, Any, List, Union
+from typing import Optional, Dict, Any, List, Union, Tuple
 from logs.logger import logger
 from providers.llm.factory import get_provider
 
@@ -250,14 +250,16 @@ def generate_chat(
             from core.latency_instrumentation import mark, mark_unavailable
             mark(latency_request_id, "MODEL_REQUEST_START")
             active_provider = get_provider(p_name)
+            chat_kwargs = dict(kwargs)
+            stream_mode = chat_kwargs.pop("stream", True)
             res = active_provider.chat(
                 prompt=prompt,
                 system_instruction=system_instruction,
                 temperature=temperature,
                 model=model,
                 latency_request_id=latency_request_id,
-                stream=kwargs.get("stream", True),
-                **kwargs
+                stream=stream_mode,
+                **chat_kwargs
             )
             if not res.get("streamed", False):
                 mark_unavailable(latency_request_id, "MODEL_FIRST_TOKEN", "provider_chat_is_non_streaming")

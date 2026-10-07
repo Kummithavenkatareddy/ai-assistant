@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Any, Tuple
 
 from logs.logger import logger
+from contracts.timeouts import get_default_user_response_timeout
 
 
 # ---------------------------------------------------------------------------
@@ -58,7 +59,7 @@ class PendingInteraction:
     current_step: Optional[str] = None
     waiting_for: Optional[str] = None
     created_at: float = field(default_factory=time.time)
-    expires_at: float = field(default_factory=lambda: time.time() + 300.0)
+    expires_at: float = field(default_factory=lambda: time.time() + get_default_user_response_timeout())
     status: str = "WAITING_FOR_USER"
     resolved: bool = False
 
@@ -72,6 +73,8 @@ class PendingInteraction:
     question_type: str = QUESTION_TYPE_CLARIFICATION
     # For AMBIGUOUS_CONTACT: ordered list of candidate names shown to the user
     candidates: List[str] = field(default_factory=list)
+    task_version: int = 1
+    waiting_since: Optional[float] = None
 
     def __post_init__(self) -> None:
         if not self.prompt_question and self.question:
@@ -156,6 +159,8 @@ class PendingInteraction:
             "interaction_id": self.interaction_id,
             "question_type": self.question_type,
             "candidates": list(self.candidates),
+            "task_version": self.task_version,
+            "waiting_since": self.waiting_since,
         }
 
     @classmethod
@@ -191,12 +196,14 @@ class PendingInteraction:
             current_step=data.get("current_step"),
             waiting_for=data.get("waiting_for"),
             created_at=float(data.get("created_at", time.time())),
-            expires_at=float(data.get("expires_at", time.time() + 300.0)),
+            expires_at=float(data.get("expires_at", time.time() + get_default_user_response_timeout())),
             status=data.get("status", "WAITING_FOR_USER"),
             resolved=bool(data.get("resolved", False)),
             interaction_id=data.get("interaction_id") or f"pi_{uuid.uuid4().hex[:12]}",
             question_type=data.get("question_type", QUESTION_TYPE_CLARIFICATION),
             candidates=list(data.get("candidates", [])),
+            task_version=int(data.get("task_version", 1)),
+            waiting_since=float(data["waiting_since"]) if data.get("waiting_since") is not None else None,
         )
 
     def to_task_context(self) -> Any:
@@ -217,6 +224,7 @@ class PendingInteractionManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._pending_by_session: Dict[str, PendingInteraction] = {}
+        self._pending_by_task: Dict[str, PendingInteraction] = {}
 
     @classmethod
     def get_instance(cls) -> "PendingInteractionManager":
@@ -230,19 +238,48 @@ class PendingInteractionManager:
         """Backward-compatible property returning the most recent active pending interaction."""
         return self.get_active()
 
+    def _expire_interaction(self, pending: PendingInteraction) -> None:
+        """Helper to mark interaction expired and transition canonical task to EXPIRED."""
+        pending.resolved = True
+        pending.status = "EXPIRED"
+        pending.current_state = "EXPIRED"
+        target_id = pending.task_id or pending.goal_id
+        logger.info(f"[USER_WAIT] expired task_id={target_id} interaction_id={pending.interaction_id}")
+        if pending.task_id:
+            try:
+                from core.deadline_manager import get_deadline_manager
+                from core.task_state_store import get_task_state_store
+                store = get_task_state_store()
+                ctask = store.get_canonical_task(pending.task_id)
+                if ctask and ctask.status == "WAITING_FOR_USER":
+                    get_deadline_manager().handle_user_response_timeout(ctask, store=store, reason="User response timeout expired")
+            except Exception as e:
+                logger.debug(f"[PendingInteractionManager] Expiration sync notice: {e}")
+
     def register(self, interaction: PendingInteraction) -> None:
         """Registers a new pending clarification interaction and indexes it semantically."""
         sid = interaction.session_id or "default_session"
+        tid = interaction.task_id
         with self._lock:
             existing = self._pending_by_session.get(sid)
             if existing and not existing.is_expired and not existing.resolved:
-                if existing.goal_id != interaction.goal_id:
-                    logger.warning(
-                        f"[PENDING] already_active interaction_id={existing.interaction_id} "
-                        f"goal_id={existing.goal_id} while registering new goal_id={interaction.goal_id}. "
-                        f"Replacing (only one active clarification per session is supported)."
+                if existing.goal_id != interaction.goal_id and existing.task_id != interaction.task_id:
+                    logger.info(
+                        f"[PENDING] coexisting_clarification interaction_id={existing.interaction_id} "
+                        f"task_id={existing.task_id} with new task_id={interaction.task_id}."
                     )
             self._pending_by_session[sid] = interaction
+            if tid:
+                self._pending_by_task[tid] = interaction
+            pending_slot = interaction.next_expected_input or (interaction.missing_slots[0] if interaction.missing_slots else "clarification")
+            logger.info(
+                f"[WAITING_FOR_USER] task_id={tid or interaction.goal_id} "
+                f"pending_input={pending_slot} checkpoint_id={interaction.interaction_id} "
+                f"task_version={interaction.task_version}"
+            )
+            logger.info(
+                f"[USER_WAIT] task_id={tid or interaction.goal_id} deadline={interaction.expires_at:.2f}"
+            )
             logger.info(
                 f"[PENDING] created "
                 f"interaction_id={interaction.interaction_id} "
@@ -260,6 +297,46 @@ class PendingInteractionManager:
         except Exception as e:
             logger.debug(f"[PendingInteraction] Indexing error (ignored): {e}")
 
+    def get_by_task_id(self, task_id: str) -> Optional[PendingInteraction]:
+        """Returns the active pending interaction for a specific task_id if present and active."""
+        if not task_id:
+            return None
+        with self._lock:
+            pending = self._pending_by_task.get(task_id)
+            if pending is None:
+                # Check session-based entries as fallback
+                for p in self._pending_by_session.values():
+                    if p.task_id == task_id or p.goal_id == task_id:
+                        pending = p
+                        break
+            if pending is None:
+                return None
+            if pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED"):
+                if pending.is_expired and pending.status not in ("EXPIRED", "RESOLVED", "CANCELLED"):
+                    self._expire_interaction(pending)
+                self._pending_by_task.pop(task_id, None)
+                return None
+            return pending
+
+    def get_all_active(self, session_id: Optional[str] = None) -> List[PendingInteraction]:
+        """Returns all currently active non-expired, non-terminal pending interactions."""
+        with self._lock:
+            active_list: List[PendingInteraction] = []
+            seen_ids = set()
+            all_candidates = list(self._pending_by_task.values()) + list(self._pending_by_session.values())
+            for pending in all_candidates:
+                if pending.interaction_id in seen_ids:
+                    continue
+                seen_ids.add(pending.interaction_id)
+                if session_id and pending.session_id and pending.session_id != session_id:
+                    continue
+                if not (pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED")):
+                    active_list.append(pending)
+                elif pending.is_expired and pending.status not in ("EXPIRED", "RESOLVED", "CANCELLED"):
+                    self._expire_interaction(pending)
+            active_list.sort(key=lambda p: p.created_at, reverse=True)
+            return active_list
+
     def get_active(self, session_id: Optional[str] = None) -> Optional[PendingInteraction]:
         """Returns the active pending interaction for the given session if present and not expired or resolved."""
         with self._lock:
@@ -267,9 +344,13 @@ class PendingInteractionManager:
                 pending = self._pending_by_session.get(session_id)
                 if pending is None:
                     return None
-                if pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED"):
+                if pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED"):
+                    if pending.is_expired and pending.status not in ("EXPIRED", "RESOLVED", "CANCELLED"):
+                        self._expire_interaction(pending)
                     logger.debug(f"[PendingInteraction] Active interaction for goal_id={pending.goal_id} in session={session_id} is terminal/expired.")
                     self._pending_by_session.pop(session_id, None)
+                    if pending.task_id:
+                        self._pending_by_task.pop(pending.task_id, None)
                     return None
                 return pending
             else:
@@ -278,53 +359,112 @@ class PendingInteractionManager:
                     return None
                 active_list.sort(key=lambda p: p.created_at, reverse=True)
                 for pending in active_list:
-                    if not (pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED")):
+                    if not (pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED")):
                         return pending
                     else:
+                        if pending.is_expired and pending.status not in ("EXPIRED", "RESOLVED", "CANCELLED"):
+                            self._expire_interaction(pending)
                         self._pending_by_session.pop(pending.session_id, None)
+                        if pending.task_id:
+                            self._pending_by_task.pop(pending.task_id, None)
                 return None
 
-    def resolve(self, goal_id: str, session_id: Optional[str] = None) -> None:
-        """Marks the pending interaction for goal_id as resolved."""
+    def resolve(
+        self,
+        goal_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+        user_response: Any = None
+    ) -> None:
+        """Marks the pending interaction for goal_id or task_id as resolved."""
         with self._lock:
+            if goal_id in self._pending_by_session and session_id is None:
+                session_id = goal_id
+                goal_id = None
+            target_id = task_id or goal_id or ""
+
             sessions_to_check = [session_id] if session_id and session_id in self._pending_by_session else list(self._pending_by_session.keys())
             for sid in sessions_to_check:
                 pending = self._pending_by_session.get(sid)
-                if pending and pending.goal_id == goal_id:
+                if pending and (
+                    (target_id and (pending.goal_id == target_id or pending.task_id == target_id))
+                    or (task_id and pending.task_id == task_id)
+                    or (goal_id and pending.goal_id == goal_id)
+                ):
                     pending.resolved = True
                     pending.status = "RESOLVED"
                     pending.current_state = "RESOLVED"
                     logger.info(
                         f"[PENDING] resolved "
                         f"interaction_id={pending.interaction_id} "
-                        f"goal_id={goal_id} session={sid}"
+                        f"goal_id={pending.goal_id} session={sid}"
                     )
                     self._pending_by_session.pop(sid, None)
+                    if pending.task_id:
+                        self._pending_by_task.pop(pending.task_id, None)
+            if target_id and target_id in self._pending_by_task:
+                p = self._pending_by_task.pop(target_id)
+                p.resolved = True
+                p.status = "RESOLVED"
+                p.current_state = "RESOLVED"
+            if task_id and task_id in self._pending_by_task:
+                p = self._pending_by_task.pop(task_id)
+                p.resolved = True
+                p.status = "RESOLVED"
+                p.current_state = "RESOLVED"
         try:
             from core.task_context_index import get_task_context_index
-            get_task_context_index().remove_task(goal_id)
+            get_task_context_index().remove_task(target_id)
         except Exception:
             pass
 
-    def cancel(self, goal_id: str, session_id: Optional[str] = None) -> None:
-        """Cancels the pending interaction for goal_id."""
+    def cancel(
+        self,
+        goal_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+        reason: str = ""
+    ) -> None:
+        """Cancels the pending interaction for goal_id or task_id."""
         with self._lock:
+            if goal_id in self._pending_by_session and session_id is None:
+                session_id = goal_id
+                goal_id = None
+            target_id = task_id or goal_id or ""
+
             sessions_to_check = [session_id] if session_id and session_id in self._pending_by_session else list(self._pending_by_session.keys())
             for sid in sessions_to_check:
                 pending = self._pending_by_session.get(sid)
-                if pending and pending.goal_id == goal_id:
+                if pending and (
+                    (target_id and (pending.goal_id == target_id or pending.task_id == target_id))
+                    or (task_id and pending.task_id == task_id)
+                    or (goal_id and pending.goal_id == goal_id)
+                ):
                     pending.resolved = True
                     pending.status = "CANCELLED"
                     pending.current_state = "CANCELLED"
                     logger.info(
                         f"[PENDING] cancelled "
                         f"interaction_id={pending.interaction_id} "
-                        f"goal_id={goal_id} session={sid}"
+                        f"goal_id={pending.goal_id} session={sid} reason={reason}"
                     )
                     self._pending_by_session.pop(sid, None)
+                    if pending.task_id:
+                        self._pending_by_task.pop(pending.task_id, None)
+            if target_id and target_id in self._pending_by_task:
+                p = self._pending_by_task.pop(target_id)
+                p.resolved = True
+                p.status = "CANCELLED"
+                p.current_state = "CANCELLED"
+            if task_id and task_id in self._pending_by_task:
+                p = self._pending_by_task.pop(task_id)
+                p.resolved = True
+                p.status = "CANCELLED"
+                p.current_state = "CANCELLED"
+            logger.info(f"[USER_WAIT] cancelled task_id={target_id} reason='{reason}'")
         try:
             from core.task_context_index import get_task_context_index
-            get_task_context_index().remove_task(goal_id)
+            get_task_context_index().remove_task(target_id)
         except Exception:
             pass
 
@@ -338,20 +478,26 @@ class PendingInteractionManager:
                     pending.resolved = True
                     pending.status = "SESSION_ENDED"
                     pending.current_state = "SESSION_ENDED"
+                    if pending.task_id:
+                        self._pending_by_task.pop(pending.task_id, None)
             else:
                 for sid, pending in list(self._pending_by_session.items()):
                     pending.resolved = True
                     pending.status = "SESSION_ENDED"
                     pending.current_state = "SESSION_ENDED"
                 self._pending_by_session.clear()
+                self._pending_by_task.clear()
 
     def clear(self, session_id: Optional[str] = None) -> None:
         """Clears any pending interaction."""
         with self._lock:
             if session_id:
-                self._pending_by_session.pop(session_id, None)
+                p = self._pending_by_session.pop(session_id, None)
+                if p and p.task_id:
+                    self._pending_by_task.pop(p.task_id, None)
             else:
                 self._pending_by_session.clear()
+                self._pending_by_task.clear()
 
     def try_resolve_follow_up(self, input_text: str, session_id: Optional[str] = None) -> Tuple[bool, Optional[PendingInteraction], Dict[str, Any]]:
         """

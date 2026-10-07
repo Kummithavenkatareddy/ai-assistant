@@ -62,7 +62,8 @@ class PermissionManager:
             normalized_action = "open_app"
 
         if normalized_action in (
-            "open_app", "close_app", "browser_open", "browser_search",
+            "open_app", "close_app", "desktop.open_app", "desktop.close_app",
+            "browser_open", "browser_search",
             "browser_navigate_section", "browser_switch_tab", "browser_new_tab",
             "github_repo_search", "click_element", "input_text",
             "website_search", "movie_search", "bus_search", "browser_play",

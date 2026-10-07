@@ -242,6 +242,12 @@ class BrowserVerifier(BaseVerifier):
             "title": getattr(observation, "title", ""),
         }
 
+        if m in ("OPEN_PAGE", "NAVIGATE", "OPEN"):
+            actual_url = getattr(observation, "url", "")
+            if actual_url and not actual_url.startswith("about:blank"):
+                return True, f"Page loaded at {actual_url}", details
+            return False, "Page not loaded yet", details
+
         if m in ("SET_ORIGIN", "ORIGIN"):
             expected = ""
             if context and hasattr(context, "variables"):

@@ -4,5 +4,28 @@ Authoritative coordinator introducing Context -> Intent -> Plan -> Execute -> Ve
 """
 
 from core.harness.harness import SamHarness, get_harness
+from core.agent_harness import (
+    AgentHarness,
+    FailureClassification,
+    HarnessStepDecision,
+    VerificationResult,
+    WaitCondition,
+    CancellationToken,
+    HarnessStepResult,
+    HarnessTaskResult,
+    classify_failure,
+)
 
-__all__ = ["SamHarness", "get_harness"]
+__all__ = [
+    "SamHarness",
+    "get_harness",
+    "AgentHarness",
+    "FailureClassification",
+    "HarnessStepDecision",
+    "VerificationResult",
+    "WaitCondition",
+    "CancellationToken",
+    "HarnessStepResult",
+    "HarnessTaskResult",
+    "classify_failure",
+]

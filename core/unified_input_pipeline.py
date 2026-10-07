@@ -27,6 +27,7 @@ class UnifiedInputPipeline:
         self._active_requests: Dict[str, str] = {}
         self._completed_requests: Dict[str, str] = {}
         self._request_guard_lock = threading.Lock()
+        self._last_routing_decision: Optional[Any] = None
 
     def _complete_request(self, req_id: str, clean_text: str) -> None:
         with self._request_guard_lock:
@@ -92,14 +93,61 @@ class UnifiedInputPipeline:
         except Exception:
             pass
 
-        # Orchestrator is the single authoritative decision maker for user input
+        # Phase 2: Authoritative Conversation Task Routing
+        from core.conversation_task_router import get_conversation_task_router
+        session_id = meta_dict.get("session_id", "default_session")
+        conversation_id = meta_dict.get("conversation_id", "default_conversation")
+        router = get_conversation_task_router()
+        routing_decision = router.route_message(
+            text=clean_text,
+            session_id=session_id,
+            conversation_id=conversation_id,
+            metadata=meta_dict,
+        )
+        self._last_routing_decision = routing_decision
+        meta_dict["conversation_task_routing"] = routing_decision.to_dict()
+        if metadata is not None:
+            metadata["conversation_task_routing"] = routing_decision.to_dict()
+        logger.info(
+            f"[UnifiedInputPipeline] ConversationTaskRouter: {routing_decision.classification} "
+            f"(task_id={routing_decision.task_id}, confidence={routing_decision.confidence:.2f}, reason={routing_decision.reason})"
+        )
+
+        # Handle AMBIGUOUS routing: request clarification directly
+        if routing_decision.classification == "AMBIGUOUS":
+            q_text = routing_decision.clarification_prompt or "Could you please clarify what you would like me to do?"
+            logger.info(f"[UnifiedInputPipeline] Ambiguous routing clarification needed: '{q_text}'")
+            try:
+                from services.voice.speak import speak
+                speak(q_text)
+            except Exception as se:
+                logger.debug(f"[UnifiedInputPipeline] Speak error: {se}")
+            try:
+                from core.user_event_stream import emit_user_event
+                emit_user_event("SAM_RESPONSE", q_text)
+            except Exception:
+                pass
+            acceptance_dur_ms = (time.time() - t0) * 1000
+            emit_event("INPUT_ACCEPTED", {
+                "request_id": req_id,
+                "task_id": f"clarify_{req_id}",
+                "source": norm_source,
+                "text": clean_text,
+                "status": "CLARIFICATION_REQUIRED",
+                "latency_ms": acceptance_dur_ms,
+                "routing": routing_decision.to_dict(),
+            })
+            self._complete_request(req_id, clean_text)
+            return req_id
+
+        # Orchestrator is the single authoritative decision maker for execution dispatch
         from core.orchestrator import get_orchestrator, OrchestrationDecisionType
         orchestrator = get_orchestrator()
         decision = orchestrator.process_turn(
             text=clean_text,
             source=norm_source,
             request_id=req_id,
-            metadata=metadata
+            metadata=meta_dict
         )
 
         if decision.decision_type == OrchestrationDecisionType.NO_ACTION:
@@ -199,6 +247,44 @@ class UnifiedInputPipeline:
             self._complete_request(req_id, clean_text)
             return req_id
 
+        if decision.decision_type == OrchestrationDecisionType.CONVERSATION:
+            resp_text = decision.deterministic_response
+            if not resp_text and decision.delegate == "ConversationManager":
+                try:
+                    from core.conversation_manager import get_conversation_manager
+                    cm = get_conversation_manager()
+                    resp_text = cm.handle_message(clean_text, session_id=turn_session_id)
+                except Exception as ce:
+                    logger.debug(f"[UnifiedInputPipeline] ConversationManager notice: {ce}")
+            resp_text = resp_text or "Understood."
+            try:
+                from services.voice.speak import speak
+                speak(resp_text)
+            except Exception:
+                pass
+            try:
+                from core.user_event_stream import emit_user_event
+                emit_user_event("SAM_RESPONSE", resp_text)
+            except Exception:
+                pass
+            try:
+                from core.event_bus import get_event_bus
+                get_event_bus().publish("assistant_response", {"role": "sam", "content": resp_text})
+            except Exception:
+                pass
+
+            acceptance_dur_ms = (time.time() - t0) * 1000
+            emit_event("INPUT_ACCEPTED", {
+                "request_id": req_id,
+                "task_id": f"conv_{req_id}",
+                "source": norm_source,
+                "text": clean_text,
+                "status": "COMPLETED",
+                "latency_ms": acceptance_dur_ms
+            })
+            self._complete_request(req_id, clean_text)
+            return req_id
+
         mode = get_runtime_mode()
 
         if norm_source == "TEXT" and mode == RuntimeMode.V2:
@@ -223,48 +309,25 @@ class UnifiedInputPipeline:
             self._complete_request(req_id, clean_text)
             return req_id
 
-        # Mode LEGACY or SHADOW (or VOICE): Delegate execution to the authoritative route
-        task = None
-        if decision.execution_route.value == "DETERMINISTIC_COMMAND" and decision.delegate == "SamHarness":
-            try:
-                from core.harness import get_harness
-                harness = get_harness()
-                # Ensure harness uses the canonical pipeline scheduler instance
-                harness._scheduler = self._scheduler
-                fast_res = decision.metadata.get("fast_res") if decision.metadata else None
-                if harness.can_handle(clean_text, fast_res=fast_res):
-                    task = harness.handle_open_app(
-                        command=clean_text,
-                        source=norm_source,
-                        request_id=req_id,
-                        metadata=metadata,
-                        fast_res=fast_res
-                    )
-            except Exception as e:
-                logger.warning(f"[UnifiedInputPipeline] Harness execution error: {e}. Falling back to default scheduler.")
-                task = None
+        # Canonical execution authority: TaskScheduler -> AgentHarness
+        task_metadata = dict(metadata or {})
+        if decision.deterministic_response:
+            task_metadata["deterministic_response"] = decision.deterministic_response
+            task_metadata["harness_managed"] = True
+        task_metadata["execution_route"] = decision.execution_route.value
+        task_metadata["execution_mode"] = decision.execution_mode.value
+        task_metadata["delegate"] = "TaskScheduler" if decision.delegate in ("SamHarness", "TaskScheduler") else decision.delegate
 
-        if task is None:
-            task_metadata = dict(metadata or {})
-            if decision.deterministic_response:
-                task_metadata["deterministic_response"] = decision.deterministic_response
-                task_metadata["harness_managed"] = True
-            task_metadata["execution_route"] = decision.execution_route.value
-            task_metadata["execution_mode"] = decision.execution_mode.value
-            task_metadata["delegate"] = decision.delegate
-
-            # Pass the Orchestrator's pre-classified values to avoid redundant re-classification.
-            # The Orchestrator already called fast_classify_intent() in process_turn().
-            task = self._scheduler.create_task(
-                command=decision.command,
-                source=norm_source,
-                request_id=req_id,
-                metadata=task_metadata,
-                pre_classified_intent=decision.intent_type,
-                pre_classified_plan=list(decision.plan) if decision.plan else None,
-                pre_classified_resources=list(decision.metadata.get("required_resources", [])) if decision.metadata else None,
-                pre_classified_classification=decision.classification,
-            )
+        task = self._scheduler.create_task(
+            command=decision.command,
+            source=norm_source,
+            request_id=req_id,
+            metadata=task_metadata,
+            pre_classified_intent=decision.intent_type,
+            pre_classified_plan=list(decision.plan) if decision.plan else None,
+            pre_classified_resources=list(decision.metadata.get("required_resources", [])) if decision.metadata else None,
+            pre_classified_classification=decision.classification,
+        )
 
         # In SHADOW mode for TEXT, run V2 dry-run asynchronously (zero duplicate side-effects)
         if norm_source == "TEXT" and mode == RuntimeMode.SHADOW:

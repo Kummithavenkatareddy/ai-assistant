@@ -1,7 +1,20 @@
 """
 Canonical Tool Calling Layer for Sam V2.
-Migrated to execution/tools/calling_layer.py during Phase E7.
+execution/tools/calling_layer.py
+
+Phase 7: Hardened Tool Calling and Execution.
 Acts as the authoritative, deterministic boundary between agents/scheduler and tool implementations.
+All agent actions flow through:
+Agent Harness
+→ ToolCallingLayer
+→ Schema Validation
+→ PermissionManager
+→ Resource Lock
+→ Tool Execution
+→ Verification
+→ Task State Update
+
+The LLM must never directly invoke Python/system functionality.
 """
 
 from __future__ import annotations
@@ -10,14 +23,28 @@ import time
 import traceback
 import logging
 import threading
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List, Union
 
 from contracts.action_result import ActionResult, ExecutionStatus, VerificationStatus
 from contracts.tool import BaseTool
 from contracts.schemas import PermissionLevel
 from contracts.execution_identity import ExecutionIdentity
+from contracts.action_schema import (
+    StructuredAction,
+    ActionRiskLevel,
+    UnknownToolError,
+    UnknownOperationError,
+    MalformedArgumentsError,
+    StaleObservationError,
+    TaskMismatchError,
+    PermissionDeniedError,
+    ResourceLockTimeoutError,
+)
 from core.session.context import TaskContext
 from core.cancellation.token import CancellationToken
+from core.resources.resource_manager import ResourceManager
+from core.resources.errors import ResourceTimeoutError
+from core.resources.desktop_focus import DesktopFocusManager, get_desktop_focus_manager
 from execution.tools.registry import ToolRegistry, ToolNotFoundError
 from execution.tools.request import ToolCallRequest
 from security.permission_manager import PermissionManager, RiskLevel
@@ -28,7 +55,7 @@ logger = logging.getLogger(__name__)
 class ToolCallingLayer:
     """
     Executes tool requests through the ToolRegistry with schema validation,
-    permission checking, cancellation evaluation, shadow-mode dry-run simulation,
+    permission checking, resource locks, cancellation evaluation, shadow-mode dry-run simulation,
     and standardized ActionResult output.
     
     IMPORTANT: This layer is a strict contract boundary — it NEVER schedules DAG nodes,
@@ -39,10 +66,14 @@ class ToolCallingLayer:
         self,
         registry: ToolRegistry,
         permission_manager: Optional[PermissionManager] = None,
+        resource_manager: Optional[ResourceManager] = None,
+        desktop_focus_manager: Optional[DesktopFocusManager] = None,
         is_shadow_mode: bool = False,
     ) -> None:
         self.registry = registry
         self.permission_manager = permission_manager or PermissionManager()
+        self.resource_manager = resource_manager or ResourceManager.get_instance()
+        self.desktop_focus_manager = desktop_focus_manager or get_desktop_focus_manager()
         self.is_shadow_mode = is_shadow_mode
         self._cache_lock = threading.RLock()
         self._idempotency_cache: Dict[str, ActionResult] = {}
@@ -50,24 +81,37 @@ class ToolCallingLayer:
 
     def execute(
         self,
-        request: ToolCallRequest,
+        request_or_action: Union[ToolCallRequest, StructuredAction],
         context: Optional[TaskContext] = None,
+        active_observation_id: Optional[str] = None,
     ) -> ActionResult:
-        """Alias for execute_call."""
-        return self.execute_call(request, context)
+        """
+        Unified entry point supporting both ToolCallRequest and StructuredAction.
+        """
+        if isinstance(request_or_action, StructuredAction):
+            return self.execute_action(
+                action=request_or_action,
+                context=context,
+                active_observation_id=active_observation_id,
+            )
+        return self.execute_call(
+            request=request_or_action,
+            context=context,
+            active_observation_id=active_observation_id,
+        )
 
     def execute_call(
         self,
         request: ToolCallRequest,
         context: Optional[TaskContext] = None,
+        active_observation_id: Optional[str] = None,
     ) -> ActionResult:
         """
-        Executes a tool call request through the deterministic pipeline.
+        Executes a ToolCallRequest through the hardened deterministic pipeline.
         """
-        start_time = time.time()
         tool_name = request.tool_name
 
-        # 0. Idempotency and Deduplication Check
+        # Idempotency and Deduplication Check
         cache_key = (
             f"{request.request_id}:{tool_name}:{sorted((k, str(v)) for k, v in (request.arguments or {}).items())}"
             if request.request_id else None
@@ -80,157 +124,377 @@ class ToolCallingLayer:
                 logger.info(f"[ToolCallingLayer] Returning cached result for {tool_name} (request_id: {request.request_id})")
                 return self._request_cache[cache_key]
 
-        # 1. Validate Tool Existence
-        tool: Optional[BaseTool] = self.registry.get(tool_name)
-        if tool is None:
-            return ActionResult.execution_failure(
-                action=tool_name,
-                error=f"Tool '{tool_name}' is not registered in ToolRegistry.",
-                error_type="ToolNotFoundError",
-                task_id=request.task_id,
-                tool_name=tool_name,
-            )
+        # Convert ToolCallRequest to StructuredAction
+        structured_action = StructuredAction(
+            tool=request.tool_name,
+            operation="",
+            arguments=dict(request.arguments or {}),
+            task_id=request.task_id or (context.task_id if context else ""),
+            observation_ref=getattr(request, "observation_ref", None),
+        )
 
-        # 2. Check Cancellation Token
-        token: Optional[CancellationToken] = request.cancellation_token
-        if token and token.is_cancelled:
-            return ActionResult.execution_failure(
-                action=tool_name,
-                error=f"Tool call '{request.call_id}' cancelled before execution: {token.cancellation_reason}",
-                error_type="CancelledError",
-                task_id=request.task_id,
-                tool_name=tool_name,
-            )
+        res = self.execute_action(
+            action=structured_action,
+            context=context,
+            active_observation_id=active_observation_id,
+            cancellation_token=request.cancellation_token,
+        )
 
-        # 3. Validate Input Arguments against Schema
-        validated_args, validation_err = self._validate_and_fill_arguments(tool, request.arguments)
-        if validation_err:
-            return ActionResult.execution_failure(
-                action=tool_name,
-                error=f"Argument validation failed for tool '{tool_name}': {validation_err}",
-                error_type="InvalidArgumentsError",
-                task_id=request.task_id,
-                tool_name=tool_name,
-            )
+        # Preserve legacy request correlation fields
+        if request.correlation_id and not res.get("correlation_id"):
+            res.correlation_id = request.correlation_id
+        if request.idempotency_key and not res.get("idempotency_key"):
+            res.idempotency_key = request.idempotency_key
+        if request.request_id and not res.get("request_id"):
+            res.request_id = request.request_id
 
-        # 4. Permission Evaluation
-        perm_res = self._evaluate_permissions(tool, validated_args, context)
-        if not perm_res.get("allowed", True):
+        # Cache on success
+        if res.success:
+            with self._cache_lock:
+                if request.idempotency_key:
+                    self._idempotency_cache[request.idempotency_key] = res
+                if cache_key:
+                    self._request_cache[cache_key] = res
+
+        return res
+
+    def resolve_tool_and_operation(
+        self,
+        tool_name: str,
+        operation: str = "",
+    ) -> tuple[Optional[BaseTool], str, str, Optional[str], Optional[List[str]]]:
+        """
+        Resolves a tool and operation against the ToolRegistry.
+        Distinguishes:
+        - Exact tool match
+        - Aliased tool match
+        - Tool family match with unknown operation (UnknownOperationError)
+        - Completely unknown tool (UnknownToolError)
+
+        Returns:
+            (tool_instance, canonical_domain, canonical_operation, error_type, supported_operations)
+        """
+        norm_tool = (tool_name or "").strip().lower()
+        norm_op = (operation or "").strip().lower()
+
+        # Handle compound notation (e.g. tool="spotify.search", operation="")
+        if "." in norm_tool and not norm_op:
+            norm_tool, norm_op = norm_tool.split(".", 1)
+
+        # 1. Direct registry lookup
+        target_name = f"{norm_tool}.{norm_op}" if norm_op else norm_tool
+        direct_tool = self.registry.get(target_name)
+        if direct_tool is not None:
+            name_parts = direct_tool.name.split(".", 1) if "." in direct_tool.name else (direct_tool.name, norm_op)
+            return direct_tool, name_parts[0], name_parts[1] if len(name_parts) > 1 else norm_op, None, None
+
+        # 2. Check alias map
+        alias_target = (
+            self.registry.ALIAS_MAP.get(target_name)
+            or self.registry.ALIAS_MAP.get(norm_op)
+            or self.registry.ALIAS_MAP.get(norm_tool)
+        )
+        if alias_target:
+            mapped_tool = self.registry.get(alias_target)
+            if mapped_tool:
+                name_parts = mapped_tool.name.split(".", 1) if "." in mapped_tool.name else (mapped_tool.name, norm_op)
+                return mapped_tool, name_parts[0], name_parts[1] if len(name_parts) > 1 else norm_op, None, None
+
+        # 3. If not found, inspect whether tool domain exists in registry
+        all_tools = self.registry.list_tools()
+        family_tools = [
+            t for t in all_tools
+            if t.name == norm_tool or t.name.startswith(f"{norm_tool}.")
+        ]
+        if family_tools:
+            # Tool domain is recognized, but operation is not registered!
+            supported_ops = sorted(list(set(
+                t.name.split(".", 1)[1] for t in family_tools if "." in t.name
+            )))
+            return None, norm_tool, norm_op, "UnknownOperationError", supported_ops
+
+        # Neither direct tool nor tool family exists
+        return None, norm_tool, norm_op, "UnknownToolError", None
+
+    def execute_action(
+        self,
+        action: StructuredAction,
+        context: Optional[TaskContext] = None,
+        active_observation_id: Optional[str] = None,
+        cancellation_token: Optional[CancellationToken] = None,
+    ) -> ActionResult:
+        """
+        Executes a StructuredAction through the hardened Phase 7 pipeline:
+        1. Task match verification
+        2. Observation freshness verification
+        3. Tool and operation resolution against ToolRegistry
+        4. Schema validation on input arguments
+        5. Permission evaluation via PermissionManager
+        6. Authoritative resource locking (including desktop focus)
+        7. Registered tool execution (zero direct OS/Python invocation by LLM)
+        8. Tool-level verification probe
+        9. Lock release in guaranteed finally block
+        10. Return enriched ActionResult
+        """
+        start_time = time.time()
+
+        # Step 1: Reject actions targeting another task
+        if context and context.task_id and action.task_id:
+            if context.task_id != action.task_id:
+                err_msg = (
+                    f"Task mismatch: Action targets task_id '{action.task_id}', "
+                    f"but active harness task is '{context.task_id}'. Cross-task actions are forbidden."
+                )
+                logger.warning("[ToolCallingLayer] %s", err_msg)
+                res = ActionResult.execution_failure(
+                    action=action.canonical_name,
+                    error=err_msg,
+                    error_type="TaskMismatchError",
+                    task_id=action.task_id,
+                    tool_name=action.canonical_name,
+                )
+                res.error_code = "TASK_MISMATCH"
+                return res
+
+        # Step 2: Reject stale observation references
+        if action.observation_ref and active_observation_id:
+            if action.observation_ref != active_observation_id:
+                err_msg = (
+                    f"Stale observation reference: Action references '{action.observation_ref}', "
+                    f"but current grounded observation is '{active_observation_id}'. Action must be replanned."
+                )
+                logger.warning("[ToolCallingLayer] %s", err_msg)
+                res = ActionResult.execution_failure(
+                    action=action.canonical_name,
+                    error=err_msg,
+                    error_type="StaleObservationError",
+                    task_id=action.task_id,
+                    tool_name=action.canonical_name,
+                )
+                res.error_code = "STALE_OBSERVATION"
+                return res
+
+        # Step 3: Resolve tool and operation (Reject unknown tools and unknown operations)
+        tool, tool_domain, op_name, err_type, supported_ops = self.resolve_tool_and_operation(
+            action.tool, action.operation
+        )
+        if err_type == "UnknownToolError":
+            err_msg = f"Unknown tool '{action.tool}' is not registered in ToolRegistry."
+            logger.warning("[ToolCallingLayer] %s", err_msg)
             res = ActionResult.execution_failure(
-                action=tool_name,
-                error=perm_res.get("reason", "Permission denied"),
-                error_type=perm_res.get("error_type", "PermissionDeniedError"),
-                task_id=request.task_id,
-                tool_name=tool_name,
+                action=action.canonical_name,
+                error=err_msg,
+                error_type="UnknownToolError",
+                task_id=action.task_id,
+                tool_name=action.tool,
+            )
+            res.error_code = "UNKNOWN_TOOL"
+            return res
+
+        if err_type == "UnknownOperationError":
+            supp_str = f" Supported operations: {supported_ops}" if supported_ops else ""
+            err_msg = f"Unknown operation '{action.operation}' for tool '{action.tool}'.{supp_str}"
+            logger.warning("[ToolCallingLayer] %s", err_msg)
+            res = ActionResult.execution_failure(
+                action=action.canonical_name,
+                error=err_msg,
+                error_type="UnknownOperationError",
+                task_id=action.task_id,
+                tool_name=action.canonical_name,
+            )
+            res.error_code = "UNKNOWN_OPERATION"
+            return res
+
+        if tool is None:
+            err_msg = f"Tool '{action.canonical_name}' could not be resolved."
+            res = ActionResult.execution_failure(
+                action=action.canonical_name,
+                error=err_msg,
+                error_type="ToolNotFoundError",
+                task_id=action.task_id,
+                tool_name=action.canonical_name,
+            )
+            res.error_code = "TOOL_NOT_FOUND"
+            return res
+
+        # Check Cancellation Token
+        token = cancellation_token
+        if token and token.is_cancelled:
+            res = ActionResult.execution_failure(
+                action=action.canonical_name,
+                error=f"Action '{action.action_id}' cancelled before execution: {token.cancellation_reason}",
+                error_type="CancelledError",
+                task_id=action.task_id,
+                tool_name=tool.name,
+            )
+            res.error_code = "CANCELLED"
+            return res
+
+        # Step 4: Validate Input Arguments against Schema (Reject malformed arguments)
+        validated_args, validation_err = self._validate_and_fill_arguments(tool, action.arguments)
+        if validation_err:
+            err_msg = f"Argument validation failed for tool '{action.canonical_name}': {validation_err}"
+            logger.warning("[ToolCallingLayer] %s", err_msg)
+            res = ActionResult.execution_failure(
+                action=action.canonical_name,
+                error=err_msg,
+                error_type="MalformedArgumentsError",
+                task_id=action.task_id,
+                tool_name=tool.name,
+            )
+            res.error_code = "MALFORMED_ARGUMENTS"
+            return res
+
+        # Step 5: Permission Evaluation (Reject actions violating permissions)
+        perm_res = self._evaluate_permissions(tool, validated_args, context)
+        # Also check declared risk_level on action
+        if action.risk_level == ActionRiskLevel.DANGEROUS.value:
+            is_confirmed = bool(
+                context
+                and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False))
+            )
+            if not is_confirmed:
+                perm_res = {
+                    "allowed": False,
+                    "reason": f"Execution of dangerous action '{action.canonical_name}' is blocked without explicit confirmation.",
+                    "error_type": "PermissionDeniedError",
+                }
+
+        if not perm_res.get("allowed", True):
+            err_msg = perm_res.get("reason", "Permission denied")
+            logger.warning("[ToolCallingLayer] Permission denied for %s: %s", action.canonical_name, err_msg)
+            res = ActionResult.execution_failure(
+                action=action.canonical_name,
+                error=err_msg,
+                error_type="PermissionDeniedError",
+                task_id=action.task_id,
+                tool_name=tool.name,
             )
             res.error_code = "PERMISSION_DENIED"
             return res
 
-        # If confirmation is required and not pre-confirmed
         if perm_res.get("confirmation_required", False) and not perm_res.get("confirmed", False):
+            prompt = perm_res.get("prompt", f"Confirmation required to execute '{action.canonical_name}'")
             res = ActionResult(
                 success=False,
-                action=tool_name,
-                error=perm_res.get("prompt", f"Confirmation required to execute '{tool_name}'"),
-                message=perm_res.get("prompt", f"Confirmation required to execute '{tool_name}'"),
-                task_id=request.task_id,
-                tool_name=tool_name,
+                action=action.canonical_name,
+                error=prompt,
+                message=prompt,
+                task_id=action.task_id,
+                tool_name=tool.name,
                 status_string="waiting_user",
                 status=ExecutionStatus.WAITING_FOR_CONFIRMATION,
                 execution_status="WAITING_FOR_CONFIRMATION",
                 verification_status="CONFIRMATION_REQUIRED",
                 error_type="ConfirmationRequiredError",
                 error_code="CONFIRMATION_REQUIRED",
-                data={"confirmation_prompt": perm_res.get("prompt"), "parameters": validated_args},
+                data={"confirmation_prompt": prompt, "parameters": validated_args},
             )
             return res
 
-        # 5. Build TaskContext if not provided
+        # Build TaskContext if not provided
         task_ctx = context or TaskContext(
-            task_id=request.task_id or request.call_id,
-            session_id=request.session_id,
-            turn_id=request.turn_id or "default_turn",
-            goal=f"Execute {tool_name}",
+            task_id=action.task_id or action.action_id,
+            session_id="default_session",
+            turn_id="default_turn",
+            goal=f"Execute {action.canonical_name}",
             parameters=validated_args,
         )
 
-        # 5.5 Shadow Mode Side-Effect Interception
+        # Shadow Mode Side-Effect Interception
         from core.runtime_mode import RuntimeMode, get_runtime_mode
         is_shadow = (
             self.is_shadow_mode
-            or getattr(request, "is_shadow", False)
             or (context and getattr(context, "is_shadow", False))
             or (context and hasattr(context, "metadata") and isinstance(context.metadata, dict) and context.metadata.get("is_shadow", False))
             or get_runtime_mode() == RuntimeMode.SHADOW
         )
         if is_shadow and tool.permission_level != PermissionLevel.READ_ONLY:
             duration_ms = (time.time() - start_time) * 1000.0
-            res = ActionResult.execution_success(
-                action=tool_name,
-                message=f"[SHADOW_DRY_RUN] Side-effecting tool '{tool_name}' simulated without execution.",
+            return ActionResult.execution_success(
+                action=action.canonical_name,
+                message=f"[SHADOW_DRY_RUN] Side-effecting tool '{tool.name}' simulated without execution.",
                 data={
                     "simulated": True,
                     "shadow_suppressed": True,
                     "permission_level": tool.permission_level.value,
                     "validated_parameters": validated_args,
                 },
-                task_id=request.task_id,
-                tool_name=tool_name,
+                task_id=action.task_id,
+                tool_name=tool.name,
                 duration_ms=duration_ms,
             )
+
+        # Step 6 & 7 & 8: Authoritative Resource Locking -> Tool Execution -> Verification -> Lock Release
+        resources_to_acquire = list(dict.fromkeys(r.strip().lower() for r in (tool.required_resources or []) if r and r.strip()))
+        if action.requires_desktop_focus:
+            for r in ["desktop_focus", "desktop_input"]:
+                if r not in resources_to_acquire:
+                    resources_to_acquire.append(r)
+
+        effective_owner = (action.task_id or task_ctx.task_id or "default_task").strip()
+
+        try:
+            with self.resource_manager.hold(
+                resource_ids=resources_to_acquire,
+                owner_id=effective_owner,
+                timeout=tool.timeout,
+                cancellation_token=token,
+            ):
+                # 7. Execute Registered Tool (LLM never directly invokes Python/system functionality)
+                try:
+                    raw_result: ActionResult = tool.execute(
+                        params=validated_args,
+                        context=task_ctx,
+                        cancellation_token=token,
+                    )
+                except Exception as exc:
+                    duration_ms = (time.time() - start_time) * 1000.0
+                    tb = traceback.format_exc()
+                    logger.error(f"[ToolCallingLayer] Unhandled exception during execution of '{tool.name}': {exc}\n{tb}")
+                    return ActionResult.execution_failure(
+                        action=action.canonical_name,
+                        error=f"Unhandled exception during tool execution '{tool.name}': {str(exc)}",
+                        error_type=type(exc).__name__,
+                        duration_ms=duration_ms,
+                        task_id=action.task_id,
+                        tool_name=tool.name,
+                    )
+
+                # 8. Tool Verification Probe
+                final_result = raw_result
+                if tool.has_verification and final_result.success:
+                    try:
+                        final_result = tool.verify(validated_args, final_result, task_ctx)
+                    except Exception as verif_exc:
+                        final_result.verification_status = VerificationStatus.UNAVAILABLE.value
+                        final_result["verification_error"] = str(verif_exc)
+
+        except ResourceTimeoutError as r_err:
+            duration_ms = (time.time() - start_time) * 1000.0
+            logger.warning("[ToolCallingLayer] Resource lock acquisition timed out for %s: %s", effective_owner, r_err)
+            res = ActionResult.execution_failure(
+                action=action.canonical_name,
+                error=f"Resource lock acquisition failed: {str(r_err)}",
+                error_type="ResourceLockTimeoutError",
+                duration_ms=duration_ms,
+                task_id=action.task_id,
+                tool_name=tool.name,
+            )
+            res.error_code = "RESOURCE_LOCK_TIMEOUT"
             return res
 
-        # 6. Execute Registered Tool
-        try:
-            raw_result: ActionResult = tool.execute(
-                params=validated_args,
-                context=task_ctx,
-                cancellation_token=token,
-            )
-        except Exception as exc:
-            duration_ms = (time.time() - start_time) * 1000.0
-            tb = traceback.format_exc()
-            logger.error(f"[ToolCallingLayer] Unhandled exception during tool execution '{tool_name}': {exc}\n{tb}")
-            return ActionResult.execution_failure(
-                action=tool_name,
-                error=f"Unhandled exception during tool execution '{tool_name}': {str(exc)}",
-                error_type=type(exc).__name__,
-                duration_ms=duration_ms,
-                task_id=request.task_id,
-                tool_name=tool_name,
-            )
-
-        # 7. Verification Probe
-        final_result = raw_result
-        if tool.has_verification and final_result.success:
-            try:
-                final_result = tool.verify(validated_args, final_result, task_ctx)
-            except Exception as verif_exc:
-                # Verification exception should not fail a successful execution unless fatal
-                final_result.verification_status = VerificationStatus.UNAVAILABLE.value
-                final_result["verification_error"] = str(verif_exc)
-
-        # 8. Enrich Result Metadata
+        # Step 9: Enrich Result Metadata
         duration_ms = (time.time() - start_time) * 1000.0
         if final_result.get("duration_ms", 0.0) == 0.0:
             final_result.duration_ms = duration_ms
 
-        if not final_result.get("task_id") and request.task_id:
-            final_result.task_id = request.task_id
+        if not final_result.get("task_id") and action.task_id:
+            final_result.task_id = action.task_id
         if not final_result.get("tool_name"):
-            final_result.tool_name = tool_name
-        if not final_result.get("correlation_id") and request.correlation_id:
-            final_result.correlation_id = request.correlation_id
-        if not final_result.get("idempotency_key") and request.idempotency_key:
-            final_result.idempotency_key = request.idempotency_key
-
-        # 9. Store In Idempotency & Request Caches on Success
-        if final_result.success:
-            with self._cache_lock:
-                if request.idempotency_key:
-                    self._idempotency_cache[request.idempotency_key] = final_result
-                if cache_key:
-                    self._request_cache[cache_key] = final_result
+            final_result.tool_name = tool.name
+        final_result["action_id"] = action.action_id
+        final_result["canonical_action"] = action.canonical_name
 
         return final_result
 
@@ -247,7 +511,6 @@ class ToolCallingLayer:
             return dict(args), None
 
         filled_args = dict(args)
-        # Common parameter aliases across actions and tools
         alias_fallbacks = {
             "app_name": ["target", "name", "app"],
             "contact_name": ["contact", "target", "recipient"],
@@ -284,41 +547,22 @@ class ToolCallingLayer:
         """
         Integrates with the existing PermissionManager and tool's permission level.
         """
-        # 1. Dangerous tools require explicit confirmation
-        if tool.permission_level == PermissionLevel.DANGEROUS:
-            if context and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False)):
-                return {"allowed": True, "confirmation_required": True, "confirmed": True}
-            return {
-                "allowed": False,
-                "reason": f"Execution of dangerous tool '{tool.name}' is blocked without explicit confirmation.",
-                "error_type": "SecurityPermissionDenied",
-            }
-
-        # 2. Confirmation required tools
-        if tool.permission_level == PermissionLevel.CONFIRMATION_REQUIRED:
-            if context and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False)):
-                return {"allowed": True, "confirmation_required": True, "confirmed": True}
-            return {
-                "allowed": True,
-                "confirmation_required": True,
-                "confirmed": False,
-                "prompt": f"Are you sure you want to execute {tool.name} with parameters: {args}?",
-            }
-
-        # 3. READ_ONLY and SAFE_WRITE tools (except terminal.execute and whatsapp.send_message) are allowed by default contract
-        if tool.permission_level == PermissionLevel.READ_ONLY:
-            return {"allowed": True, "confirmation_required": False}
-        if tool.permission_level == PermissionLevel.SAFE_WRITE and tool.name not in ("terminal.execute", "whatsapp.send_message"):
-            return {"allowed": True, "confirmation_required": False}
-
-        # 4. Check via existing PermissionManager evaluate
+        # 1. Authoritative check via PermissionManager
         try:
             perm_res = self.permission_manager._evaluate_risk(tool.name, args)
             if not perm_res.is_allowed:
                 return {
                     "allowed": False,
                     "reason": perm_res.reason,
-                    "error_type": "SecurityPermissionDenied",
+                    "error_type": "PermissionDeniedError",
+                }
+            if perm_res.risk == RiskLevel.DANGEROUS and ("Unrecognized" not in perm_res.reason or tool.permission_level == PermissionLevel.DANGEROUS):
+                if context and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False)):
+                    return {"allowed": True, "confirmation_required": True, "confirmed": True}
+                return {
+                    "allowed": False,
+                    "reason": f"Execution of dangerous action '{tool.name}' is blocked without explicit confirmation: {perm_res.reason}",
+                    "error_type": "PermissionDeniedError",
                 }
             if perm_res.risk == RiskLevel.CONFIRMATION_REQUIRED:
                 if context and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False)):
@@ -331,6 +575,33 @@ class ToolCallingLayer:
                 }
         except Exception:
             pass
+
+        # 2. Dangerous tools require explicit confirmation
+        if tool.permission_level == PermissionLevel.DANGEROUS:
+            if context and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False)):
+                return {"allowed": True, "confirmation_required": True, "confirmed": True}
+            return {
+                "allowed": False,
+                "reason": f"Execution of dangerous tool '{tool.name}' is blocked without explicit confirmation.",
+                "error_type": "SecurityPermissionDenied",
+            }
+
+        # 3. Confirmation required tools
+        if tool.permission_level == PermissionLevel.CONFIRMATION_REQUIRED:
+            if context and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False)):
+                return {"allowed": True, "confirmation_required": True, "confirmed": True}
+            return {
+                "allowed": True,
+                "confirmation_required": True,
+                "confirmed": False,
+                "prompt": f"Are you sure you want to execute {tool.name} with parameters: {args}?",
+            }
+
+        # 4. READ_ONLY and SAFE_WRITE tools (except terminal.execute and whatsapp.send_message) are allowed by default contract
+        if tool.permission_level == PermissionLevel.READ_ONLY:
+            return {"allowed": True, "confirmation_required": False}
+        if tool.permission_level == PermissionLevel.SAFE_WRITE and tool.name not in ("terminal.execute", "whatsapp.send_message"):
+            return {"allowed": True, "confirmation_required": False}
 
         return {"allowed": True, "confirmation_required": False}
 

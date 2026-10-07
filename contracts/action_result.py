@@ -108,7 +108,7 @@ class ActionResult(dict):
             execution_time=round(duration_ms / 1000.0, 3),
             metadata=meta,
             output=output or msg,
-            error=err_type,
+            error=error or failure_reason or err_type,
         )
         for k, v in kwargs.items():
             self[k] = v
@@ -237,6 +237,7 @@ class ActionResult(dict):
             action=action,
             message=err_msg,
             failure_reason=err_msg,
+            error=err_msg,
             error_type=error_type or "EXECUTION_ERROR",
             duration_ms=duration_ms,
             task_id=task_id,

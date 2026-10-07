@@ -158,10 +158,10 @@ def fresh_store(tmp_path):
 
 @pytest.fixture
 def task_manager(fresh_store):
-    mgr = BrowserTaskManager(state_store=fresh_store)
-    mgr.clear_mock_environment()
+    from capabilities.browser.observation_provider import TestBrowserObservationProvider
+    mgr = BrowserTaskManager(state_store=fresh_store, observation_provider=TestBrowserObservationProvider())
     yield mgr
-    mgr.clear_mock_environment()
+
 
 
 # ==============================================================================

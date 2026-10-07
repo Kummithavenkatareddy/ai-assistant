@@ -407,179 +407,175 @@ class ConversationManager:
             self.recent_actions.pop(0)
         self.save_state()
 
+    def handle_message(self, text: str, session_id: Optional[str] = None, task_store: Optional[Any] = None) -> str:
+        """
+        Unified handler for conversation turns, called by UnifiedInputPipeline.
+        Returns the spoken response text.
+        """
+        res = self.process_message(text, task_store=task_store)
+        return res.get("response", "Understood.")
+
+    def _get_bounded_memories(self, text: str, active_project: str = "global") -> List[str]:
+        """
+        Retrieves a small, bounded set of relevant memories (max 3 items, 200 chars each).
+        Skips memory retrieval entirely for basic greetings and pleasantries.
+        """
+        clean_text = text.lower().strip()
+        simple_greetings = (
+            "hi", "hello", "hey", "good morning", "good evening", "good afternoon",
+            "how are you", "how are you doing", "what's up", "sup", "thanks", "thank you",
+            "cool", "nice", "ok", "okay", "bye", "goodbye"
+        )
+        if clean_text in simple_greetings or any(clean_text.startswith(g + " ") for g in ("hi", "hello", "hey")):
+            return []
+
+        mems: List[str] = []
+        try:
+            from memory.layered_memory_manager import get_layered_memory_manager
+            lmm = get_layered_memory_manager()
+            sems = lmm.search_semantic_memories(query=text, limit=2)
+            for s in sems:
+                mems.append(f"[{s.category or 'Fact'}] {s.concept}: {s.content}"[:200])
+            if len(mems) < 2:
+                eps = lmm.search_episodic_memories(goal=text, limit=1)
+                for ep in eps:
+                    mems.append(f"[Past Task] {ep.goal}: {ep.summary}"[:200])
+        except Exception as e:
+            logger.debug(f"[ConversationManager] LayeredMemory retrieval note: {e}")
+
+        if not mems:
+            try:
+                from memory.memory_manager import get_memory
+                db = get_memory()
+                raw_mems = db.get_ranked_memories(text, active_project=active_project, limit=2)
+                for m in raw_mems:
+                    content = m.get("content") or ""
+                    if content:
+                        mems.append(f"[{m.get('project_name') or 'Memory'}] {content}"[:200])
+            except Exception as e:
+                logger.debug(f"[ConversationManager] DB memory retrieval note: {e}")
+
+        return mems[:3]
+
+    def _get_concise_task_status(self, task_store: Optional[Any] = None) -> Optional[str]:
+        """
+        Retrieves a strictly bounded 1-line task status summary (max 200 chars).
+        Excludes all checkpoints, tool arguments, browser DOM, and recovery state.
+        """
+        try:
+            from core.task_state_store import get_task_state_store
+            store = task_store or get_task_state_store()
+            candidates = store.get_candidate_tasks(limit=3)
+            running_tasks = [t for t in candidates if not t.is_terminal]
+            if running_tasks:
+                target = running_tasks[0]
+                goal = target.goal or "current task"
+                if target.status == "WAITING_FOR_USER":
+                    return f"Task '{goal}' is waiting for user input: {target.pending_question or 'clarification required'}."[:200]
+                elif target.current_milestone:
+                    return f"Task '{goal}' is {target.status.lower()} (Milestone: {target.current_milestone})."[:200]
+                else:
+                    return f"Task '{goal}' is {target.status.lower()}."[:200]
+        except Exception as e:
+            logger.debug(f"[ConversationManager] Concise task status retrieval note: {e}")
+        return None
+
     def get_llm_context(self, user_input: str) -> str:
-        """Gathers system memories, logs, active project, and screen context for prompt injection."""
-        from memory.memory_manager import get_memory
-        db = get_memory()
-        
+        """
+        Bounded context summary (retained for backward compatibility).
+        Strictly limits memory and task state to prevent context growth.
+        """
         active_project = "global"
         try:
-            from services.assistant_manager import assistant
+            import sys
+            assistant = getattr(sys.modules.get("services.assistant_manager"), "assistant", None)
             if assistant and getattr(assistant, "project_tracker", None):
                 active_project = assistant.project_tracker.active_project_name
         except Exception:
             pass
-            
-        context = f"Current Active Project: {active_project}\n"
-        
-        # Desktop context from DesktopContextManager
-        try:
-            from core.desktop_context_manager import get_desktop_context_manager
-            ctx = get_desktop_context_manager().get_desktop_context()
-            if ctx:
-                context += (
-                    f"Current Desktop Context:\n"
-                    f"- Foreground App: {ctx.get('foreground_app')}\n"
-                    f"- Window Title: {ctx.get('window_title')}\n"
-                    f"- Active Browser: {ctx.get('browser')} (URL: {ctx.get('browser_url')}, Tab: {ctx.get('browser_title')})\n"
-                    f"- Active IDE Workspace: {ctx.get('workspace')} (Active File: {ctx.get('active_file')})\n"
-                    f"- Music Playing: {ctx.get('music')}\n"
-                    f"- System Status: CPU {ctx.get('cpu')}% | RAM {ctx.get('ram')}% | Battery {ctx.get('battery')} | Network {ctx.get('network')}\n\n"
-                )
-        except Exception as e:
-            logger.warning(f"[ConversationManager] Failed to get desktop context: {e}")
 
-        # Screen / Active App context
-        try:
-            from core.vision_manager import get_vision_manager
-            vision_ctx = get_vision_manager().get_cached_context()
-            if vision_ctx:
-                context += (
-                    f"Current Screen/Foreground App:\n"
-                    f"- Summary: {vision_ctx.get('summary')}\n"
-                    f"- Visible Elements: {len(vision_ctx.get('elements', []))} detected\n"
-                    f"- OCR Text: {vision_ctx.get('ocr_text', 'None')[:200]}\n\n"
-                )
-        except Exception:
-            pass
+        lines = [f"Current Active Project: {active_project[:50]}"]
 
-        # Ranked memories context
-        memories = db.get_ranked_memories(user_input, active_project=active_project, limit=5)
-        if memories:
-            context += "Relevant Working Memories:\n"
-            for m in memories:
-                context += f"- [{m.get('project_name')}] {m.get('content')}\n"
-            context += "\n"
+        status = self._get_concise_task_status()
+        if status:
+            lines.append(f"Active Task Status: {status}")
 
-        # Episodic memories semantic context (non-blocking: bounded timeout so embeddings never stall voice)
-        try:
-            from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-            from memory.episodic_memory import get_episodic_memory_manager
-            episodic_mgr = get_episodic_memory_manager()
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                fut = pool.submit(episodic_mgr.retrieve_relevant_memories, user_input, active_project, 5, 0.7)
-                relevant_episodics = fut.result(timeout=0.35)
-            if relevant_episodics:
-                context += "Relevant Past Experiences / Episodic Memories:\n"
-                for em in relevant_episodics:
-                    context += f"- [{em.get('timestamp')}] {em.get('summary')} (topic: {em.get('topic')}, project: {em.get('project')}, people: {', '.join(em.get('people', []))}, apps: {', '.join(em.get('applications', []))}, emotion: {em.get('emotion')})\n"
-                    if em.get("follow_up"):
-                        context += f"  * Follow-up: {em.get('follow_up')}\n"
-                context += "\n"
-        except Exception as e:
-            logger.debug(f"[ConversationManager] Episodic memories retrieval bypassed/timed out: {e}")
+        mems = self._get_bounded_memories(user_input, active_project)
+        if mems:
+            lines.append("Relevant Memories:")
+            for m in mems:
+                lines.append(f"- {m[:200]}")
 
-        # Action history context
-        history = db.history.recent(10)
-        if history:
-            context += "Recent Commands/Actions Executed (Newest First):\n"
-            for entry in history:
-                context += f"- [{entry.get('timestamp')}] Command: '{entry.get('command')}', Action: '{entry.get('action')}', Result: '{entry.get('result')}'\n"
-            context += "\n"
-
-        # Session summaries context
-        try:
-            with db._db.conn() as c:
-                rows = c.execute("SELECT * FROM session_summaries ORDER BY timestamp DESC LIMIT 3").fetchall()
-            summaries = [dict(r) for r in rows]
-            if summaries:
-                context += "Recent Work Session Summaries:\n"
-                for s in summaries:
-                    context += f"- [{s.get('timestamp')}] Summary: {s.get('summary_text')}, Achievements: {s.get('achievements')}, Next Suggested Task: {s.get('next_suggested_task')}\n"
-                context += "\n"
-        except Exception as e:
-            logger.warning(f"Error loading session summaries context: {e}")
-
-        # Active Goals / Scheduler Context Injection
-        try:
-            from core.executive_agent import get_executive_agent
-            exec_state = get_executive_agent().get_state()
-            goals = exec_state.get("goals", [])
-            if goals:
-                context += "Active Scheduler Goals:\n"
-                for g in goals:
-                    context += f"- Goal ID: {g['goal_id']}, Text: '{g['goal_text']}', Status: {g['status']}, Progress: {g['estimated_progress']:.0f}%"
-                    if g.get("dependencies"):
-                        context += f" (Depends on: {g['dependencies']})"
-                    context += "\n"
-                context += "\n"
-        except Exception as e:
-            logger.warning(f"Error loading active goals context: {e}")
-
-
-        # Contacts / People Notes
-        try:
-            contacts = db.contacts.search("")
-            if contacts:
-                context += "Known Contacts/People Facts:\n"
-                for c in contacts:
-                    notes = c.get("notes", "")
-                    relation = c.get("relation", "")
-                    context += f"- Name: {c.get('name')}"
-                    if relation:
-                        context += f" (relation: {relation})"
-                    if notes:
-                        context += f" - Notes: {notes}"
-                    context += "\n"
-                context += "\n"
-        except Exception:
-            pass
-
-        # Shortcuts
-        try:
-            shortcuts = db.shortcuts.search("")
-            if shortcuts:
-                context += "System Shortcuts:\n"
-                for s in shortcuts:
-                    context += f"- Name: {s.get('name')} -> Target: {s.get('target')} ({s.get('description')})\n"
-                context += "\n"
-        except Exception:
-            pass
-
-        # Recent Actions tracked by ConversationManager
-        if self.recent_actions:
-            context += f"Recent Actions Logged by ConversationManager: {', '.join(self.recent_actions)}\n\n"
-
-        # Current conversation summary
-        if self.conversation_summary:
-            context += f"Current Conversation Summary: {self.conversation_summary}\n\n"
-
-        # Context Injectors loop
+        res = "\n".join(lines)
         for injector in self.context_injectors:
             try:
-                context = injector.inject_context(user_input, context)
+                res = injector.inject_context(user_input, res)
             except Exception as e:
                 logger.error(f"[ConversationManager] Context injector error in {injector.__class__.__name__}: {e}")
 
-        return context
+        return res[:1000]
 
-    def process_message(self, text: str) -> Dict[str, Any]:
+
+    def process_message(self, text: str, task_store: Optional[Any] = None) -> Dict[str, Any]:
         """
         Processes a user message, updates conversation state, and returns classification & response.
         """
         logger.info(f"[ConversationManager] Processing message: '{text}'")
-        
-        # Feed user input to proactive engine for feedback learning
+        lower_text = text.lower().strip()
+
+        # Check for task status query (Requirement 11) - fast, bounded response without initializing proactive loops
+        if any(phrase in lower_text for phrase in (
+            "how is it going", "how's it going", "how is the task going",
+            "how is the download going", "how is the search going", "how's the download going",
+            "how's the bus search going", "what are you doing", "what are you currently doing",
+            "what is the status", "what's the status", "progress update", "task status",
+            "how is the report going"
+        )):
+            from core.task_state_store import get_task_state_store
+            store = task_store or get_task_state_store()
+            candidates = store.get_candidate_tasks(limit=3)
+            running_tasks = [t for t in candidates if not t.is_terminal]
+            if running_tasks:
+                target = running_tasks[0]
+                goal = target.goal or "current task"
+                if target.status == "WAITING_FOR_USER":
+                    response = f"The {goal} is waiting for your input: {target.pending_question or 'clarification required'}."
+                elif target.status in ("RUNNING", "PLANNING"):
+                    if target.current_milestone:
+                        response = f"The {goal} is currently running. Last milestone: {target.current_milestone}."
+                    else:
+                        response = f"The {goal} is currently running."
+                elif target.status == "PAUSED":
+                    response = f"The {goal} is currently paused."
+                else:
+                    response = f"The {goal} is in progress (status: {target.status.lower()})."
+            else:
+                response = "No tasks are currently running. Everything is up to date."
+
+            self.messages.append({"role": "user", "content": text})
+            self.messages.append({"role": "assistant", "content": response})
+            self.last_user_message = text
+            self.last_assistant_message = response
+            self.save_state()
+            return {
+                "classification": "CHAT",
+                "response": response
+            }
+
+        # Feed user input to proactive engine for feedback learning if active
         try:
-            from core.proactive_engine import get_proactive_engine
-            get_proactive_engine().handle_user_input(text)
+            import sys
+            if "core.proactive_engine" in sys.modules:
+                pe_mod = sys.modules["core.proactive_engine"]
+                eng = getattr(pe_mod, "_engine", None)
+                if eng:
+                    eng.handle_user_input(text)
         except Exception:
             pass
         
         # Intercept ExecutiveAgent control commands and confirmations
         from core.executive_agent import get_executive_agent
         exec_agent = get_executive_agent()
-        lower_text = text.lower().strip()
         
         # Intercept visual candidate selections if there's a pending visual ambiguity check
         if self.visual_candidates:
@@ -805,15 +801,17 @@ class ConversationManager:
                 from memory.episodic_memory import get_episodic_memory_manager
                 episodic_mgr = get_episodic_memory_manager()
                 
-                # Format history for manual memory parsing context
+                # Format bounded history for manual memory parsing context
                 hist = []
-                for msg in self.messages:
-                    hist.append({"role": msg["role"], "content": msg["content"]})
+                for msg in self.messages[-5:]:
+                    hist.append({"role": msg["role"], "content": msg["content"][:400]})
                     
-                summary = episodic_mgr.remember_explicitly(text, hist)
+                summary = episodic_mgr.remember_explicitly(text[:400], hist)
                 response = f"I've logged that memory: '{summary}'."
-                self.messages.append({"role": "user", "content": text})
-                self.messages.append({"role": "assistant", "content": response})
+                self.messages.append({"role": "user", "content": text[:400]})
+                self.messages.append({"role": "assistant", "content": response[:400]})
+                if len(self.messages) > 20:
+                    self.messages = self.messages[-20:]
                 self.last_user_message = text
                 self.last_assistant_message = response
                 self.save_state()
@@ -827,29 +825,56 @@ class ConversationManager:
         # Log conversation to episodic memory
         try:
             from memory.episodic_memory import get_episodic_memory_manager
-            get_episodic_memory_manager().log_conversation_message("user", text)
+            get_episodic_memory_manager().log_conversation_message("user", text[:400])
         except Exception:
             pass
 
-        # 1. Update rolling user history
-        self.messages.append({"role": "user", "content": text})
-        if len(self.messages) > 12:
-            self.messages = self.messages[-12:]
+        # 1. Update rolling user history with per-turn bound
+        clean_user_turn = text[:400]
+        self.messages.append({"role": "user", "content": clean_user_turn})
+        if len(self.messages) > 20:
+            self.messages = self.messages[-20:]
         self.last_user_message = text
 
-        # 2. Get system context
-        context = self.get_llm_context(text)
+        # Synchronize with LayeredMemoryManager (ConversationSessionMemory)
+        try:
+            from memory.layered_memory_manager import get_layered_memory_manager
+            get_layered_memory_manager().record_conversation_turn(
+                session_id=self.conversation_id,
+                conversation_id=self.conversation_id,
+                role="user",
+                content=clean_user_turn,
+                active_topic=self.active_topic,
+                user_mood=self.user_mood,
+            )
+        except Exception:
+            pass
 
-        # 3. Format chat history
-        history_str = ""
-        if len(self.messages) > 1:
-            history_str = "Recent Chat History:\n"
-            for msg in self.messages[:-1]:
-                role = "User" if msg["role"] == "user" else "Assistant"
-                history_str += f"{role}: {msg['content']}\n"
-            history_str += "\n"
+        # 2. Extract bounded conversational context
+        from core.prompt_builder import PromptBuilder
 
-        prompt = f"{context}\n\n{history_str}User: {text}"
+        active_project = "global"
+        try:
+            import sys
+            assistant = getattr(sys.modules.get("services.assistant_manager"), "assistant", None)
+            if assistant and getattr(assistant, "project_tracker", None):
+                active_project = assistant.project_tracker.active_project_name
+        except Exception:
+            pass
+
+        memories = self._get_bounded_memories(text, active_project)
+        task_status = self._get_concise_task_status(task_store=task_store)
+
+        # 3. Assemble bounded structured prompt using PromptBuilder
+        # Note: self.messages[:-1] are prior turns; current message is passed as user_message
+        recent_turns = self.messages[:-1]
+        prompt = PromptBuilder.build_conversation_prompt(
+            user_message=text,
+            recent_turns=recent_turns,
+            relevant_memories=memories,
+            task_status_summary=task_status,
+            active_project=active_project,
+        )
 
         # 4. Query AI Gateway
         logger.info("[TRACE] AI_CONVERSATION_REQUEST")
@@ -915,13 +940,30 @@ class ConversationManager:
 
             # 6. Update rolling assistant history if CHAT
             if classification == "CHAT" and response:
-                self.messages.append({"role": "assistant", "content": response})
+                clean_assistant_turn = response[:400]
+                self.messages.append({"role": "assistant", "content": clean_assistant_turn})
+                if len(self.messages) > 20:
+                    self.messages = self.messages[-20:]
                 self.last_assistant_message = response
                 
                 # Log to active episodic context
                 try:
                     from memory.episodic_memory import get_episodic_memory_manager
-                    get_episodic_memory_manager().log_conversation_message("assistant", response)
+                    get_episodic_memory_manager().log_conversation_message("assistant", clean_assistant_turn)
+                except Exception:
+                    pass
+
+                # Synchronize with LayeredMemoryManager (ConversationSessionMemory)
+                try:
+                    from memory.layered_memory_manager import get_layered_memory_manager
+                    get_layered_memory_manager().record_conversation_turn(
+                        session_id=self.conversation_id,
+                        conversation_id=self.conversation_id,
+                        role="assistant",
+                        content=clean_assistant_turn,
+                        active_topic=self.active_topic,
+                        user_mood=self.user_mood,
+                    )
                 except Exception:
                     pass
             
@@ -958,8 +1000,23 @@ class ConversationManager:
                 else:
                     fallback_response = "Hey Reddy, Sam here. How can I help with your workspace today?"
                 
-                self.messages.append({"role": "assistant", "content": fallback_response})
+                clean_fallback = fallback_response[:400]
+                self.messages.append({"role": "assistant", "content": clean_fallback})
+                if len(self.messages) > 20:
+                    self.messages = self.messages[-20:]
                 self.last_assistant_message = fallback_response
+                try:
+                    from memory.layered_memory_manager import get_layered_memory_manager
+                    get_layered_memory_manager().record_conversation_turn(
+                        session_id=self.conversation_id,
+                        conversation_id=self.conversation_id,
+                        role="assistant",
+                        content=clean_fallback,
+                        active_topic=self.active_topic,
+                        user_mood=self.user_mood,
+                    )
+                except Exception:
+                    pass
                 self.save_state()
                 return {
                     "classification": "CHAT",

@@ -10,8 +10,10 @@ from execution.adapters.browser import BrowserOpenTool
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] (%(filename)s:%(lineno)d): %(message)s")
 
+from capabilities.browser.observation_provider import TestBrowserObservationProvider, RealBrowserObservationProvider
+
 btm = get_browser_task_manager()
-btm.set_mock_environment(
+btm.observation_provider = TestBrowserObservationProvider(
     html="<html><head><title>Google</title></head><body><input id='q' name='q' title='Search' /><button id='search'>Google Search</button></body></html>",
     url="https://www.google.com",
     title="Google",
@@ -36,5 +38,5 @@ if obs:
     for el in obs.interactive_elements:
         print(f"  - Element: {el.element_id} ({el.tag}, name={el.name})")
 
-btm.clear_mock_environment()
+btm.observation_provider = RealBrowserObservationProvider()
 sys.exit(0 if res.success else 1)
