@@ -495,7 +495,7 @@ def get_wakeword_verifier_path() -> str:
 def get_wakeword_threshold() -> float:
     """
     Returns the activation score threshold for the base wake-word ONNX model.
-    Default: 0.5.
+    Default: 0.38 (calibrated from empirical score distributions: noise <= 0.145, legitimate speech >= 0.391).
     """
     env_val = os.getenv("SAM_WAKEWORD_THRESHOLD")
     if env_val is not None:
@@ -504,7 +504,7 @@ def get_wakeword_threshold() -> float:
         except ValueError:
             pass
     ww_cfg = load_settings().get("wake_words", {})
-    return float(ww_cfg.get("wake_threshold", 0.5))
+    return float(ww_cfg.get("wake_threshold", 0.38))
 
 
 def get_wakeword_verifier_threshold() -> float:
@@ -652,6 +652,44 @@ def is_proactive_startup_inference_allowed() -> bool:
     """
     cfg = load_settings().get("proactive", {})
     return bool(cfg.get("allow_startup_inference", False))
+
+
+# ── Local Conversational Model (Phase 2D - Qwen3-4B-Instruct-2507) ──────────
+
+def get_local_conversation_model_name() -> str:
+    """Returns canonical model name for the local conversational layer."""
+    return os.getenv("LOCAL_CONVERSATION_MODEL", "Qwen3-4B-Instruct-2507")
+
+
+def get_local_conversation_model_repo() -> str:
+    """Returns Hugging Face repo ID for downloading OpenVINO INT4 model artifacts."""
+    return os.getenv(
+        "LOCAL_CONVERSATION_MODEL_REPO",
+        "anubhav200/Qwen3-4B-Instruct-2507-openvino-int4",
+    )
+
+
+def get_local_conversation_model_path() -> str:
+    """Returns the local filesystem path where the OpenVINO model is stored."""
+    default_path = os.path.join(
+        BASE_DIR, "models", "conversation", "qwen3-4b-instruct-2507-int4-ov"
+    )
+    return os.getenv("LOCAL_CONVERSATION_MODEL_PATH", default_path)
+
+
+def get_local_conversation_device() -> str:
+    """
+    Returns the target inference device for the local conversational model.
+    Defaults to GPU (Intel Arc) if available, with automatic fallback.
+    """
+    env_dev = os.getenv("LOCAL_CONVERSATION_DEVICE")
+    if env_dev:
+        return env_dev.strip().upper()
+    hw = detect_stt_hardware()
+    if hw.get("has_gpu"):
+        return "GPU"
+    return "CPU"
+
 
 
 

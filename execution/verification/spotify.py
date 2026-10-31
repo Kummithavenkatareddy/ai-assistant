@@ -106,7 +106,8 @@ def verify_spotify_readiness(timeout: float = 8.0) -> Tuple[bool, str, Optional[
                     return True
 
                 is_spotify_class = cls_name in ("Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "SpotifyMainWindow")
-                is_spotify_title = ("spotify" in w_title.lower()) or (" - " in w_title) or (w_title == "")
+                has_real_title = bool(w_title and w_title not in ("Default IME", "MSCTFIME UI"))
+                is_spotify_title = ("spotify" in w_title.lower()) or (" - " in w_title) or has_real_title
 
                 if (is_spotify_class or is_spotify_title or is_spotify_unique) and (win32gui.IsWindowVisible(h) or win32gui.IsIconic(h)):
                     candidate_hwnds.append(h)
@@ -166,22 +167,32 @@ def verify_spotify_readiness(timeout: float = 8.0) -> Tuple[bool, str, Optional[
                 width = rect[2] - rect[0]
                 height = rect[3] - rect[1]
 
-                # Top-level main application window check
-                if width > 200 and height > 200:
+                # Top-level main application window check:
+                # Require width >= 400 and height >= 300 (or iconic), and a real title
+                w_title_clean = win32gui.GetWindowText(h).strip()
+                is_real_main = ((width >= 400 and height >= 300) or win32gui.IsIconic(h)) and (w_title_clean != "")
+                if is_real_main or (width > 200 and height > 200 and w_title_clean.lower() not in ("", "default ime", "msctfime ui")):
                     stage = "READY"
                     found_hwnd = h
                     fore_hwnd = win32gui.GetForegroundWindow()
                     focused = (fore_hwnd == h)
-                    dur = time.time() - start_time
 
                     if not focused:
-                        # Non-blocking warning — window exists and is responsive; focus is best-effort.
-                        logger.debug(
-                            f"[SpotifyVerification] Window hwnd={h} not yet focused "
-                            f"(focused={focused}). Reporting READY anyway. "
-                            f"Error: SPOTIFY_FOCUS_TIMEOUT (non-fatal)"
-                        )
+                        # Recover focus before proceeding
+                        try:
+                            from execution.drivers.spotify.driver import SpotifyDriver
+                            SpotifyDriver.focus(h)
+                            time.sleep(0.15)
+                            fore_hwnd = win32gui.GetForegroundWindow()
+                            focused = (fore_hwnd == h)
+                        except Exception:
+                            pass
 
+                    # If still not focused, don't rush if time remains in deadline
+                    if not focused and (time.time() - start_time) < (timeout - 0.5):
+                        continue
+
+                    dur = time.time() - start_time
                     logger.info(
                         f"[SPOTIFY_READINESS]\n"
                         f"process_detected={process_detected}\n"
@@ -235,6 +246,7 @@ def verify_spotify_playback(
     result_type: str = "TRACK",
     selected_candidate: Optional[Dict[str, Any] | Any] = None,
     expected_artist: str = "",
+    generic: bool = False,
 ) -> Tuple[bool, str, Optional[str]]:
     """
     Verifies that Spotify is actively playing audio and matches expected candidate.
@@ -245,11 +257,14 @@ def verify_spotify_playback(
     playing_track = None
     is_match = False
     req_type = (result_type or "TRACK").upper()
-
     if selected_candidate:
         cand_dict = selected_candidate.to_dict() if hasattr(selected_candidate, "to_dict") else dict(selected_candidate)
         if not cand_dict.get("result_type"):
             cand_dict["result_type"] = req_type
+        if not expected_track:
+            expected_track = cand_dict.get("title", "")
+        if not expected_artist:
+            expected_artist = cand_dict.get("artist", "")
     else:
         cand_dict = {
             "title": expected_track,
@@ -257,6 +272,32 @@ def verify_spotify_playback(
             "result_type": req_type,
             "type": req_type.lower(),
         }
+
+    is_generic = (
+        generic
+        or req_type == "GENERIC"
+        or (not selected_candidate and str(expected_track).lower().strip() in ("spotify", "songs", "music", "some songs", "something", ""))
+    )
+
+    if is_generic:
+        while time.time() - start_time < timeout:
+            playing_track = get_spotify_song()
+            if playing_track and playing_track != "None" and playing_track not in ("Spotify", "Spotify Free", "Spotify Premium"):
+                logger.info(
+                    f"Spotify verification (generic playback):\n"
+                    f'actual="{playing_track}"\n'
+                    f'result=PASS\n'
+                    f'reason="active playback verified"'
+                )
+                return True, "VERIFIED", playing_track
+            time.sleep(0.3)
+        logger.warning(
+            f"Spotify verification (generic playback):\n"
+            f'actual="None"\n'
+            f'result=FAIL\n'
+            f'reason="no active playback detected"'
+        )
+        return False, "UNAVAILABLE", None
 
     match_details: Dict[str, Any] = {}
     status_reason = "UNAVAILABLE"
@@ -283,23 +324,28 @@ def verify_spotify_playback(
             f'expected="{sel_title}" artist="{sel_artist}"\n'
             f'actual="None" artist=""\n'
             f'title_similarity=0.00\n'
-            f'artist_match=false\n'
+            f'artist_match={"false" if sel_artist else "n/a (no artist requested)"}\n'
             f'result=FAIL\n'
             f'reason="no active playback detected"'
         )
         return False, "UNAVAILABLE", None
 
+    art_m = match_details.get("artist_match")
+    if not sel_artist:
+        art_m_str = "true (unconstrained)"
+    else:
+        art_m_str = str(art_m).lower()
+
     if is_match:
         act_title = match_details.get("actual_title") or playing_track
         act_art = match_details.get("actual_artist") or ""
         sim = match_details.get("title_similarity", 1.0)
-        art_m = match_details.get("artist_match", True)
         logger.info(
             f"Spotify verification:\n"
             f'expected="{sel_title}" artist="{sel_artist}"\n'
             f'actual="{act_title}" artist="{act_art}"\n'
             f'title_similarity={sim:.2f}\n'
-            f'artist_match={str(art_m).lower()}\n'
+            f'artist_match={art_m_str}\n'
             f'result=PASS'
         )
         return True, "VERIFIED", playing_track
@@ -307,14 +353,13 @@ def verify_spotify_playback(
         act_title = match_details.get("actual_title") or playing_track
         act_art = match_details.get("actual_artist") or ""
         sim = match_details.get("title_similarity", 0.0)
-        art_m = match_details.get("artist_match", False)
         fail_reason = match_details.get("reason", status_reason)
         logger.warning(
             f"Spotify verification:\n"
             f'expected="{sel_title}" artist="{sel_artist}"\n'
             f'actual="{act_title}" artist="{act_art}"\n'
             f'title_similarity={sim:.2f}\n'
-            f'artist_match={str(art_m).lower()}\n'
+            f'artist_match={art_m_str}\n'
             f'result=FAIL\n'
             f'reason="{fail_reason}"'
         )
@@ -368,7 +413,7 @@ class SpotifyVerifier(BaseVerifier):
                 or ctx.get("selected_candidate")
                 or ctx.get("selected_result")
             )
-            expected = (
+            raw_exp = (
                 (selected_cand.get("title") if isinstance(selected_cand, dict) else getattr(selected_cand, "title", None))
                 or action_result.data.get("expected_title")
                 or action_result.data.get("selected_track")
@@ -377,15 +422,23 @@ class SpotifyVerifier(BaseVerifier):
                 or action_result.data.get("query", "")
             )
             r_type = ctx.get("result_type") or action_result.data.get("result_type") or "TRACK"
+            is_generic = bool(
+                action_result.data.get("generic")
+                or ctx.get("generic")
+                or r_type == "GENERIC"
+                or str(raw_exp).lower().strip() in ("spotify", "songs", "music", "some songs", "something", "")
+            )
+            expected = "" if is_generic else raw_exp
             verified, v_status, track_name = verify_spotify_playback(
                 expected_track=expected,
                 timeout=2.0,
-                result_type=r_type,
-                selected_candidate=selected_cand,
+                result_type="GENERIC" if is_generic else r_type,
+                selected_candidate=selected_cand if not is_generic else None,
+                generic=is_generic,
             )
             action_result.verified = verified
             action_result.verification_status = VerificationStatus.VERIFIED.value if verified else VerificationStatus.UNAVAILABLE.value
-            action_result.verification_details = {"playback_verified": verified, "track": track_name, "result_type": r_type}
+            action_result.verification_details = {"playback_verified": verified, "track": track_name, "result_type": "GENERIC" if is_generic else r_type}
 
         # Strategy 5: shortcut verification
         elif "shortcut" in action_name:

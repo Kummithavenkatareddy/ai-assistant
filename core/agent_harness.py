@@ -833,6 +833,7 @@ class AgentHarness:
                 task_state = self.task_store.get_canonical_task(task_id)
                 updated_vars = dict(task_state.variables)
                 updated_vars.update(verif.state_diff)
+                task_state.variables = updated_vars
                 self.task_store.save_canonical_task(task_state)
 
             # ------------------------------------------------------------------

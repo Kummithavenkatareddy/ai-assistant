@@ -310,9 +310,116 @@ class DeterministicDecisionHead:
             if len(parts) >= 2 and parts[0] in ("open", "launch", "start"):
                 target_app = parts[1]
 
+        # Deterministic Spotify playback handling (Level 0)
+        is_generic_play = (
+            intent == "spotify_generic_play"
+            or goal in ("play songs in spotify", "play songs on spotify", "play music on spotify", "play music in spotify", "play songs", "play music", "play some songs", "play some music")
+        )
+        is_spotify_playback = (
+            is_generic_play
+            or intent in ("spotify_compound_play", "spotify_play")
+            or (target_app == "spotify" and "play" in goal)
+            or ("spotify" in goal and "play" in goal)
+            or (goal.startswith("play ") and (target_app == "spotify" or intent.startswith("spotify") or not target_app))
+        )
+        if is_spotify_playback and not is_generic_play and not ("play" in goal or intent in ("spotify_compound_play", "spotify_play")):
+            is_spotify_playback = False
+
+        if is_spotify_playback:
+            song_query = (
+                context.get("song_query")
+                or (task_state.variables.get("song_query") if task_state and hasattr(task_state, "variables") and isinstance(task_state.variables, dict) else "")
+                or (task_state.variables.get("query") if task_state and hasattr(task_state, "variables") and isinstance(task_state.variables, dict) else "")
+                or ""
+            )
+            if not song_query and task_state and hasattr(task_state, "plan") and task_state.plan and isinstance(task_state.plan, list):
+                for step in task_state.plan:
+                    if isinstance(step, dict) and step.get("query"):
+                        song_query = str(step["query"]).strip()
+                        break
+            if not song_query and not is_generic_play:
+                m_play = re.search(r'(?:(?:open\s+spotify\s+and\s+)?play\s+(.+?)(?:\s+(?:on|in)\s+spotify)?$|play\s+(.+)$)', goal)
+                if m_play:
+                    song_query = (m_play.group(1) or m_play.group(2) or "").strip()
+                    song_query = re.sub(r'^(?:the\s+)?(?:song\s+)?', '', song_query, flags=re.IGNORECASE).strip()
+
+            milestones = [(cp if isinstance(cp, str) else (cp.get("milestone") if isinstance(cp, dict) else getattr(cp, "milestone", ""))) for cp in (task_state.checkpoints if task_state else [])]
+
+            if "SPOTIFY_PLAYBACK_VERIFIED" in milestones or milestone in ("SPOTIFY_PLAYBACK_VERIFIED", "PLAYBACK_VERIFIED", "COMPLETE"):
+                return {
+                    "action": "complete",
+                    "tool": "system",
+                    "operation": "complete_milestone",
+                    "parameters": {},
+                    "confidence": 1.0,
+                    "reason": "Playback is verified active in Spotify.",
+                }
+
+            spotify_ready = (
+                "APP_LAUNCHED_AND_VERIFIED" in milestones
+                or "SPOTIFY_READY" in milestones
+                or "SPOTIFY_SEARCH_COMPLETED" in milestones
+                or context.get("spotify_ready") is True
+            )
+            if not spotify_ready:
+                try:
+                    from execution.drivers.desktop.app_actions import verify_active_app
+                    spotify_ready = verify_active_app("spotify", timeout=0.5)
+                except Exception:
+                    spotify_ready = False
+
+            if not spotify_ready:
+                return {
+                    "action": "desktop.open_app",
+                    "tool": "desktop",
+                    "operation": "open_app",
+                    "parameters": {"app_name": "spotify", "target": "spotify", "task_id": (task_state.task_id if task_state else context.get("task_id", ""))},
+                    "confidence": 1.0,
+                    "reason": "Ensure Spotify is launched and ready before initiating playback.",
+                }
+
+            if is_generic_play:
+                return {
+                    "action": "spotify.play",
+                    "tool": "spotify",
+                    "operation": "play",
+                    "parameters": {"generic": True, "target": "spotify"},
+                    "confidence": 1.0,
+                    "reason": "Initiate generic music playback on Spotify.",
+                }
+
+            if "SPOTIFY_SEARCH_COMPLETED" not in milestones:
+                return {
+                    "action": "spotify.search",
+                    "tool": "spotify",
+                    "operation": "search",
+                    "parameters": {"query": song_query, "target": "spotify"},
+                    "confidence": 1.0,
+                    "reason": f"Search Spotify for requested song '{song_query}'.",
+                }
+
+            selected_res = (
+                task_state.variables.get("selected_result")
+                if task_state and hasattr(task_state, "variables") and isinstance(task_state.variables, dict)
+                else None
+            )
+            play_params: Dict[str, Any] = {"query": song_query, "target": "spotify"}
+            if selected_res:
+                play_params["selected_result"] = selected_res
+
+            return {
+                "action": "spotify.play",
+                "tool": "spotify",
+                "operation": "play",
+                "parameters": play_params,
+                "confidence": 1.0,
+                "reason": f"Initiate and verify playback for '{song_query}' on Spotify.",
+            }
+
+        # Deterministic open_app handling (Level 0)
         if intent in ("open_app", "launch_app") or (target_app and any(goal.startswith(v) for v in ("open ", "launch ", "start "))):
             # Check if target app is already verified open/active
-            milestones = [(cp.get("milestone") if isinstance(cp, dict) else getattr(cp, "milestone", "")) for cp in (task_state.checkpoints if task_state else [])]
+            milestones = [(cp if isinstance(cp, str) else (cp.get("milestone") if isinstance(cp, dict) else getattr(cp, "milestone", ""))) for cp in (task_state.checkpoints if task_state else [])]
             if "APP_LAUNCHED_AND_VERIFIED" in milestones or milestone in ("APP_LAUNCHED_AND_VERIFIED", "APP_OPENED", "COMPLETE"):
                 return {
                     "action": "complete",

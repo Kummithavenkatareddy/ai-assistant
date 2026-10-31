@@ -544,10 +544,10 @@ class TaskStateStore:
         Durably persists or updates a CanonicalTaskState in SQLite.
         Atomic and thread-safe.
         """
-        d = state.to_dict()
         now = time.time()
-        d["updated_at"] = now
-        state.updated_at = now
+        if not getattr(state, "updated_at", None) or state.updated_at >= now - 1.0:
+            state.updated_at = now
+        d = state.to_dict()
         with self._db_lock:
             try:
                 with self._conn() as conn:
@@ -656,10 +656,11 @@ class TaskStateStore:
     def transition_canonical_task(
         self,
         task_id: str,
-        to_state: Union[str, TaskStateEnum],
+        to_state: Optional[Union[str, TaskStateEnum]] = None,
         from_state: Optional[Union[str, TaskStateEnum]] = None,
         reason: str = "",
-        updates: Optional[Dict[str, Any]] = None
+        updates: Optional[Dict[str, Any]] = None,
+        target_state: Optional[Union[str, TaskStateEnum]] = None,
     ) -> Tuple[bool, str, Optional[CanonicalTaskState]]:
         """
         Atomically validates and applies a state transition to an executing CanonicalTaskState.
@@ -675,7 +676,10 @@ class TaskStateStore:
         Returns:
             (success, message_or_status, updated_task_state)
         """
-        norm_to = to_state.value if isinstance(to_state, TaskStateEnum) else str(to_state).upper().strip()
+        resolved_to = to_state or target_state
+        if resolved_to is None:
+            raise ValueError("to_state or target_state must be provided to transition_canonical_task")
+        norm_to = resolved_to.value if isinstance(resolved_to, TaskStateEnum) else str(resolved_to).upper().strip()
         if norm_to == "SUCCEEDED":
             norm_to = TaskStateEnum.COMPLETED.value
 
@@ -684,6 +688,10 @@ class TaskStateStore:
             norm_from = from_state.value if isinstance(from_state, TaskStateEnum) else str(from_state).upper().strip()
             if norm_from == "SUCCEEDED":
                 norm_from = TaskStateEnum.COMPLETED.value
+            elif norm_from not in VALID_TASK_TRANSITIONS and norm_from not in TERMINAL_TASK_STATES:
+                if not reason:
+                    reason = str(from_state)
+                norm_from = None
 
         now = time.time()
         with self._db_lock:
@@ -860,12 +868,18 @@ class TaskStateStore:
             updated_vars.update(user_input)
             updates["variables"] = updated_vars
 
-        logger.info(f"[USER_WAIT] resumed task_id={task_id}")
+        from_st = TaskStateEnum.WAITING_FOR_USER.value
+        if task and task.status != TaskStateEnum.WAITING_FOR_USER.value:
+            logger.info(
+                f"[TaskStateStore] Resuming task {task_id} from state '{task.status}' "
+                f"(aligning transition to '{target_st}')"
+            )
+            from_st = task.status
 
         return self.transition_canonical_task(
             task_id=task_id,
             to_state=target_st,
-            from_state=TaskStateEnum.WAITING_FOR_USER.value,
+            from_state=from_st,
             reason="Resumed with user input",
             updates=updates
         )
@@ -1060,35 +1074,78 @@ class TaskStateStore:
                 return task
             return None
 
+    def reap_stale_tasks(self, max_age_seconds: float = 300.0) -> int:
+        """
+        Reaps stale uncompleted tasks whose updated_at exceeded max_age_seconds.
+        Transitions them cleanly to FAILED without deleting audit history or checkpoints.
+        """
+        with self._db_lock:
+            try:
+                now = time.time()
+                cutoff = now - max_age_seconds
+                with self._conn() as conn:
+                    cur = conn.execute("""
+                        SELECT task_id, status FROM canonical_tasks
+                        WHERE status IN ('RUNNING', 'RECOVERING')
+                          AND updated_at < ?
+                    """, (cutoff,))
+                    stale_rows = cur.fetchall()
+
+                reaped = 0
+                for r in stale_rows:
+                    tid = r["task_id"]
+                    curr_st = r["status"]
+                    ok, _, _ = self.transition_canonical_task(
+                        task_id=tid,
+                        to_state=TaskStateEnum.FAILED.value,
+                        from_state=curr_st,
+                        reason="Task execution lease timed out (reaped stale task)",
+                    )
+                    if ok:
+                        reaped += 1
+                return reaped
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to reap stale tasks: {e}")
+                return 0
+
     def get_candidate_tasks(
         self,
         session_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
         include_recently_completed_seconds: float = 120.0,
+        active_task_max_age_seconds: float = 300.0,
         limit: int = 5,
     ) -> List[CanonicalTaskState]:
         """
         Retrieves a bounded candidate set of tasks for conversation/task arbitration:
-        - RUNNING
+        - RUNNING (active within active_task_max_age_seconds)
         - WAITING_FOR_USER
         - PAUSED
-        - RECOVERING
+        - RECOVERING (active within active_task_max_age_seconds)
         - Recently completed tasks within include_recently_completed_seconds window
+        Excludes stale/timed-out tasks whose leases have expired.
         """
+        # Automatically reap any abandoned running/recovering tasks older than lease timeout
+        self.reap_stale_tasks(max_age_seconds=active_task_max_age_seconds)
+
         with self._db_lock:
             try:
                 candidates: List[CanonicalTaskState] = []
                 seen_ids: Set[str] = set()
                 now = time.time()
                 cutoff = now - include_recently_completed_seconds
+                active_cutoff = now - active_task_max_age_seconds
 
                 with self._conn() as conn:
-                    # 1. Non-terminal active tasks (prioritized per Requirement 3)
+                    # 1. Non-terminal active tasks (fresh within active lease window)
                     cur = conn.execute("""
                         SELECT * FROM canonical_tasks
-                        WHERE status IN ('RUNNING', 'WAITING_FOR_USER', 'PAUSED', 'RECOVERING')
+                        WHERE (
+                            status IN ('WAITING_FOR_USER', 'PAUSED')
+                            OR (status IN ('RUNNING', 'RECOVERING') AND updated_at >= ?)
+                        )
                         ORDER BY updated_at DESC LIMIT ?
-                    """, (limit,))
+                    """, (active_cutoff, limit))
                     for r in cur.fetchall():
                         t = CanonicalTaskState.from_dict(dict(r))
                         candidates.append(t)

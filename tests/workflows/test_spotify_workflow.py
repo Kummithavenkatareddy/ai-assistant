@@ -177,6 +177,8 @@ def test_spotify_play_tool_with_selected_uri():
     tool = SpotifyPlayTool()
     with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
          patch("execution.drivers.spotify.driver.SpotifyDriver.launch_uri", return_value=True) as mock_launch, \
+         patch("execution.drivers.spotify.driver.SpotifyDriver.get_playback_state", return_value="PLAYING"), \
+         patch("execution.drivers.spotify.driver.SpotifyDriver.get_playing_track", return_value="Dude (From 'Aavesham')"), \
          patch("execution.adapters.spotify.verify_spotify_playback", return_value=(True, "VERIFIED", "Dude")):
         res = tool.execute({
             "query": "dude songs",

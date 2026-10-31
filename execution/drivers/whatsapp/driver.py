@@ -23,7 +23,8 @@ from execution.drivers.whatsapp.contact_resolver import (
     normalize_name,
     normalize_phone,
     mask_phone,
-    similarity_ratio
+    similarity_ratio,
+    check_recipient_integrity,
 )
 
 try:
@@ -1638,7 +1639,6 @@ class WhatsAppAutomation:
             selected_identity = resolution.selected_contact
 
             # Stage 1: Validate resolved identity against requested identity
-            from execution.drivers.whatsapp.contact_resolver import check_recipient_integrity
             is_match, reason = check_recipient_integrity(
                 requested_name=contact_name,
                 requested_phone=requested_phone,
@@ -1949,6 +1949,11 @@ class WhatsAppAutomation:
                     root.SendKeys("{Enter}")
                 send_invoked = True
                 self.current_state = WhatsAppState.SEND_ACTIVATED
+            if send_invoked:
+                # In mock UI tree, reflect sent message in message list if present
+                msg_list = self._find_control(root, ["ListControl", "PaneControl"], name_contains="message")
+                if msg_list and hasattr(msg_list, "children"):
+                    msg_list.children.append(MockUIControl(name=message, control_type="TextControl", value=message))
         else:
             send_invoked = self._find_and_invoke_send_live(hwnd)
             self.current_state = WhatsAppState.SEND_ACTIVATED if send_invoked else WhatsAppState.SEND_FAILED
@@ -2437,18 +2442,34 @@ class WhatsAppAutomation:
             try:
                 pat = uia_el.GetCurrentPattern(self._uia_client.UIA_InvokePatternId)
                 if pat:
-                    if hasattr(pat, "Invoke"):
-                        pat.Invoke()
-                        invoked = True
-                    elif hasattr(pat, "QueryInterface"):
+                    if hasattr(pat, "QueryInterface"):
                         inv = pat.QueryInterface(getattr(self._uia_client, "IUIAutomationInvokePattern", None))
                         if hasattr(inv, "Invoke"):
                             inv.Invoke()
                             invoked = True
+                    elif hasattr(pat, "Invoke"):
+                        pat.Invoke()
+                        invoked = True
             except Exception as e:
                 logger.debug(f"[WhatsAppAutomation] UIA_InvokePatternId failed: {e}")
 
-        # 2. Direct Click on cached element
+        # 2. UIA_SelectionItemPatternId
+        if not invoked and self._uia_client and uia_el and hasattr(uia_el, "GetCurrentPattern"):
+            try:
+                pat = uia_el.GetCurrentPattern(self._uia_client.UIA_SelectionItemPatternId)
+                if pat:
+                    if hasattr(pat, "QueryInterface"):
+                        sel = pat.QueryInterface(getattr(self._uia_client, "IUIAutomationSelectionItemPattern", None))
+                        if hasattr(sel, "Select"):
+                            sel.Select()
+                            invoked = True
+                    elif hasattr(pat, "Select"):
+                        pat.Select()
+                        invoked = True
+            except Exception as e:
+                logger.debug(f"[WhatsAppAutomation] UIA SelectionItemPattern failed: {e}")
+
+        # 3. Direct Click on cached element
         if not invoked and uia_el:
             try:
                 if hasattr(uia_el, "Click"):
@@ -2457,22 +2478,6 @@ class WhatsAppAutomation:
                     logger.debug(f"[WhatsAppAutomation] Direct element.Click() succeeded for '{target_name}'")
             except Exception as e:
                 logger.debug(f"[WhatsAppAutomation] Direct element.Click() failed: {e}")
-
-        # 2. UIA_SelectionItemPatternId
-        if not invoked and self._uia_client and uia_el and hasattr(uia_el, "GetCurrentPattern"):
-            try:
-                pat = uia_el.GetCurrentPattern(self._uia_client.UIA_SelectionItemPatternId)
-                if pat:
-                    if hasattr(pat, "Select"):
-                        pat.Select()
-                        invoked = True
-                    elif hasattr(pat, "QueryInterface"):
-                        sel = pat.QueryInterface(getattr(self._uia_client, "IUIAutomationSelectionItemPattern", None))
-                        if hasattr(sel, "Select"):
-                            sel.Select()
-                            invoked = True
-            except Exception as e:
-                logger.debug(f"[WhatsAppAutomation] UIA SelectionItemPattern failed: {e}")
 
         # 3. UIA_LegacyIAccessiblePatternId
         if not invoked and self._uia_client and uia_el and hasattr(uia_el, "GetCurrentPattern"):

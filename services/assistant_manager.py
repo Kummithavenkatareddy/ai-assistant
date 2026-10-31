@@ -476,7 +476,16 @@ class AssistantManager:
                     response_enabled = ww_cfg.get("wake_response_enabled", False)
                     response_text = ww_cfg.get("wake_response_text", "Yes?")
 
-                    if response_enabled and response_text:
+                    has_active_conv_session = False
+                    try:
+                        from services.voice.conversation_session import get_conversation_session
+                        cs = get_conversation_session()
+                        if cs and getattr(cs, "_is_active", False):
+                            has_active_conv_session = True
+                    except Exception:
+                        pass
+
+                    if not has_active_conv_session and response_enabled and response_text:
                         self.audio_state = "SPEAKING"
                         completed_event = threading.Event()
                         self.speech.speak(response_text, completed_event)

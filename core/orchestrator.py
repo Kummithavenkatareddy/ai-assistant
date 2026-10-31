@@ -196,11 +196,16 @@ def is_valid_contact_name(text: str) -> bool:
     if any(w in action_verbs for w in lower_words):
         return False
     lower_full = clean.lower()
+    from core.confirmation_manager import CONFIRMATION_TOKENS
+    if lower_full in CONFIRMATION_TOKENS or any(w in CONFIRMATION_TOKENS for w in lower_words):
+        return False
     conversational_phrases = {
         "i don't know", "never mind", "good one", "round out", "what's up",
-        "how are you", "nothing", "nothing much", "yes please", "no thanks"
+        "how are you", "nothing", "nothing much", "yes please", "no thanks",
+        "new request", "new task", "different request", "start over",
+        "start a new request", "forget it", "nevermind", "abandon"
     }
-    if lower_full in conversational_phrases:
+    if lower_full in conversational_phrases or any(lower_full.startswith(p) for p in ("new request", "start over", "never mind")):
         return False
     # Only allow characters valid in person names
     if not re.match(r"^[A-Za-z0-9\.\'\-\s]+$", clean):
@@ -996,6 +1001,27 @@ class Orchestrator:
                 metadata=turn_meta
             )
 
+        # Phase 2C: Resolve canonical Layer-1 interaction decision if not supplied
+        inter_dec_meta = turn_meta.get("interaction_decision")
+        if not inter_dec_meta:
+            try:
+                from core.interaction import get_layer1_intent_router
+                from core.session.manager import get_session_manager
+                turn_session_id = turn_meta.get("session_id", "default_session")
+                sess = get_session_manager().get_session(turn_session_id)
+                l1_router = get_layer1_intent_router()
+                l1_dec = l1_router.classify(
+                    text=clean_text,
+                    session_context=sess,
+                    session_id=turn_session_id,
+                    turn_id=turn_meta.get("turn_id"),
+                    metadata=turn_meta,
+                )
+                turn_meta["interaction_decision"] = l1_dec.to_dict()
+                turn_meta["interaction_type"] = l1_dec.interaction_type.value
+            except Exception as e:
+                logger.debug(f"[Orchestrator] Layer1IntentRouter resolution note: {e}")
+
         # 2. Authoritative Conversation Task Arbitration (Single Primary Authority)
         ctr_meta = turn_meta.get("conversation_task_routing")
         if not ctr_meta:
@@ -1207,11 +1233,41 @@ class Orchestrator:
             target_gid = active_pending.goal_id if active_pending else (f"goal_{target_tid[:8]}" if target_tid else None)
             filled_slots = dict(slot_updates) if isinstance(slot_updates, dict) else {}
 
-            if active_pending and active_pending.missing_slots:
+            from core.confirmation_manager import CONFIRMATION_TOKENS, CONFIRMATION_POSITIVE_TOKENS
+
+            is_pending_confirmation = (
+                active_pending is not None and (
+                    getattr(active_pending, "question_type", "") == "CONFIRMATION"
+                    or getattr(active_pending, "waiting_for", "") in ("confirmation", "user_confirmation")
+                    or "confirmation" in getattr(active_pending, "missing_slots", [])
+                )
+            )
+
+            if is_pending_confirmation:
+                from core.confirmation_manager import ConfirmationManager
+                is_conf_appr = (
+                    clean_text.lower() in CONFIRMATION_POSITIVE_TOKENS
+                    or ConfirmationManager.is_confirmation_phrase(clean_text) == "CONFIRMED"
+                    or filled_slots.get("confirmed")
+                    or filled_slots.get("confirmation")
+                )
+                # For pending confirmation, only update confirmation approval state
+                if is_conf_appr:
+                    filled_slots["confirmed"] = True
+                    filled_slots["confirmation"] = True
+                # Dedicated confirmation state must never be substituted by generic answer slot
+                filled_slots.pop("answer", None)
+                # Purge any business parameter slots that were accidentally populated by confirmation tokens
+                for slot_k in ("contact", "recipient", "contact_name", "selection", "answer"):
+                    if slot_k in filled_slots and (str(filled_slots[slot_k]).lower().strip() in CONFIRMATION_TOKENS or not filled_slots[slot_k]):
+                        filled_slots.pop(slot_k, None)
+            elif active_pending and active_pending.missing_slots:
                 first_missing = active_pending.missing_slots[0]
                 if first_missing not in filled_slots:
                     val = filled_slots.get("selection") or filled_slots.get("answer") or clean_text
-                    filled_slots[first_missing] = val
+                    # A confirmation token must never fill a business parameter slot (contact, message, etc.)
+                    if str(val).lower().strip() not in CONFIRMATION_TOKENS:
+                        filled_slots[first_missing] = val
 
             return OrchestrationDecision(
                 decision_type=OrchestrationDecisionType.CONTINUE_TASK,
@@ -1336,7 +1392,7 @@ class Orchestrator:
                 )
 
             # 4. Compound application actions requiring multi-step planning
-            if norm_intent in ("spotify_compound_play", "browser_compound_search", "spotify_search"):
+            if norm_intent in ("spotify_compound_play", "spotify_generic_play", "browser_compound_search", "spotify_search"):
                 logger.info(f"[Orchestrator] Canonical router compound planned action matched: {norm_intent}")
                 logger.info(f"[ROUTING] arbitration action=COMPOUND_ACTION target=TaskScheduler")
                 logger.info(f"[ROUTING] destination delegate=TaskScheduler route=APPLICATION_ACTION")

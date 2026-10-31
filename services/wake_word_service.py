@@ -49,6 +49,16 @@ class WakeWordService:
         if self.detector is not None:
             self.detector.resume()
 
+    def reset_scores(self) -> None:
+        """Resets scores without wiping preprocessor feature buffers."""
+        if self.detector is not None and hasattr(self.detector, "reset_scores"):
+            self.detector.reset_scores()
+
+    def reset(self, clear_preprocessor: bool = False) -> None:
+        """Resets wake word detector state."""
+        if self.detector is not None and hasattr(self.detector, "reset"):
+            self.detector.reset(clear_preprocessor=clear_preprocessor)
+
     def wait_for_wake_word(self, should_stop=None) -> Optional[str]:
         if self.detector is None:
             return None

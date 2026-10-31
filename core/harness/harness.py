@@ -62,11 +62,16 @@ def is_valid_contact_name(text: str) -> bool:
     if any(w in action_verbs for w in lower_words):
         return False
     lower_full = clean.lower()
+    from core.confirmation_manager import CONFIRMATION_TOKENS
+    if lower_full in CONFIRMATION_TOKENS or any(w in CONFIRMATION_TOKENS for w in lower_words):
+        return False
     conversational_phrases = {
         "i don't know", "never mind", "good one", "round out", "what's up",
-        "how are you", "nothing", "nothing much", "yes please", "no thanks"
+        "how are you", "nothing", "nothing much", "yes please", "no thanks",
+        "new request", "new task", "different request", "start over",
+        "start a new request", "forget it", "nevermind", "abandon"
     }
-    if lower_full in conversational_phrases:
+    if lower_full in conversational_phrases or any(lower_full.startswith(p) for p in ("new request", "start over", "never mind")):
         return False
     # Only allow characters valid in person names
     if not re.match(r"^[A-Za-z0-9\.\'\-\s]+$", clean):

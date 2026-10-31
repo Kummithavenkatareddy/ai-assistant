@@ -1,0 +1,406 @@
+"""
+Authoritative Context Manager for Sam / Buddy.
+core/context/manager.py
+
+Orchestrates the Context Engineering workflow:
+SELECT -> STRUCTURE -> ASSEMBLE -> CONSTRAIN -> DELIVER
+
+Constructs canonical ContextPackage representations from runtime session state
+and interaction decisions without owning session state or invoking model execution.
+"""
+
+from __future__ import annotations
+
+import time
+import threading
+from datetime import datetime
+from typing import Optional, Dict, Any, List
+
+from logs.logger import logger
+from core.events import emit_event
+from core.interaction.types import InteractionType, InteractionDecision
+from core.session.context import SessionContext, TurnContext
+from core.context.types import (
+    ContextPackage,
+    UserInputComponent,
+    FactItem,
+    ToolDefinition,
+    MemoryItem,
+    ShortTermContextComponent,
+    OutputFormatComponent,
+    MemoryProvider,
+    RetrievalProvider,
+)
+from core.context.policies import ContextPolicy, PolicyConfig
+
+
+DEFAULT_ASSISTANT_INSTRUCTIONS = (
+    "You are SAM, a fast, capable, and concise personal AI desktop assistant for Windows. "
+    "Respond directly, accurately, and naturally. Speak concisely unless depth is explicitly requested. "
+    "Your name is SAM. Never refer to yourself as Buddy. "
+    "The user's preferred name is Venkata Reddy. Address the user as Venkata Reddy when appropriate.\n\n"
+    "Live Data & Honesty Constraints:\n"
+    "- Current system time and date are available in your context if provided.\n"
+    "- For real-time external information queries (such as live currency exchange rates, stock or share prices, live financial markets): "
+    "you do NOT have an active live external financial data provider configured. You MUST honestly state that live lookup for currency rates "
+    "or stock prices is currently unavailable, rather than inventing values, quoting unverified historical estimates, or claiming to have checked them."
+)
+
+
+class DefaultMemoryProvider:
+    """Canonical memory provider bridging ContextManager with SQLite memory database."""
+
+    def get_relevant_memories(self, query: str, limit: int = 5) -> List[MemoryItem]:
+        memories: List[MemoryItem] = []
+        try:
+            from memory.memory_manager import get_memory
+            mem_mgr = get_memory()
+            prefs = mem_mgr.preferences.all()
+            for p in prefs:
+                k = p.get("key", "")
+                v = p.get("value", "")
+                if k and v:
+                    memories.append(
+                        MemoryItem(
+                            memory_id=f"pref_{k}",
+                            key=k,
+                            value=v,
+                            category="preference",
+                            relevance_score=1.0,
+                        )
+                    )
+            if query:
+                q_lower = query.lower()
+                contacts = mem_mgr.contacts.all()
+                for c in contacts:
+                    c_name = c.get("name", "")
+                    if c_name and c_name.lower() in q_lower:
+                        rel = c.get("relation", "")
+                        notes = c.get("notes", "")
+                        desc = f"{rel} ({notes})" if (rel and notes) else (rel or notes or "known contact")
+                        memories.append(
+                            MemoryItem(
+                                memory_id=f"contact_{c_name}",
+                                key=f"Contact: {c_name}",
+                                value=desc,
+                                category="contact",
+                                relevance_score=0.9,
+                            )
+                        )
+        except Exception as exc:
+            logger.debug(f"[DefaultMemoryProvider] Error reading memories: {exc}")
+        return memories[:limit]
+
+
+class ContextManager:
+    """
+    Authoritative factory for constructing selective, bounded ContextPackages.
+    Consumes canonical session state, applies context policies, and delivers
+    structured context packages for downstream reasoning.
+    """
+
+    def __init__(
+        self,
+        default_policy: Optional[ContextPolicy] = None,
+        default_memory_provider: Optional[MemoryProvider] = None,
+    ) -> None:
+        self._policy = default_policy or ContextPolicy()
+        self._memory_provider = default_memory_provider or DefaultMemoryProvider()
+        self._lock = threading.RLock()
+        self._assembly_count: int = 0
+
+    @property
+    def assembly_count(self) -> int:
+        with self._lock:
+            return self._assembly_count
+
+    def reset_assembly_count(self) -> None:
+        with self._lock:
+            self._assembly_count = 0
+
+    def build(
+        self,
+        session_context: Optional[SessionContext] = None,
+        turn_context: Optional[TurnContext] = None,
+        interaction_decision: Optional[InteractionDecision] = None,
+        custom_policy: Optional[ContextPolicy] = None,
+        memory_provider: Optional[MemoryProvider] = None,
+        retrieval_provider: Optional[RetrievalProvider] = None,
+        available_tools: Optional[List[ToolDefinition]] = None,
+        instructions: Optional[str] = None,
+        output_format: Optional[OutputFormatComponent] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> ContextPackage:
+        """
+        Assembles a canonical ContextPackage for a single reasoning operation.
+        Guarantees isolation of session state, bounded size, and selective component exposure.
+        """
+        with self._lock:
+            self._assembly_count += 1
+
+        # ------------------------------------------------------------------
+        # 1. Resolve Identities
+        # ------------------------------------------------------------------
+        sess_id = (
+            (interaction_decision.session_id if interaction_decision else None)
+            or (session_context.session_id if session_context else None)
+            or (turn_context.session_id if turn_context else None)
+            or "default_session"
+        )
+        t_id = (
+            (interaction_decision.turn_id if interaction_decision else None)
+            or (turn_context.turn_id if turn_context else None)
+            or "default_turn"
+        )
+        inter_type = (
+            (interaction_decision.interaction_type if interaction_decision else None)
+            or (turn_context.interaction_type if turn_context and turn_context.interaction_type else None)
+            or InteractionType.CHAT
+        )
+        if isinstance(inter_type, str):
+            try:
+                inter_type = InteractionType(inter_type)
+            except ValueError:
+                inter_type = InteractionType.CHAT
+
+        active_tid = (
+            (interaction_decision.active_task_id if interaction_decision else None)
+            or (session_context.active_task_id if session_context else None)
+            or (turn_context.task_id if turn_context else None)
+        )
+
+        # ------------------------------------------------------------------
+        # 2. Resolve Policy & Configuration
+        # ------------------------------------------------------------------
+        policy = custom_policy or self._policy
+        pending_int = (
+            (interaction_decision.metadata.get("pending_interaction") if interaction_decision and interaction_decision.metadata else None)
+            or (session_context.pending_interaction if session_context else None)
+        )
+        config: PolicyConfig = policy.resolve_config(
+            interaction_type=inter_type,
+            active_task_id=active_tid,
+            pending_interaction=pending_int,
+        )
+
+        # ------------------------------------------------------------------
+        # 3. Assemble User Input Component
+        # ------------------------------------------------------------------
+        orig_text = ""
+        norm_text = ""
+        if turn_context:
+            orig_text = turn_context.user_transcript or turn_context.raw_user_input or ""
+            norm_text = (
+                (interaction_decision.normalized_text if interaction_decision and interaction_decision.normalized_text else None)
+                or turn_context.normalized_transcript
+                or turn_context.user_input
+                or orig_text
+            )
+        elif interaction_decision:
+            orig_text = interaction_decision.original_text
+            norm_text = interaction_decision.normalized_text
+
+        user_input_comp: Optional[UserInputComponent] = None
+        if config.include_user_input and (orig_text or norm_text):
+            user_input_comp = UserInputComponent(
+                original_text=orig_text,
+                normalized_text=norm_text or orig_text,
+                turn_id=t_id,
+            )
+
+        # Fast-path for Control & Ignore: bypass expensive component assembly
+        if inter_type in (InteractionType.TASK_CONTROL, InteractionType.IGNORE):
+            package = ContextPackage(
+                session_id=sess_id,
+                turn_id=t_id,
+                interaction_type=inter_type,
+                context_version="1",
+                active_task_id=active_tid,
+                instructions=None,
+                user_input=user_input_comp,
+                retrieved_facts=[],
+                tools=[],
+                short_term_context=None,
+                long_term_memory=[],
+                output_format=None,
+                metadata=metadata or {},
+            )
+            self._emit_observability(package)
+            return package
+
+        # ------------------------------------------------------------------
+        # 4. Assemble Instructions
+        # ------------------------------------------------------------------
+        inst_comp: Optional[str] = None
+        if config.include_instructions:
+            base_inst = instructions or DEFAULT_ASSISTANT_INSTRUCTIONS
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            inst_comp = f"{base_inst}\n\nCurrent System Time: {now_str}"
+
+        # ------------------------------------------------------------------
+        # 5. Assemble Short-Term Context
+        # ------------------------------------------------------------------
+        st_comp: Optional[ShortTermContextComponent] = None
+        if config.include_short_term_context:
+            recent_turns_data: List[Dict[str, Any]] = []
+            cur_state = "IDLE"
+            task_summary: Optional[str] = None
+            tool_results_data: List[Dict[str, Any]] = []
+
+            if session_context:
+                cur_state = session_context.current_state
+                # Bound recent turns by policy
+                limit_msgs = config.max_recent_turns * 2 if config.max_recent_turns > 0 else 0
+                recent_turns_data = session_context.get_history(limit=limit_msgs)
+                if active_tid:
+                    task_summary = f"Active task: {active_tid}"
+                # Task interactions can see recent tool execution results
+                if inter_type == InteractionType.TASK and session_context.recent_tool_results:
+                    tool_results_data = list(session_context.recent_tool_results[-3:])
+
+            st_comp = ShortTermContextComponent(
+                recent_turns=recent_turns_data,
+                active_task_summary=task_summary,
+                pending_interaction=pending_int if inter_type == InteractionType.CLARIFICATION else None,
+                recent_tool_results=tool_results_data,
+                current_state=cur_state,
+            )
+
+        # ------------------------------------------------------------------
+        # 6. Assemble Tools (Selective Exposure)
+        # ------------------------------------------------------------------
+        tools_list: List[ToolDefinition] = []
+        if config.include_tools and available_tools:
+            allowed_cats = set(config.allowed_tool_categories) if config.allowed_tool_categories else None
+            for tool in available_tools:
+                if allowed_cats is None or tool.category in allowed_cats or not tool.category:
+                    tools_list.append(tool)
+                if config.max_tools > 0 and len(tools_list) >= config.max_tools:
+                    break
+
+        # ------------------------------------------------------------------
+        # 7. Assemble Retrieved Facts (Bounded)
+        # ------------------------------------------------------------------
+        facts_list: List[FactItem] = []
+        if config.include_retrieved_facts and retrieval_provider:
+            query = norm_text or orig_text
+            try:
+                retrieved = retrieval_provider.get_relevant_facts(query, limit=config.max_retrieved_facts)
+                facts_list = list(retrieved[:config.max_retrieved_facts])
+            except Exception as re:
+                logger.debug(f"[ContextManager] RetrievalProvider notice: {re}")
+
+        # ------------------------------------------------------------------
+        # 8. Assemble Long-Term Memory (Bounded)
+        # ------------------------------------------------------------------
+        memory_list: List[MemoryItem] = []
+        actual_mem_provider = memory_provider or self._memory_provider
+        if config.include_long_term_memory and actual_mem_provider:
+            query = norm_text or orig_text
+            try:
+                memories = actual_mem_provider.get_relevant_memories(query, limit=config.max_memory_items)
+                memory_list = list(memories[:config.max_memory_items])
+            except Exception as me:
+                logger.debug(f"[ContextManager] MemoryProvider notice: {me}")
+
+        # ------------------------------------------------------------------
+        # 9. Assemble Output Format
+        # ------------------------------------------------------------------
+        out_comp: Optional[OutputFormatComponent] = None
+        if config.include_output_format:
+            if output_format:
+                out_comp = output_format
+            elif inter_type == InteractionType.CHAT:
+                out_comp = OutputFormatComponent(
+                    format_type="conversational_text",
+                    instructions="Provide a clear, direct, and concise conversational voice response.",
+                )
+            elif inter_type == InteractionType.TASK:
+                out_comp = OutputFormatComponent(
+                    format_type="action_plan",
+                    instructions="Produce an actionable plan or tool call sequence.",
+                )
+            elif inter_type == InteractionType.CLARIFICATION:
+                out_comp = OutputFormatComponent(
+                    format_type="disambiguation_answer",
+                    instructions="Resolve the pending parameter or missing input.",
+                )
+
+        # ------------------------------------------------------------------
+        # 10. Deliver Canonical ContextPackage
+        # ------------------------------------------------------------------
+        package = ContextPackage(
+            session_id=sess_id,
+            turn_id=t_id,
+            interaction_type=inter_type,
+            context_version="1",
+            active_task_id=active_tid,
+            instructions=inst_comp,
+            user_input=user_input_comp,
+            retrieved_facts=facts_list,
+            tools=tools_list,
+            short_term_context=st_comp,
+            long_term_memory=memory_list,
+            output_format=out_comp,
+            metadata=metadata or {},
+        )
+
+        self._emit_observability(package)
+        return package
+
+    def _emit_observability(self, package: ContextPackage) -> None:
+        """Dispatches structured event for debugging and telemetry."""
+        payload = {
+            "session_id": package.session_id,
+            "turn_id": package.turn_id,
+            "interaction_type": package.interaction_type.value,
+            "context_version": package.context_version,
+            "has_instructions": package.instructions is not None,
+            "has_user_input": package.user_input is not None,
+            "short_term_turns_count": len(package.short_term_context.recent_turns) if package.short_term_context else 0,
+            "retrieved_facts_count": len(package.retrieved_facts),
+            "tools_count": len(package.tools),
+            "memory_items_count": len(package.long_term_memory),
+            "output_format": package.output_format.format_type if package.output_format else None,
+        }
+        logger.info(
+            f"[CONTEXT_ENGINE] Assembled ContextPackage for {package.interaction_type.value} "
+            f"(session_id={package.session_id}, turn_id={package.turn_id}, "
+            f"tools={len(package.tools)}, memory={len(package.long_term_memory)}, "
+            f"facts={len(package.retrieved_facts)})"
+        )
+        try:
+            emit_event("CONTEXT_ASSEMBLED", payload)
+        except Exception as e:
+            logger.debug(f"[ContextManager] emit_event notice: {e}")
+
+        try:
+            from core.event_bus import get_event_bus
+            get_event_bus().publish("CONTEXT_ASSEMBLED", payload)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Singleton Accessors
+# ---------------------------------------------------------------------------
+
+_global_context_manager: Optional[ContextManager] = None
+_cm_lock = threading.Lock()
+
+
+def get_context_manager() -> ContextManager:
+    """Returns thread-safe singleton ContextManager instance."""
+    global _global_context_manager
+    if _global_context_manager is None:
+        with _cm_lock:
+            if _global_context_manager is None:
+                _global_context_manager = ContextManager()
+    return _global_context_manager
+
+
+def reset_context_manager() -> None:
+    """Resets singleton ContextManager instance (primarily for testing)."""
+    global _global_context_manager
+    with _cm_lock:
+        _global_context_manager = None

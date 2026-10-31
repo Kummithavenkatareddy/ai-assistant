@@ -40,6 +40,11 @@ def validate_whatsapp_contact(
 
     clean_contact = contact.strip().strip("\"'").strip()
 
+    from core.confirmation_manager import is_confirmation_token, CONFIRMATION_TOKENS
+    if is_confirmation_token(clean_contact) or clean_contact.lower() in CONFIRMATION_TOKENS:
+        logger.warning(f"[WhatsAppIntentParser] Confirmation token '{clean_contact}' rejected as WhatsApp contact.")
+        return "", "INVALID_RECIPIENT_CONFIRMATION_TOKEN"
+
     # If contact contains multiple people or conjunctions like "rishi and rahul"
     if re.search(r'\b(?:and|or)\b', clean_contact, re.IGNORECASE) and not clean_contact.lower().startswith("all"):
         logger.warning(f"[WhatsAppIntentParser] Ambiguous contact arguments detected: '{clean_contact}'")

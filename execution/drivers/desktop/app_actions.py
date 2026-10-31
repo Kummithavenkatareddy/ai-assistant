@@ -309,8 +309,19 @@ def focus_existing_window(target: str) -> bool:
                                 is_hung = bool(ctypes.windll.user32.IsHungAppWindow(hwnd))
                         except Exception:
                             is_hung = False
-                        if not is_hung and cls_name != "Chrome_WidgetWin_0":
-                            found_hwnds.append(hwnd)
+                        if not is_hung:
+                            try:
+                                w_rect = win32gui.GetWindowRect(hwnd)
+                                w_width = w_rect[2] - w_rect[0]
+                                w_height = w_rect[3] - w_rect[1]
+                            except Exception:
+                                w_width, w_height = 0, 0
+                            has_title = bool(title and title not in ("default ime", "msctfime ui"))
+                            is_main_candidate = (cls_name in ("Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "SpotifyMainWindow")) and (
+                                (w_width >= 400 and w_height >= 300) or has_title or win32gui.IsIconic(hwnd)
+                            )
+                            if is_main_candidate:
+                                found_hwnds.append(hwnd)
                     return True
 
                 is_match = any(st in title for st in search_titles)
@@ -322,6 +333,15 @@ def focus_existing_window(target: str) -> bool:
             win32gui.EnumWindows(enum_cb, None)
         except Exception:
             pass
+
+        if not found_hwnds and target_clean == "spotify":
+            try:
+                from execution.drivers.spotify.driver import SpotifyDriver
+                dh = SpotifyDriver.get_spotify_hwnd()
+                if dh:
+                    found_hwnds.append(dh)
+            except Exception:
+                pass
 
         if found_hwnds:
             hwnd = found_hwnds[0]
@@ -341,13 +361,22 @@ def focus_existing_window(target: str) -> bool:
                 pass
 
             try:
-                if _u32.IsIconic(hwnd):
-                    _u32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                else:
-                    _u32.ShowWindow(hwnd, 5)  # SW_SHOW
+                fore_hwnd = _u32.GetForegroundWindow()
+                cur_thread = _u32.GetCurrentThreadId()
+                fore_thread = _u32.GetWindowThreadProcessId(fore_hwnd, None)
+                if cur_thread != fore_thread and fore_thread:
+                    _u32.AttachThreadInput(cur_thread, fore_thread, True)
+                try:
+                    if _u32.IsIconic(hwnd):
+                        _u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    else:
+                        _u32.ShowWindow(hwnd, 5)  # SW_SHOW
 
-                _u32.SetForegroundWindow(hwnd)
-                _u32.BringWindowToTop(hwnd)
+                    _u32.SetForegroundWindow(hwnd)
+                    _u32.BringWindowToTop(hwnd)
+                finally:
+                    if cur_thread != fore_thread and fore_thread:
+                        _u32.AttachThreadInput(cur_thread, fore_thread, False)
             except Exception as fe:
                 logger.debug(f"[app_actions] ctypes focus attempt failed for hwnd={hwnd}: {fe}")
             finally:
@@ -437,22 +466,37 @@ def open_app(target: str, retry_policy: Optional[RetryPolicy] = None, check_wind
             _spotify_state = "SPOTIFY_STARTING"
             _spotify_last_launch_time = now
             try:
-                spotify_app_exe = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps\Spotify.exe")
-                if os.path.exists(spotify_app_exe):
-                    subprocess.Popen([spotify_app_exe])
-                    launched = True
-                    logger.info(f"[app_actions] Launched Spotify via '{spotify_app_exe}'")
-                else:
-                    os.startfile("spotify:")
-                    launched = True
-                    logger.info("[app_actions] Launched Spotify via protocol 'spotify:'")
+                os.startfile("spotify:")
+                launched = True
+                logger.info("[app_actions] Launched Spotify via protocol 'spotify:'")
             except Exception as e:
                 try:
-                    os.startfile("spotify:")
-                    launched = True
-                    logger.info("[app_actions] Fallback: launched Spotify via protocol 'spotify:'")
+                    spotify_app_exe = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps\Spotify.exe")
+                    if os.path.exists(spotify_app_exe):
+                        creation_flag = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                        subprocess.Popen([spotify_app_exe], creationflags=creation_flag)
+                        launched = True
+                        logger.info(f"[app_actions] Fallback: launched Spotify via '{spotify_app_exe}' (CREATE_NO_WINDOW)")
                 except Exception as ex2:
                     logger.warning(f"[app_actions] Failed launch for spotify: {e}, fallback: {ex2}")
+
+            is_ready, status_reason, hwnd = verify_spotify_readiness(timeout=8.0)
+            if is_ready:
+                _spotify_state = "SPOTIFY_READY"
+                return ActionResult(
+                    success=True,
+                    pid=None,
+                    execution_time=round(time.time() - now, 2),
+                    output=f"Successfully launched and verified {get_display_name(target)}"
+                )
+            else:
+                _spotify_state = "SPOTIFY_FAILED"
+                return ActionResult(
+                    success=False,
+                    pid=None,
+                    execution_time=round(time.time() - now, 2),
+                    error=f"Could not verify {target} readiness: {status_reason}"
+                )
 
     if not launched:
         resolver = get_app_resolver()

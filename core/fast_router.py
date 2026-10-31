@@ -267,6 +267,59 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
             "required_resources": ["chrome_window", "DESKTOP_INPUT", "NETWORK"]
         }
 
+    # 2.3 Explicit Web / Browser Search Fast-Path
+    # Formulations: "search recent malayalam movies", "look up tech news", "find recent AI papers", "latest news on Mars", "google current stock price"
+    m_direct_search = re.match(
+        r'^(?:search(?:\s+(?:for|google\s+for|web\s+for|the\s+web\s+for|on\s+google\s+for))?|look\s*up|find\s+recent|latest\s+news(?:\s+(?:on|about|for))?|google)\s+(.+)$',
+        clean_text,
+        re.IGNORECASE
+    )
+    if m_direct_search:
+        s_query = m_direct_search.group(1).strip()
+        if s_query and not re.match(r'^(?:spotify|whatsapp|music|song)\b', s_query):
+            logger.info(f"[FastRouter] Matched explicit web search for query='{s_query}'")
+            encoded_q = s_query.replace(" ", "+")
+            return {
+                "classification": "ACTION",
+                "intent_type": "browser_search",
+                "plan": [
+                    {"action": "open_app", "target": "chrome"},
+                    {"action": "browser_search", "query": s_query, "url": f"https://www.google.com/search?q={encoded_q}"}
+                ],
+                "response": f"Searching for {s_query}.",
+                "required_resources": ["chrome_window", "DESKTOP_INPUT", "NETWORK"]
+            }
+
+    # 2.4 Document / PDF Fast-Path
+    # "open a pdf file", "open pdf file", "open pdf <filename>"
+    m_pdf = re.match(
+        r'^(?:open|launch|view|read)\s+(?:a\s+|the\s+)?pdf(?:\s+file)?(?:\s+(?:named|called)?\s*(.+))?$',
+        clean_text,
+        re.IGNORECASE
+    )
+    if m_pdf:
+        filename = (m_pdf.group(1) or "").strip()
+        if filename:
+            logger.info(f"[FastRouter] Matched specific PDF open for '{filename}'")
+            return {
+                "classification": "ACTION",
+                "intent_type": "open_file",
+                "plan": [{"action": "open_file", "target": filename, "file_type": "pdf"}],
+                "response": f"Opening PDF {filename}.",
+                "required_resources": ["DESKTOP_INPUT"]
+            }
+        else:
+            logger.info("[FastRouter] Matched PDF request without target filename -> clarification")
+            return {
+                "classification": "ACTION",
+                "intent_type": "clarification_needed",
+                "plan": [],
+                "response": "Which PDF file would you like me to open?",
+                "question": "Which PDF file would you like me to open?",
+                "missing_slots": ["file_name"],
+                "required_resources": ["DESKTOP_INPUT"]
+            }
+
     # 2.5 Spotify Fast-Path & Playback Controls
     # AUTHORITATIVE PRECEDENCE RULE: Transport control MUST be checked BEFORE compound search/play.
 
@@ -276,7 +329,7 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
     }
     SPOTIFY_RESUME_COMMANDS = {
         "play", "resume", "resume spotify", "resume music", "resume the music",
-        "play music", "unpause", "unpause spotify",
+        "unpause", "unpause spotify",
     }
     SPOTIFY_GENERIC_MUSIC_COMMANDS = {
         "play some songs", "play music", "play some music",
@@ -310,10 +363,10 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
         logger.info(f"[FastRouter] Matched generic Spotify music playback for '{clean_text}'")
         return {
             "classification": "ACTION",
-            "intent_type": "spotify_resume",
+            "intent_type": "spotify_generic_play",
             "plan": [
                 {"action": "open_app", "target": "spotify"},
-                {"action": "spotify_resume", "shortcut": "resume", "target": "spotify"}
+                {"action": "spotify_play", "generic": True, "target": "spotify"}
             ],
             "response": "Playing music on Spotify.",
             "required_resources": ["spotify", "DESKTOP_INPUT"]
@@ -362,7 +415,26 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
             "required_resources": ["spotify", "DESKTOP_INPUT"]
         }
 
-    # 2.5.3 Spotify Compound Playback (Search + Select + Play)
+    # 2.5.3 Spotify Generic & Compound Playback
+    GENERIC_SPOTIFY_PLAY_PATTERNS = re.compile(
+        r'^(?:(?:open|launch|start)\s+spotify\s+(?:and|then|\,)\s+)?'
+        r'(?:play|listen\s+to)\s+(?:songs?|music|some\s+songs?|some\s+music)'
+        r'(?:\s+(?:on|in)\s+spotify)?$',
+        re.IGNORECASE
+    )
+    if GENERIC_SPOTIFY_PLAY_PATTERNS.match(clean_text):
+        logger.info(f"[FastRouter] Matched generic Spotify music playback for '{clean_text}'")
+        return {
+            "classification": "ACTION",
+            "intent_type": "spotify_generic_play",
+            "plan": [
+                {"action": "open_app", "target": "spotify"},
+                {"action": "spotify_play", "generic": True, "target": "spotify"}
+            ],
+            "response": "Playing music on Spotify.",
+            "required_resources": ["spotify", "DESKTOP_INPUT"]
+        }
+
     # Pattern A: "open/launch/start spotify and play/listen to <query>"
     m_spotify_compound = re.match(
         r'^(?:open|launch|start)\s+spotify\s+(?:and|then|\,)\s+(?:play|listen\s+to)\s+(.+)$',
@@ -398,19 +470,27 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
         "spotify", "music", "the music", "result", "the first result", "first result", "the result",
         "next", "next song", "next track", "play next", "play next song", "play next track",
         "previous", "previous song", "previous track", "play previous", "play previous song", "play previous track", "prev",
-        "pause", "resume", "some songs", "something", "some music", "a song", "any song", "tracks"
+        "pause", "resume", "songs", "song", "some songs", "something", "some music", "a song", "any song", "tracks",
+        "songs in spotify", "songs on spotify", "music in spotify", "music on spotify"
     )
-
 
     query = None
     if m_spotify_compound:
-        query = m_spotify_compound.group(1).strip()
+        cand = m_spotify_compound.group(1).strip()
+        if cand.lower() not in SPOTIFY_QUERY_EXCLUSIONS:
+            query = cand
     elif m_spotify_on:
-        query = m_spotify_on.group(1).strip()
+        cand = m_spotify_on.group(1).strip()
+        if cand.lower() not in SPOTIFY_QUERY_EXCLUSIONS:
+            query = cand
     elif m_spotify_search_play:
-        query = m_spotify_search_play.group(1).strip()
+        cand = m_spotify_search_play.group(1).strip()
+        if cand.lower() not in SPOTIFY_QUERY_EXCLUSIONS:
+            query = cand
     elif m_spotify_music:
-        query = (m_spotify_music.group(1) or m_spotify_music.group(2) or m_spotify_music.group(3)).strip()
+        cand = (m_spotify_music.group(1) or m_spotify_music.group(2) or m_spotify_music.group(3)).strip()
+        if cand.lower() not in SPOTIFY_QUERY_EXCLUSIONS:
+            query = cand
     elif m_spotify_direct:
         cand = m_spotify_direct.group(1).strip()
         if cand.lower() not in SPOTIFY_QUERY_EXCLUSIONS:
@@ -420,14 +500,22 @@ def fast_classify_intent(text: str) -> Dict[str, Any]:
         clean_q = re.sub(r'^(?:the\s+)?(?:song\s+)?', '', query, flags=re.IGNORECASE).strip()
         if not clean_q:
             clean_q = query
-        logger.info(f"[FastRouter] Matched compound Spotify playback for query='{clean_q}'")
+        play_mode = "TRACK"
+        try:
+            from execution.drivers.spotify.matcher import parse_spotify_intent
+            sp_intent = parse_spotify_intent(clean_text)
+            if sp_intent.get("play_mode") and sp_intent["play_mode"] != "GENERIC":
+                play_mode = sp_intent["play_mode"]
+        except Exception:
+            pass
+        logger.info(f"[FastRouter] Matched compound Spotify playback for query='{clean_q}' (result_type={play_mode})")
         return {
             "classification": "ACTION",
             "intent_type": "spotify_compound_play",
             "plan": [
                 {"action": "open_app", "target": "spotify"},
                 {"action": "spotify_search", "query": clean_q, "target": "spotify"},
-                {"action": "spotify_play", "query": clean_q, "target": "spotify"}
+                {"action": "spotify_play", "query": clean_q, "result_type": play_mode, "target": "spotify"}
             ],
             "response": f"Playing {clean_q} on Spotify.",
             "required_resources": ["spotify", "DESKTOP_INPUT"]

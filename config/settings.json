@@ -75,13 +75,13 @@
     "mode": "auto",
     "model_path": "models/wakeword/hey_sam.onnx",
     "verifier_path": "models/wakeword/hey_sam_speaker.pkl",
-    "wake_threshold": 0.5,
+    "wake_threshold": 0.38,
     "verifier_threshold": 0.5,
     "models": {
       "hey_sam": {
         "enabled": true,
         "model_file": "hey_sam.onnx",
-        "threshold": 0.5,
+        "threshold": 0.38,
         "description": "Custom OpenWakeWord neural model for 'Hey Sam'"
       }
     },
@@ -93,9 +93,9 @@
       ],
       "description": "Keyword fallback detector for 'Hey Sam' / 'Sam'"
     },
-    "response_phrase": "Yes?",
+    "response_phrase": "I'm listening. What do you need?",
     "wake_response_enabled": true,
-    "wake_response_text": "Yes Reddy?",
+    "wake_response_text": "I'm listening. What do you need?",
     "listen_timeout_after_wake": 1.0,
     "conversation_mode_timeout": 10.0,
     "chunk_duration_ms": 80

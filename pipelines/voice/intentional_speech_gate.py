@@ -250,6 +250,7 @@ class IntentionalSpeechGate:
         # --- Signal A: Conversation state ---
         is_active_session = conversation_state in (
             "ACTIVE_LISTENING", "TRANSCRIBING", "INPUT_READY", "PROCESSING",
+            "SPEAKING", "INTERRUPTING",
         )
         is_waiting = conversation_state == "WAITING_FOR_USER"
 

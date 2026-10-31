@@ -33,6 +33,7 @@ class ToolCallRequest:
     created_at: float = field(default_factory=time.time)
     is_shadow: bool = False
     execution_identity: Optional[ExecutionIdentity] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
         if self.execution_identity:

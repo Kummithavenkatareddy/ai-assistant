@@ -11,6 +11,7 @@ class RoutingPolicy(str, Enum):
     EMBEDDING = "embedding"
     FAST_LOCAL = "fast_local"
     HEAVY_LOCAL = "heavy_local"
+    CONVERSATIONAL = "conversational"
 
 _provider_cooldowns: Dict[str, float] = {}
 
@@ -126,7 +127,9 @@ def _get_fallback_queue(
     req = requested_provider.lower().strip() if requested_provider else None
 
     # Base ordering based on global mode policy
-    if llm_mode == "CLOUD":
+    if policy == RoutingPolicy.CONVERSATIONAL:
+        base_order = ["local_conversation", "gemini", "openrouter"]
+    elif llm_mode == "CLOUD":
         # Strictly NO local model in CLOUD mode for chat, vision, or embedding
         base_order = ["openrouter", "gemini", "xai", "openai"]
         if policy == RoutingPolicy.LOCAL_VISION_AGENT:
@@ -162,6 +165,9 @@ def _get_fallback_queue(
     # Filter according to API key presence & mode
     candidate_queue: List[str] = []
     for p in base_order:
+        if p == "local_conversation":
+            candidate_queue.append(p)
+            continue
         if llm_mode == "CLOUD" and p in ("local", "local_1", "local_2", "offline", "ollama"):
             continue
         if p == "openrouter" and not os.getenv("OPENROUTER_API_KEY"):
@@ -180,7 +186,7 @@ def _get_fallback_queue(
         return available_queue
 
     # If all candidates are in cooldown, return candidate_queue to attempt rather than failing outright
-    return candidate_queue or (["gemini"] if llm_mode == "CLOUD" else ["local_1"])
+    return candidate_queue or (["gemini"] if llm_mode == "CLOUD" else (["local_conversation"] if policy == RoutingPolicy.CONVERSATIONAL else ["local_1"]))
 
 
 def generate_chat(
@@ -242,7 +248,28 @@ def generate_chat(
             "reason": "blocked_during_startup_restore"
         }
 
+    cancellation_token = kwargs.get("cancellation_token")
+    if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+        logger.info(f"[AI_GATEWAY] Early cancellation before execution: {cancellation_token.cancellation_reason}")
+        return {
+            "text": "",
+            "content": "",
+            "status": "cancelled",
+            "reason": cancellation_token.cancellation_reason or "cancellation_requested",
+            "cancelled": True,
+        }
+
     for i, p_name in enumerate(fallback_queue):
+        if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+            logger.info(f"[AI_GATEWAY] Cancellation observed before attempt {p_name}: {cancellation_token.cancellation_reason}")
+            return {
+                "text": "",
+                "content": "",
+                "status": "cancelled",
+                "reason": cancellation_token.cancellation_reason or "cancellation_requested",
+                "cancelled": True,
+            }
+
         t_attempt_start = time.time()
         target_model = model or "default"
         logger.info(f"[AI_GATEWAY] PROVIDER_ATTEMPT provider={p_name.upper()} model={target_model}")
@@ -251,6 +278,9 @@ def generate_chat(
             mark(latency_request_id, "MODEL_REQUEST_START")
             active_provider = get_provider(p_name)
             chat_kwargs = dict(kwargs)
+            chat_kwargs.pop("cancellation_token", None)
+            if p_name in ("local_conversation", "qwen3_conversation"):
+                chat_kwargs["cancellation_token"] = cancellation_token
             stream_mode = chat_kwargs.pop("stream", True)
             res = active_provider.chat(
                 prompt=prompt,
@@ -261,6 +291,15 @@ def generate_chat(
                 stream=stream_mode,
                 **chat_kwargs
             )
+            if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+                logger.info(f"[AI_GATEWAY] Cancellation observed after attempt {p_name}")
+                return {
+                    "text": "",
+                    "content": "",
+                    "status": "cancelled",
+                    "reason": cancellation_token.cancellation_reason or "cancellation_requested",
+                    "cancelled": True,
+                }
             if not res.get("streamed", False):
                 mark_unavailable(latency_request_id, "MODEL_FIRST_TOKEN", "provider_chat_is_non_streaming")
             latency = time.time() - start_time
@@ -290,6 +329,14 @@ def generate_chat(
             logger.warning(
                 f"[AI_GATEWAY] PROVIDER_FAILURE provider={p_name.upper()} status={http_status} error={err_type}"
             )
+            if p_name in ("local_conversation", "qwen3_conversation"):
+                from core.events import emit_event
+                next_p = fallback_queue[i + 1] if i + 1 < len(fallback_queue) else "NONE"
+                emit_event("LOCAL_CONVERSATION_FALLBACK", {
+                    "from_provider": p_name,
+                    "to_provider": next_p,
+                    "reason": sanitized_err,
+                })
 
             # Set cooldown for future requests (does not block immediate failover for current request)
             if err_type in ("RATE_LIMIT", "BILLING_402"):

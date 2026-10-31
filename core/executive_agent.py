@@ -148,6 +148,29 @@ class ExecutiveAgent:
                     goal.terminal_at = time.time()
                 except Exception as store_err:
                     logger.debug(f"[GoalState] TaskStateStore transition check: {store_err}")
+            elif new_val in ("WAITING_FOR_USER", GoalStatus.WAITING_FOR_USER, "WAITING_CONFIRMATION", GoalStatus.WAITING_CONFIRMATION):
+                try:
+                    store = TaskStateStore.get_instance()
+                    store.park_canonical_task_waiting_for_user(
+                        task_id=goal.goal_id,
+                        question=getattr(goal, "pending_question", "") or reason or "Waiting for user clarification",
+                        reason=reason or "Waiting for user clarification",
+                    )
+                except Exception as park_err:
+                    logger.debug(f"[GoalState] TaskStateStore park_canonical_task_waiting_for_user: {park_err}")
+            elif new_val in ("RUNNING", GoalStatus.RUNNING):
+                try:
+                    store = TaskStateStore.get_instance()
+                    c_task = store.get_canonical_task(goal.goal_id)
+                    if c_task and c_task.status != "RUNNING":
+                        store.transition_canonical_task(
+                            task_id=goal.goal_id,
+                            to_state="RUNNING",
+                            from_state=c_task.status,
+                            reason=reason or "Goal running",
+                        )
+                except Exception as run_err:
+                    logger.debug(f"[GoalState] TaskStateStore transition to RUNNING: {run_err}")
 
             goal.status = new_val
             if new_val in (GoalStatus.SUCCEEDED, GoalStatus.COMPLETED, "SUCCEEDED", "COMPLETED"):
@@ -766,6 +789,14 @@ Respond ONLY with a valid JSON object in the following format:
         """
         with self._lock:
             goal = self.goals.get(goal_id)
+            if goal:
+                curr_st = goal.status.value if hasattr(goal.status, "value") else str(goal.status)
+                if curr_st in ("COMPLETED", "SUCCEEDED", GoalStatus.COMPLETED, GoalStatus.SUCCEEDED):
+                    logger.warning(
+                        f"[ExecutiveAgent] Goal {goal_id} already terminal ('{curr_st}'). "
+                        f"Ignoring duplicate resumption."
+                    )
+                    return True
             if not goal:
                 from core.pending_interaction import get_pending_interaction_manager
                 pim = get_pending_interaction_manager()
@@ -792,12 +823,14 @@ Respond ONLY with a valid JSON object in the following format:
                         )
                         goal.workflow_type = "spotify"
                     elif "whatsapp" in wf_type or "whatsapp" in pending.objective.lower() or "message" in pending.objective.lower():
-                        contact_name = filled_slots.get("contact") or pending.known_entities.get("contact", "")
+                        from core.confirmation_manager import is_confirmation_token
+                        c_candidate = filled_slots.get("contact") or pending.known_entities.get("contact", "")
+                        contact_name = "" if is_confirmation_token(c_candidate) else c_candidate
                         msg_text = filled_slots.get("message") or pending.known_entities.get("message", "")
                         if not msg_text and "message" in pending.missing_slots:
                             msg_text = follow_up_text
                         goal = Goal(
-                            goal_text=f"Send WhatsApp message to {contact_name}",
+                            goal_text=f"Send WhatsApp message to {contact_name}" if contact_name else pending.objective or "Send WhatsApp message",
                             plan=[{"action": "whatsapp_send", "contact": contact_name, "message": msg_text}],
                             request_id=f"req_{goal_id[:8]}",
                             status="RUNNING"
@@ -818,22 +851,79 @@ Respond ONLY with a valid JSON object in the following format:
                     return False
 
         from core.pending_interaction import get_pending_interaction_manager
+        from core.confirmation_manager import (
+            is_confirmation_token,
+            CONFIRMATION_POSITIVE_TOKENS,
+            CONFIRMATION_NEGATIVE_TOKENS,
+            get_confirmation_manager,
+        )
         pim = get_pending_interaction_manager()
         pending = pim.get_active()
 
+        # Handle negative confirmation / cancellation response safely
+        norm_follow_up = follow_up_text.strip().lower()
+        if (
+            filled_slots.get("action") == "CANCEL_TASK"
+            or norm_follow_up in CONFIRMATION_NEGATIVE_TOKENS
+            or filled_slots.get("confirmed") is False
+            or filled_slots.get("status") == "CANCELLED"
+        ):
+            logger.info(f"[ExecutiveAgent] Goal {goal_id} cancelled by user confirmation response.")
+            with goal.lock:
+                goal.status = "CANCELLED"
+                goal.task_queue = []
+                goal.pending_question = None
+                goal.reasoning_summary = "Action cancelled by user."
+            pim.resolve(goal_id)
+            get_event_bus().publish("goal_cancelled", goal.to_dict())
+            return True
+
+        is_conf_positive = bool(
+            norm_follow_up in CONFIRMATION_POSITIVE_TOKENS
+            or is_confirmation_token(norm_follow_up)
+            or get_confirmation_manager().is_confirmation_phrase(norm_follow_up) == "CONFIRMED"
+            or get_confirmation_manager().is_confirmation_phrase(follow_up_text) == "CONFIRMED"
+            or filled_slots.get("confirmed")
+            or filled_slots.get("confirmation")
+        )
+        is_conf_pending = bool(
+            (pending and (getattr(pending, "question_type", "") == "CONFIRMATION" or getattr(pending, "waiting_for", "") == "confirmation" or "confirmation" in getattr(pending, "missing_slots", [])))
+            or getattr(goal, "waiting_for", "") == "confirmation"
+            or is_conf_positive
+        )
+        is_approved = is_conf_pending and is_conf_positive
+
         with goal.lock:
+            # Purge confirmation tokens from business slots to keep original arguments immutable
+            for b_slot in ("contact", "recipient", "contact_name", "message", "text", "selection", "answer", "query"):
+                if b_slot in filled_slots and is_confirmation_token(str(filled_slots[b_slot])):
+                    filled_slots.pop(b_slot, None)
+            if is_conf_pending:
+                filled_slots.pop("answer", None)
+
+            if is_approved:
+                goal._confirmed = True
+
             if pending:
-                pending.known_entities.update(filled_slots)
+                clean_updates = {
+                    k: v for k, v in filled_slots.items()
+                    if not (k in ("contact", "message", "recipient", "selection", "answer") and is_confirmation_token(str(v)))
+                }
+                if is_conf_pending:
+                    clean_updates.pop("answer", None)
+                pending.known_entities.update(clean_updates)
                 for slot in list(pending.missing_slots):
                     if slot in filled_slots and filled_slots[slot]:
                         pending.missing_slots.remove(slot)
-                    elif slot == "confirmation" and (filled_slots.get("confirmed") or filled_slots.get("confirmation")):
+                    elif slot == "confirmation" and is_approved:
                         pending.missing_slots.remove(slot)
                 remaining_missing = list(pending.missing_slots)
                 known = dict(pending.known_entities)
             else:
                 remaining_missing = []
                 known = dict(filled_slots)
+                if is_conf_pending:
+                    known.pop("answer", None)
 
         logger.info(
             f"[ExecutiveAgent] Resuming goal {goal_id}: known={known}, remaining_missing={remaining_missing}"
@@ -912,16 +1002,26 @@ Respond ONLY with a valid JSON object in the following format:
         # ------------------------------------------------------------------
         if "whatsapp" in wf_domain or "whatsapp" in goal.goal_text.lower() or "message" in wf_domain:
             # Check candidate disambiguation if pending interaction has candidate list
-            candidates = pending.known_entities.get("candidates") if pending else None
+            candidates = (
+                getattr(pending, "candidates", None)
+                or (pending.known_entities.get("candidates") if pending else None)
+                or getattr(goal, "waiting_candidates", None)
+            )
             if candidates and isinstance(candidates, list):
+                import re
                 chosen_candidate = None
-                raw_choice = (filled_slots.get("contact") or follow_up_text or "").strip()
-                if raw_choice.isdigit():
-                    idx = int(raw_choice) - 1
+                raw_choice = (filled_slots.get("selection") or filled_slots.get("contact") or follow_up_text or "").strip()
+                # Safety: Confirmation answers can NEVER satisfy a recipient selection slot
+                if is_confirmation_token(raw_choice):
+                    raw_choice = ""
+                
+                digit_match = re.search(r'\b(?:option\s*)?(\d+)\b', raw_choice.lower())
+                if digit_match:
+                    idx = int(digit_match.group(1)) - 1
                     if 0 <= idx < len(candidates):
                         c = candidates[idx]
                         chosen_candidate = c.get("name") if isinstance(c, dict) else str(c)
-                else:
+                elif raw_choice:
                     for c in candidates:
                         c_name = c.get("name") if isinstance(c, dict) else str(c)
                         if raw_choice.lower() in (c_name.lower(), c_name.lower().split()[0]):
@@ -931,6 +1031,8 @@ Respond ONLY with a valid JSON object in the following format:
                         chosen_candidate = raw_choice
                 if chosen_candidate:
                     known["contact"] = chosen_candidate
+                    if pending:
+                        pending.known_entities["contact"] = chosen_candidate
                     if "contact" in remaining_missing:
                         remaining_missing.remove("contact")
 
@@ -976,6 +1078,14 @@ Respond ONLY with a valid JSON object in the following format:
             contact = str(known.get("contact", "")).strip()
             platform = str(known.get("platform", "whatsapp")).lower()
             message = str(known.get("message", "")).strip()
+
+            # Safety invariant: Contact can NEVER be a confirmation token
+            if is_confirmation_token(contact):
+                logger.error(f"[ExecutiveAgent] Safety invariant violation: contact is a confirmation token '{contact}'! Resetting contact.")
+                contact = ""
+                known.pop("contact", None)
+                if pending:
+                    pending.known_entities.pop("contact", None)
 
             # Invariant: For send, contact and message cannot be empty; for read, contact cannot be empty
             if is_read:
@@ -1031,26 +1141,44 @@ Respond ONLY with a valid JSON object in the following format:
                 if goal.task_queue and isinstance(goal.task_queue[0], dict):
                     orig_params.update(goal.task_queue[0])
 
+                # Authoritative contact resolution and group parameter preservation
+                resolved_contact = (
+                    orig_params.get("display_name")
+                    or orig_params.get("contact_name")
+                    or contact
+                )
+                recip_type = orig_params.get("recipient_type") or ("GROUP" if orig_params.get("is_group") else "CONTACT")
+                is_group_flag = bool(orig_params.get("is_group") or recip_type == "GROUP")
+
                 task_dict = dict(orig_params)
                 task_dict.update({
                     "action": "whatsapp_send",
-                    "contact": contact,
+                    "contact": resolved_contact,
+                    "contact_name": resolved_contact,
+                    "display_name": resolved_contact,
                     "message": message,
-                    "recipient_type": orig_params.get("recipient_type", "CONTACT"),
-                    "is_group": orig_params.get("is_group", False),
+                    "recipient_type": recip_type,
+                    "is_group": is_group_flag,
                 })
+                if is_approved or getattr(goal, "_confirmed", False):
+                    task_dict["confirmed"] = True
+                    task_dict["_confirmed"] = True
+                    get_confirmation_manager().mark_confirmed(goal.goal_id, "whatsapp.send_message", task_dict)
+                    get_confirmation_manager().mark_confirmed(goal.goal_id, "whatsapp_send", task_dict)
+                    if getattr(goal, "task_id", None):
+                        get_confirmation_manager().mark_confirmed(goal.task_id, "whatsapp.send_message", task_dict)
                 if getattr(goal, "task_id", None):
                     task_dict["task_id"] = goal.task_id
                 tasks = [task_dict]
-                updated_text = f"send message to {contact} on whatsapp saying that {message}"
+                updated_text = f"send message to {resolved_contact} on whatsapp saying that {message}"
 
             with goal.lock:
                 goal.goal_text = updated_text
                 goal.task_queue = list(tasks)
                 goal.pending_question = None
-                goal.status = "RUNNING"
                 goal.required_resources = ["whatsapp", "DESKTOP_INPUT"]
 
+            self._transition_goal_state(goal, GoalStatus.RUNNING, reason="Resumed WhatsApp execution")
             logger.info(f"[ExecutiveAgent] Resuming execution for goal '{goal.goal_text}' with tasks: {goal.task_queue}")
             get_event_bus().publish("goal_updated", goal.to_dict())
             get_event_bus().publish("goal_running", goal.to_dict())
@@ -1870,7 +1998,7 @@ Respond ONLY with a valid JSON object in the following format:
             return "browser.open", args
 
 
-        elif clean_act == "browser_search":
+        elif clean_act in ("browser_search", "browser.search", "web_search", "search_web", "google_search", "search"):
             query = args.get("query") or (target if target and target.lower() not in ("browser", "chrome", "google", "web") else "")
             args["query"] = query
             return "browser.search", args
@@ -1969,11 +2097,20 @@ Respond ONLY with a valid JSON object in the following format:
 
         # Canonical parameter validation for whatsapp_send
         if action_name in ("whatsapp_send", "whatsapp_send_message"):
+            from core.confirmation_manager import is_confirmation_token
             contact = params.get("contact") or target
             message = params.get("message") or params.get("text")
             if not contact or not str(contact).strip():
                 logger.error("[ActionPipeline] whatsapp_send validation failure: missing 'contact'")
                 return {"success": False, "status": "FAILED", "failure_reason": "whatsapp_send missing required 'contact' parameter"}
+            if is_confirmation_token(str(contact)):
+                logger.error(f"[ActionPipeline] whatsapp_send safety invariant violation: contact is confirmation token '{contact}'")
+                return {
+                    "success": False,
+                    "status": "FAILED",
+                    "failure_reason": f"Recipient cannot be confirmation token '{contact}'. Valid recipient required.",
+                    "error_type": "InvalidRecipientError",
+                }
             if not message or not str(message).strip():
                 logger.error("[ActionPipeline] whatsapp_send validation failure: missing 'message'")
                 return {"success": False, "status": "FAILED", "failure_reason": "whatsapp_send missing required 'message' parameter"}
@@ -1983,6 +2120,21 @@ Respond ONLY with a valid JSON object in the following format:
         tool_name, tool_args = self._map_action_to_tool(action_name, target, params, goal=goal)
         req_id = getattr(goal, "request_id", None) or f"req_{uuid.uuid4().hex[:8]}"
         task_id = (task.get("task_id") if isinstance(task, dict) else getattr(task, "task_id", None)) or getattr(goal, "goal_id", None) or f"task_{uuid.uuid4().hex[:8]}"
+
+        from core.confirmation_manager import get_confirmation_manager
+        conf_mgr = get_confirmation_manager()
+        is_step_confirmed = bool(
+            params.get("confirmed")
+            or params.get("_confirmed")
+            or (isinstance(task, dict) and (task.get("confirmed") or task.get("_confirmed")))
+            or getattr(goal, "_confirmed", False)
+            or (goal and conf_mgr.is_action_confirmed(goal.goal_id, tool_name, tool_args))
+            or (goal and conf_mgr.is_action_confirmed(goal.goal_id, action_name, tool_args))
+            or conf_mgr.is_action_confirmed(task_id, tool_name, tool_args)
+        )
+        if is_step_confirmed:
+            tool_args["confirmed"] = True
+            tool_args["_confirmed"] = True
 
         # ── Strict Bounded Handoff Invariant ────────────────────────────────
         # READY_TO_EXECUTE -> TOOL_REQUESTED -> TOOL_INVOKED -> EXECUTION_STARTED
@@ -2011,6 +2163,7 @@ Respond ONLY with a valid JSON object in the following format:
             request_id=req_id,
             task_id=task_id,
             session_id=getattr(goal, "session_id", "default_session"),
+            metadata={"confirmed": is_step_confirmed, "_confirmed": is_step_confirmed} if is_step_confirmed else {},
         )
 
         emit_event("TOOL_INVOKED", {
@@ -2031,8 +2184,18 @@ Respond ONLY with a valid JSON object in the following format:
         })
         logger.info(f"[EXECUTION_STARTED] tool={tool_name} action={action_name} target='{target}'")
 
+        from core.task_context import TaskContext
+        task_ctx = TaskContext(
+            task_id=task_id,
+            goal_id=getattr(goal, "goal_id", None),
+            session_id=getattr(goal, "session_id", "default_session"),
+            request_id=req_id,
+            objective=getattr(goal, "goal_text", f"Execute {action_name}"),
+            metadata={"confirmed": is_step_confirmed, "_confirmed": is_step_confirmed} if is_step_confirmed else {},
+        )
+
         # Execute through canonical ToolCallingLayer
-        tool_res = tool_calling_layer.execute(tool_req)
+        tool_res = tool_calling_layer.execute(tool_req, context=task_ctx)
 
         # Execution Outcome & Verification
         success = bool(tool_res.get("success", False))
@@ -2177,11 +2340,18 @@ Respond ONLY with a valid JSON object in the following format:
         )
         if is_confirmation_req:
             prompt_q = tool_res.get("message") or tool_res.get("error") or "Confirmation required"
+            tool_data = dict(tool_res.get("data") or {})
+            if tool_data:
+                params.update(tool_data)
+                tool_args.update(tool_data)
+                if goal and goal.task_queue and isinstance(goal.task_queue[0], dict):
+                    goal.task_queue[0].update(tool_data)
+
             if goal:
                 with goal.lock:
-                    goal.status = GoalStatus.WAITING_FOR_USER
                     goal.waiting_for = "confirmation"
                     goal.pending_question = prompt_q
+                self._transition_goal_state(goal, GoalStatus.WAITING_FOR_USER, reason=f"Confirmation required: {prompt_q}")
 
             try:
                 from core.pending_interaction import (
@@ -2219,6 +2389,17 @@ Respond ONLY with a valid JSON object in the following format:
                 )
             except Exception as _pi_err:
                 logger.warning(f"[ExecutiveAgent] Failed to register CONFIRMATION PendingInteraction: {_pi_err}")
+
+            try:
+                from core.confirmation_manager import get_confirmation_manager
+                get_confirmation_manager().register_confirmation(
+                    goal_id=getattr(goal, "goal_id", "") or task_id,
+                    action_name=tool_name or action_name,
+                    prompt_text=prompt_q,
+                    parameters=dict(tool_args or params),
+                )
+            except Exception as _cm_err:
+                logger.warning(f"[ExecutiveAgent] Failed to register ConfirmationManager pending: {_cm_err}")
 
             try:
                 from services.voice.speak import speak

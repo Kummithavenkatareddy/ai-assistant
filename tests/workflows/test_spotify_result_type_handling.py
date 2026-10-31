@@ -38,14 +38,14 @@ def test_mixed_results_track_playlist_track():
         {"title": "Telugu Love Songs 2026", "owner": "Spotify", "type": "playlist", "uri": "spotify:playlist:1"},
         {"title": "Urike Urike", "artist": "Sid Sriram", "type": "track", "uri": "spotify:track:2"},
     ]
-    intent = parse_query_intent("play telugu love songs")
+    intent = parse_query_intent("play the song Pattuma")
     assert intent["requested_type"] == SpotifyResultType.TRACK
 
     selected, status = select_search_result(candidates, intent)
     assert status == "OK"
     assert selected is not None
     assert selected.result_type == SpotifyResultType.TRACK
-    assert selected.title in ("Pattuma", "Urike Urike")
+    assert selected.title == "Pattuma"
 
 
 # 2. Mixed results: [PLAYLIST, TRACK] with TRACK intent must still select TRACK.
@@ -54,7 +54,7 @@ def test_mixed_results_playlist_first_selects_track():
         {"title": "Telugu Love Songs 2026", "owner": "Spotify", "type": "playlist", "uri": "spotify:playlist:1"},
         {"title": "Urike Urike", "artist": "Sid Sriram", "type": "track", "uri": "spotify:track:2"},
     ]
-    intent = parse_query_intent("play telugu love songs")
+    intent = parse_query_intent("play the song Urike Urike")
     assert intent["requested_type"] == SpotifyResultType.TRACK
 
     selected, status = select_search_result(candidates, intent)
@@ -185,7 +185,7 @@ def test_track_intent_never_selects_playlist():
         {"title": "Telugu Hits Playlist", "owner": "Spotify", "type": "playlist", "uri": "spotify:playlist:1"},
         {"title": "Top Romance Playlist", "owner": "Spotify", "type": "playlist", "uri": "spotify:playlist:2"},
     ]
-    intent = parse_query_intent("play telugu love songs")
+    intent = parse_query_intent("play the song Urike Urike")
     assert intent["requested_type"] == SpotifyResultType.TRACK
 
     selected, status = select_search_result(candidates, intent)

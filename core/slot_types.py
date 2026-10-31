@@ -314,6 +314,7 @@ def parse_contact(text: str) -> Optional[Tuple[str, str]]:
         return None
 
     from core.orchestrator import is_valid_contact_name
+    from core.confirmation_manager import is_confirmation_token, CONFIRMATION_TOKENS
     clean = text.strip().strip("\"'").rstrip(".!?")
     if not clean:
         return None
@@ -325,6 +326,10 @@ def parse_contact(text: str) -> Optional[Tuple[str, str]]:
         re.IGNORECASE
     )
     cand = m_pref.group(1).strip() if m_pref else clean
+
+    # Safety Invariant: confirmation-only tokens must NEVER be parsed as contacts
+    if is_confirmation_token(cand) or cand.lower().strip() in CONFIRMATION_TOKENS:
+        return None
 
     # 1. Deterministic ContactsDB lookup first (exact match)
     try:

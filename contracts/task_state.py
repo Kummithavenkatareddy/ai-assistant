@@ -22,6 +22,7 @@ from contracts.execution_identity import generate_task_id, generate_session_id
 class TaskStateEnum(str, Enum):
     """Authoritative explicit lifecycle states for an executing task."""
     CREATED = "CREATED"
+    QUEUED = "QUEUED"
     PLANNING = "PLANNING"
     RUNNING = "RUNNING"
     WAITING_FOR_USER = "WAITING_FOR_USER"
@@ -57,8 +58,18 @@ TERMINAL_TASK_STATES: frozenset[str] = frozenset({
 # Permitted state transitions in the lifecycle
 VALID_TASK_TRANSITIONS: Dict[str, Set[str]] = {
     TaskStateEnum.CREATED.value: {
+        TaskStateEnum.QUEUED.value,
         TaskStateEnum.PLANNING.value,
         TaskStateEnum.RUNNING.value,
+        TaskStateEnum.WAITING_FOR_USER.value,
+        TaskStateEnum.WAITING_FOR_RESOURCE.value,
+        TaskStateEnum.CANCELLED.value,
+        TaskStateEnum.FAILED.value,
+    },
+    TaskStateEnum.QUEUED.value: {
+        TaskStateEnum.PLANNING.value,
+        TaskStateEnum.RUNNING.value,
+        TaskStateEnum.WAITING_FOR_USER.value,
         TaskStateEnum.WAITING_FOR_RESOURCE.value,
         TaskStateEnum.CANCELLED.value,
         TaskStateEnum.FAILED.value,
@@ -86,6 +97,7 @@ VALID_TASK_TRANSITIONS: Dict[str, Set[str]] = {
     TaskStateEnum.WAITING_FOR_USER.value: {
         TaskStateEnum.RUNNING.value,
         TaskStateEnum.PLANNING.value,
+        TaskStateEnum.QUEUED.value,
         TaskStateEnum.PAUSED.value,
         TaskStateEnum.CANCELLED.value,
         TaskStateEnum.FAILED.value,

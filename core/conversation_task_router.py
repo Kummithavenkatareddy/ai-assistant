@@ -228,6 +228,10 @@ class ConversationTaskRouter:
         "good day", "greetings", "howdy", "sup"
     })
 
+    _CONVERSATIONAL_FILLERS = frozenset({
+        "so", "um", "uh", "well", "hmm", "like", "ah", "er", "you know"
+    })
+
     _CHITCHAT_PATTERNS = [
         re.compile(r"^(how are you|who are you|what is your name|what can you do)\b", re.IGNORECASE),
         re.compile(r"^(tell me a joke|make me laugh|who made you|are you awake)\b", re.IGNORECASE),
@@ -278,10 +282,16 @@ class ConversationTaskRouter:
         "change destination to"
     )
 
+    _ABANDON_PHRASES = frozenset({
+        "new request", "new task", "start over", "different request",
+        "start a new request", "forget it", "never mind", "cancel this", "abort this"
+    })
+
     _NEW_TASK_INDICATORS = (
         "open ", "launch ", "start ", "play ", "search ", "browse ", "run ",
         "send ", "whatsapp ", "write ", "take a screenshot", "create ", "what is the weather",
-        "weather in", "how is the weather", "find ", "look up ", "download "
+        "weather in", "how is the weather", "find ", "look up ", "download ",
+        "new request", "new task", "start over", "different request", "start a new request"
     )
 
     def __init__(
@@ -346,6 +356,48 @@ class ConversationTaskRouter:
             return decision
 
         # ------------------------------------------------------------------
+        # Phase 2C: Authoritative Canonical Interaction Type Enforcement
+        # ------------------------------------------------------------------
+        inter_dec = (metadata or {}).get("interaction_decision")
+        inter_type = (metadata or {}).get("interaction_type")
+        if isinstance(inter_dec, dict):
+            inter_type = inter_type or inter_dec.get("interaction_type")
+        elif hasattr(inter_dec, "interaction_type"):
+            inter_type = inter_type or getattr(inter_dec.interaction_type, "value", str(inter_dec.interaction_type))
+
+        inter_type_str = ""
+        if inter_type:
+            inter_type_str = (inter_type.value if hasattr(inter_type, "value") else str(inter_type)).upper().strip()
+
+        if inter_type_str == "CHAT":
+            decision = ConversationRoutingDecision(
+                decision=RoutingClassification.CONVERSATION.value,
+                classification=RoutingClassification.CONVERSATION.value,
+                task_id=None,
+                confidence=float(getattr(inter_dec, "confidence", 1.0) if hasattr(inter_dec, "confidence") else (inter_dec.get("confidence", 1.0) if isinstance(inter_dec, dict) else 1.0)),
+                reason="Canonical Layer-1 classification: CHAT",
+                metadata=metadata or {},
+            )
+            dur_ms = (time.time() - t_start) * 1000
+            logger.info(f"[ROUTING] classifier_selected level='LEVEL_1_CANONICAL_ROUTER'")
+            logger.info(f"[ROUTING] decision classification='CONVERSATION' intent='chat' confidence=1.00 target_task='none' reason='Canonical CHAT'")
+            self._log_route(req_id, decision, resolver="canonical_layer1", candidate_count=0, latency_ms=dur_ms)
+            return decision
+
+        if inter_type_str == "IGNORE":
+            decision = ConversationRoutingDecision(
+                decision=RoutingClassification.NO_ACTION.value,
+                classification=RoutingClassification.NO_ACTION.value,
+                task_id=None,
+                confidence=1.0,
+                reason="Canonical Layer-1 classification: IGNORE",
+                metadata=metadata or {},
+            )
+            dur_ms = (time.time() - t_start) * 1000
+            self._log_route(req_id, decision, resolver="canonical_layer1", candidate_count=0, latency_ms=dur_ms)
+            return decision
+
+        # ------------------------------------------------------------------
         # Build Task Candidate Set (Section 3)
         # ------------------------------------------------------------------
         candidate_tasks = self._get_candidate_tasks(session_id=session_id, conversation_id=conversation_id)
@@ -364,6 +416,10 @@ class ConversationTaskRouter:
         decision = self._evaluate_deterministic_rules(
             clean_text, norm_text, candidate_tasks, active_candidates
         )
+        # If canonical router classified as TASK, it must never be downgraded to CONVERSATION
+        if inter_type_str == "TASK" and decision and (decision.classification == "CONVERSATION" or decision.decision == "CONVERSATION"):
+            decision = None
+
         if decision and decision.confidence >= 0.85:
             self._validate_decision_safeguards(decision, candidate_tasks)
             dur_ms = (time.time() - t_start) * 1000
@@ -409,7 +465,10 @@ class ConversationTaskRouter:
                     latency=dur_ms / 1000,
                     level="LEVEL_2_EXTERNAL_LLM"
                 )
-                return l2_decision
+        if inter_type_str == "TASK" and (laya_decision.decision == "CONVERSATION" or laya_decision.classification == "CONVERSATION"):
+            laya_decision.decision = RoutingClassification.NEW_TASK.value
+            laya_decision.classification = RoutingClassification.NEW_TASK.value
+            laya_decision.reason = "Canonical Layer-1 classified interaction as TASK"
 
         dur_ms = (time.time() - t_start) * 1000
         logger.info(f"[ROUTING] classifier_selected level='LEVEL_1_LAYA'")
@@ -542,7 +601,7 @@ class ConversationTaskRouter:
                 return wa_tasks[0], False
 
         # 3. Pronoun references ("that", "it", "this", "previous task", "the task")
-        has_pronoun = any(p in norm for p in ("that", "it", "this", "the task", "previous task", "current task"))
+        has_pronoun = bool(re.search(r"\b(that|it|this|the\s+task|previous\s+task|current\s+task)\b", norm))
         active = [t for t in candidates if not t.is_terminal]
 
         if has_pronoun:
@@ -728,6 +787,24 @@ class ConversationTaskRouter:
             # Check if user is referencing another task or issuing continuation/resume/cancel/modify
             ref_task, is_ambiguous = self._find_task_referent(norm_text, all_candidates)
 
+            # Check if user explicitly abandons the pending task/clarification
+            is_abandonment = (
+                norm_text in self._ABANDON_PHRASES
+                or any(norm_text.startswith(p + " ") or norm_text == p for p in self._ABANDON_PHRASES)
+            )
+            if is_abandonment:
+                for w_task in waiting_tasks:
+                    if self._store:
+                        self._store.transition_canonical_task(
+                            w_task.task_id, to_state="CANCELLED", reason=f"User explicitly abandoned clarification with '{clean_text}'"
+                        )
+                return ConversationRoutingDecision(
+                    decision=RoutingClassification.NEW_TASK.value,
+                    task_id=None,
+                    confidence=0.95,
+                    reason=f"User explicitly abandoned pending goal: '{clean_text}'"
+                )
+
             # Check if user is starting a brand new task while another task is waiting
             is_new_cmd = any(norm_text.startswith(ind) for ind in self._NEW_TASK_INDICATORS)
             if is_new_cmd and not any(term in (t.pending_question or "").lower() for t in waiting_tasks for term in ("which app", "what app", "select app")):
@@ -751,17 +828,24 @@ class ConversationTaskRouter:
             )
 
             is_replacement = (
-                any(ind in norm_text for ind in ("search hotels", "book a flight", "open spotify", "open chrome"))
+                is_abandonment
+                or any(ind in norm_text for ind in ("search hotels", "book a flight", "open spotify", "open chrome"))
                 or (norm_text.startswith("actually ") and any(norm_text.startswith(f"actually {cmd}") for cmd in ("search ", "open ", "launch ", "find ")))
                 or ("instead" in norm_text and not any(term in (t.pending_question or "").lower() for t in waiting_tasks for term in ("which", "option", "choice")))
             )
             if is_replacement:
+                if is_abandonment:
+                    for w_task in waiting_tasks:
+                        if self._store:
+                            self._store.transition_canonical_task(
+                                w_task.task_id, to_state="CANCELLED", reason=f"User explicitly abandoned clarification with '{clean_text}'"
+                            )
                 # Do NOT silently answer the pending question!
                 return ConversationRoutingDecision(
                     decision=RoutingClassification.NEW_TASK.value,
                     task_id=None,
-                    confidence=0.93,
-                    reason=f"User explicitly replaces pending goal with new task: '{clean_text}'"
+                    confidence=0.95,
+                    reason=f"User explicitly replaces or abandons pending goal with new task: '{clean_text}'"
                 )
 
             # Check explicit resume/continue command while waiting with unresolved slot
@@ -846,29 +930,81 @@ class ConversationTaskRouter:
                                     slot_updates={"origin": orig, "destination": dest}
                                 )
 
+                    from core.confirmation_manager import (
+                        CONFIRMATION_TOKENS,
+                        CONFIRMATION_POSITIVE_TOKENS,
+                        CONFIRMATION_NEGATIVE_TOKENS,
+                        is_confirmation_token,
+                    )
+
+                    # Determine if candidate task is waiting for user confirmation
+                    is_cand_confirmation = (
+                        exp_type in ("CONFIRMATION", "BOOLEAN")
+                        or getattr(cand, "waiting_for", None) in ("confirmation", "user_confirmation")
+                        or getattr(cand, "question_type", None) == "CONFIRMATION"
+                        or "confirmation" in (getattr(cand, "missing_slots", None) or [])
+                        or getattr(cand, "status", None) in ("WAITING_FOR_CONFIRMATION", "WAITING_CONFIRMATION")
+                        or any(term in q_text for term in ("should i", "proceed", "confirm", "continue?", "are you sure", "say yes", "to confirm", "do you want me to"))
+                    )
+
+                    # Priority 0.5: Confirmation question answer check
+                    from core.confirmation_manager import ConfirmationManager, is_confirmation_token
+                    is_conf_phrase = ConfirmationManager.is_confirmation_phrase(clean_text)
+                    is_pos = (norm_text in CONFIRMATION_POSITIVE_TOKENS or is_conf_phrase == "CONFIRMED")
+                    is_neg = (norm_text in CONFIRMATION_NEGATIVE_TOKENS or is_conf_phrase == "REJECTED")
+
+                    if not matched_updates and (is_cand_confirmation or norm_text in CONFIRMATION_TOKENS or is_confirmation_token(norm_text) or is_conf_phrase is not None):
+                        if is_cand_confirmation:
+                            if is_pos:
+                                matched_updates = {"confirmed": True, "confirmation": True}
+                                conf = 0.98
+                            elif is_neg:
+                                logger.info(f"[CONFIRMATION] rejected task_id={cand.task_id} input={clean_text!r}")
+                                return ConversationRoutingDecision(
+                                    decision=RoutingClassification.CANCEL_TASK.value,
+                                    task_id=cand.task_id,
+                                    confidence=0.98,
+                                    reason=f"User rejected pending confirmation: '{clean_text}'"
+                                )
+                        else:
+                            # User uttered a confirmation token (e.g. 'yes', 'no') for a non-confirmation task.
+                            # Confirmation tokens must never satisfy business slots (contact, date, etc.).
+                            if is_neg:
+                                logger.info(f"[CONFIRMATION] cancel command task_id={cand.task_id} input={clean_text!r}")
+                                return ConversationRoutingDecision(
+                                    decision=RoutingClassification.CANCEL_TASK.value,
+                                    task_id=cand.task_id,
+                                    confidence=0.98,
+                                    reason=f"User cancelled waiting task: '{clean_text}'"
+                                )
+
                     # 1. Date/Time slot answer
-                    if not matched_updates and (exp_type in ("DATE", "TIME") or any(term in q_text for term in ("date", "when", "day", "time"))):
+                    if not matched_updates and not (norm_text in CONFIRMATION_TOKENS or is_confirmation_token(norm_text)) and (
+                        exp_type in ("DATE", "TIME") or any(term in q_text for term in ("date", "when", "day", "time"))
+                    ):
                         if self._looks_like_date_or_time(norm_text):
                             matched_updates = {"date": clean_text}
                             conf = 0.95
 
                     # 2. Selection / Bank / Contact option answer
-                    if not matched_updates and (
+                    if not matched_updates and not (norm_text in CONFIRMATION_TOKENS or is_confirmation_token(norm_text)) and (
                         exp_type in ("CONTACT", "CONTACT_SELECTION")
                         or any(term in q_text for term in ("which", "contact", "select", "who", "choice", "option", "bank", "account"))
                     ):
-                        if allowed_vals:
+                        if any(phrase in norm_text for phrase in self._ABANDON_PHRASES):
+                            pass
+                        elif allowed_vals:
                             for c_name in allowed_vals:
                                 if norm_text == c_name.lower() or norm_text in c_name.lower() or c_name.lower() in norm_text:
                                     matched_updates = {"selection": c_name, "contact": c_name, "answer": c_name}
                                     conf = 0.96
                                     break
-                        if not matched_updates and (
+                        if not matched_updates and not any(phrase in norm_text for phrase in self._ABANDON_PHRASES) and (
                             norm_text.startswith("use ")
                             or norm_text.startswith("option ")
                             or norm_text.isdigit()
                             or self._looks_like_selection_or_contact(norm_text)
-                            or (len(clean_norm.split()) <= 4 and not any(term in norm_text for term in ("blue", "red", "green", "what", "how", "why")))
+                            or (len(clean_norm.split()) <= 4 and clean_text.lower().strip() not in CONFIRMATION_TOKENS and not any(term in norm_text for term in ("blue", "red", "green", "what", "how", "why")))
                         ):
                             if norm_text.startswith("use "):
                                 val = clean_text[4:].strip()
@@ -877,33 +1013,37 @@ class ConversationTaskRouter:
                             else:
                                 val = clean_text
                             val = val.rstrip(".,!?;:")
-                            matched_updates = {"selection": val, "contact": val, "answer": val}
-                            conf = 0.95
+                            if val.lower() not in CONFIRMATION_TOKENS and not is_confirmation_token(val):
+                                matched_updates = {"selection": val, "contact": val, "answer": val}
+                                conf = 0.95
 
-                    # 3. Confirmation question answer
-                    if not matched_updates and (
-                        exp_type in ("CONFIRMATION", "BOOLEAN")
-                        or any(term in q_text for term in ("should i", "proceed", "confirm", "continue?"))
+                    # 2.5 Message / Text body answer
+                    if not matched_updates and not (norm_text in CONFIRMATION_TOKENS or is_confirmation_token(norm_text) or norm_text in self._CONVERSATIONAL_FILLERS) and (
+                        "message" in getattr(cand, "missing_slots", [])
+                        or exp_type in ("TEXT", "MESSAGE")
+                        or any(term in q_text for term in ("what message", "what to send", "message should i send"))
                     ):
-                        if norm_text in ("yes", "yeah", "yup", "sure", "proceed", "confirm", "go ahead", "do it", "no", "don't", "cancel"):
-                            matched_updates = {"confirmed": norm_text in ("yes", "yeah", "yup", "sure", "proceed", "confirm", "go ahead", "do it")}
-                            conf = 0.97
+                        matched_updates = {"message": clean_text, "text": clean_text, "answer": clean_text}
+                        conf = 0.95
 
-                    # 4. Number answer
-                    if not matched_updates and exp_type in ("NUMBER", "COUNT", "INTEGER"):
+                    # 3. Number answer
+                    if not matched_updates and not (norm_text in CONFIRMATION_TOKENS or is_confirmation_token(norm_text)) and exp_type in ("NUMBER", "COUNT", "INTEGER"):
                         from core.slot_types import SlotValidator
                         is_num, n_val, _ = SlotValidator.validate_and_normalize(clean_text, "NUMBER")
                         if is_num:
                             matched_updates = {"number": n_val, "count": n_val}
                             conf = 0.95
 
-                    # 5. Short concise answer when no type is specified
-                    if not matched_updates and not exp_type:
+                    # 4. Short concise answer when no type is specified (never for confirmation questions)
+                    if not matched_updates and not exp_type and not is_cand_confirmation and not (norm_text in CONFIRMATION_TOKENS or is_confirmation_token(norm_text) or is_conf_phrase is not None):
                         clean_norm_short = re.sub(r"[^\w\s]", "", norm_text).strip()
                         if (
                             len(clean_norm_short.split()) <= 4
                             and clean_norm_short not in self._GREETINGS
+                            and clean_norm_short not in self._CONVERSATIONAL_FILLERS
+                            and not any(phrase in clean_norm_short for phrase in self._ABANDON_PHRASES)
                             and not any(p.search(clean_norm_short) for p in self._CHITCHAT_PATTERNS)
+                            and clean_norm_short not in CONFIRMATION_TOKENS
                         ):
                             matched_updates = {"answer": clean_text}
                             conf = 0.89
@@ -1020,24 +1160,29 @@ class ConversationTaskRouter:
         # Priority 5: EXPLICIT_TASK_REFERENCE / CONTINUATION
         # ------------------------------------------------------------------
         if active_candidates:
-            ref_task, is_ambiguous = self._find_task_referent(norm_text, active_candidates)
-            if is_ambiguous:
-                names = " or ".join(f"the {t.goal}" for t in active_candidates[:2])
-                return ConversationRoutingDecision(
-                    decision=RoutingClassification.CLARIFICATION_REQUIRED.value,
-                    task_id=None,
-                    confidence=0.90,
-                    reason="Ambiguous task reference with multiple active tasks",
-                    requires_clarification=True,
-                    clarification_prompt=f"Which task do you mean — {names}?"
-                )
-            if ref_task and any(norm_text.startswith(p) for p in ("continue ", "what about ", "how about ", "show ")):
-                return ConversationRoutingDecision(
-                    decision=RoutingClassification.CONTINUE_TASK.value,
-                    task_id=ref_task.task_id,
-                    confidence=0.94,
-                    reason=f"User continued referenced task '{ref_task.goal}': '{clean_text}'"
-                )
+            is_new_action = (
+                any(norm_text.startswith(ind) for ind in self._NEW_TASK_INDICATORS)
+                or bool(re.match(r"^(?:open|launch|start|play|send|whatsapp|message|create|write|search|find|download|look\s*up|google|latest\s+news)\b", norm_text))
+            )
+            if not is_new_action:
+                ref_task, is_ambiguous = self._find_task_referent(norm_text, active_candidates)
+                if is_ambiguous:
+                    names = " or ".join(f"the {t.goal}" for t in active_candidates[:2])
+                    return ConversationRoutingDecision(
+                        decision=RoutingClassification.CLARIFICATION_REQUIRED.value,
+                        task_id=None,
+                        confidence=0.90,
+                        reason="Ambiguous task reference with multiple active tasks",
+                        requires_clarification=True,
+                        clarification_prompt=f"Which task do you mean — {names}?"
+                    )
+                if ref_task and any(norm_text.startswith(p) for p in ("continue ", "what about ", "how about ", "show ")):
+                    return ConversationRoutingDecision(
+                        decision=RoutingClassification.CONTINUE_TASK.value,
+                        task_id=ref_task.task_id,
+                        confidence=0.94,
+                        reason=f"User continued referenced task '{ref_task.goal}': '{clean_text}'"
+                    )
 
             if norm_text in self._CONTINUE_PHRASES:
                 if len(active_candidates) == 1:
@@ -1381,10 +1526,16 @@ class ConversationTaskRouter:
     @staticmethod
     def _looks_like_selection_or_contact(text: str) -> bool:
         """Checks if text contains selection ordinal or person reference."""
+        lower = text.lower()
+        if any(lower == phrase or lower.startswith(phrase + " ") for phrase in (
+            "new request", "new task", "start over", "different request",
+            "start a new request", "forget it", "never mind", "cancel this", "abort this"
+        )):
+            return False
         ordinals = ("first", "second", "third", "fourth", "1st", "2nd", "3rd", "4th", "last", "the second", "the first")
-        if any(o in text for o in ordinals):
+        if any(o in lower for o in ordinals):
             return True
-        if re.search(r"\b(option|choice|number|\#)\s*\d+\b", text):
+        if re.search(r"\b(option|choice|number|\#)\s*\d+\b", lower):
             return True
         if len(text.split()) <= 4 and any(token[0].isupper() for token in text.split() if token):
             return True

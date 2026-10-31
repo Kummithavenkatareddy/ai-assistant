@@ -167,16 +167,19 @@ def test_whatsapp_message_flow_step_by_step():
 def test_person_message_send_success():
     """Verify sending message to a PERSON succeeds when automation completes."""
     tool = WhatsAppSendMessageTool()
-    with patch.object(tool._automation, "send_message", return_value=(True, "Message sent to Rahul", {
-        "verified": True,
-        "verification_status": "MESSAGE_SEND_VERIFIED",
-        "contact": "Rahul",
-        "message": "Hello!",
-    })):
-        res = tool.execute({"contact_name": "Rahul", "message": "Hello!", "recipient_type": "PERSON"})
-        assert res.is_success is True
-        assert res.verified is True
-        assert res.verification_status == "MESSAGE_SEND_VERIFIED"
+    from execution.drivers.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
+    mock_resolved = ResolvedWhatsAppRecipient(name="Rahul", display_name="Rahul", recipient_type="PERSON", status="RESOLVED")
+    with patch.object(tool._automation, "resolve_recipient", return_value=mock_resolved):
+        with patch.object(tool._automation, "send_message", return_value=(True, "Message sent to Rahul", {
+            "verified": True,
+            "verification_status": "MESSAGE_SEND_VERIFIED",
+            "contact": "Rahul",
+            "message": "Hello!",
+        })):
+            res = tool.execute({"contact_name": "Rahul", "message": "Hello!", "recipient_type": "PERSON"})
+            assert res.is_success is True
+            assert res.verified is True
+            assert res.verification_status == "MESSAGE_SEND_VERIFIED"
 
 
 # ==============================================================================

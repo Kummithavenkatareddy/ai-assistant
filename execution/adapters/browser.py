@@ -207,11 +207,15 @@ class BrowserSearchTool(BaseTool):
                 raw_text=f"Search {query} on {site}",
             )
             task_res = btm.execute_goal(browser_goal, cancellation_token=cancellation_token)
+            res_data = {"site": site, "query": query}
+            if hasattr(task_res, "extracted_data") and task_res.extracted_data is not None:
+                res_data["extracted_data"] = task_res.extracted_data
+                res_data["results"] = task_res.extracted_data
             if task_res.verified:
                 return ActionResult.execution_success(
                     action=self.name,
                     message=task_res.summary or f"Searched '{query}' on {site}",
-                    data={"site": site, "query": query},
+                    data=res_data,
                     verified=True,
                     verification_status=VerificationStatus.VERIFIED.value,
                 )

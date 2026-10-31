@@ -17,7 +17,7 @@ from logs.logger import logger
 
 SPOTIFY_NOISE_WORDS = {
     "play", "by", "on", "the", "a", "an", "and", "in", "of", "for", "to",
-    "spotify", "song", "songs", "music", "track", "tracks"
+    "spotify", "song", "songs", "music", "track", "tracks", "my"
 }
 
 # Explicit deterministic failure codes
@@ -42,6 +42,14 @@ class SpotifyQueryType(str, Enum):
     ALBUM_QUERY = "ALBUM_QUERY"
 
 
+GENRE_COLLECTION_REGEX = (
+    r'\b(?:telugu|hindi|tamil|punjabi|english|malayalam|kannada|bhojpuri|bengali|marathi|'
+    r'bollywood|party|sad|love|romantic|workout|gym|dance|relaxing|chill|sleep|study|'
+    r'rock|pop|jazz|lofi|folk|devotional|classical|acoustic|retro|trending|viral|'
+    r'top|latest|new|old|best|90s|80s|2000s)\s+(?:songs|music|hits|tracks|tunes)\b'
+)
+
+
 def classify_spotify_query(query: str) -> SpotifyQueryType:
     """
     Deterministically classifies Spotify search queries into:
@@ -59,7 +67,7 @@ def classify_spotify_query(query: str) -> SpotifyQueryType:
     ):
         return SpotifyQueryType.GENERIC_MUSIC_REQUEST
 
-    if re.search(r'\b(?:playlists?|my\s+playlist|mix|mixes|my\s+mix)\b', clean_q):
+    if re.search(r'\b(?:playlists?|my\s+playlist|mix|mixes|my\s+mix)\b', clean_q) or re.search(GENRE_COLLECTION_REGEX, clean_q):
         return SpotifyQueryType.PLAYLIST_QUERY
 
     if re.search(r'\b(?:the\s+)?albums?\b', clean_q):
@@ -116,34 +124,94 @@ class SpotifySearchResult:
 
 
 def normalize_query(query: str) -> str:
-    """Cleans up search query while preserving core track/artist intent."""
+    """
+    Cleans up search query while preserving core track/artist/playlist intent.
+    Separates user intent wrappers (play, song, track, playlist, on spotify)
+    from substantive title/artist content words.
+    """
     if not query:
         return ""
-    q = query.strip()
-    q = re.sub(r'^(?:play\s+)?(?:the\s+)?(?:song\s+)?', '', q, flags=re.IGNORECASE).strip()
+    q = query.strip().strip('"\'')
+
+    # 1. Strip leading commands / intent prefixes:
+    q = re.sub(
+        r'^(?:can\s+you\s+)?(?:please\s+)?(?:play|listen\s+to|stream|open|put\s+on)\s+(?:the\s+)?(?:song|track)(?:\s+(?:of|called|named))?\s+',
+        '',
+        q,
+        flags=re.IGNORECASE
+    ).strip()
+    q = re.sub(
+        r'^(?:can\s+you\s+)?(?:please\s+)?(?:play|listen\s+to|stream|open|put\s+on)\s+(?:the\s+)?(?:album|playlist)\s+',
+        '',
+        q,
+        flags=re.IGNORECASE
+    ).strip()
+    q = re.sub(
+        r'^(?:can\s+you\s+)?(?:please\s+)?(?:play|listen\s+to|stream|open|put\s+on)\s+(?:my\s+)?',
+        '',
+        q,
+        flags=re.IGNORECASE
+    ).strip()
+    q = re.sub(
+        r'^(?:the\s+)?(?:song|track)(?:\s+(?:of|called|named))?\s+',
+        '',
+        q,
+        flags=re.IGNORECASE
+    ).strip()
+    if re.search(r'\b(?:playlist|playlists)\b', q, re.I):
+        q = re.sub(r'^my\s+', '', q, flags=re.I).strip()
+
+    # 2. Strip trailing platform indicator:
     q = re.sub(r'\s+(?:on|in)\s+spotify$', '', q, flags=re.IGNORECASE).strip()
+
+    # 3. Guard generic requests: do NOT strip if generic words are the entire query
+    if q.lower() in (
+        "song", "songs", "music", "tracks", "track", "something",
+        "any song", "some songs", "some music", "a song"
+    ):
+        return q.rstrip(".!?,;:")
+
+    # 4. Strip trailing intent wrappers if substantive content precedes it:
+    # e.g. "I wanna be song" -> "I wanna be"
+    # "yeshanagula song" -> "yeshanagula"
+    # "telugu melodies playlist" -> "telugu melodies"
+    # "the album animal" -> "animal"
+    q = re.sub(r'\s+(?:playlist|playlists)$', '', q, flags=re.IGNORECASE).strip()
+    q = re.sub(r'\s+(?:album|albums)$', '', q, flags=re.IGNORECASE).strip()
+    q = re.sub(r'\s+(?:song|track)$', '', q, flags=re.IGNORECASE).strip()
+
+    q = q.rstrip(".!?,;:")
     return q
 
 
 def parse_query_intent(query: str) -> Dict[str, Any]:
     """
     Deterministically extracts structured intent from user query:
+    Preserves original utterance, normalized content query, and content type.
     e.g.:
-      "play dude songs" -> TRACK intent (is_collection=True)
-      "play Telugu love songs" -> TRACK intent (is_collection=True)
-      "play Believer by Imagine Dragons" -> TRACK intent (title='Believer', artist='Imagine Dragons')
-      "play my workout playlist" -> PLAYLIST intent
-      "play Telugu hits playlist" -> PLAYLIST intent
-      "play the album Divide" -> ALBUM intent
-      "play songs by Anirudh" -> TRACK intent (artist='Anirudh')
+      "play I wanna be" -> TRACK intent (title='I wanna be')
+      "play I wanna be song" -> TRACK intent (title='I wanna be')
+      "play the song I wanna be yours" -> TRACK intent (title='I wanna be yours')
+      "play my Telugu melodies playlist" -> PLAYLIST intent (title='Telugu melodies')
+      "play the album Animal" -> ALBUM intent (title='Animal')
+      "play songs by Anirudh" -> TRACK intent (artist='Anirudh', is_collection=True)
+      "play songs" -> GENERIC_MUSIC_REQUEST
     """
-    clean_q = normalize_query(query)
-    lower = clean_q.lower()
-    q_type = classify_spotify_query(query)
+    raw_utterance = str(query or "").strip()
+    clean_q = normalize_query(raw_utterance)
+    raw_lower = raw_utterance.lower()
+    clean_lower = clean_q.lower()
+    q_type = classify_spotify_query(raw_utterance)
 
     # 0. Generic Music Request (e.g. "play songs", "play music", "play something")
-    if q_type == SpotifyQueryType.GENERIC_MUSIC_REQUEST:
+    if q_type == SpotifyQueryType.GENERIC_MUSIC_REQUEST or clean_lower in (
+        "songs", "some songs", "music", "some music", "something",
+        "a song", "any song", "tracks", "some tracks"
+    ):
         return {
+            "utterance": raw_utterance,
+            "raw_utterance": raw_utterance,
+            "normalized_query": clean_q,
             "query": clean_q,
             "title": clean_q,
             "query_type": SpotifyQueryType.GENERIC_MUSIC_REQUEST,
@@ -154,23 +222,62 @@ def parse_query_intent(query: str) -> Dict[str, Any]:
         }
 
     # 1. Explicit Playlist / Mix Intent
-    if re.search(r'\b(?:playlists?|my\s+playlist|mix|mixes|my\s+mix)\b', lower):
-        target_name = re.sub(r'\b(?:the\s+)?(?:playlist|playlists|my\s+playlist|mix|mixes|my\s+mix)\b', '', clean_q, flags=re.I).strip()
+    if re.search(r'\b(?:playlists?|my\s+playlist|mix|mixes|my\s+mix)\b', raw_lower) or re.search(r'\b(?:playlists?|mix|mixes)\b', clean_lower):
+        target_name = re.sub(
+            r'^(?:can\s+you\s+)?(?:please\s+)?(?:play|listen\s+to|open)?\s*(?:my\s+|the\s+)?',
+            '',
+            raw_utterance,
+            flags=re.I
+        ).strip()
+        target_name = re.sub(r'\b(?:playlist|playlists|mix|mixes|on\s+spotify|in\s+spotify)\b', '', target_name, flags=re.I).strip()
+        final_target = target_name or clean_q
         return {
-            "query": clean_q,
-            "title": target_name or clean_q,
+            "utterance": raw_utterance,
+            "raw_utterance": raw_utterance,
+            "normalized_query": final_target,
+            "query": final_target,
+            "title": final_target,
             "query_type": SpotifyQueryType.PLAYLIST_QUERY,
             "requested_type": SpotifyResultType.PLAYLIST,
             "preferred_type": SpotifyResultType.PLAYLIST,
             "is_collection": True,
         }
 
-    # 2. Explicit Album Intent
-    if re.search(r'\b(?:the\s+)?albums?\b', lower):
-        target_name = re.sub(r'\b(?:the\s+)?albums?\b', '', clean_q, flags=re.I).strip()
+    # 1b. Genre / Language / Mood Collection Intent (e.g. "play Telugu songs", "play Hindi songs", "play party songs")
+    is_explicit_track = bool(
+        re.search(r'\b(?:the\s+)?(?:song|track)\b', raw_lower)
+        and not re.search(r'\b(?:album|playlist)\b', raw_lower)
+    )
+    if not is_explicit_track and (re.search(GENRE_COLLECTION_REGEX, raw_lower) or re.search(GENRE_COLLECTION_REGEX, clean_lower)):
         return {
+            "utterance": raw_utterance,
+            "raw_utterance": raw_utterance,
+            "normalized_query": clean_q,
             "query": clean_q,
-            "title": target_name or clean_q,
+            "title": clean_q,
+            "query_type": SpotifyQueryType.PLAYLIST_QUERY,
+            "requested_type": SpotifyResultType.PLAYLIST,
+            "preferred_type": SpotifyResultType.PLAYLIST,
+            "is_collection": True,
+            "is_genre": True,
+        }
+
+    # 2. Explicit Album Intent
+    if re.search(r'\b(?:the\s+)?albums?\b', raw_lower):
+        target_name = re.sub(
+            r'^(?:can\s+you\s+)?(?:please\s+)?(?:play|listen\s+to|open)?\s*(?:the\s+)?(?:album|albums)?\s*',
+            '',
+            raw_utterance,
+            flags=re.I
+        ).strip()
+        target_name = re.sub(r'\b(?:album|albums|on\s+spotify|in\s+spotify)\b', '', target_name, flags=re.I).strip()
+        final_target = target_name or clean_q
+        return {
+            "utterance": raw_utterance,
+            "raw_utterance": raw_utterance,
+            "normalized_query": final_target,
+            "query": final_target,
+            "title": final_target,
             "query_type": SpotifyQueryType.ALBUM_QUERY,
             "requested_type": SpotifyResultType.ALBUM,
             "preferred_type": SpotifyResultType.ALBUM,
@@ -178,11 +285,15 @@ def parse_query_intent(query: str) -> Dict[str, Any]:
         }
 
     # 3. Explicit Artist Intent (e.g. "play artist Anirudh")
-    if re.match(r'^(?:the\s+)?artists?\s+(.+)$', lower):
-        m_art = re.match(r'^(?:the\s+)?artists?\s+(.+)$', clean_q, re.I)
+    if re.match(r'^(?:the\s+)?artists?\s+(.+)$', clean_lower) or re.search(r'\bartist\s+(.+)$', raw_lower):
+        m_art = re.search(r'(?:the\s+)?artists?\s+(.+)$', raw_utterance, re.I)
         target_name = m_art.group(1).strip() if m_art else clean_q
+        target_name = re.sub(r'\s+(?:on|in)\s+spotify$', '', target_name, flags=re.I).strip()
         return {
-            "query": clean_q,
+            "utterance": raw_utterance,
+            "raw_utterance": raw_utterance,
+            "normalized_query": target_name,
+            "query": target_name,
             "title": target_name,
             "artist": target_name,
             "query_type": SpotifyQueryType.ARTIST_QUERY,
@@ -198,9 +309,13 @@ def parse_query_intent(query: str) -> Dict[str, Any]:
         title_part = clean_q[:m_by.start()].strip()
         title_part = re.sub(r'^(?:play\s+)?(?:the\s+)?(?:songs?\s+)?', '', title_part, flags=re.I).strip()
         is_artist_collection = not bool(title_part)
+        target_t = title_part or artist_name
         return {
-            "query": clean_q,
-            "title": title_part or clean_q,
+            "utterance": raw_utterance,
+            "raw_utterance": raw_utterance,
+            "normalized_query": target_t,
+            "query": target_t,
+            "title": target_t,
             "artist": artist_name,
             "query_type": SpotifyQueryType.ARTIST_QUERY if is_artist_collection else SpotifyQueryType.SPECIFIC_TRACK_QUERY,
             "requested_type": SpotifyResultType.TRACK,
@@ -213,7 +328,10 @@ def parse_query_intent(query: str) -> Dict[str, Any]:
     if m_from:
         movie_or_album = m_from.group(1).strip()
         return {
-            "query": clean_q,
+            "utterance": raw_utterance,
+            "raw_utterance": raw_utterance,
+            "normalized_query": movie_or_album,
+            "query": movie_or_album,
             "title": movie_or_album,
             "album": movie_or_album,
             "query_type": SpotifyQueryType.SPECIFIC_TRACK_QUERY,
@@ -222,32 +340,11 @@ def parse_query_intent(query: str) -> Dict[str, Any]:
             "is_collection": True,
         }
 
-    m_songs = re.search(r'^(.+?)\s+songs?$', clean_q, re.IGNORECASE)
-    if m_songs:
-        entity = m_songs.group(1).strip()
-        return {
-            "query": clean_q,
-            "title": entity,
-            "query_type": SpotifyQueryType.SPECIFIC_TRACK_QUERY,
-            "requested_type": SpotifyResultType.TRACK,
-            "preferred_type": SpotifyResultType.TRACK,
-            "is_collection": True,
-        }
-
-    # 6. "the song <title>" or "song <title>" -> TRACK intent
-    m_song = re.match(r'^(?:the\s+)?song\s+(.+)$', clean_q, re.IGNORECASE)
-    if m_song:
-        return {
-            "query": clean_q,
-            "title": m_song.group(1).strip(),
-            "query_type": SpotifyQueryType.SPECIFIC_TRACK_QUERY,
-            "requested_type": SpotifyResultType.TRACK,
-            "preferred_type": SpotifyResultType.TRACK,
-            "is_collection": False,
-        }
-
-    # 7. Default: Specific Song / Track request
+    # 6. Default: Specific Song / Track request
     return {
+        "utterance": raw_utterance,
+        "raw_utterance": raw_utterance,
+        "normalized_query": clean_q,
         "query": clean_q,
         "title": clean_q,
         "query_type": SpotifyQueryType.SPECIFIC_TRACK_QUERY,
@@ -257,16 +354,279 @@ def parse_query_intent(query: str) -> Dict[str, Any]:
     }
 
 
+def _try_laya_spotify_classification(utterance: str) -> Optional[str]:
+    """
+    Targeted Laya classification fallback for ambiguous requests.
+    Returns 'TRACK', 'PLAYLIST', 'ALBUM', or 'ARTIST', or None if unavailable/uncertain.
+    """
+    try:
+        from core.interaction.laya_classifier import get_laya_intent_classifier
+        clf = get_laya_intent_classifier()
+        if not clf or not clf.is_available or not hasattr(clf, "_agent") or not clf._agent:
+            return None
+
+        questions = {
+            "content_type": {
+                "type": "choice",
+                "instructions": "Classify the music request into exactly one category:",
+                "criteria": {
+                    "TRACK": "A request to play a specific song, track, or music title.",
+                    "PLAYLIST": "A request to play a playlist, compilation, or genre/mood collection.",
+                    "ALBUM": "A request to play a full album.",
+                    "ARTIST": "A request to play an artist or discography.",
+                }
+            }
+        }
+        with clf._lock:
+            raw_res = clf._agent.predict(state=utterance, questions=questions)
+        answers = raw_res.get("answers", {})
+        ans = answers.get("content_type", {})
+        choice = str(ans.get("choice") or "").upper()
+        conf = float(ans.get("confidence") or 0.0)
+        if choice in ("TRACK", "PLAYLIST", "ALBUM", "ARTIST") and conf >= 0.65:
+            return choice
+    except Exception as exc:
+        logger.debug(f"[matcher] Laya classification fallback skipped: {exc}")
+    return None
+
+
+def parse_spotify_intent(utterance: str) -> Dict[str, Any]:
+    """
+    Authoritative deterministic Spotify intent parser with targeted Laya fallback.
+    Separates:
+      - open_spotify: bool (whether the user requested application opening)
+      - play_mode: 'GENERIC' | 'TRACK' | 'PLAYLIST' | 'ARTIST' | 'ALBUM' | None
+      - content_query: str (meaningful content words after removing command phrases)
+      - artist_constraint: str (an artist only when the user supplied one)
+      - original_utterance: str (untouched user request)
+      - decision_source: 'REGEX_RULES' | 'LAYA_FALLBACK'
+      - fallback_reason: str
+    """
+    raw_utterance = str(utterance or "").strip()
+    if not raw_utterance:
+        return {
+            "open_spotify": False,
+            "play_mode": None,
+            "content_query": "",
+            "artist_constraint": "",
+            "original_utterance": "",
+            "decision_source": "REGEX_RULES",
+            "fallback_reason": "empty_input",
+        }
+
+    # Normalize addressing (e.g. "Hey Sam, ...")
+    clean = raw_utterance
+    m_prefix = re.match(r'^(?:hey|hi|hello|ok|okay)?\s*\bsam\b[,:\s]+\s*', clean, re.I)
+    if m_prefix:
+        clean = clean[m_prefix.end():].strip()
+    m_suffix = re.search(r'[,:\s]+\s*(?:hey|hi|hello|ok|okay)?\s*\bsam\b[.!?]*$', clean, re.I)
+    if m_suffix:
+        clean = clean[:m_suffix.start()].strip()
+
+    clean_lower = clean.lower().strip().rstrip(".!?")
+
+    # 1. Open-only requests
+    # e.g. "open spotify", "launch spotify", "start spotify"
+    open_only_patterns = {
+        "open spotify", "launch spotify", "start spotify"
+    }
+    if clean_lower in open_only_patterns:
+        logger.info(f"[parse_spotify_intent] Regex matched open-only Spotify request: '{raw_utterance}'")
+        return {
+            "open_spotify": True,
+            "play_mode": None,
+            "content_query": "",
+            "artist_constraint": "",
+            "original_utterance": raw_utterance,
+            "decision_source": "REGEX_RULES",
+            "fallback_reason": "",
+        }
+
+    # Check if request has an open component combined with playback
+    # e.g. "open spotify and play songs", "launch spotify then play dude"
+    has_open = bool(re.search(r'\b(?:open|launch|start)\s+spotify\b', clean_lower))
+
+    # Strip the open command prefix if present
+    # e.g. "open spotify and play songs" -> "play songs"
+    playback_part = re.sub(r'^(?:open|launch|start)\s+spotify\s+(?:and|then|\,)\s*', '', clean, flags=re.I).strip()
+    pb_lower = playback_part.lower().rstrip(".!?")
+
+    # Strip platform indicator suffix: "on spotify", "in spotify"
+    pb_content = re.sub(r'\s+(?:on|in)\s+spotify$', '', playback_part, flags=re.I).strip()
+    pb_content_lower = pb_content.lower().rstrip(".!?")
+
+    # 2. Generic playback requests
+    # e.g. "play songs", "play music", "play some songs", "open spotify and play songs"
+    GENERIC_PLAYBACK_PHRASES = {
+        "play songs", "play music", "play some songs", "play some music",
+        "play something", "play a song", "play any song", "start music",
+        "put on music", "put on some music", "songs", "music", "some songs",
+        "some music", "tracks", "some tracks", "play", "resume"
+    }
+    if pb_content_lower in GENERIC_PLAYBACK_PHRASES or pb_lower in GENERIC_PLAYBACK_PHRASES:
+        logger.info(f"[parse_spotify_intent] Regex matched generic playback: '{raw_utterance}'")
+        return {
+            "open_spotify": has_open,
+            "play_mode": "GENERIC",
+            "content_query": "",
+            "artist_constraint": "",
+            "original_utterance": raw_utterance,
+            "decision_source": "REGEX_RULES",
+            "fallback_reason": "",
+        }
+
+    # 3. Explicit Playlist / Genre collection
+    # e.g. "play Telugu songs", "play Telugu songs playlist", "play rock mix", "play my workout playlist"
+    is_explicit_playlist = bool(re.search(r'\b(?:playlists?|my\s+playlist|mix|mixes|my\s+mix)\b', pb_content_lower))
+    is_genre_collection = bool(re.search(GENRE_COLLECTION_REGEX, pb_content_lower))
+
+    if is_explicit_playlist or is_genre_collection:
+        q_norm = normalize_query(pb_content)
+        target_name = re.sub(
+            r'^(?:can\s+you\s+)?(?:please\s+)?(?:play|listen\s+to|open)?\s*(?:my\s+|the\s+)?',
+            '',
+            pb_content,
+            flags=re.I
+        ).strip()
+        target_name = re.sub(r'\b(?:playlist|playlists|mix|mixes|on\s+spotify|in\s+spotify)\b', '', target_name, flags=re.I).strip()
+        final_query = target_name or q_norm
+        logger.info(f"[parse_spotify_intent] Regex matched playlist intent: '{final_query}' from '{raw_utterance}'")
+        return {
+            "open_spotify": has_open,
+            "play_mode": "PLAYLIST",
+            "content_query": final_query,
+            "artist_constraint": "",
+            "original_utterance": raw_utterance,
+            "decision_source": "REGEX_RULES",
+            "fallback_reason": "",
+        }
+
+    # 4. Explicit Album Intent
+    # e.g. "play the album Thriller", "play album Animal"
+    if re.search(r'\b(?:the\s+)?albums?\b', pb_content_lower):
+        album_name = re.sub(
+            r'^(?:can\s+you\s+)?(?:please\s+)?(?:play|listen\s+to|open)?\s*(?:the\s+)?(?:album|albums)?\s*',
+            '',
+            pb_content,
+            flags=re.I
+        ).strip()
+        album_name = re.sub(r'\b(?:album|albums)\b', '', album_name, flags=re.I).strip()
+        final_query = album_name or normalize_query(pb_content)
+        logger.info(f"[parse_spotify_intent] Regex matched album intent: '{final_query}' from '{raw_utterance}'")
+        return {
+            "open_spotify": has_open,
+            "play_mode": "ALBUM",
+            "content_query": final_query,
+            "artist_constraint": "",
+            "original_utterance": raw_utterance,
+            "decision_source": "REGEX_RULES",
+            "fallback_reason": "",
+        }
+
+    # 5. Explicit Artist Intent
+    # e.g. "play artist Anirudh"
+    if re.search(r'\b(?:the\s+)?artists?\s+(.+)$', pb_content_lower):
+        m_art = re.search(r'\b(?:the\s+)?artists?\s+(.+)$', pb_content, re.I)
+        artist_name = m_art.group(1).strip() if m_art else normalize_query(pb_content)
+        logger.info(f"[parse_spotify_intent] Regex matched artist intent: '{artist_name}' from '{raw_utterance}'")
+        return {
+            "open_spotify": has_open,
+            "play_mode": "ARTIST",
+            "content_query": artist_name,
+            "artist_constraint": artist_name,
+            "original_utterance": raw_utterance,
+            "decision_source": "REGEX_RULES",
+            "fallback_reason": "",
+        }
+
+    # 6. Song with Artist constraint
+    # e.g. "play [song name] by [artist]", "play songs by [artist]"
+    m_by = re.search(r'\s+(?:by|from)\s+(.+)$', pb_content, re.I)
+    if m_by:
+        artist_name = m_by.group(1).strip()
+        title_part = pb_content[:m_by.start()].strip()
+        title_clean = re.sub(r'^(?:can\s+you\s+)?(?:please\s+)?(?:play|listen\s+to)\s+(?:the\s+)?(?:songs?\s+)?', '', title_part, flags=re.I).strip()
+        title_clean = normalize_query(title_clean)
+        # If no specific title given (e.g. "play songs by Anirudh"), query is the artist
+        final_title = title_clean or artist_name
+        logger.info(f"[parse_spotify_intent] Regex matched track-with-artist intent: '{final_title}' by '{artist_name}'")
+        return {
+            "open_spotify": has_open,
+            "play_mode": "TRACK",
+            "content_query": final_title,
+            "artist_constraint": artist_name,
+            "original_utterance": raw_utterance,
+            "decision_source": "REGEX_RULES",
+            "fallback_reason": "",
+        }
+
+    # 7. Standard track playback request
+    # e.g. "play dude", "play I wanna be", "play the song Yeshanagula"
+    m_play = re.match(r'^(?:can\s+you\s+)?(?:please\s+)?(?:play|listen\s+to)\s+(.+)$', pb_content, re.I)
+    if m_play:
+        track_query = m_play.group(1).strip()
+        track_clean = normalize_query(track_query)
+        if track_clean and track_clean.lower() not in ("songs", "music", "spotify"):
+            logger.info(f"[parse_spotify_intent] Regex matched track intent: '{track_clean}' from '{raw_utterance}'")
+            return {
+                "open_spotify": has_open,
+                "play_mode": "TRACK",
+                "content_query": track_clean,
+                "artist_constraint": "",
+                "original_utterance": raw_utterance,
+                "decision_source": "REGEX_RULES",
+                "fallback_reason": "",
+            }
+
+    # 8. Targeted Laya Fallback: If deterministic rules cannot classify
+    # Only invoke Laya when routine regex rules could not conclusively parse
+    laya_mode = _try_laya_spotify_classification(raw_utterance)
+    if laya_mode:
+        clean_q = normalize_query(pb_content)
+        logger.info(f"[parse_spotify_intent] Laya classifier resolved intent: mode={laya_mode} query='{clean_q}'")
+        return {
+            "open_spotify": has_open,
+            "play_mode": laya_mode,
+            "content_query": clean_q,
+            "artist_constraint": "",
+            "original_utterance": raw_utterance,
+            "decision_source": "LAYA_FALLBACK",
+            "fallback_reason": "ambiguous_natural_language_phrase",
+        }
+
+    # Final fallback to TRACK
+    clean_fallback = normalize_query(pb_content)
+    logger.info(f"[parse_spotify_intent] Default regex fallback to TRACK: query='{clean_fallback}'")
+    return {
+        "open_spotify": has_open,
+        "play_mode": "TRACK",
+        "content_query": clean_fallback,
+        "artist_constraint": "",
+        "original_utterance": raw_utterance,
+        "decision_source": "REGEX_RULES",
+        "fallback_reason": "default_track_fallback",
+    }
+
+
+MODIFIER_SUFFIX_REGEX = re.compile(
+    r'\b(?:orchestral\s+suite|side\s+[a-z0-9]+(?:\s*\(original\s+score\))?|original\s+score|score|karaoke|instrumental|bgm|soundtrack|theme)\b',
+    re.IGNORECASE
+)
+
+
 def clean_metadata_title(title: str) -> str:
     """
     Cleans metadata suffixes, feature tags, audio/video tags, remaster tags,
-    and soundtrack annotations while preserving the core song title.
+    language annotations, and soundtrack annotations while preserving the core song title.
     Examples:
       "Love (feat. Gwen Stefani)" -> "Love"
       "Love [Official Audio]" -> "Love"
       "Love - Remastered" -> "Love"
       "Dude (From 'Aavesham')" -> "Dude"
+      "Dude – Orchestral Suite" -> "Dude"
+      "Dude - Side A (Original Score)" -> "Dude"
       "Bagundhi Po - Sid Sriram" -> "Bagundhi Po"
+      "Yeshanagula (From 'The Paradise') (Telugu)" -> "Yeshanagula"
     """
     if not title:
         return ""
@@ -279,13 +639,20 @@ def clean_metadata_title(title: str) -> str:
         r'\s*[\(\[]\s*(?:remastered|remaster|\d{4}\s+remaster)[^\)\]]*[\)\]]',
         r'\s*[\(\[]\s*(?:deluxe|expanded|bonus\s+track|anniversary)[^\)\]]*[\)\]]',
         r'\s*[\(\[]\s*(?:from\s+[\'\"].+?[\'\"]|from\s+.+?|original\s+soundtrack|ost)[^\)\]]*[\)\]]',
-        r'\s*[\(\[]\s*(?:live|acoustic|radio\s+edit|single\s+version)[^\)\]]*[\)\]]',
+        r'\s*[\(\[]\s*(?:live|acoustic|radio\s+edit|single\s+version|full\s+song|version|original\s+version)[^\)\]]*[\)\]]',
+        r'\s*[\(\[]\s*(?:original\s+score|original\s+soundtrack|score|orchestral\s+suite|karaoke|instrumental|bgm|theme)[^\)\]]*[\)\]]',
+        r'\s*[\(\[]\s*(?:telugu|tamil|hindi|kannada|malayalam|punjabi|marathi|bengali|english)\s*[\)\]]',
+        r'\s*[-–—]\s*(?:orchestral\s+suite|side\s+[a-z0-9]+(?:\s*\(original\s+score\))?|original\s+score|score|karaoke|instrumental|bgm|soundtrack|theme|audio).*$',
         r'\s*[-–—]\s*(?:remastered|remaster|\d{4}\s+remaster|live|official\s+audio).*$',
     ]
-    for pat in patterns:
-        t = re.sub(pat, '', t, flags=re.IGNORECASE)
+    for _ in range(3):
+        old_t = t
+        for pat in patterns:
+            t = re.sub(pat, '', t, flags=re.IGNORECASE)
+        t = re.sub(r'[\s\-–—:]+$', '', t).strip()
+        if t == old_t:
+            break
 
-    t = re.sub(r'[\s\-–—:]+$', '', t).strip()
     return t or title.strip()
 
 
@@ -294,10 +661,14 @@ def is_container_title(title: str) -> bool:
     if not title:
         return False
     t = title.lower()
-    return bool(re.search(
-        r'\b(?:mix|mixes|daily\s+mix|playlist|playlists|radio|station|compilation|collection|greatest\s+hits|best\s+of|top\s+songs|all\s+songs|viral\s+trending|this\s+is)\b',
-        t
-    ))
+    return bool(
+        re.search(
+            r'\b(?:mix|mixes|daily\s+mix|playlist|playlists|radio|station|compilation|collection|greatest\s+hits|best\s+of|top\s+songs|top\s+hits|all\s+songs|viral\s+trending|this\s+is|discover\s+weekly|release\s+radar|love\s+songs|party\s+songs|workout\s+songs|sad\s+songs|hits\s+\d{4})\b',
+            t
+        )
+        or "by spotify" in t
+        or "songs by spotify" in t
+    )
 
 
 def parse_spotify_window_title(
@@ -357,6 +728,7 @@ def compute_match_score(
     candidate_type: SpotifyResultType = SpotifyResultType.TRACK,
     preferred_type: SpotifyResultType = SpotifyResultType.TRACK,
     query_type: Optional[SpotifyQueryType] = None,
+    candidate_index: int = -1,
 ) -> float:
     """Computes a composite similarity score between query intent and search candidate."""
     if not candidate_title or not query:
@@ -375,12 +747,34 @@ def compute_match_score(
         return 0.1
 
     # Exact string match on raw or cleaned titles
-    if c_raw == q_raw or c_clean == q_clean:
+    if c_raw == q_raw:
         base_score = 1.0
+    elif c_clean == q_clean:
+        base_score = 0.94
     elif re.match(rf"^{re.escape(q_clean)}\s*[\(\-–—]", c_raw):
-        base_score = 0.98
-    elif c_clean.startswith(q_clean) or q_clean.startswith(c_clean):
-        base_score = 0.95
+        base_score = 0.92
+    elif (
+        c_clean.startswith(q_clean)
+        and (len(c_clean) == len(q_clean) or c_clean[len(q_clean):len(q_clean)+1] in (" ", "-", "–", "—", "(", ":", "[", "/"))
+    ):
+        len_ratio = min(len(c_clean), len(q_clean)) / max(len(c_clean), len(q_clean))
+        if len_ratio >= 0.75:
+            base_score = 0.95
+        else:
+            seq_score = SequenceMatcher(None, c_clean, q_clean).ratio()
+            # Partial title match: candidate begins with full query phrase on a word boundary
+            base_score = max(0.85, 0.92 * len_ratio, seq_score)
+    elif (
+        q_clean.startswith(c_clean)
+        and (len(q_clean) == len(c_clean) or q_clean[len(c_clean):len(c_clean)+1] in (" ", "-", "–", "—", "(", ":", "[", "/"))
+    ):
+        len_ratio = min(len(c_clean), len(q_clean)) / max(len(c_clean), len(q_clean))
+        seq_score = SequenceMatcher(None, c_clean, q_clean).ratio()
+        base_score = max(0.85, 0.92 * len_ratio, seq_score)
+    elif re.search(rf"\b{re.escape(q_clean)}\b", c_clean):
+        # Query appears as complete consecutive phrase inside candidate title
+        seq_score = SequenceMatcher(None, c_clean, q_clean).ratio()
+        base_score = max(0.82, seq_score)
     else:
         # Token salience match
         q_tokens = set(re.findall(r'\b[a-z0-9]+\b', q_clean)) - SPOTIFY_NOISE_WORDS
@@ -392,9 +786,17 @@ def compute_match_score(
             overlap = 0.0
 
         seq_score = SequenceMatcher(None, c_clean, q_clean).ratio()
-        base_score = max(overlap * 0.9, seq_score)
+        if overlap == 1.0 and q_tokens:
+            base_score = max(0.85, seq_score)
+        else:
+            base_score = max(overlap * 0.9, seq_score)
 
     score = base_score
+
+    # Penalize secondary variants / modifier suffixes (orchestral suite, side a, score, karaoke, instrumental, bgm)
+    # when the query itself did not request them.
+    if MODIFIER_SUFFIX_REGEX.search(candidate_title) and not MODIFIER_SUFFIX_REGEX.search(query):
+        score = score * 0.88
 
     # Artist constraint and bonus
     if query_artist:
@@ -418,18 +820,34 @@ def compute_match_score(
             # Candidate artist not confirmed
             score = base_score * 0.85
 
-    # Strongly penalize containers when user asked for an individual track
+    # Symmetrically enforce domain type matching
     if preferred_type == SpotifyResultType.TRACK:
         if candidate_type in (SpotifyResultType.PLAYLIST, SpotifyResultType.ALBUM, SpotifyResultType.PODCAST) or is_container_title(candidate_title):
             score = min(score, 0.40)
-    elif candidate_type == preferred_type:
-        score = min(1.0, score + 0.05)
+    elif preferred_type == SpotifyResultType.PLAYLIST:
+        if candidate_type == SpotifyResultType.TRACK and not is_container_title(candidate_title):
+            score = min(score, 0.40)
+        elif candidate_type == SpotifyResultType.PLAYLIST or is_container_title(candidate_title):
+            score = min(1.0, score + 0.10)
+    elif preferred_type == SpotifyResultType.ALBUM:
+        if candidate_type == SpotifyResultType.TRACK and not is_container_title(candidate_title):
+            score = min(score, 0.40)
+        elif candidate_type == SpotifyResultType.ALBUM:
+            score = min(1.0, score + 0.10)
+    elif preferred_type == SpotifyResultType.ARTIST:
+        if candidate_type == SpotifyResultType.ARTIST:
+            score = min(1.0, score + 0.10)
 
     # Bonus if candidate title starts with the primary query token
     salient_q = [t for t in re.findall(r'\b[a-z0-9]+\b', q_clean) if t not in SPOTIFY_NOISE_WORDS]
     primary_token = salient_q[0] if salient_q else (q_clean.split()[0] if q_clean else "")
     if primary_token and c_clean.startswith(primary_token):
         score = min(1.0, score + 0.05)
+
+    # Spotify Top Result bonus: if candidate was Spotify's top result (index 0) and score is solid
+    # and no conflicting artist was requested
+    if candidate_index == 0 and not query_artist and base_score >= 0.75:
+        score = min(1.0, score + 0.08)
 
     return score
 
@@ -495,8 +913,11 @@ def select_search_result(
             candidate_type=c.result_type,
             preferred_type=requested_type,
             query_type=intent.get("query_type"),
+            candidate_index=c.index,
         )
-        c.matched = (c.match_score >= 0.35)
+        c.matched = (c.match_score >= 0.60)
+
+    MIN_SELECTION_SCORE = 0.60
 
     # 1. TRACK intent
     if requested_type == SpotifyResultType.TRACK:
@@ -521,7 +942,9 @@ def select_search_result(
                 ]
                 if art_cand:
                     art_cand.sort(key=lambda c: c.match_score, reverse=True)
-                    return art_cand[0], "OK"
+                    if art_cand[0].match_score >= MIN_SELECTION_SCORE and art_cand[0].matched:
+                        return art_cand[0], "OK"
+                    return None, SPOTIFY_TRACK_NOT_FOUND
 
         if not track_candidates:
             return None, SPOTIFY_TRACK_NOT_FOUND
@@ -531,24 +954,66 @@ def select_search_result(
             if query_artist and c.artist:
                 if query_artist.lower() in c.artist.lower() or c.artist.lower() in query_artist.lower():
                     art_match = 1
-            return (art_match, c.match_score)
+            has_real_uri = 1 if (c.uri and c.uri.startswith("spotify:track:")) else 0
+            # If no artist constraint was requested by the user, Spotify's top result (index 0) has high prominence
+            top_result_bonus = 0.12 if (c.index == 0 and not query_artist and c.match_score >= 0.75) else 0.0
+            is_clean_track = 0 if MODIFIER_SUFFIX_REGEX.search(c.title) else 1
+            exact_title = 1 if c.title.lower().strip() == target_q.lower().strip() else 0
+            effective_score = min(1.0, c.match_score + top_result_bonus)
+            return (art_match, is_clean_track, has_real_uri, effective_score, -c.index)
 
         track_candidates.sort(key=track_sort_key, reverse=True)
         best_track = track_candidates[0]
 
-        # Check ambiguity only for specific title queries with similar high scores
+        if not is_collection:
+            if best_track.match_score < MIN_SELECTION_SCORE or not best_track.matched:
+                logger.info(
+                    f"[select_search_result] Best candidate '{best_track.title}' score {best_track.match_score:.2f} "
+                    f"below threshold {MIN_SELECTION_SCORE} for query '{target_q}'"
+                )
+                return None, SPOTIFY_TRACK_NOT_FOUND
+        else:
+            best_track.matched = True
+
+        # Check ambiguity only when results are genuinely indistinguishable
+        # Thirty results do not automatically mean ambiguity; they are candidates for ranking.
+        # Spotify's top result (index 0) with a decisive score is selected directly.
         if not is_collection and len(track_candidates) >= 2:
             r0 = track_candidates[0]
             r1 = track_candidates[1]
-            if (
-                abs(r0.match_score - r1.match_score) <= 0.015
-                and r0.title.lower().strip() != r1.title.lower().strip()
-                and r0.match_score >= 0.70
-                and r0.match_score < 0.99
-                and (not query_artist or (r0.artist.lower() == r1.artist.lower()))
-            ):
-                logger.info(f"[select_search_result] Ambiguous tracks: '{r0.title}' vs '{r1.title}'")
+
+            # Genuine ambiguity: two different artists with the exact same raw title and no user artist constraint
+            is_same_title_diff_artist = bool(
+                r0.artist and r1.artist
+                and r0.artist.lower().strip() != r1.artist.lower().strip()
+                and r0.title.lower().strip() == r1.title.lower().strip()
+                and not query_artist
+            )
+            if is_same_title_diff_artist:
+                logger.info(f"[select_search_result] Ambiguous tracks (same title, different artists): '{r0.title}' ({r0.artist}) vs '{r1.title}' ({r1.artist})")
                 return None, SPOTIFY_AMBIGUOUS_RESULT
+
+            exact_0 = (r0.title.lower().strip() == target_q.lower().strip())
+            exact_1 = (r1.title.lower().strip() == target_q.lower().strip())
+
+            if exact_0 and not exact_1:
+                pass  # r0 is exact title match while r1 is not
+            elif r0.index == 0 and r0.match_score >= 0.75 and not query_artist:
+                pass  # Decisive top result!
+            else:
+                r0_eff = r0.match_score + (0.12 if (r0.index == 0 and not query_artist and r0.match_score >= 0.75) else 0.0)
+                r1_eff = r1.match_score + (0.12 if (r1.index == 0 and not query_artist and r1.match_score >= 0.75) else 0.0)
+                score_diff = abs(r0_eff - r1_eff)
+                if (
+                    score_diff <= 0.005
+                    and r0.match_score >= 0.70
+                    and (
+                        r0.title.lower().strip() != r1.title.lower().strip()
+                        or (r0.artist and r1.artist and r0.artist.lower().strip() != r1.artist.lower().strip() and not query_artist)
+                    )
+                ):
+                    logger.info(f"[select_search_result] Ambiguous tracks: '{r0.title}' ({r0.artist}) vs '{r1.title}' ({r1.artist})")
+                    return None, SPOTIFY_AMBIGUOUS_RESULT
 
         _log_q = intent.get("query") or target_q
         logger.info(
@@ -566,9 +1031,29 @@ def select_search_result(
             if c.result_type == SpotifyResultType.PLAYLIST or is_container_title(c.title)
         ]
         if not playlist_candidates:
+            # Fall back to track candidates if user requested genre songs and Spotify returned tracks
+            if intent.get("is_genre") or is_collection:
+                track_candidates = [c for c in norm_candidates if c.result_type == SpotifyResultType.TRACK]
+                if track_candidates:
+                    track_candidates.sort(key=lambda c: c.match_score, reverse=True)
+                    if track_candidates[0].match_score >= MIN_SELECTION_SCORE:
+                        track_candidates[0].matched = True
+                        return track_candidates[0], "OK"
             return None, SPOTIFY_PLAYLIST_NOT_FOUND
 
         playlist_candidates.sort(key=lambda c: c.match_score, reverse=True)
+        if playlist_candidates[0].match_score < MIN_SELECTION_SCORE or not playlist_candidates[0].matched:
+            # Fall back to track candidates if genre
+            if intent.get("is_genre") or is_collection:
+                track_candidates = [c for c in norm_candidates if c.result_type == SpotifyResultType.TRACK]
+                if track_candidates and track_candidates[0].match_score >= MIN_SELECTION_SCORE:
+                    track_candidates[0].matched = True
+                    return track_candidates[0], "OK"
+            logger.info(
+                f"[select_search_result] Best playlist '{playlist_candidates[0].title}' score {playlist_candidates[0].match_score:.2f} "
+                f"below threshold {MIN_SELECTION_SCORE} for query '{target_q}'"
+            )
+            return None, SPOTIFY_PLAYLIST_NOT_FOUND
         return playlist_candidates[0], "OK"
 
     # 3. ALBUM intent
@@ -578,14 +1063,31 @@ def select_search_result(
             return None, SPOTIFY_ALBUM_NOT_FOUND
 
         album_candidates.sort(key=lambda c: c.match_score, reverse=True)
+        if album_candidates[0].match_score < MIN_SELECTION_SCORE or not album_candidates[0].matched:
+            return None, SPOTIFY_ALBUM_NOT_FOUND
         return album_candidates[0], "OK"
 
     # 4. ARTIST intent
     elif requested_type == SpotifyResultType.ARTIST:
-        return None, SPOTIFY_ARTIST_PLAYBACK_NOT_IMPLEMENTED
+        artist_candidates = [c for c in norm_candidates if c.result_type == SpotifyResultType.ARTIST]
+        if not artist_candidates:
+            artist_candidates = [
+                c for c in norm_candidates
+                if (query_artist and query_artist.lower() in (c.title.lower() + " " + c.artist.lower()))
+                or (target_q and target_q.lower() in (c.title.lower() + " " + c.artist.lower()))
+            ]
+        if not artist_candidates:
+            return None, SPOTIFY_ARTIST_NOT_FOUND
+
+        artist_candidates.sort(key=lambda c: c.match_score, reverse=True)
+        if artist_candidates[0].match_score < MIN_SELECTION_SCORE or not artist_candidates[0].matched:
+            return None, SPOTIFY_ARTIST_NOT_FOUND
+        return artist_candidates[0], "OK"
 
     # Fallback to strongest matching candidate
     norm_candidates.sort(key=lambda c: c.match_score, reverse=True)
+    if norm_candidates[0].match_score < MIN_SELECTION_SCORE or not norm_candidates[0].matched:
+        return None, SPOTIFY_TRACK_NOT_FOUND
     return norm_candidates[0], "OK"
 
 
@@ -641,8 +1143,8 @@ def match_playback_metadata(
     sel_artist = (sel_dict.get("artist") or "").strip()
     sel_type = str(sel_dict.get("result_type") or sel_dict.get("type") or "TRACK").upper()
 
-    # PLAYLIST / ALBUM: Active playback of any track from the collection is valid
-    if sel_type in ("PLAYLIST", "ALBUM"):
+    # PLAYLIST / ALBUM / ARTIST / COLLECTION: Active playback of any track from the collection is valid
+    if sel_type in ("PLAYLIST", "ALBUM", "ARTIST") or sel_dict.get("is_collection") or sel_dict.get("is_genre"):
         details = {
             "expected_title": sel_title,
             "expected_artist": sel_artist,
@@ -710,12 +1212,24 @@ def match_playback_metadata(
         c_play_art = playing_artist.lower().strip()
         w_art_sim = words_similarity(c_sel_art, c_play_art)
         art_seq = SequenceMatcher(None, c_sel_art, c_play_art).ratio()
-        if w_art_sim >= 0.60 or (art_seq >= 0.70 and w_art_sim > 0.0):
+
+        sel_artists = [a.strip() for a in re.split(r'[,&]|\bfeat\.?\b|\bft\.?\b', c_sel_art) if a.strip()]
+        play_artists = [a.strip() for a in re.split(r'[,&]|\bfeat\.?\b|\bft\.?\b', c_play_art) if a.strip()]
+
+        multi_art_match = any(
+            sa in c_play_art or pa in c_sel_art or SequenceMatcher(None, sa, pa).ratio() >= 0.75
+            for sa in sel_artists for pa in play_artists
+        )
+
+        if w_art_sim >= 0.60 or (art_seq >= 0.70 and w_art_sim > 0.0) or multi_art_match or (c_play_art in c_sel_art) or (c_sel_art in c_play_art):
             artist_match = True
             artist_reason = "matched"
         else:
             artist_match = False
             artist_reason = f"artist mismatch: expected '{sel_artist}', playing '{playing_artist}'"
+    elif not sel_artist:
+        artist_match = True
+        artist_reason = "unconstrained (no artist requested)"
 
     # Overall Match Decision
     if not artist_match:
@@ -726,6 +1240,7 @@ def match_playback_metadata(
             "actual_artist": playing_artist,
             "title_similarity": round(title_sim, 2),
             "artist_match": False,
+            "artist_constrained": bool(sel_artist),
             "result": "FAIL",
             "reason": artist_reason,
         }
@@ -739,8 +1254,9 @@ def match_playback_metadata(
             "actual_artist": playing_artist,
             "title_similarity": round(title_sim, 2),
             "artist_match": artist_match,
+            "artist_constrained": bool(sel_artist),
             "result": "PASS",
-            "reason": "title and artist compatible",
+            "reason": "title matched" if not sel_artist else "title and artist compatible",
         }
         return True, "VERIFIED", details
     else:
@@ -751,6 +1267,7 @@ def match_playback_metadata(
             "actual_artist": playing_artist,
             "title_similarity": round(title_sim, 2),
             "artist_match": artist_match,
+            "artist_constrained": bool(sel_artist),
             "result": "FAIL",
             "reason": f"title similarity too low ({title_sim:.2f})",
         }
@@ -805,7 +1322,7 @@ def analyze_and_rank_results(
             id=str(item.get("id") or uri),
             index=idx,
             match_score=score,
-            matched=score >= 0.35,
+            matched=score >= 0.60,
             metadata=dict(item),
         ))
 
@@ -857,6 +1374,7 @@ __all__ = [
     "SPOTIFY_ARTIST_PLAYBACK_NOT_IMPLEMENTED",
     "normalize_query",
     "parse_query_intent",
+    "parse_spotify_intent",
     "clean_metadata_title",
     "is_container_title",
     "parse_spotify_window_title",

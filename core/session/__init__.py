@@ -17,7 +17,7 @@ from core.session.context import (
     TaskExecutionContext,
     AgentReasoningContext,
 )
-from core.session.manager import SessionManager
+from core.session.manager import SessionManager, get_session_manager, reset_session_manager
 from core.session.contracts import StateDomain, CANONICAL_OWNERS, get_canonical_owner
 
 __all__ = [
@@ -33,6 +33,8 @@ __all__ = [
     "TaskExecutionContext",
     "AgentReasoningContext",
     "SessionManager",
+    "get_session_manager",
+    "reset_session_manager",
     "StateDomain",
     "CANONICAL_OWNERS",
     "get_canonical_owner",

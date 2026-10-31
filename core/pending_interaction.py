@@ -342,27 +342,36 @@ class PendingInteractionManager:
         with self._lock:
             if session_id:
                 pending = self._pending_by_session.get(session_id)
-                if pending is None:
-                    return None
-                if pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED"):
-                    if pending.is_expired and pending.status not in ("EXPIRED", "RESOLVED", "CANCELLED"):
-                        self._expire_interaction(pending)
-                    logger.debug(f"[PendingInteraction] Active interaction for goal_id={pending.goal_id} in session={session_id} is terminal/expired.")
-                    self._pending_by_session.pop(session_id, None)
-                    if pending.task_id:
-                        self._pending_by_task.pop(pending.task_id, None)
-                    return None
-                return pending
+                if pending is not None:
+                    if pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED", "ABANDONED"):
+                        if pending.is_expired and pending.status not in ("EXPIRED", "RESOLVED", "CANCELLED", "ABANDONED"):
+                            self._expire_interaction(pending)
+                        logger.debug(f"[PendingInteraction] Active interaction for goal_id={pending.goal_id} in session={session_id} is terminal/expired.")
+                        self._pending_by_session.pop(session_id, None)
+                        if pending.task_id:
+                            self._pending_by_task.pop(pending.task_id, None)
+                        pending = None
+                    else:
+                        return pending
+
+                # Fallback: check all active interactions across sessions (e.g. registered under 'default_session')
+                for sid, p in list(self._pending_by_session.items()):
+                    if not (p.is_expired or p.resolved or p.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED", "ABANDONED")):
+                        return p
+                for tid, p in list(self._pending_by_task.items()):
+                    if not (p.is_expired or p.resolved or p.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED", "ABANDONED")):
+                        return p
+                return None
             else:
                 active_list = list(self._pending_by_session.values())
                 if not active_list:
                     return None
                 active_list.sort(key=lambda p: p.created_at, reverse=True)
                 for pending in active_list:
-                    if not (pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED")):
+                    if not (pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED", "ABANDONED")):
                         return pending
                     else:
-                        if pending.is_expired and pending.status not in ("EXPIRED", "RESOLVED", "CANCELLED"):
+                        if pending.is_expired and pending.status not in ("EXPIRED", "RESOLVED", "CANCELLED", "ABANDONED"):
                             self._expire_interaction(pending)
                         self._pending_by_session.pop(pending.session_id, None)
                         if pending.task_id:
@@ -462,6 +471,57 @@ class PendingInteractionManager:
                 p.status = "CANCELLED"
                 p.current_state = "CANCELLED"
             logger.info(f"[USER_WAIT] cancelled task_id={target_id} reason='{reason}'")
+        try:
+            from core.task_context_index import get_task_context_index
+            get_task_context_index().remove_task(target_id)
+        except Exception:
+            pass
+
+    def abandon(
+        self,
+        goal_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+        reason: str = "user_abandoned"
+    ) -> None:
+        """Explicitly abandons the pending interaction and clears associated state."""
+        with self._lock:
+            if goal_id in self._pending_by_session and session_id is None:
+                session_id = goal_id
+                goal_id = None
+            target_id = task_id or goal_id or ""
+
+            sessions_to_check = [session_id] if session_id and session_id in self._pending_by_session else list(self._pending_by_session.keys())
+            for sid in sessions_to_check:
+                pending = self._pending_by_session.get(sid)
+                if pending and (
+                    (target_id and (pending.goal_id == target_id or pending.task_id == target_id))
+                    or (task_id and pending.task_id == task_id)
+                    or (goal_id and pending.goal_id == goal_id)
+                    or (not target_id)
+                ):
+                    pending.resolved = True
+                    pending.status = "ABANDONED"
+                    pending.current_state = "ABANDONED"
+                    logger.info(
+                        f"[PENDING] abandoned "
+                        f"interaction_id={pending.interaction_id} "
+                        f"goal_id={pending.goal_id} session={sid} reason={reason}"
+                    )
+                    self._pending_by_session.pop(sid, None)
+                    if pending.task_id:
+                        self._pending_by_task.pop(pending.task_id, None)
+            if target_id and target_id in self._pending_by_task:
+                p = self._pending_by_task.pop(target_id)
+                p.resolved = True
+                p.status = "ABANDONED"
+                p.current_state = "ABANDONED"
+            if task_id and task_id in self._pending_by_task:
+                p = self._pending_by_task.pop(task_id)
+                p.resolved = True
+                p.status = "ABANDONED"
+                p.current_state = "ABANDONED"
+            logger.info(f"[USER_WAIT] abandoned task_id={target_id} reason='{reason}'")
         try:
             from core.task_context_index import get_task_context_index
             get_task_context_index().remove_task(target_id)

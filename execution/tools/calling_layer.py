@@ -346,12 +346,14 @@ class ToolCallingLayer:
             return res
 
         # Step 5: Permission Evaluation (Reject actions violating permissions)
-        perm_res = self._evaluate_permissions(tool, validated_args, context)
+        perm_res = self._evaluate_permissions(tool, validated_args, context, action=action)
         # Also check declared risk_level on action
         if action.risk_level == ActionRiskLevel.DANGEROUS.value:
             is_confirmed = bool(
                 context
                 and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False))
+                or action.arguments.get("confirmed", False)
+                or action.metadata.get("confirmed", False)
             )
             if not is_confirmed:
                 perm_res = {
@@ -543,10 +545,48 @@ class ToolCallingLayer:
         tool: BaseTool,
         args: Dict[str, Any],
         context: Optional[TaskContext] = None,
+        action: Optional[ToolCallRequest] = None,
     ) -> Dict[str, Any]:
         """
         Integrates with the existing PermissionManager and tool's permission level.
         """
+        # Determine explicit confirmation status
+        action_meta = getattr(action, "metadata", {}) if action else {}
+        action_args = getattr(action, "arguments", {}) if action else {}
+        if not isinstance(action_meta, dict):
+            action_meta = {}
+        if not isinstance(action_args, dict):
+            action_args = {}
+
+        is_confirmed = False
+        if context and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False)):
+            is_confirmed = True
+        elif args.get("confirmed", False) or args.get("_confirmed", False):
+            is_confirmed = True
+        elif (
+            action_meta.get("confirmed", False)
+            or action_meta.get("_confirmed", False)
+            or action_args.get("confirmed", False)
+            or action_args.get("_confirmed", False)
+        ):
+            is_confirmed = True
+
+        task_id = (context.task_id if context else None) or (action.task_id if action else None)
+        try:
+            from core.confirmation_manager import get_confirmation_manager
+            cm = get_confirmation_manager()
+            if task_id:
+                if cm.is_action_confirmed(task_id, tool.name, args):
+                    is_confirmed = True
+                elif is_confirmed and not cm.is_action_confirmed(task_id, tool.name, args):
+                    # Parameters changed after confirmation was recorded! Fresh confirmation required.
+                    logger.warning(
+                        f"[ToolCallingLayer] Parameters mutated for confirmed task '{task_id}' (tool={tool.name}). Fresh confirmation required."
+                    )
+                    is_confirmed = False
+        except Exception:
+            pass
+
         # 1. Authoritative check via PermissionManager
         try:
             perm_res = self.permission_manager._evaluate_risk(tool.name, args)
@@ -557,7 +597,7 @@ class ToolCallingLayer:
                     "error_type": "PermissionDeniedError",
                 }
             if perm_res.risk == RiskLevel.DANGEROUS and ("Unrecognized" not in perm_res.reason or tool.permission_level == PermissionLevel.DANGEROUS):
-                if context and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False)):
+                if is_confirmed:
                     return {"allowed": True, "confirmation_required": True, "confirmed": True}
                 return {
                     "allowed": False,
@@ -565,7 +605,7 @@ class ToolCallingLayer:
                     "error_type": "PermissionDeniedError",
                 }
             if perm_res.risk == RiskLevel.CONFIRMATION_REQUIRED:
-                if context and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False)):
+                if is_confirmed:
                     return {"allowed": True, "confirmation_required": True, "confirmed": True}
                 return {
                     "allowed": True,
@@ -578,7 +618,7 @@ class ToolCallingLayer:
 
         # 2. Dangerous tools require explicit confirmation
         if tool.permission_level == PermissionLevel.DANGEROUS:
-            if context and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False)):
+            if is_confirmed:
                 return {"allowed": True, "confirmation_required": True, "confirmed": True}
             return {
                 "allowed": False,
@@ -588,7 +628,7 @@ class ToolCallingLayer:
 
         # 3. Confirmation required tools
         if tool.permission_level == PermissionLevel.CONFIRMATION_REQUIRED:
-            if context and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False)):
+            if is_confirmed:
                 return {"allowed": True, "confirmation_required": True, "confirmed": True}
             return {
                 "allowed": True,
@@ -597,10 +637,10 @@ class ToolCallingLayer:
                 "prompt": f"Are you sure you want to execute {tool.name} with parameters: {args}?",
             }
 
-        # 4. READ_ONLY and SAFE_WRITE tools (except terminal.execute and whatsapp.send_message) are allowed by default contract
+        # 4. READ_ONLY and SAFE_WRITE tools (except terminal.execute) are allowed by default contract
         if tool.permission_level == PermissionLevel.READ_ONLY:
             return {"allowed": True, "confirmation_required": False}
-        if tool.permission_level == PermissionLevel.SAFE_WRITE and tool.name not in ("terminal.execute", "whatsapp.send_message"):
+        if tool.permission_level == PermissionLevel.SAFE_WRITE and tool.name != "terminal.execute":
             return {"allowed": True, "confirmation_required": False}
 
         return {"allowed": True, "confirmation_required": False}

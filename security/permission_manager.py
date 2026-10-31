@@ -68,12 +68,16 @@ class PermissionManager:
             "github_repo_search", "click_element", "input_text",
             "website_search", "movie_search", "bus_search", "browser_play",
             "play_video", "browser_intent",
-            "spotify_search", "spotify_play"
+            "spotify_search", "spotify_play", "spotify_pause", "spotify_next", "spotify_previous",
+            "spotify_compound_play", "spotify_generic_play", "spotify_select_result",
+            "spotify_resume", "spotify_prev",
+            "spotify.search", "spotify.play", "spotify.pause", "spotify.next", "spotify.previous",
+            "spotify.select_result", "spotify.shortcut", "spotify_shortcut"
         ):
             return PermissionResult(
                 is_allowed=True,
                 risk=RiskLevel.SAFE,
-                reason="Safe application, browser, or visual desktop interaction."
+                reason="Safe application, browser, media, or visual desktop interaction."
             )
 
         if action in (
@@ -121,7 +125,7 @@ class PermissionManager:
             )
 
         if action in ("whatsapp_send", "whatsapp_send_message", "whatsapp.send_message"):
-            contact = params.get("contact") or params.get("contact_name") or params.get("target") or ""
+            contact = params.get("contact") or params.get("contact_name") or params.get("recipient") or params.get("target") or ""
             message = params.get("message") or params.get("text", "")
             recipients = params.get("recipients")
 
@@ -187,6 +191,33 @@ class PermissionManager:
                 or str(params.get("target_type", "")).upper() in ("GROUP", "RECIPIENTTYPE.GROUP")
                 or any(k in str(contact).lower().split() for k in ("group", "team", "family", "class", "batch"))
             )
+
+            # Authoritative recipient validation check:
+            # Do not trust an unvalidated caller-supplied is_group flag alone if recipient resolver provides authoritative info
+            if not is_group and not params.get("_recipient_validated") and isinstance(contact, str) and contact.strip():
+                clean_c = contact.strip()
+                try:
+                    from execution.drivers.whatsapp.driver import WhatsAppAutomation
+                    wa_auto = WhatsAppAutomation()
+                    resolved = wa_auto.resolve_recipient(clean_c)
+                    if resolved:
+                        if resolved.status == "AMBIGUOUS_CONTACT":
+                            return PermissionResult(
+                                is_allowed=True,
+                                risk=RiskLevel.CONFIRMATION_REQUIRED,
+                                reason=f"Recipient '{clean_c}' is ambiguous ({len(resolved.candidates or [])} matches found). Requires user clarification."
+                            )
+                        elif getattr(resolved, "is_group", False) or resolved.recipient_type == "GROUP":
+                            is_group = True
+                        elif resolved.status == "NOT_FOUND" and (params.get("uncertain") or params.get("require_known")):
+                            return PermissionResult(
+                                is_allowed=True,
+                                risk=RiskLevel.CONFIRMATION_REQUIRED,
+                                reason=f"Recipient '{clean_c}' could not be resolved or verified."
+                            )
+                except Exception as exc:
+                    logger.debug(f"[PermissionManager] Recipient resolver check: {exc}")
+
             if is_group:
                 return PermissionResult(
                     is_allowed=True,

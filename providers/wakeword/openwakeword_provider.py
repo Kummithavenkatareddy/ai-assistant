@@ -31,25 +31,31 @@ class OpenWakeWordDetector(WakeDetector):
     def __init__(
         self,
         model_path: str,
-        wake_threshold: float = 0.5,
+        wake_threshold: float = 0.38,
         verifier: Optional[SpeakerWakeVerifier] = None,
         oww_model: Optional[Any] = None,
+        debounce_seconds: float = 2.5,
     ):
         self.model_path = model_path
         self.wake_threshold = float(wake_threshold)
         self.verifier = verifier
         self._oww_model = oww_model
+        self._debounce_seconds = float(debounce_seconds)
 
         self._running = False
         self._lock = threading.RLock()
         self._model_name = ""
         self._model_input_size = 16
 
-        # Metrics
+        # Metrics and rate-limited diagnostic tracking
         self._total_frames = 0
         self._candidate_count = 0
         self._confirmed_count = 0
         self._last_score_log_time = 0.0
+        self._last_diagnostic_time = 0.0
+        self._last_frame_time = 0.0
+        self._latest_score = 0.0
+        self._last_detection_timestamp = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -86,7 +92,7 @@ class OpenWakeWordDetector(WakeDetector):
                 self._running = True
                 logger.info(
                     f"[OpenWakeWordDetector] Loaded custom base model: '{self.model_path}' "
-                    f"(model_name='{self._model_name}', input_size={self._model_input_size})"
+                    f"(model_name='{self._model_name}', input_size={self._model_input_size}, threshold={self.wake_threshold:.3f})"
                 )
                 return True
             except Exception as exc:
@@ -102,14 +108,25 @@ class OpenWakeWordDetector(WakeDetector):
             self._oww_model = None
             logger.info("[OpenWakeWordDetector] Stopped cleanly.")
 
-    def reset(self) -> None:
-        """Resets internal prediction and preprocessor buffers."""
+    def reset_scores(self) -> None:
+        """Clears score buffers without purging preprocessor features."""
         with self._lock:
-            if self._oww_model is not None and hasattr(self._oww_model, "reset"):
-                try:
-                    self._oww_model.reset()
-                except Exception:
-                    pass
+            if self._oww_model is not None and hasattr(self._oww_model, "prediction_buffer"):
+                for mdl in getattr(self._oww_model, "models", {}).keys():
+                    if mdl in self._oww_model.prediction_buffer:
+                        self._oww_model.prediction_buffer[mdl].clear()
+
+    def reset(self, clear_preprocessor: bool = False) -> None:
+        """Resets internal prediction buffers, optionally clearing preprocessor."""
+        with self._lock:
+            if clear_preprocessor:
+                if self._oww_model is not None and hasattr(self._oww_model, "reset"):
+                    try:
+                        self._oww_model.reset()
+                    except Exception:
+                        pass
+            else:
+                self.reset_scores()
 
     def feed_audio(self, audio: np.ndarray) -> Optional[Dict[str, Any]]:
         """
@@ -124,7 +141,10 @@ class OpenWakeWordDetector(WakeDetector):
             if not self._running or self._oww_model is None:
                 return None
 
+            now = time.time()
             self._total_frames += 1
+            frame_age_ms = (now - self._last_frame_time) * 1000 if self._last_frame_time > 0 else 0.0
+            self._last_frame_time = now
 
             # Ensure audio is 1D int16 array
             if audio.dtype == np.float32 or audio.dtype == np.float64:
@@ -146,13 +166,60 @@ class OpenWakeWordDetector(WakeDetector):
                 if score == 0.0 and len(predictions) == 1:
                     score = float(list(predictions.values())[0])
 
-            now = time.time()
+            self._latest_score = score
+            cooldown_active = (now - self._last_detection_timestamp) < self._debounce_seconds
+            decision = "BELOW_THRESHOLD"
+            if score >= self.wake_threshold:
+                decision = "DEBOUNCE_COOLDOWN" if cooldown_active else "WAKE_ACCEPTED"
+
+            # Rate-limited periodic diagnostics (every 5.0 seconds)
+            if (now - self._last_diagnostic_time >= 5.0):
+                self._last_diagnostic_time = now
+                logger.info(
+                    f"[WAKE_DIAGNOSTIC] frames={self._total_frames} age={frame_age_ms:.1f}ms "
+                    f"input={self.SAMPLE_RATE}Hz/1ch/{audio_int16.dtype} chunk_len={len(audio_int16)} "
+                    f"expected_shape=[1,{self._model_input_size},96] score={score:.4f} "
+                    f"threshold={self.wake_threshold:.3f} decision={decision} "
+                    f"candidates={self._candidate_count} confirmed={self._confirmed_count} "
+                    f"cooldown={'ACTIVE' if cooldown_active else 'READY'}"
+                )
+                try:
+                    from core.events import emit_event
+                    emit_event("WAKE_FRAME_DIAGNOSTIC", {
+                        "total_frames": self._total_frames,
+                        "last_frame_age_ms": round(frame_age_ms, 2),
+                        "sample_rate": self.SAMPLE_RATE,
+                        "channels": 1,
+                        "dtype": str(audio_int16.dtype),
+                        "frame_length": len(audio_int16),
+                        "expected_model_input_size": self._model_input_size,
+                        "expected_model_shape": [1, self._model_input_size, 96],
+                        "latest_score": round(score, 4),
+                        "threshold": round(self.wake_threshold, 4),
+                        "decision": decision,
+                        "candidate_count": self._candidate_count,
+                        "confirmed_count": self._confirmed_count,
+                        "cooldown_active": cooldown_active,
+                    })
+                except Exception:
+                    pass
+
             if (now - self._last_score_log_time >= 2.0) or score > 0.15:
                 logger.debug(f"[WakeWord] model={self._model_name} score={score:.3f}")
                 self._last_score_log_time = now
 
             if score < self.wake_threshold:
                 return None
+
+            if cooldown_active:
+                logger.info(
+                    f"[WAKE] DEBOUNCE_SUPPRESSED phrase=\"hey sam\" "
+                    f"score={score:.3f} threshold={self.wake_threshold:.3f} "
+                    f"cooldown_remaining={self._debounce_seconds - (now - self._last_detection_timestamp):.2f}s"
+                )
+                return None
+
+            self._last_detection_timestamp = now
 
             # Stage 1 satisfied: WAKE_CANDIDATE
             self._candidate_count += 1

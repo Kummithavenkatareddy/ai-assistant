@@ -17,7 +17,10 @@ def get_provider(provider_name: Optional[str] = None) -> BaseProvider:
         
     provider_name = provider_name.lower().strip()
     
-    if provider_name in ("local", "local_1", "offline"):
+    if provider_name in ("local_conversation", "qwen3_conversation", "qwen3", "local_chat"):
+        from providers.llm.local_conversation_provider import LocalConversationProvider
+        return LocalConversationProvider()
+    elif provider_name in ("local", "local_1", "offline"):
         from config.settings import get_local_endpoint_1, get_local_model_1
         return LocalProvider(endpoint=get_local_endpoint_1(), default_model=get_local_model_1(), provider_name="local_1")
     elif provider_name == "local_2":

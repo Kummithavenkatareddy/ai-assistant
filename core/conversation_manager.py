@@ -412,8 +412,24 @@ class ConversationManager:
         Unified handler for conversation turns, called by UnifiedInputPipeline.
         Returns the spoken response text.
         """
+        if session_id:
+            try:
+                from core.session.manager import get_session_manager
+                sess = get_session_manager().get_or_create_session(session_id)
+                self.conversation_id = sess.conversation_id
+            except Exception:
+                pass
         res = self.process_message(text, task_store=task_store)
-        return res.get("response", "Understood.")
+        resp_text = res.get("response", "Understood.")
+        if session_id:
+            try:
+                from core.session.manager import get_session_manager
+                sess = get_session_manager().get_or_create_session(session_id)
+                sess.add_history_message("user", text)
+                sess.add_history_message("assistant", resp_text)
+            except Exception:
+                pass
+        return resp_text
 
     def _get_bounded_memories(self, text: str, active_project: str = "global") -> List[str]:
         """

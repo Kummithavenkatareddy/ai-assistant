@@ -16,14 +16,15 @@ class ConfirmationPanelWidget(QWidget):
     Floating or docked confirmation card for pending user approvals.
     """
 
-    sig_confirmed = Signal(str)  # confirmation_id
-    sig_rejected = Signal(str)
-    sig_denied = Signal(str)     # alias for sig_rejected
+    sig_confirmed = Signal(dict)
+    sig_rejected = Signal(dict)
+    sig_denied = Signal(dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setVisible(False)
         self._current_id = None
+        self._current_request_data = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
@@ -76,17 +77,29 @@ class ConfirmationPanelWidget(QWidget):
 
     def show_confirmation(self, confirmation_id: str, prompt: str):
         self._current_id = str(confirmation_id)
+        if not self._current_request_data:
+            self._current_request_data = {
+                "id": str(confirmation_id),
+                "confirmation_id": str(confirmation_id),
+                "prompt": prompt,
+            }
         self.lbl_description.setText(prompt)
         self.setVisible(True)
 
     def display_request(self, request_data: Any):
         """Bridge method matching window.py signal convention."""
         if isinstance(request_data, dict):
+            self._current_request_data = dict(request_data)
             cid = request_data.get("id") or request_data.get("confirmation_id") or "req-1"
             prompt = request_data.get("prompt") or request_data.get("message") or request_data.get("action") or str(request_data)
         else:
             cid = "req-1"
             prompt = str(request_data)
+            self._current_request_data = {
+                "id": cid,
+                "confirmation_id": cid,
+                "prompt": prompt,
+            }
         self.show_confirmation(str(cid), prompt)
 
     def clear_request(self, *args, **kwargs):
@@ -96,26 +109,35 @@ class ConfirmationPanelWidget(QWidget):
     def hide_confirmation(self):
         self.setVisible(False)
         self._current_id = None
+        self._current_request_data = None
 
     def _on_confirm(self):
-        if self._current_id:
+        if self._current_id or self._current_request_data:
+            payload = dict(self._current_request_data or {})
+            payload.setdefault("id", self._current_id or "req-1")
+            payload.setdefault("confirmation_id", self._current_id or "req-1")
+            payload.setdefault("action", "Confirmed")
             try:
                 from core.confirmation_manager import get_confirmation_manager
                 cm = get_confirmation_manager()
-                cm.resolve_confirmation(self._current_id, approved=True)
+                cm.resolve_explicit("CONFIRMED", reason="UI_CONFIRMED")
             except Exception:
                 pass
-            self.sig_confirmed.emit(self._current_id)
+            self.sig_confirmed.emit(payload)
         self.hide_confirmation()
 
     def _on_reject(self):
-        if self._current_id:
+        if self._current_id or self._current_request_data:
+            payload = dict(self._current_request_data or {})
+            payload.setdefault("id", self._current_id or "req-1")
+            payload.setdefault("confirmation_id", self._current_id or "req-1")
+            payload.setdefault("action", "Denied")
             try:
                 from core.confirmation_manager import get_confirmation_manager
                 cm = get_confirmation_manager()
-                cm.resolve_confirmation(self._current_id, approved=False)
+                cm.resolve_explicit("REJECTED", reason="UI_REJECTED")
             except Exception:
                 pass
-            self.sig_rejected.emit(self._current_id)
-            self.sig_denied.emit(self._current_id)
+            self.sig_rejected.emit(payload)
+            self.sig_denied.emit(payload)
         self.hide_confirmation()

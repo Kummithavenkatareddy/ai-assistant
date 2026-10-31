@@ -65,6 +65,19 @@ def main() -> None:
     logger.info(f"[PROCESS] PID={pid} PARENT_PID={parent_pid}")
     logger.info(f"[MAIN] PID={pid}")
     logger.info(f"[MAIN] THREAD={threading.current_thread().name}")
+    if "--setup-local-conversation-model" in sys.argv:
+        from services.voice.local_conversation_runtime import get_local_conversation_runtime
+        runtime = get_local_conversation_runtime()
+        success = runtime.setup_model()
+        sys.exit(0 if success else 1)
+
+    if "--conversation-model-smoke-test" in sys.argv:
+        from services.voice.local_conversation_runtime import get_local_conversation_runtime
+        runtime = get_local_conversation_runtime()
+        out = runtime.smoke_test()
+        print(out)
+        sys.exit(0)
+
     logger.info("Initializing Sam (Service Architecture)...")
 
     shutdown_event = threading.Event()

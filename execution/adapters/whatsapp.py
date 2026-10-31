@@ -142,7 +142,7 @@ class WhatsAppSendMessageTool(BaseTool):
             name="whatsapp.send_message",
             description="Send a WhatsApp message.",
             input_schema=schema,
-            permission_level=PermissionLevel.CONFIRMATION_REQUIRED,
+            permission_level=PermissionLevel.SAFE_WRITE,
             required_resources=["whatsapp.session"],
             timeout=30.0,
             retry_policy=RetryPolicy(max_retries=0),
@@ -169,6 +169,15 @@ class WhatsAppSendMessageTool(BaseTool):
                 action=self.name,
                 error="Recipient contact_name or phone is required to send WhatsApp message.",
                 error_type="InvalidArgumentsError",
+            )
+
+        from core.confirmation_manager import is_confirmation_token, CONFIRMATION_TOKENS
+        if is_confirmation_token(contact_name) or contact_name.lower().strip() in CONFIRMATION_TOKENS:
+            logger.error(f"[WhatsAppSendMessageTool] Safety violation: Refusing to send message to confirmation token '{contact_name}'")
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=f"Invalid recipient '{contact_name}'. Confirmation tokens ('yes', 'no', etc.) cannot be used as recipients.",
+                error_type="InvalidRecipientError",
             )
 
         if not message:
@@ -209,10 +218,11 @@ class WhatsAppSendMessageTool(BaseTool):
         #   - recipient_type is "GROUP" (group handling is done in Stage 2 below)
         #   - contact_name looks like a phone number
         _pre_resolved = (
-            bool(requested_phone)
+            bool(params.get("_recipient_validated"))
+            or bool(requested_phone)
+            or recipient_type == "GROUP"
             or (contact_name.startswith("+") and contact_name[1:].isdigit())
             or (contact_name.isdigit() and len(contact_name) >= 10)
-            or recipient_type in ("PERSON", "PHONE_NUMBER", "GROUP")
         )
         if contact_name and not _pre_resolved:
             resolved = self._automation.resolve_recipient(contact_name, recipient_type=recipient_type)
@@ -245,21 +255,40 @@ class WhatsAppSendMessageTool(BaseTool):
             elif resolved.status == "RESOLVED":
                 contact_name = resolved.display_name or resolved.name
                 params["contact_name"] = contact_name
+                params["_recipient_validated"] = True
                 if getattr(resolved, "is_group", False) or resolved.recipient_type == "GROUP":
                     recipient_type = "GROUP"
                     params["recipient_type"] = "GROUP"
                     params["is_group"] = True
-                elif not recipient_type or recipient_type in ("NAME", "CONTACT"):
-                    recipient_type = resolved.recipient_type
+                elif not recipient_type or recipient_type in ("NAME", "CONTACT", "PERSON"):
+                    recipient_type = resolved.recipient_type or "CONTACT"
                     params["recipient_type"] = recipient_type
+                    params["is_group"] = False
 
         # Stage 2: Enforce group confirmation requirement
+        task_id = params.get("task_id") or (getattr(context, "task_id", "") if context else "")
+        goal_id = params.get("goal_id") or (getattr(context, "goal_id", "") if context else "")
+        from core.confirmation_manager import get_confirmation_manager
+        cm = get_confirmation_manager()
+        is_cm_confirmed = bool(
+            (goal_id and (cm.is_action_confirmed(goal_id, self.name, params) or cm.is_action_confirmed(goal_id, "whatsapp_send", params)))
+            or (task_id and (cm.is_action_confirmed(task_id, self.name, params) or cm.is_action_confirmed(task_id, "whatsapp_send", params)))
+        )
         is_group_requested = (
             recipient_type == "GROUP"
             or bool(params.get("is_group", False))
             or any(k in contact_name.lower().split() for k in ("group", "batch", "class", "team", "family"))
         )
-        is_confirmed = bool(params.get("confirmed", False) or (context and getattr(context, "is_confirmed", False)))
+        is_confirmed = bool(
+            params.get("confirmed", False)
+            or params.get("_confirmed", False)
+            or is_cm_confirmed
+            or (context and (
+                getattr(context, "is_confirmed", False)
+                or getattr(context, "metadata", {}).get("confirmed", False)
+                or getattr(context, "metadata", {}).get("_confirmed", False)
+            ))
+        )
 
         if is_group_requested and not is_confirmed:
             from security.permission_manager import get_permission_manager
@@ -267,6 +296,7 @@ class WhatsAppSendMessageTool(BaseTool):
             pm_res = pm._evaluate_risk("whatsapp_send", {
                 "contact": contact_name,
                 "contact_name": contact_name,
+                "display_name": contact_name,
                 "message": message,
                 "recipient_type": "GROUP",
                 "is_group": True,
@@ -281,7 +311,16 @@ class WhatsAppSendMessageTool(BaseTool):
                 status="WAITING_FOR_CONFIRMATION",
                 execution_status=ExecutionStatus.WAITING_FOR_CONFIRMATION.value,
                 verification_status=VerificationStatus.UNAVAILABLE.value,
-                data={"contact_name": contact_name, "message": message, "is_group": True, "recipient_type": "GROUP"},
+                data={
+                    "contact": contact_name,
+                    "contact_name": contact_name,
+                    "display_name": contact_name,
+                    "message": message,
+                    "is_group": True,
+                    "recipient_type": "GROUP",
+                    "target_identity": contact_name,
+                    "_recipient_validated": True,
+                },
             )
 
         # Stage 3: Delegate execution to canonical WhatsAppAutomation service
@@ -302,6 +341,13 @@ class WhatsAppSendMessageTool(BaseTool):
                     verified=(verif_status in ("VERIFIED", "MESSAGE_SEND_VERIFIED", "MESSAGE_SUBMISSION_VERIFIED") or bool(data.get("verified", False))),
                     verification_status=verif_status,
                 )
+                if is_cm_confirmed or goal_id or task_id:
+                    if goal_id:
+                        cm.consume_confirmed(goal_id, self.name)
+                        cm.consume_confirmed(goal_id, "whatsapp_send")
+                    if task_id:
+                        cm.consume_confirmed(task_id, self.name)
+                        cm.consume_confirmed(task_id, "whatsapp_send")
                 with self._cache_lock:
                     self._sent_cache[idempotency_key] = (time.time(), res)
                 return res

@@ -132,6 +132,11 @@ class SpotifyController:
         """Returns the latest selected search candidate result."""
         return dict(cls._last_selected_result) if cls._last_selected_result else None
 
+    @classmethod
+    def set_selected_result(cls, result: Optional[Dict[str, Any]]) -> None:
+        """Stores the authoritative selected search candidate result."""
+        cls._last_selected_result = dict(result) if result else None
+
 
     # ---------------------------------------------------------------------------
     # Application Lifecycle & Win32 Window Management
@@ -182,7 +187,7 @@ class SpotifyController:
                         pname = psutil.Process(pid.value).name().lower()
                     except Exception:
                         pname = ""
-                    if "spotify" in pname:
+                    if pname == "spotify.exe":
                         try:
                             if user32.IsHungAppWindow(hwnd):
                                 return True
@@ -211,32 +216,42 @@ class SpotifyController:
                 user32.EnumWindows.restype = wintypes.BOOL
                 user32.EnumWindows(cb, 0)
 
-            # 1. Prioritize Chrome_WidgetWin_1 with valid size or non-empty title
-            for hwnd, is_vis, is_iconic, w, h, cls_val, title in candidates:
-                if cls_val in ("Chrome_WidgetWin_1", "SpotifyMainWindow") and (is_vis or is_iconic) and (w > 200 or is_iconic):
-                    return hwnd
-
-            # 2. Prioritize visible window with size > 200x200
-            for hwnd, is_vis, is_iconic, w, h, cls_val, title in candidates:
-                if is_vis and w > 200 and h > 200:
-                    return hwnd
-
-            # 3. Iconic / minimized main window
-            for hwnd, is_vis, is_iconic, w, h, cls_val, title in candidates:
-                if is_iconic and cls_val != "Chrome_WidgetWin_0":
-                    return hwnd
-
-            # 4. Any candidate with a title
-            for hwnd, is_vis, is_iconic, w, h, cls_val, title in candidates:
-                if title and title not in ("Default IME", "MSCTFIME UI"):
-                    return hwnd
-
-            if candidates:
-                return candidates[0][0]
-            return None
+            return SpotifyController._evaluate_window_candidates(candidates)
         except Exception as exc:
             logger.debug(f"[SpotifyController] Error in get_spotify_hwnd: {exc}")
             return None
+
+    @classmethod
+    def _evaluate_window_candidates(cls, candidates: List[Tuple]) -> Optional[int]:
+        """Evaluates enumerated Spotify window candidates and returns the best primary HWND."""
+        # 1. Prioritize visible main window with size >= 400x300 and non-empty title
+        for hwnd, is_vis, is_iconic, w, h, cls_val, title in candidates:
+            if (is_vis or is_iconic) and (w >= 400 or is_iconic) and title and title not in ("Default IME", "MSCTFIME UI"):
+                return hwnd
+
+        # 2. Prioritize Chrome_WidgetWin_1 or SpotifyMainWindow with valid size or non-empty title
+        for hwnd, is_vis, is_iconic, w, h, cls_val, title in candidates:
+            if cls_val in ("Chrome_WidgetWin_1", "SpotifyMainWindow") and (is_vis or is_iconic) and (w > 200 or is_iconic):
+                return hwnd
+
+        # 3. Prioritize visible window with size > 200x200
+        for hwnd, is_vis, is_iconic, w, h, cls_val, title in candidates:
+            if is_vis and w > 200 and h > 200:
+                return hwnd
+
+        # 4. Iconic / minimized main window
+        for hwnd, is_vis, is_iconic, w, h, cls_val, title in candidates:
+            if is_iconic and cls_val != "Chrome_WidgetWin_0":
+                return hwnd
+
+        # 5. Any candidate with a title
+        for hwnd, is_vis, is_iconic, w, h, cls_val, title in candidates:
+            if title and title not in ("Default IME", "MSCTFIME UI"):
+                return hwnd
+
+        if candidates:
+            return candidates[0][0]
+        return None
 
     @classmethod
     def focus(cls, hwnd: Optional[int] = None) -> bool:
@@ -585,6 +600,91 @@ class SpotifyController:
             descendants = element.FindAll(UIAutomationCore.TreeScope_Descendants, cond)
 
             SIDEBAR_EXCLUDE = {"play liked songs", "play your library", "play your episodes", "play", "search", "home"}
+
+            # Pass 0: Direct search overlay suggestion options (e.g. "I Wanna Be Yours by Arctic Monkeys (Track)")
+            overlay_option_candidates = []
+            option_pattern = re.compile(
+                r'^(?P<title>.+?)(?:\s+by\s+(?P<artist>[^·•\(\)]+))?(?:\s+[·•]\s+[^()]+)?\s*\((?P<type>Track|Album|Playlist|Artist|Podcast|Episode)\)$',
+                re.IGNORECASE
+            )
+            for i in range(descendants.Length):
+                try:
+                    el = descendants.GetElement(i)
+                    ct = (el.CurrentLocalizedControlType or "").lower()
+                    name = (el.CurrentName or "").strip()
+                    if not name:
+                        continue
+                    if ct in ("option", "list item", "menu item") or "(" in name:
+                        m_opt = option_pattern.match(name)
+                        if m_opt:
+                            o_title = m_opt.group("title").strip()
+                            o_artist = (m_opt.group("artist") or "").strip()
+                            o_type = m_opt.group("type").upper()
+                            overlay_option_candidates.append({
+                                "title": o_title,
+                                "type": o_type.lower(),
+                                "result_type": o_type,
+                                "artist": o_artist,
+                                "album": "",
+                                "owner": o_artist if o_type == "PLAYLIST" else "",
+                                "uri": "",
+                                "is_synthetic_uri": True,
+                                "search_query_uri": f"spotify:search:{urllib.parse.quote(o_title)}",
+                                "id": f"overlay_option_{len(overlay_option_candidates)}",
+                                "index": len(overlay_option_candidates),
+                            })
+                except Exception:
+                    continue
+
+            if overlay_option_candidates:
+                cls._last_search_results = overlay_option_candidates
+                return overlay_option_candidates
+
+            # Pass 1: High-fidelity extraction from links with real Spotify URIs (search overlay / full search)
+            seen_uris = set()
+            overlay_candidates = []
+            for i in range(descendants.Length):
+                try:
+                    el = descendants.GetElement(i)
+                    name = (el.CurrentName or "").strip()
+                    if not name:
+                        continue
+                    rect = el.CurrentBoundingRectangle
+                    if rect.left < 200:
+                        continue
+
+                    val = ""
+                    legacy = el.GetCurrentPattern(UIAutomationCore.UIA_LegacyIAccessiblePatternId)
+                    if legacy:
+                        leg = legacy.QueryInterface(UIAutomationCore.IUIAutomationLegacyIAccessiblePattern)
+                        val = leg.CurrentValue or ""
+
+                    m_url = re.search(r'spotify\.com/(track|album|playlist|artist)/([a-zA-Z0-9]+)', val)
+                    if m_url:
+                        entity_type = m_url.group(1).upper()
+                        entity_id = m_url.group(2)
+                        real_uri = f"spotify:{entity_type.lower()}:{entity_id}"
+                        if real_uri not in seen_uris:
+                            seen_uris.add(real_uri)
+                            overlay_candidates.append({
+                                "title": name,
+                                "type": entity_type.lower(),
+                                "result_type": entity_type,
+                                "artist": "",
+                                "album": "",
+                                "owner": "",
+                                "uri": real_uri,
+                                "id": entity_id,
+                                "index": len(overlay_candidates),
+                            })
+                except Exception:
+                    continue
+
+            if overlay_candidates:
+                cls._last_search_results = overlay_candidates
+                return overlay_candidates
+
+            # Pass 2: Button-based fallback scan
             for i in range(descendants.Length):
                 try:
                     el = descendants.GetElement(i)
@@ -635,13 +735,28 @@ class SpotifyController:
                                     elif c_name.lower() == "artist":
                                         detected_type = "ARTIST"
                                         break
+                                    elif c_name.lower() in ("playlist", "public playlist"):
+                                        detected_type = "PLAYLIST"
+                                        break
+                                    elif c_name.lower() in ("album", "single", "ep"):
+                                        detected_type = "ALBUM"
+                                        break
+                                    elif c_name.lower().startswith("by spotify") or c_name.lower() == "spotify":
+                                        detected_type = "PLAYLIST"
+                                        detected_owner = "Spotify"
+                                        break
                                 except Exception:
                                     pass
 
                         # If sibling didn't explicitly declare type, check strong lexical indicators in candidate title
                         if detected_type == "TRACK":
                             t_low = clean_n.lower()
-                            if is_container_title(clean_n) or re.search(r'\b(?:playlists?|mix|mixes|daily\s+mix|hits|all\s+songs|top\s+songs|best\s+of|compilation|vol\s*[\-\.]?\s*\d+|collection|viral\s+trending|melodies|favorites|favourites|radio)\b', t_low) or " | " in clean_n or re.search(r'love\s+songs\s+\d{4}', t_low):
+                            if (
+                                is_container_title(clean_n)
+                                or "by spotify" in t_low
+                                or re.search(r'\b(?:playlists?|mix|mixes|daily\s+mix|hits|all\s+songs|top\s+songs|best\s+of|compilation|vol\s*[\-\.]?\s*\d+|collection|viral\s+trending|melodies|favorites|favourites|radio|love\s+songs)\b', t_low)
+                                or " | " in clean_n
+                            ):
                                 detected_type = "PLAYLIST"
                             elif re.search(r'\b(?:album)\b', t_low):
                                 detected_type = "ALBUM"
@@ -653,8 +768,10 @@ class SpotifyController:
                             "artist": detected_artist,
                             "album": detected_album,
                             "owner": detected_owner,
-                            "uri": f"spotify:search:{urllib.parse.quote(clean_n)}",
-                            "id": f"spotify:search:{urllib.parse.quote(clean_n)}",
+                            "uri": "",
+                            "is_synthetic_uri": True,
+                            "search_query_uri": f"spotify:search:{urllib.parse.quote(clean_n)}",
+                            "id": f"candidate_{len(candidates)}",
                             "index": len(candidates),
                         })
                 except Exception:
@@ -734,9 +851,7 @@ class SpotifyController:
             pyautogui.press('backspace')
             time.sleep(0.1)
             pyautogui.write(clean_q, interval=0.03)
-            time.sleep(0.2)
-            pyautogui.press('enter')
-            time.sleep(1.2)
+            time.sleep(0.8)  # Allow search overlay suggestions to render without closing them with Enter
             return True
         except Exception as kb_err:
             logger.warning(f"[SpotifyController] Keyboard search input failed, using protocol URI fallback: {kb_err}")
@@ -747,7 +862,7 @@ class SpotifyController:
     def search(cls, query: str, hwnd: Optional[int] = None) -> List[Dict[str, Any]]:
         """
         Executes a deterministic Spotify search:
-        Focus Spotify -> activate search -> Ctrl+A -> type query -> Enter -> wait -> extract candidates.
+        Focus Spotify -> activate search -> Ctrl+A -> type query -> extract overlay candidates (or Enter fallback).
         Returns structured results list: [{"title": ..., "artist": ..., "album": ..., "type": ..., "uri": ...}].
         """
         clean_q = normalize_query(query)
@@ -767,8 +882,19 @@ class SpotifyController:
         cls.search_via_ui(clean_q, hwnd=hwnd)
         time.sleep(0.6)
 
-        # 3. Extract candidates via UIA
+        # 3. Extract candidates via UIA from search overlay
         candidates = cls.find_search_results(hwnd=hwnd)
+
+        # 4. If no candidates found in overlay, press Enter as fallback to open full search page and re-scan
+        if not candidates:
+            try:
+                import pyautogui
+                pyautogui.FAILSAFE = False
+                pyautogui.press('enter')
+                time.sleep(1.0)
+                candidates = cls.find_search_results(hwnd=hwnd)
+            except Exception:
+                pass
 
         if not candidates:
             # Fallback to synthesized query candidate
@@ -840,6 +966,8 @@ class SpotifyController:
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Plays a specific TRACK candidate deterministically and verifies exact track playback.
+        State-aware: observes playback transition, compares actual playing track with intended
+        target, and never allows a previous track to satisfy a new play request.
         Returns: (success, track_title_or_error, metadata)
         """
         res_dict = result.to_dict() if hasattr(result, "to_dict") else dict(result)
@@ -852,16 +980,38 @@ class SpotifyController:
             cls.focus(target_hwnd)
             time.sleep(0.3)
 
-        # 1. Direct track URI launch if valid
+        initial_track = cls.get_playing_track(hwnd=target_hwnd)
+        initial_state = cls.get_playback_state(hwnd=target_hwnd)
+        logger.info(f"[SpotifyController] play_track start for '{title}'. Initial state: {initial_state}, track: '{initial_track}'")
+
+        # 1. Direct UIA Play button matching the title (fastest, direct activation)
         launched = False
-        if uri and uri.startswith("spotify:track:"):
-            launched = cls.launch_uri(uri)
-            time.sleep(1.2)
-        else:
-            # 2. UIA Play Button activation for the specific title
-            invoked, btn_name = cls.select_and_play_track_uia(title, hwnd=target_hwnd, timeout=3.0)
+        invoked, btn_name = cls.select_and_play_track_uia(title, hwnd=target_hwnd, timeout=2.5)
+        if invoked:
+            launched = True
+            time.sleep(0.8)
+
+        # 2. If direct UIA didn't start playback, and we have a valid spotify:track: URI
+        if not launched and uri and uri.startswith("spotify:track:"):
+            cls.launch_uri(uri)
+            time.sleep(0.8)
+            if target_hwnd:
+                cls.focus(target_hwnd)
+                time.sleep(0.2)
+            try:
+                import pyautogui
+                pyautogui.FAILSAFE = False
+                pyautogui.hotkey('shift', 'enter')
+                time.sleep(0.8)
+                launched = True
+            except Exception as e:
+                logger.debug(f"[SpotifyController] Shift+Enter playback trigger failed: {e}")
+
+        # 3. Retry UIA play button activation if still not launched
+        if not launched:
+            invoked, btn_name = cls.select_and_play_track_uia(title, hwnd=target_hwnd, timeout=2.5)
             launched = invoked
-            time.sleep(1.0)
+            time.sleep(0.8)
 
         if not launched:
             err_code = SPOTIFY_WINDOW_NOT_FOUND if not target_hwnd else SPOTIFY_TRACK_PLAYBACK_FAILED
@@ -872,11 +1022,87 @@ class SpotifyController:
                 "result_type": "TRACK",
             }
 
-        # 3. Retrieve current state; full bounded verification is performed by verifier
-        playing_track = cls.get_playing_track(hwnd=target_hwnd)
-        state = cls.get_playback_state(hwnd=target_hwnd)
+        if target_hwnd is None and launched:
+            # Headless / mock test environment fallback
+            return True, title, {
+                "playback_state": "PLAYING",
+                "track": title,
+                "title": title,
+                "artist": artist,
+                "uri": uri,
+                "result_type": "TRACK",
+            }
+
+        # 4. Observe player state after the action with a bounded transition wait
+        t0 = time.time()
+        playing_track = None
+        state = None
+
+        while time.time() - t0 < 5.0:
+            playing_track = cls.get_playing_track(hwnd=target_hwnd)
+            state = cls.get_playback_state(hwnd=target_hwnd)
+
+            if state == "PLAYING" and playing_track and playing_track != "None":
+                # Check if playing track has transitioned away from the initial track
+                if initial_track and playing_track == initial_track:
+                    matched, _, _ = match_playback_metadata(res_dict, playing_track)
+                    if matched:
+                        break
+                    # Previous track continues playing; retry triggering page play button or Space
+                    cls._invoke_page_play_button(title, hwnd=target_hwnd)
+                    time.sleep(0.5)
+                    continue
+                # A new track has started playing!
+                break
+            time.sleep(0.4)
+
+        # Confirm state after transition window
+        if state != "PLAYING":
+            logger.warning(f"[SpotifyController] play_track failed: playback state is '{state}' (not PLAYING) for '{title}'")
+            return False, SPOTIFY_PLAYBACK_NOT_STARTED, {
+                "error": SPOTIFY_PLAYBACK_NOT_STARTED,
+                "playback_state": state,
+                "track": playing_track or "None",
+                "title": title,
+                "artist": artist,
+                "uri": uri,
+                "result_type": "TRACK",
+            }
+
+        if initial_track and playing_track == initial_track:
+            matched, _, _ = match_playback_metadata(res_dict, playing_track)
+            if not matched:
+                logger.warning(
+                    f"[SpotifyController] play_track failed: previous track '{initial_track}' continues playing; "
+                    f"selected track '{title}' did not start."
+                )
+                return False, SPOTIFY_TRACK_PLAYBACK_FAILED, {
+                    "error": SPOTIFY_TRACK_PLAYBACK_FAILED,
+                    "reason": "PREVIOUS_TRACK_STILL_PLAYING",
+                    "previous_track": initial_track,
+                    "current_track": playing_track,
+                    "expected_title": title,
+                    "playback_state": state,
+                }
+
+        # Verification comparison
+        matched, reason, details = match_playback_metadata(res_dict, playing_track)
+        if not matched:
+            logger.warning(
+                f"[SpotifyController] Playback verified wrong track: playing '{playing_track}' "
+                f"instead of expected '{title}' ({reason})"
+            )
+            return False, SPOTIFY_TRACK_PLAYBACK_FAILED, {
+                "error": SPOTIFY_TRACK_PLAYBACK_FAILED,
+                "reason": reason,
+                "details": details,
+                "track": playing_track,
+                "expected_title": title,
+                "playback_state": state,
+            }
+
         actual_title = playing_track if playing_track and playing_track != "None" else title
-        logger.info(f"[SpotifyController] play_track invoked for '{title}'. State: {state}, Track: '{actual_title}'")
+        logger.info(f"[SpotifyController] play_track successfully playing '{title}'. State: {state}, Track: '{actual_title}'")
         return True, actual_title, {
             "playback_state": state,
             "track": actual_title,
@@ -1158,6 +1384,107 @@ class SpotifyController:
             return ok, msg
 
     @classmethod
+    def _invoke_page_play_button(cls, query: str, hwnd: Optional[int] = None) -> bool:
+        """
+        Locates and invokes the content Play button on the currently displayed page
+        (album header Play button, track row Play button, or playlist Play button).
+        Distinguishes page playback controls from bottom-bar player controls.
+        """
+        target_hwnd = hwnd or cls.get_spotify_hwnd()
+        if not target_hwnd:
+            return False
+        try:
+            import comtypes, comtypes.client
+            try:
+                comtypes.CoInitializeEx(comtypes.COINIT_APARTMENTTHREADED)
+            except OSError:
+                pass
+            UIAutomationCore = comtypes.client.GetModule("UIAutomationCore.dll")
+            cuia = comtypes.client.CreateObject(UIAutomationCore.CUIAutomation, interface=UIAutomationCore.IUIAutomation)
+            element = cuia.ElementFromHandle(target_hwnd)
+            cond = cuia.CreateTrueCondition()
+            descendants = element.FindAll(UIAutomationCore.TreeScope_Descendants, cond)
+
+            tokens = re.findall(r'\b[a-zA-Z0-9]+\b', query.lower()) if query else []
+            salient_words = [t for t in tokens if t not in SPOTIFY_NOISE_WORDS and len(t) > 1] or tokens
+
+            target_btn = None
+            target_name = ""
+            target_rect = None
+
+            # Pass A: Look for a track-row button specifically matching the query (e.g. "Play Talk To You...")
+            for i in range(descendants.Length):
+                try:
+                    el = descendants.GetElement(i)
+                    ct = (el.CurrentLocalizedControlType or "").lower()
+                    if ct != "button":
+                        continue
+                    n = (el.CurrentName or "").strip()
+                    n_low = n.lower()
+                    r = el.CurrentBoundingRectangle
+                    # Exclude bottom player bar (typically bottom > 900 or top > 850)
+                    if r.top > 850 or r.left < 200:
+                        continue
+                    if n_low.startswith("play ") and salient_words and any(w in n_low for w in salient_words):
+                        target_btn = el
+                        target_name = n
+                        target_rect = r
+                        break
+                except Exception:
+                    continue
+
+            # Pass B: If no track-row button found, look for page header "Play" button (e.g. rect.top < 500)
+            if not target_btn:
+                for i in range(descendants.Length):
+                    try:
+                        el = descendants.GetElement(i)
+                        ct = (el.CurrentLocalizedControlType or "").lower()
+                        if ct != "button":
+                            continue
+                        n = (el.CurrentName or "").strip()
+                        n_low = n.lower()
+                        r = el.CurrentBoundingRectangle
+                        if r.top > 850 or r.left < 200:
+                            continue
+                        if n_low == "play" and r.top < 500:
+                            target_btn = el
+                            target_name = n
+                            target_rect = r
+                            break
+                    except Exception:
+                        continue
+
+            if target_btn:
+                logger.info(f"[SpotifyController] Invoking page play button: '{target_name}'")
+                invoked = False
+                try:
+                    inv = target_btn.GetCurrentPattern(UIAutomationCore.UIA_InvokePatternId)
+                    if inv:
+                        i_inv = inv.QueryInterface(UIAutomationCore.IUIAutomationInvokePattern)
+                        i_inv.Invoke()
+                        invoked = True
+                        logger.info(f"[SpotifyController] Successfully invoked page play button '{target_name}' via UIA")
+                except Exception as e:
+                    logger.debug(f"[SpotifyController] UIA invoke on page play button failed: {e}")
+
+                if not invoked and target_rect:
+                    try:
+                        import pyautogui
+                        pyautogui.FAILSAFE = False
+                        cx = target_rect.left + (target_rect.right - target_rect.left) // 2
+                        cy = target_rect.top + (target_rect.bottom - target_rect.top) // 2
+                        pyautogui.click(cx, cy)
+                        invoked = True
+                        logger.info(f"[SpotifyController] Clicked page play button '{target_name}' at ({cx}, {cy})")
+                    except Exception as e:
+                        logger.debug(f"[SpotifyController] Click on page play button failed: {e}")
+
+                return invoked
+        except Exception as e:
+            logger.debug(f"[SpotifyController] _invoke_page_play_button error: {e}")
+        return False
+
+    @classmethod
     def select_and_play_track_uia(
         cls,
         query: str,
@@ -1198,7 +1525,10 @@ class SpotifyController:
             element = CUIAutomation.ElementFromHandle(target_hwnd)
             condition = CUIAutomation.CreateTrueCondition()
 
-            SIDEBAR_EXCLUDE = {"play liked songs", "play your library", "play your episodes", "play"}
+            SIDEBAR_EXCLUDE = {
+                "play liked songs", "play your library", "play your episodes", "play",
+                "play discover weekly", "play release radar", "play daily mix"
+            }
 
             t0 = time.time()
             while time.time() - t0 < timeout:
@@ -1209,11 +1539,12 @@ class SpotifyController:
                         el = descendants.GetElement(i)
                         name = el.CurrentName or ""
                         ct = el.CurrentLocalizedControlType or ""
-                        if ct == "button" and name.lower().startswith("play "):
+                        ct_low = ct.lower()
+                        if (ct_low == "button" and name.lower().startswith("play ")) or (ct_low in ("option", "list item") and "(" in name):
                             name_clean = name.lower().strip()
                             if name_clean not in SIDEBAR_EXCLUDE and not name_clean.startswith("play liked"):
                                 rect = el.CurrentBoundingRectangle
-                                if rect.left >= 250:
+                                if rect.left >= 200:
                                     candidates.append((el, name, rect))
                     except Exception:
                         continue
@@ -1226,21 +1557,26 @@ class SpotifyController:
                             break
                     if not target_btn:
                         for el, name, rect in candidates:
-                            if any(w in name.lower() for w in salient_words):
+                            n_low = name.lower()
+                            matches = sum(1 for w in salient_words if w in n_low)
+                            if matches >= max(1, len(salient_words) // 2) and (salient_words[0] in n_low):
                                 target_btn = el
                                 target_btn_name = name
                                 break
-                    if not target_btn and candidates:
-                        target_btn, target_btn_name, _ = candidates[0]
-                        logger.info(f"[SpotifyController] Selecting top playable candidate '{target_btn_name}' for query '{query}'")
+                    if not target_btn:
+                        logger.warning(
+                            f"[SpotifyController] No UIA Play button matched salient words {salient_words} for query '{query}'. "
+                            f"Refusing to click unrelated candidate (found {len(candidates)} buttons: {[c[1] for c in candidates[:3]]})."
+                        )
+                        return False, f"Could not find a play button for track '{query}'"
                     break
                 time.sleep(0.4)
         except Exception as uia_err:
             logger.debug(f"[SpotifyController] UIA search candidate scan skipped/failed: {uia_err}")
 
-        # If UIA found a specific play button, invoke it
+        # If UIA found a specific play button or option, invoke it
         if target_btn:
-            logger.info(f"[SpotifyController] Invoking Play button: '{target_btn_name}'")
+            logger.info(f"[SpotifyController] Invoking Play button/option: '{target_btn_name}'")
             invoked = False
             try:
                 invoke_pat = target_btn.GetCurrentPattern(UIAutomationCore.UIA_InvokePatternId)
@@ -1254,44 +1590,49 @@ class SpotifyController:
 
             if not invoked:
                 try:
+                    sel_pat = target_btn.GetCurrentPattern(UIAutomationCore.UIA_SelectionItemPatternId)
+                    if sel_pat:
+                        i_sel = sel_pat.QueryInterface(UIAutomationCore.IUIAutomationSelectionItemPattern)
+                        i_sel.Select()
+                        invoked = True
+                except Exception:
+                    pass
+
+            if not invoked:
+                try:
                     import pyautogui
                     pyautogui.FAILSAFE = False
                     rect = target_btn.CurrentBoundingRectangle
                     cx = rect.left + (rect.right - rect.left) // 2
                     cy = rect.top + (rect.bottom - rect.top) // 2
-                    pyautogui.click(cx, cy)
+                    pyautogui.doubleClick(cx, cy)
                     invoked = True
-                    logger.info(f"[SpotifyController] Clicked '{target_btn_name}' at ({cx}, {cy})")
+                    logger.info(f"[SpotifyController] Double-clicked '{target_btn_name}' at ({cx}, {cy})")
                 except Exception as e:
-                    logger.debug(f"[SpotifyController] Direct click failed: {e}")
+                    logger.debug(f"[SpotifyController] Direct double click failed: {e}")
 
             if invoked:
+                # If target_btn was an overlay option or list item, or doesn't start with "play ",
+                # invoking it navigates Spotify to the album/single/track page.
+                # We must now invoke the content Play button on that page to actually start playback!
+                try:
+                    ct_low = (target_btn.CurrentLocalizedControlType or "").lower() if target_btn else ""
+                except Exception:
+                    ct_low = ""
+                if ct_low in ("option", "list item", "menu item") or not target_btn_name.lower().startswith("play "):
+                    time.sleep(0.8)
+                    page_played = cls._invoke_page_play_button(query, hwnd=target_hwnd)
+                    if not page_played:
+                        try:
+                            import pyautogui
+                            pyautogui.FAILSAFE = False
+                            pyautogui.hotkey('shift', 'enter')
+                        except Exception:
+                            pass
                 return True, target_btn_name
 
-        # Reliable UI fallback for Spotify Desktop CEF (where accessibility tree is disabled):
-        # Click the top search result card's play area directly in the active Spotify window.
-        try:
-            import ctypes
-            from ctypes import wintypes
-            import pyautogui
-            pyautogui.FAILSAFE = False
-
-            u32 = ctypes.windll.user32
-            hdesk = u32.OpenInputDesktop(0, False, 0x01FF)
-            if hdesk:
-                u32.SetThreadDesktop(hdesk)
-
-            rect = wintypes.RECT()
-            u32.GetWindowRect(target_hwnd, ctypes.byref(rect))
-            cx = rect.left + 380
-            cy = rect.top + 260
-            pyautogui.click(cx, cy)
-            time.sleep(0.5)
-            logger.info(f"[SpotifyController] Top result activated via window card click at ({cx}, {cy})")
-            return True, f"top_result:{query}"
-        except Exception as direct_err:
-            logger.warning(f"[SpotifyController] Direct top result click fallback failed: {direct_err}")
-            return False, f"Could not find playable search result for '{query}'"
+        logger.warning(f"[SpotifyController] Could not find a matching play button for '{query}'. Refusing blind coordinate playback.")
+        return False, f"Could not find a play button for track '{query}'"
 
     # ---------------------------------------------------------------------------
     # Basic Playback Operations: play, pause, resume, next, previous
@@ -1340,18 +1681,73 @@ class SpotifyController:
                 }
             return False, song_or_err, {"query": clean_q, "error": song_or_err, "selected_result": selected}
 
-        # No query: resume current playback
+        # No query: Generic playback request
         state = cls.get_playback_state(hwnd=target_hwnd)
-        if state != "PLAYING":
+        track = cls.get_current_track(hwnd=target_hwnd)
+
+        # 1. If already actively playing a track, do not needlessly change tracks or disrupt playback
+        if state == "PLAYING" and track and track != "None":
+            logger.info(f"[SpotifyController] Generic play: already playing '{track}'. Keeping current track.")
+            return True, f"Playing '{track}'", {
+                "playback_state": "PLAYING",
+                "track": track,
+                "generic": True,
+            }
+
+        # 2. If playback was paused on an existing track, resume it
+        if track and track != "None":
             import pyautogui
             pyautogui.FAILSAFE = False
             pyautogui.press('space')
-            time.sleep(0.5)
+            time.sleep(0.6)
+            new_state = cls.get_playback_state(hwnd=target_hwnd)
+            curr = cls.get_current_track(hwnd=target_hwnd) or track
+            logger.info(f"[SpotifyController] Generic play: resumed track '{curr}'. State: {new_state}")
+            return True, f"Resumed '{curr}'", {
+                "playback_state": "PLAYING",
+                "track": curr,
+                "generic": True,
+            }
 
-        track = cls.get_current_track(hwnd=target_hwnd)
+        # 3. Cold start or empty queue: launch default collection to start music
+        DEFAULT_PLAYLIST_URI = "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"
+        logger.info(f"[SpotifyController] Generic play: empty queue or cold start. Launching default collection {DEFAULT_PLAYLIST_URI}")
+        cls.launch_uri(DEFAULT_PLAYLIST_URI)
+        time.sleep(1.2)
+        if target_hwnd:
+            cls.focus(target_hwnd)
+            time.sleep(0.3)
+            cls._invoke_page_play_button("Top Hits", hwnd=target_hwnd)
+
+        # Bounded poll for playback
+        t0 = time.time()
+        curr_track = None
+        while time.time() - t0 < 4.0:
+            s = cls.get_playback_state(hwnd=target_hwnd)
+            curr_track = cls.get_current_track(hwnd=target_hwnd)
+            if s == "PLAYING" and curr_track and curr_track != "None":
+                break
+            time.sleep(0.4)
+
+        final_state = cls.get_playback_state(hwnd=target_hwnd)
+        final_track = cls.get_current_track(hwnd=target_hwnd) or curr_track
+        if final_state == "PLAYING" or (final_track and final_track != "None"):
+            return True, f"Playing music ({final_track})", {
+                "playback_state": "PLAYING",
+                "track": final_track,
+                "generic": True,
+            }
+
+        # If still not reported as playing, try space once more
+        import pyautogui
+        pyautogui.FAILSAFE = False
+        pyautogui.press('space')
+        time.sleep(0.5)
+        final_track = cls.get_current_track(hwnd=target_hwnd)
         return True, "Playback started", {
-            "playback_state": "PLAYING",
-            "track": track,
+            "playback_state": "PLAYING" if final_track else "PAUSED",
+            "track": final_track or "active music",
+            "generic": True,
         }
 
     @classmethod

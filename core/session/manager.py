@@ -35,10 +35,19 @@ class SessionManager:
         with self._lock:
             return self._active_session_id
 
-    def create_session(self, session_id: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None) -> SessionContext:
+    def create_session(
+        self,
+        session_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SessionContext:
         """Create a new session and set as active."""
         sid = session_id or generate_session_id()
-        ctx = SessionContext(session_id=sid, metadata=metadata or {})
+        ctx = SessionContext(
+            session_id=sid,
+            conversation_id=conversation_id or "",
+            metadata=metadata or {},
+        )
         with self._lock:
             self._sessions[sid] = ctx
             self._active_session_id = sid
@@ -51,12 +60,19 @@ class SessionManager:
             sid = session_id or self._active_session_id
             return self._sessions.get(sid)
 
-    def get_or_create_session(self, session_id: Optional[str] = None) -> SessionContext:
+    def get_or_create_session(
+        self,
+        session_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> SessionContext:
         """Get existing session or create if missing."""
         with self._lock:
             sid = session_id or self._active_session_id
             if sid not in self._sessions:
-                self._sessions[sid] = SessionContext(session_id=sid)
+                self._sessions[sid] = SessionContext(
+                    session_id=sid,
+                    conversation_id=conversation_id or "",
+                )
             return self._sessions[sid]
 
     def start_turn(
@@ -64,33 +80,66 @@ class SessionManager:
         user_input: str,
         session_id: Optional[str] = None,
         correlation_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+        source: str = "TEXT",
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> TurnContext:
         """Start a new turn in the given session."""
         with self._lock:
             session = self.get_or_create_session(session_id)
-            turn = session.create_turn(user_input=user_input, correlation_id=correlation_id)
+            turn = session.create_turn(
+                user_input=user_input,
+                correlation_id=correlation_id,
+                turn_id=turn_id,
+                source=source,
+                metadata=metadata,
+            )
             return turn
 
     def complete_turn(
         self,
         turn_id: str,
         response_text: str = "",
+        response_status: str = "COMPLETED",
+        task_id: Optional[str] = None,
         graph_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        commit_to_history: bool = True,
     ) -> Optional[TurnContext]:
-        """Complete a turn and store its final response."""
+        """Complete a turn and store its final response and status."""
         with self._lock:
             session = self.get_session(session_id)
             if not session:
                 return None
-            for turn in session.recent_turns:
-                if turn.turn_id == turn_id:
-                    turn.completed = True
-                    turn.response_text = response_text
-                    if graph_id:
-                        turn.graph_id = graph_id
-                    return turn
-            return None
+            return session.complete_turn(
+                turn_id=turn_id,
+                response_text=response_text,
+                response_status=response_status,
+                task_id=task_id,
+                graph_id=graph_id,
+                commit_to_history=commit_to_history,
+            )
+
+    def create_generation(self, session_id: str, turn_id: str) -> Tuple[str, Any]:
+        """Creates and tracks a new active generation for the session."""
+        with self._lock:
+            session = self.get_or_create_session(session_id)
+            return session.create_generation(turn_id)
+
+    def invalidate_generation(self, session_id: str, turn_id: Optional[str] = None, reason: str = "Barge-in detected") -> None:
+        """Invalidates active generation and requests cooperative cancellation."""
+        with self._lock:
+            session = self.get_session(session_id)
+            if session:
+                session.invalidate_generation(turn_id, reason)
+
+    def is_generation_valid(self, session_id: str, turn_id: str, generation_id: Optional[str] = None) -> bool:
+        """Authoritatively verifies whether a generated response is still current and valid."""
+        with self._lock:
+            session = self.get_session(session_id)
+            if not session:
+                return False
+            return session.is_generation_valid(turn_id, generation_id)
 
     def register_graph(self, session_id: str, graph_id: str) -> None:
         """Track an active TaskGraph executing for the session."""
@@ -159,3 +208,24 @@ class SessionManager:
         with self._lock:
             session = self.get_or_create_session(session_id)
             session.record_tool_result(tool_name, output, status)
+
+
+_global_session_manager: Optional[SessionManager] = None
+_session_manager_lock = threading.Lock()
+
+
+def get_session_manager() -> SessionManager:
+    """Returns thread-safe singleton SessionManager instance."""
+    global _global_session_manager
+    if _global_session_manager is None:
+        with _session_manager_lock:
+            if _global_session_manager is None:
+                _global_session_manager = SessionManager()
+    return _global_session_manager
+
+
+def reset_session_manager() -> None:
+    """Resets singleton SessionManager instance (primarily for testing)."""
+    global _global_session_manager
+    with _session_manager_lock:
+        _global_session_manager = None

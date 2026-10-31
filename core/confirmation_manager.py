@@ -19,13 +19,34 @@ from logs.logger import logger
 POSITIVE_KEYWORDS = (
     "yes", "yeah", "sure", "proceed", "confirm",
     "ok", "okay", "do it", "yep", "affirmative", "correct", "go ahead",
-    "yes please", "yes do it", "sounds good", "please do", "looks good"
+    "yes please", "yes do it", "sounds good", "please do", "looks good",
+    "send it", "okay fine", "ok fine", "fine", "alright", "all right",
+    "i'll do it", "ill do it", "sure thing", "yes confirm", "yeah confirm",
+    "yes please confirm", "please confirm", "confirm yes", "confirm it",
+    "confirm that", "yes send", "yes send it", "yes go ahead", "yes proceed",
+    "yeah go ahead", "yep confirm", "sure confirm", "yes please do", "send"
 )
 
 NEGATIVE_KEYWORDS = (
     "no", "nope", "cancel", "stop", "don't", "dont",
-    "reject", "never mind", "abort", "dismiss", "no thanks"
+    "reject", "never mind", "nevermind", "abort", "dismiss", "no thanks",
+    "forget it", "cancel that", "cancel send", "don't send", "dont send",
+    "do not send", "no cancel"
 )
+
+CONFIRMATION_POSITIVE_TOKENS = frozenset(POSITIVE_KEYWORDS)
+CONFIRMATION_NEGATIVE_TOKENS = frozenset(NEGATIVE_KEYWORDS)
+CONFIRMATION_TOKENS = CONFIRMATION_POSITIVE_TOKENS | CONFIRMATION_NEGATIVE_TOKENS
+
+
+def is_confirmation_token(text: str) -> bool:
+    """Returns True if the text is purely a confirmation or rejection keyword/token."""
+    if not text:
+        return False
+    clean = re.sub(r'[^\w\s]', '', text).strip().lower()
+    if clean in CONFIRMATION_TOKENS:
+        return True
+    return ConfirmationManager.is_confirmation_phrase(text) is not None
 
 
 @dataclass
@@ -50,35 +71,64 @@ class ConfirmationManager:
     """Singleton manager tracking pending user confirmations."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._pending: Optional[PendingConfirmation] = None
-        self._confirmed_actions: Dict[str, set] = {}  # goal_id -> set of confirmed action names
+        self._confirmed_actions: Dict[str, Dict[str, Dict[str, Any]]] = {}  # goal_id -> {action_name: approved_parameters}
 
-    def mark_confirmed(self, goal_id: str, action_name: str) -> None:
-        """Records that an action has been explicitly confirmed by user for this goal."""
+    def mark_confirmed(self, goal_id: str, action_name: str, parameters: Optional[Dict[str, Any]] = None) -> None:
+        """Records that an action has been explicitly confirmed by user for this goal with approved parameters."""
         if not goal_id or goal_id == "system":
             return
         with self._lock:
             if goal_id not in self._confirmed_actions:
-                self._confirmed_actions[goal_id] = set()
-            self._confirmed_actions[goal_id].add(action_name)
-            logger.info(f"[ConfirmationManager] Action '{action_name}' marked as CONFIRMED for goal_id={goal_id}")
+                self._confirmed_actions[goal_id] = {}
+            params_copy = dict(parameters) if isinstance(parameters, dict) else {}
+            self._confirmed_actions[goal_id][action_name] = params_copy
+            logger.info(f"[ConfirmationManager] Action '{action_name}' marked as CONFIRMED for goal_id={goal_id} params={params_copy}")
 
-    def is_action_confirmed(self, goal_id: str, action_name: str) -> bool:
-        """Checks if an action has already been confirmed by user for this goal."""
+    def is_action_confirmed(self, goal_id: str, action_name: str, current_params: Optional[Dict[str, Any]] = None) -> bool:
+        """
+        Checks if an action has already been confirmed by user for this goal.
+        If current_params is provided, verifies that business parameters (contact, message, etc.)
+        have not changed from what was confirmed.
+        """
         if not goal_id or goal_id == "system":
             return False
         with self._lock:
-            return action_name in self._confirmed_actions.get(goal_id, set())
+            actions = self._confirmed_actions.get(goal_id, {})
+            if action_name not in actions:
+                return False
+            if current_params is not None and isinstance(current_params, dict):
+                approved_params = actions[action_name]
+                if approved_params:
+                    # Verify contact/recipient
+                    curr_c = str(current_params.get("contact") or current_params.get("contact_name") or current_params.get("recipient") or "").strip().lower()
+                    appr_c = str(approved_params.get("contact") or approved_params.get("contact_name") or approved_params.get("recipient") or "").strip().lower()
+                    if curr_c and appr_c and curr_c != appr_c:
+                        logger.warning(
+                            f"[ConfirmationManager] Recipient mismatch for '{action_name}': approved='{appr_c}', current='{curr_c}'. "
+                            f"Fresh confirmation required."
+                        )
+                        return False
+                    # Verify message
+                    curr_m = str(current_params.get("message") or current_params.get("text") or "").strip()
+                    appr_m = str(approved_params.get("message") or approved_params.get("text") or "").strip()
+                    if curr_m and appr_m and curr_m != appr_m:
+                        logger.warning(
+                            f"[ConfirmationManager] Message text mismatch for '{action_name}'. "
+                            f"Fresh confirmation required."
+                        )
+                        return False
+            return True
 
     def consume_confirmed(self, goal_id: str, action_name: str) -> bool:
         """Consumes a confirmed action so it cannot be reused."""
         if not goal_id or goal_id == "system":
             return False
         with self._lock:
-            actions = self._confirmed_actions.get(goal_id, set())
+            actions = self._confirmed_actions.get(goal_id, {})
             if action_name in actions:
-                actions.remove(action_name)
+                del actions[action_name]
                 return True
             return False
 
@@ -176,8 +226,16 @@ class ConfirmationManager:
         if clean_text in NEGATIVE_KEYWORDS:
             return "REJECTED"
 
+        # Check regex match for compound affirmations / cancellations (<= 6 words)
+        words_list = clean_text.split()
+        if len(words_list) <= 6:
+            if re.match(r"^(?:yes|yeah|yep|sure|ok|okay|fine|alright|correct|affirmative)?\s*(?:confirm|proceed|go ahead|send it|send|do it|please)\b", clean_text):
+                return "CONFIRMED"
+            if re.match(r"^(?:no|nope|cancel|stop|dont|don't|abort|dismiss)\b", clean_text):
+                return "REJECTED"
+
         # Check word-level match for short utterances (<= 4 words)
-        words = set(clean_text.split())
+        words = set(words_list)
         if len(words) <= 4:
             is_pos = any(kw in words or clean_text.startswith(kw + " ") or clean_text.endswith(" " + kw) for kw in POSITIVE_KEYWORDS)
             is_neg = any(kw in words or clean_text.startswith(kw + " ") or clean_text.endswith(" " + kw) for kw in NEGATIVE_KEYWORDS)
@@ -218,11 +276,7 @@ class ConfirmationManager:
             conf_id = self._pending.confirmation_id
 
             if outcome == "CONFIRMED":
-                if goal_id and goal_id != "system":
-                    if goal_id not in self._confirmed_actions:
-                        self._confirmed_actions[goal_id] = set()
-                    self._confirmed_actions[goal_id].add(action_name)
-                    logger.debug(f"[ConfirmationManager] Action '{action_name}' marked as CONFIRMED for goal_id={goal_id}")
+                self.mark_confirmed(goal_id, action_name, getattr(self._pending, "parameters", {}))
 
             logger.info(f"[CONFIRMATION] {outcome.lower()} action={action_name}")
             logger.debug(
@@ -264,11 +318,7 @@ class ConfirmationManager:
             conf_id = self._pending.confirmation_id
 
             if outcome == "CONFIRMED":
-                if goal_id and goal_id != "system":
-                    if goal_id not in self._confirmed_actions:
-                        self._confirmed_actions[goal_id] = set()
-                    self._confirmed_actions[goal_id].add(action_name)
-                    logger.debug(f"[ConfirmationManager] Action '{action_name}' marked as CONFIRMED for goal_id={goal_id}")
+                self.mark_confirmed(goal_id, action_name, getattr(self._pending, "parameters", {}))
 
             logger.info(f"[CONFIRMATION] {outcome.lower()} action={action_name}")
             logger.debug(

@@ -1331,7 +1331,11 @@ class SamMainWindow(QMainWindow):
             self.lbl_task_stats.setText(f"TASKS: {active_cnt} RUNNING | {comp_cnt} COMPLETED | {queued_cnt} PENDING")
 
     @Slot(dict)
-    def _on_confirm_yes(self, data: dict):
+    def _on_confirm_yes(self, data: Any):
+        if isinstance(data, str):
+            data = {"id": data, "confirmation_id": data, "action": "Confirmed"}
+        elif not isinstance(data, dict):
+            data = {"action": "Confirmed"}
         logger.info(f"[UI] Confirmation granted by user: {data}")
         self.activity_log.append_log("CONFIRM", f"User approved action: {data.get('action', 'Confirmed')}")
         try:
@@ -1340,7 +1344,11 @@ class SamMainWindow(QMainWindow):
             logger.error(f"[UI] Error resolving confirmation (yes): {exc}", exc_info=True)
 
     @Slot(dict)
-    def _on_confirm_no(self, data: dict):
+    def _on_confirm_no(self, data: Any):
+        if isinstance(data, str):
+            data = {"id": data, "confirmation_id": data, "action": "Denied"}
+        elif not isinstance(data, dict):
+            data = {"action": "Denied"}
         logger.info(f"[UI] Confirmation denied by user: {data}")
         self.activity_log.append_log("CONFIRM", f"User rejected action: {data.get('action', 'Denied')}")
         try:

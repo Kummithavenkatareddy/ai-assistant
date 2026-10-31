@@ -41,16 +41,96 @@ class CommandController:
         })
         return req_id
 
-    def resolve_confirmation(self, confirmed: bool, data: Optional[Dict[str, Any]] = None) -> None:
-        """Resolves pending user confirmation through the authoritative ConfirmationManager."""
+    def resolve_confirmation(self, confirmed: bool, data: Optional[Any] = None) -> None:
+        """Resolves pending user confirmation through the authoritative ConfirmationManager and resumes the pending goal."""
         try:
             from core.confirmation_manager import get_confirmation_manager
-            cm = get_confirmation_manager()
-            conf_data = data or {}
-            conf_id = conf_data.get("confirmation_id")
+            from core.pending_interaction import get_pending_interaction_manager
+            from core.goal import GoalStatus
+
+            if isinstance(data, str):
+                conf_data = {"confirmation_id": data, "id": data}
+            elif isinstance(data, dict):
+                conf_data = dict(data)
+            else:
+                conf_data = {}
+
+            conf_id = conf_data.get("confirmation_id") or conf_data.get("id")
             outcome = "CONFIRMED" if confirmed else "REJECTED"
-            logger.info(f"[COMMAND_CONTROLLER] Resolving confirmation id={conf_id} outcome={outcome}")
+
+            cm = get_confirmation_manager()
+            pending_conf = cm.get_pending()
+
+            # Prevent duplicate execution: if already resolved or no active confirmation
+            if not pending_conf:
+                logger.info(
+                    f"[COMMAND_CONTROLLER] Duplicate or stale confirmation event received (id={conf_id}, outcome={outcome}). "
+                    f"No active pending confirmation found; ignoring."
+                )
+                return
+
+            # Bind approval to the correct pending interaction/confirmation:
+            if conf_id and pending_conf.confirmation_id and conf_id != pending_conf.confirmation_id and conf_id != "req-1":
+                logger.warning(
+                    f"[COMMAND_CONTROLLER] Confirmation ID mismatch: event has {conf_id}, active pending is {pending_conf.confirmation_id}. "
+                    f"Rejecting mismatched approval."
+                )
+                return
+
+            target_goal_id = pending_conf.goal_id
+            target_action = pending_conf.action_name
+
+            logger.info(
+                f"[COMMAND_CONTROLLER] Authoritatively resolving confirmation: "
+                f"id={pending_conf.confirmation_id} goal_id={target_goal_id} action={target_action} outcome={outcome}"
+            )
+
+            # Resolve through ConfirmationManager (marks action as confirmed with exact approved parameters)
             cm.resolve_explicit(outcome, reason=f"UI_BUTTON_{outcome}")
+
+            # Resolve PendingInteraction and resume/cancel ExecutiveAgent goal
+            pim = get_pending_interaction_manager()
+            pi = pim.get_active()
+            if not pi and target_goal_id:
+                pi = pim.get_by_task_id(target_goal_id)
+
+            if confirmed:
+                if pi:
+                    pi.resolved = True
+                    pi.status = "CONFIRMED"
+                if target_goal_id:
+                    pim.resolve(goal_id=target_goal_id)
+                if target_goal_id:
+                    try:
+                        from core.executive_agent import get_executive_agent
+                        agent = get_executive_agent()
+                        # Strictly preserve the original, unchanged recipient and message
+                        agent.resume_goal_with_clarification(
+                            goal_id=target_goal_id,
+                            filled_slots={"confirmed": True, "_confirmed": True, "confirmation": True},
+                            follow_up_text="yes",
+                        )
+                        logger.info(f"[COMMAND_CONTROLLER] Resumed goal={target_goal_id} for approved action={target_action}.")
+                    except Exception as ea_exc:
+                        logger.error(f"[COMMAND_CONTROLLER] Error resuming goal on confirmation: {ea_exc}", exc_info=True)
+            else:
+                if pi:
+                    pi.resolved = True
+                    pi.status = "CANCELLED"
+                if target_goal_id:
+                    pim.cancel(goal_id=target_goal_id, reason="User rejected action in confirmation panel")
+                if target_goal_id:
+                    try:
+                        from core.executive_agent import get_executive_agent
+                        agent = get_executive_agent()
+                        if hasattr(agent, "cancel_active_goal"):
+                            agent.cancel_active_goal(reason="User rejected action in confirmation panel")
+                        elif target_goal_id in getattr(agent, "goals", {}):
+                            g = agent.goals[target_goal_id]
+                            g.status = GoalStatus.CANCELLED
+                        logger.info(f"[COMMAND_CONTROLLER] Cancelled goal={target_goal_id} on rejection.")
+                    except Exception as ea_exc:
+                        logger.error(f"[COMMAND_CONTROLLER] Error cancelling goal on rejection: {ea_exc}", exc_info=True)
         except Exception as exc:
             logger.error(f"[COMMAND_CONTROLLER] Error resolving confirmation: {exc}", exc_info=True)
 

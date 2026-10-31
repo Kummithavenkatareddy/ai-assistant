@@ -1380,6 +1380,213 @@ class TaskScheduler:
             from services.voice.speak import speak
             speak(response_text)
 
+    @classmethod
+    def _desktop_app_verifier(
+        cls,
+        action: Any,
+        task_state: Optional[Any] = None,
+        pre_obs: Any = None,
+        post_obs: Any = None,
+        tool_result: Optional[Dict[str, Any]] = None,
+        target_app: str = "",
+        song_query: str = "",
+        is_spotify_playback: bool = False,
+        task_id: str = "",
+    ) -> Any:
+        from core.agent_harness import VerificationResult, FailureClassification
+        from core.task_state_store import TaskStateStore
+
+        class DesktopVerificationResult(VerificationResult):
+            def __iter__(self):
+                yield self.verified
+                yield self.reason
+
+        store = TaskStateStore.get_instance()
+        tool_res = tool_result or {}
+        tool_success = bool(tool_res.get("success", False))
+        action_name = getattr(action, "action", "") if hasattr(action, "action") else str(action)
+        tid = task_id or (getattr(task_state, "task_id", "") if task_state else "")
+
+        if not target_app and task_state and hasattr(task_state, "variables"):
+            target_app = task_state.variables.get("target_app", "")
+        if not song_query and task_state and hasattr(task_state, "variables"):
+            song_query = task_state.variables.get("song_query", "")
+        if not is_spotify_playback and task_state:
+            intent = getattr(task_state, "intent", "") or ""
+            goal = getattr(task_state, "goal", "") or ""
+            is_generic_play = intent == "spotify_generic_play" or goal.lower().strip() in (
+                "play songs in spotify", "play songs on spotify", "play music on spotify", "play music in spotify", "play songs", "play music", "play some songs"
+            )
+            is_spotify_playback = (
+                is_generic_play
+                or intent in ("spotify_compound_play", "spotify_play")
+                or (target_app == "spotify" and "play" in goal.lower())
+                or ("spotify" in goal.lower() and "play" in goal.lower())
+                or (goal.lower().startswith("play ") and (target_app == "spotify" or intent.startswith("spotify")))
+            )
+        else:
+            intent = getattr(task_state, "intent", "") if task_state else ""
+            goal = getattr(task_state, "goal", "") if task_state else ""
+            is_generic_play = intent == "spotify_generic_play" or (isinstance(goal, str) and goal.lower().strip() in (
+                "play songs in spotify", "play songs on spotify", "play music on spotify", "play music in spotify", "play songs", "play music", "play some songs"
+            ))
+
+        if not tool_success:
+            if tid:
+                fresh = store.get_canonical_task(tid)
+                if fresh:
+                    fresh.failure_classification = FailureClassification.TERMINAL_GOAL_FAILURE.value
+                    store.save_canonical_task(fresh)
+            return DesktopVerificationResult(
+                tool_success=False,
+                milestone_success=False,
+                goal_success=False,
+                verified=False,
+                failure_classification=FailureClassification.TERMINAL_GOAL_FAILURE,
+                reason=tool_res.get("error") or "Tool execution failed",
+            )
+
+        if action_name in ("spotify.search", "spotify_search"):
+            sel_res = tool_res.get("data", {}).get("selected_result") if isinstance(tool_res.get("data"), dict) else None
+            state_diff = {}
+            if sel_res:
+                state_diff["selected_result"] = sel_res
+                if tid:
+                    fresh = store.get_canonical_task(tid)
+                    if fresh:
+                        fresh.variables["selected_result"] = sel_res
+                        store.save_canonical_task(fresh)
+
+            return DesktopVerificationResult(
+                tool_success=True,
+                milestone_success=True,
+                goal_success=False,
+                verified=True,
+                new_milestone="SPOTIFY_SEARCH_COMPLETED",
+                reason=f"Found Spotify search results for '{song_query}'.",
+                state_diff=state_diff,
+            )
+
+        if action_name in ("spotify.play", "spotify_play"):
+            from execution.verification.spotify import verify_spotify_playback
+            from execution.drivers.spotify.controller import SpotifyController as SpotifyDriver
+            selected_cand = (
+                (getattr(action, "parameters", {}) or {}).get("selected_result")
+                or (task_state.variables.get("selected_result") if task_state and hasattr(task_state, "variables") and isinstance(task_state.variables, dict) else None)
+                or SpotifyDriver.get_selected_result()
+            )
+            act_params = getattr(action, "parameters", {}) or {}
+            is_gen = bool(act_params.get("generic") or is_generic_play or str(song_query).lower().strip() in ("songs", "music", "some songs"))
+
+            is_play_ok, v_reason, play_title = verify_spotify_playback(
+                expected_track=song_query,
+                selected_candidate=selected_cand,
+                timeout=2.0,
+                generic=is_gen,
+            )
+            if is_play_ok:
+                return DesktopVerificationResult(
+                    tool_success=True,
+                    milestone_success=True,
+                    goal_success=True,
+                    verified=True,
+                    new_milestone="SPOTIFY_PLAYBACK_VERIFIED",
+                    reason=f"Playback for '{play_title or song_query}' verified on Spotify.",
+                )
+            else:
+                if tid:
+                    fresh = store.get_canonical_task(tid)
+                    if fresh:
+                        fresh.failure_classification = FailureClassification.TERMINAL_GOAL_FAILURE.value
+                        store.save_canonical_task(fresh)
+                return DesktopVerificationResult(
+                    tool_success=True,
+                    milestone_success=False,
+                    goal_success=False,
+                    verified=False,
+                    failure_classification=FailureClassification.TERMINAL_GOAL_FAILURE,
+                    reason=f"Playback verification failed: {v_reason}",
+                )
+
+        if action_name == "complete":
+            milestones = [
+                (cp if isinstance(cp, str) else (cp.get("milestone") if isinstance(cp, dict) else getattr(cp, "milestone", "")))
+                for cp in (task_state.checkpoints if task_state else [])
+            ]
+            if is_spotify_playback:
+                is_verified = "SPOTIFY_PLAYBACK_VERIFIED" in milestones
+                return DesktopVerificationResult(
+                    tool_success=True,
+                    milestone_success=is_verified,
+                    goal_success=is_verified,
+                    verified=is_verified,
+                    reason="Spotify playback verified" if is_verified else "Spotify playback was never verified",
+                )
+            else:
+                is_verified = "APP_LAUNCHED_AND_VERIFIED" in milestones
+                if not is_verified:
+                    from execution.drivers.desktop.app_actions import verify_active_app
+                    is_verified = verify_active_app(target_app, timeout=1.0)
+                return DesktopVerificationResult(
+                    tool_success=True,
+                    milestone_success=is_verified,
+                    goal_success=is_verified,
+                    verified=is_verified,
+                    reason="Goal completion verified" if is_verified else "App was never verified as running",
+                )
+
+        # Verification for desktop.open_app
+        from execution.drivers.desktop.app_actions import verify_active_app
+        app_to_check = (
+            (getattr(action, "parameters", {}) or {}).get("app_name")
+            or (getattr(action, "parameters", {}) or {}).get("target")
+            or (post_obs.get("target_app") if isinstance(post_obs, dict) else "")
+            or target_app
+        )
+
+        is_active = False
+
+        # Environmental Verification 1: post-action observation
+        if isinstance(post_obs, dict):
+            obs_app = str(post_obs.get("foreground_app", "")).lower()
+            obs_title = str(post_obs.get("window_title", "")).lower()
+            app_lower = app_to_check.lower()
+            if app_lower and (app_lower in obs_app or app_lower in obs_title):
+                is_active = True
+
+        # Environmental Verification 2: process and window handle check
+        if not is_active:
+            try:
+                is_active = verify_active_app(app_to_check, timeout=1.5)
+            except Exception as ve:
+                logger.debug(f"[Verifier] verify_active_app exception: {ve}")
+                is_active = False
+
+        if is_active:
+            goal_done = not is_spotify_playback
+            return DesktopVerificationResult(
+                tool_success=True,
+                milestone_success=True,
+                goal_success=goal_done,
+                verified=True,
+                new_milestone="APP_LAUNCHED_AND_VERIFIED",
+                reason=f"Application '{app_to_check}' verified running and active in environment.",
+            )
+        else:
+            if tid:
+                fresh = store.get_canonical_task(tid)
+                if fresh:
+                    fresh.failure_classification = FailureClassification.TERMINAL_GOAL_FAILURE.value
+                    store.save_canonical_task(fresh)
+            return DesktopVerificationResult(
+                tool_success=True,
+                milestone_success=False,
+                goal_success=False,
+                verified=False,
+                failure_classification=FailureClassification.TERMINAL_GOAL_FAILURE,
+                reason=f"Tool executed successfully, but application '{app_to_check}' was not detected in active windows or processes.",
+            )
+
     def _execute_deterministic_harness_task(self, task: Task, det_resp: Optional[str] = None, intent: Optional[str] = None) -> None:
         """
         Executes deterministic action task through canonical AgentHarness lifecycle:
@@ -1406,10 +1613,12 @@ class TaskScheduler:
             )
             store.save_canonical_task(can_task)
         elif can_task.status != TaskStateEnum.RUNNING.value:
-            store.transition_canonical_task(task.task_id, TaskStateEnum.RUNNING.value, "Execution started by TaskScheduler")
+            store.transition_canonical_task(task.task_id, to_state=TaskStateEnum.RUNNING.value, reason="Execution started by TaskScheduler")
 
         target_app = ""
-        if task.plan and isinstance(task.plan, list):
+        if intent in ("spotify_compound_play", "spotify_play", "spotify_search") or "spotify" in task.command.lower():
+            target_app = "spotify"
+        elif task.plan and isinstance(task.plan, list):
             for step in task.plan:
                 if isinstance(step, dict):
                     target_app = step.get("target") or step.get("app_name") or step.get("app") or ""
@@ -1420,10 +1629,34 @@ class TaskScheduler:
             if len(parts) >= 2 and parts[0] in ("open", "launch", "start"):
                 target_app = parts[1]
 
+        is_spotify_playback = (
+            intent in ("spotify_compound_play", "spotify_play")
+            or (target_app == "spotify" and "play" in task.command.lower())
+            or ("spotify" in task.command.lower() and "play" in task.command.lower())
+            or (task.command.lower().startswith("play ") and (target_app == "spotify" or (intent and intent.startswith("spotify"))))
+        )
+        if is_spotify_playback and not ("play" in task.command.lower() or (intent and intent in ("spotify_compound_play", "spotify_play"))):
+            is_spotify_playback = False
+
+        song_query = ""
+        if is_spotify_playback:
+            if task.plan and isinstance(task.plan, list):
+                for step in task.plan:
+                    if isinstance(step, dict) and step.get("query"):
+                        song_query = str(step["query"]).strip()
+                        break
+            if not song_query:
+                m_play = re.search(r'(?:(?:open\s+spotify\s+and\s+)?play\s+(.+?)(?:\s+(?:on|in)\s+spotify)?$|play\s+(.+)$)', task.command, re.IGNORECASE)
+                if m_play:
+                    song_query = (m_play.group(1) or m_play.group(2) or "").strip()
+                    song_query = re.sub(r'^(?:the\s+)?(?:song\s+)?', '', song_query, flags=re.IGNORECASE).strip()
+            if song_query:
+                can_task.variables["song_query"] = song_query
+
         # Record target_app in canonical task variables
         if target_app:
             can_task.variables["target_app"] = target_app
-            store.save_canonical_task(can_task)
+        store.save_canonical_task(can_task)
 
         # 1. Desktop Observation Adapter
         def desktop_observer(task_state: CanonicalTaskState) -> Dict[str, Any]:
@@ -1450,9 +1683,10 @@ class TaskScheduler:
             det_out = det_head.select_next_action(
                 context={
                     "goal": task.command,
-                    "intent": intent or "open_app",
+                    "intent": intent or ("spotify_compound_play" if is_spotify_playback else "open_app"),
                     "target_app": target_app,
                     "task_id": task.task_id,
+                    "song_query": song_query,
                 },
                 task_state=fresh_task,
             )
@@ -1464,7 +1698,7 @@ class TaskScheduler:
                     "thought": thought,
                     "action": action_name,
                     "parameters": params,
-                    "expected_outcome": f"{target_app} open and verified",
+                    "expected_outcome": f"{target_app} action verified",
                 })
             return json.dumps({
                 "thought": f"Application {target_app} deterministic flow completed",
@@ -1481,85 +1715,17 @@ class TaskScheduler:
             task_state: CanonicalTaskState,
             tool_result: Dict[str, Any],
         ) -> VerificationResult:
-            tool_success = bool(tool_result.get("success", False))
-            action_name = getattr(action, "action", "") if hasattr(action, "action") else str(action)
-
-            from core.agent_harness import FailureClassification
-
-            if not tool_success:
-                fresh = store.get_canonical_task(task.task_id)
-                if fresh:
-                    fresh.failure_classification = FailureClassification.TERMINAL_GOAL_FAILURE.value
-                    store.save_canonical_task(fresh)
-                return VerificationResult(
-                    tool_success=False,
-                    milestone_success=False,
-                    goal_success=False,
-                    verified=False,
-                    failure_classification=FailureClassification.TERMINAL_GOAL_FAILURE,
-                    reason=tool_result.get("error") or "Tool execution failed",
-                )
-
-            if action_name == "complete":
-                milestones = [(cp.get("milestone") if isinstance(cp, dict) else getattr(cp, "milestone", "")) for cp in task_state.checkpoints]
-                is_verified = "APP_LAUNCHED_AND_VERIFIED" in milestones
-                return VerificationResult(
-                    tool_success=True,
-                    milestone_success=is_verified,
-                    goal_success=is_verified,
-                    verified=is_verified,
-                    reason="Goal completion verified" if is_verified else "App was never verified as running",
-                )
-
-            # Verification for desktop.open_app
-            from execution.drivers.desktop.app_actions import verify_active_app
-            app_to_check = (
-                (getattr(action, "parameters", {}) or {}).get("app_name")
-                or (getattr(action, "parameters", {}) or {}).get("target")
-                or (post_obs.get("target_app") if isinstance(post_obs, dict) else "")
-                or target_app
+            return self._desktop_app_verifier(
+                action=action,
+                task_state=task_state,
+                pre_obs=pre_obs,
+                post_obs=post_obs,
+                tool_result=tool_result,
+                target_app=target_app,
+                song_query=song_query,
+                is_spotify_playback=is_spotify_playback,
+                task_id=task.task_id,
             )
-
-            is_active = False
-
-            # Environmental Verification 1: post-action observation
-            if isinstance(post_obs, dict):
-                obs_app = str(post_obs.get("foreground_app", "")).lower()
-                obs_title = str(post_obs.get("window_title", "")).lower()
-                app_lower = app_to_check.lower()
-                if app_lower and (app_lower in obs_app or app_lower in obs_title):
-                    is_active = True
-
-            # Environmental Verification 2: process and window handle check
-            if not is_active:
-                try:
-                    is_active = verify_active_app(app_to_check, timeout=1.5)
-                except Exception as ve:
-                    logger.debug(f"[Verifier] verify_active_app exception: {ve}")
-                    is_active = False
-
-            if is_active:
-                return VerificationResult(
-                    tool_success=True,
-                    milestone_success=True,
-                    goal_success=True,
-                    verified=True,
-                    new_milestone="APP_LAUNCHED_AND_VERIFIED",
-                    reason=f"Application '{app_to_check}' verified running and active in environment.",
-                )
-            else:
-                fresh = store.get_canonical_task(task.task_id)
-                if fresh:
-                    fresh.failure_classification = FailureClassification.TERMINAL_GOAL_FAILURE.value
-                    store.save_canonical_task(fresh)
-                return VerificationResult(
-                    tool_success=True,
-                    milestone_success=False,
-                    goal_success=False,
-                    verified=False,
-                    failure_classification=FailureClassification.TERMINAL_GOAL_FAILURE,
-                    reason=f"Tool executed successfully, but application '{app_to_check}' was not detected in active windows or processes.",
-                )
 
         # 4. Cancellation Bridge
         class TaskSchedulerCancellationToken(CancellationToken):
@@ -1583,22 +1749,40 @@ class TaskScheduler:
         rm = ResourceManager.get_instance()
         harness = AgentHarness(task_store=store, tool_calling_layer=tcl, resource_manager=rm)
 
+        available_tools = ["desktop.open_app", "complete"]
+        max_cycles = 3
+        if is_spotify_playback or target_app == "spotify":
+            available_tools = [
+                "desktop.open_app",
+                "spotify.search",
+                "spotify_search",
+                "spotify.select_result",
+                "spotify.play",
+                "spotify_play",
+                "complete",
+            ]
+            max_cycles = 5
+
         h_result = harness.run_loop(
             task_id=task.task_id,
             observer=desktop_observer,
             decision_engine=deterministic_decision_engine,
             tool_executor=tcl,
             verifier=desktop_app_verifier,
-            available_tools=["desktop.open_app", "complete"],
+            available_tools=available_tools,
             cancellation_token=harness_token,
-            max_cycles=3,
+            max_cycles=max_cycles,
         )
 
-        resp_text = det_resp or f"{target_app.title() if target_app else 'App'} opened."
+        if is_spotify_playback:
+            resp_text = f"Playing {song_query} on Spotify."
+        else:
+            resp_text = det_resp or f"{target_app.title() if target_app else 'App'} opened."
+
         fresh_state = store.get_canonical_task(task.task_id)
         if h_result.completed:
             task.status = TaskStatus.COMPLETED
-            task.result = {"success": True, "message": resp_text, "app": target_app}
+            task.result = {"success": True, "message": resp_text, "app": target_app, "query": song_query}
             emit_event("TASK_COMPLETED", task.to_dict())
             try:
                 from core.user_event_stream import emit_user_event
@@ -1617,13 +1801,26 @@ class TaskScheduler:
             task.error = "Task cancelled by user"
             emit_event("TASK_CANCELLED", task.to_dict())
             if fresh_state and fresh_state.status != TaskStateEnum.CANCELLED.value:
-                store.transition_canonical_task(task.task_id, TaskStateEnum.CANCELLED.value, "Task cancelled")
+                store.transition_canonical_task(task.task_id, to_state=TaskStateEnum.CANCELLED.value, reason="Task cancelled")
         else:
             task.status = TaskStatus.FAILED
             task.error = h_result.error or "Deterministic harness execution failed"
             emit_event("TASK_FAILED", task.to_dict())
             if fresh_state and fresh_state.status != TaskStateEnum.FAILED.value:
-                store.transition_canonical_task(task.task_id, TaskStateEnum.FAILED.value, task.error)
+                store.transition_canonical_task(task.task_id, to_state=TaskStateEnum.FAILED.value, reason=task.error or "Harness execution failed")
+            fail_speak = f"Failed to play {song_query} on Spotify: {task.error}." if is_spotify_playback else f"Failed to open {target_app}."
+            try:
+                from core.user_event_stream import emit_user_event
+                emit_user_event("SAM_RESPONSE", fail_speak)
+            except Exception:
+                pass
+            try:
+                from core.event_bus import get_event_bus
+                get_event_bus().publish("assistant_response", {"role": "sam", "content": fail_speak})
+            except Exception:
+                pass
+            from services.voice.speak import speak
+            speak(fail_speak)
 
     def _handle_action_task(self, task: Task) -> None:
         """Executes direct action plan steps awaiting terminal goal completion."""

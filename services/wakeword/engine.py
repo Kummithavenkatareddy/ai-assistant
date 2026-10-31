@@ -331,6 +331,18 @@ class SamWakeWordEngine(WakeWordEngine):
     def is_awake(self) -> bool:
         return self._is_active
 
+    def reset_scores(self) -> None:
+        """Resets scores without wiping preprocessor feature buffers."""
+        self._is_active = False
+        if self.custom_detector is not None and hasattr(self.custom_detector, "reset_scores"):
+            self.custom_detector.reset_scores()
+
+    def reset(self, clear_preprocessor: bool = False) -> None:
+        """Resets wake word engine state."""
+        self._is_active = False
+        if self.custom_detector is not None and hasattr(self.custom_detector, "reset"):
+            self.custom_detector.reset(clear_preprocessor=clear_preprocessor)
+
     def process_audio(self, audio_data: np.ndarray) -> Optional[str]:
         """Processes audio array for neural inference if active, with fallback keyword support."""
         if self.custom_detector is not None and self.custom_detector.is_running:

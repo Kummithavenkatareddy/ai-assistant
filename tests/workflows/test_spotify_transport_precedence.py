@@ -71,7 +71,7 @@ def test_fast_router_transport_commands(cmd, expected_intent):
 
 @pytest.mark.parametrize("cmd,expected_query", [
     ("play dude songs", "dude songs"),
-    ("play songs", "songs"),
+    ("play coldplay songs", "coldplay songs"),
     ("play Lose Yourself by Eminem", "Lose Yourself by Eminem"),
     ("play dude songs on Spotify", "dude songs"),
 ])
