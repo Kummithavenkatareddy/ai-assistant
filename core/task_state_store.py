@@ -18,6 +18,7 @@ import sqlite3
 import time
 import json
 import threading
+import uuid
 from contextlib import contextmanager
 from typing import Optional, Dict, Any, Tuple, List, Union
 from logs.logger import logger
@@ -66,6 +67,7 @@ class TaskStateStore:
     def _conn(self):
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=30000")
         try:
@@ -239,6 +241,93 @@ class TaskStateStore:
 
                     CREATE INDEX IF NOT EXISTS idx_bte_task
                         ON browser_task_events(task_id);
+                    CREATE TABLE IF NOT EXISTS trusted_approvals (
+                        approval_id             TEXT PRIMARY KEY,
+                        task_id                 TEXT NOT NULL,
+                        session_id              TEXT NOT NULL,
+                        turn_id                 TEXT NOT NULL DEFAULT '',
+                        agent_identity          TEXT NOT NULL,
+                        tool_name               TEXT NOT NULL,
+                        operation               TEXT NOT NULL DEFAULT '',
+                        resource_type           TEXT NOT NULL DEFAULT '',
+                        canonical_resource_id   TEXT NOT NULL,
+                        canonical_arg_digest    TEXT NOT NULL,
+                        canonical_args_json     TEXT NOT NULL,
+                        human_preview_text      TEXT NOT NULL,
+                        risk_level              TEXT NOT NULL CHECK (risk_level IN ('SAFE', 'CONFIRMATION_REQUIRED', 'DANGEROUS')),
+                        approval_method         TEXT CHECK (approval_method IS NULL OR approval_method IN ('UI_BUTTON', 'VOICE_AFFIRMATION', 'SYSTEM_POLICY')),
+                        approved_by             TEXT,
+                        status                  TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED', 'CLAIMED', 'CONSUMED', 'FAILED_EXECUTION', 'EXPIRED', 'REVOKED')),
+                        process_instance_id     TEXT NOT NULL,
+                        created_at_utc          REAL NOT NULL,
+                        expires_at_utc          REAL NOT NULL,
+                        approved_at_utc         REAL,
+                        claimed_at_utc          REAL,
+                        claimed_by_lease_id     TEXT,
+                        claimed_by_attempt_id   TEXT,
+                        consumed_at_utc         REAL,
+                        revoked_at_utc          REAL,
+                        revocation_reason       TEXT
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_ta_status
+                        ON trusted_approvals(status);
+
+                    CREATE INDEX IF NOT EXISTS idx_ta_task
+                        ON trusted_approvals(task_id);
+
+                    CREATE INDEX IF NOT EXISTS idx_ta_process
+                        ON trusted_approvals(process_instance_id);
+
+                    CREATE TABLE IF NOT EXISTS execution_attempts (
+                        attempt_id              TEXT PRIMARY KEY,
+                        task_id                 TEXT NOT NULL,
+                        lease_id                TEXT NOT NULL,
+                        approval_id             TEXT UNIQUE,
+                        tool_name               TEXT NOT NULL,
+                        operation               TEXT NOT NULL DEFAULT '',
+                        canonical_resource_id   TEXT NOT NULL,
+                        canonical_arg_digest    TEXT NOT NULL,
+                        status                  TEXT NOT NULL DEFAULT 'PREPARING' CHECK (status IN ('PREPARING', 'CAPABILITY_ISSUED', 'INVOKING', 'SUCCEEDED', 'FAILED', 'OUTCOME_UNKNOWN')),
+                        process_instance_id     TEXT NOT NULL,
+                        capability_id           TEXT,
+                        capability_token_hash   TEXT,
+                        capability_expires_at_utc REAL,
+                        invoked_at_utc          REAL,
+                        completed_at_utc        REAL,
+                        error_type              TEXT,
+                        error_message           TEXT,
+                        reconciliation_status   TEXT CHECK (reconciliation_status IS NULL OR reconciliation_status IN ('RECONCILED_SUCCESS', 'RECONCILED_FAILURE', 'INCONCLUSIVE')),
+                        reconciled_at_utc       REAL,
+                        FOREIGN KEY(approval_id) REFERENCES trusted_approvals(approval_id) ON DELETE RESTRICT
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_ea_task
+                        ON execution_attempts(task_id);
+
+                    CREATE INDEX IF NOT EXISTS idx_ea_status
+                        ON execution_attempts(status);
+
+                    CREATE INDEX IF NOT EXISTS idx_ea_process
+                        ON execution_attempts(process_instance_id);
+
+                    CREATE TABLE IF NOT EXISTS approval_audit_log (
+                        entry_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                        sequence_number     INTEGER NOT NULL UNIQUE,
+                        timestamp_utc       REAL NOT NULL,
+                        event_type          TEXT NOT NULL,
+                        task_id             TEXT NOT NULL,
+                        attempt_id          TEXT,
+                        approval_id         TEXT,
+                        process_instance_id TEXT NOT NULL,
+                        details_json        TEXT NOT NULL DEFAULT '{}',
+                        prev_hash           TEXT NOT NULL,
+                        entry_hash          TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_aal_sequence
+                        ON approval_audit_log(sequence_number);
+
                 """)
                 # Safe column migration for existing databases
                 try:
@@ -1467,5 +1556,245 @@ class TaskStateStore:
                 return []
 
 
+    def create_execution_attempt(
+        self,
+        task_id: str,
+        tool_name: str,
+        operation: str,
+        canonical_resource_id: str,
+        canonical_arg_digest: str,
+        approval_id: Optional[str] = None,
+        lease_id: Optional[str] = None,
+        attempt_id: Optional[str] = None,
+        status: str = "PREPARING",
+        process_instance_id: Optional[str] = None,
+    ) -> str:
+        """Creates a persistent execution attempt record in execution_attempts."""
+        att_id = attempt_id or f"att-{uuid.uuid4().hex[:12]}"
+        l_id = lease_id or f"lease-{uuid.uuid4().hex[:8]}"
+        proc_id = process_instance_id or "proc-default"
+        now = time.time()
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        try:
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute(
+                """
+                INSERT INTO execution_attempts (
+                    attempt_id, task_id, lease_id, approval_id, tool_name, operation,
+                    canonical_resource_id, canonical_arg_digest, status, process_instance_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (att_id, task_id, l_id, approval_id, tool_name, operation,
+                 canonical_resource_id, canonical_arg_digest, status, proc_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return att_id
+
+    def get_execution_attempt(self, attempt_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieves an execution attempt record by its attempt_id."""
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT attempt_id, task_id, lease_id, approval_id, tool_name, operation,
+                       canonical_resource_id, canonical_arg_digest, status, process_instance_id
+                FROM execution_attempts
+                WHERE attempt_id = ?
+                """,
+                (attempt_id,),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return {
+                "attempt_id": row["attempt_id"],
+                "task_id": row["task_id"],
+                "lease_id": row["lease_id"],
+                "approval_id": row["approval_id"],
+                "tool_name": row["tool_name"],
+                "operation": row["operation"],
+                "canonical_resource_id": row["canonical_resource_id"],
+                "canonical_arg_digest": row["canonical_arg_digest"],
+                "status": row["status"],
+                "process_instance_id": row["process_instance_id"],
+            }
+        finally:
+            conn.close()
+
+    def finalize_execution_and_approval(
+        self,
+        attempt_id: str,
+        task_id: str,
+        approval_id: Optional[str],
+        outcome: Any,
+        error_type: Optional[str] = None,
+        error_message: Optional[str] = None,
+        process_instance_id: Optional[str] = None,
+        audit_ledger: Optional[Any] = None,
+    ) -> bool:
+        """
+        Atomically finalizes an execution attempt and its bound approval record
+        within a single SQLite transaction using explicit BEGIN IMMEDIATE.
+        
+        Enforces idempotency, verifies attempt/approval binding, checks affected rows,
+        appends an audit ledger entry in the same transaction, and rolls back on failure.
+        """
+        from security.approval_manager import (
+            AttemptNotFoundError,
+            TaskBindingMismatchError,
+            ApprovalBindingMismatchError,
+            ProcessInstanceMismatchError,
+            TerminalStateConflictError,
+            InconsistentTerminalStateError,
+            InvalidAttemptStateError,
+            ConcurrentStateMutationError,
+        )
+
+        outcome_val = outcome.value if hasattr(outcome, "value") else str(outcome)
+        if outcome_val not in ("SUCCEEDED", "FAILED", "OUTCOME_UNKNOWN"):
+            raise ValueError(f"Invalid execution outcome: '{outcome_val}'")
+
+        now = time.time()
+        with self._db_lock:
+            conn = sqlite3.connect(self.db_path, timeout=30.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 30000;")
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE;")
+            try:
+                # 1. Fetch and verify attempt record
+                cursor.execute(
+                    """
+                    SELECT task_id, approval_id, status, process_instance_id
+                    FROM execution_attempts
+                    WHERE attempt_id = ?
+                    """,
+                    (attempt_id,),
+                )
+                att_row = cursor.fetchone()
+                if not att_row:
+                    raise AttemptNotFoundError(f"Attempt '{attempt_id}' does not exist.")
+
+                att_task_id, att_bound_approval, att_status, att_proc_id = att_row
+
+                if att_task_id != task_id:
+                    raise TaskBindingMismatchError(
+                        f"Task ID mismatch: attempt has '{att_task_id}', finalization requested '{task_id}'."
+                    )
+                if att_bound_approval != approval_id:
+                    raise ApprovalBindingMismatchError(
+                        f"Approval mismatch: attempt bound to '{att_bound_approval}', passed '{approval_id}'."
+                    )
+                if process_instance_id is not None and att_proc_id != process_instance_id:
+                    raise ProcessInstanceMismatchError(
+                        f"Process mismatch: attempt belongs to '{att_proc_id}', current is '{process_instance_id}'."
+                    )
+
+                # 2. Idempotency and Terminal State Conflict Verification
+                if att_status in ("SUCCEEDED", "FAILED", "OUTCOME_UNKNOWN"):
+                    if att_status != outcome_val:
+                        raise TerminalStateConflictError(
+                            f"Attempt '{attempt_id}' is already terminal as '{att_status}'; cannot transition to '{outcome_val}'."
+                        )
+                    # Verify associated approval state for consistency
+                    if approval_id:
+                        cursor.execute(
+                            """
+                            SELECT status, claimed_by_attempt_id, task_id
+                            FROM trusted_approvals
+                            WHERE approval_id = ?
+                            """,
+                            (approval_id,),
+                        )
+                        app_row = cursor.fetchone()
+                        expected_app_status = (
+                            "CONSUMED" if outcome_val == "SUCCEEDED" else "FAILED_EXECUTION"
+                        )
+                        if not app_row or app_row["status"] != expected_app_status or app_row["claimed_by_attempt_id"] != attempt_id:
+                            raise InconsistentTerminalStateError(
+                                f"Attempt '{attempt_id}' is terminal but approval '{approval_id}' is in inconsistent state."
+                            )
+                    cursor.execute("ROLLBACK;")
+                    return True  # Idempotent duplicate finalization
+
+                if att_status not in ("INVOKING", "CAPABILITY_ISSUED", "PREPARING"):
+                    raise InvalidAttemptStateError(
+                        f"Attempt '{attempt_id}' is in non-finalizable state '{att_status}'."
+                    )
+
+                # 3. Update execution_attempts
+                cursor.execute(
+                    """
+                    UPDATE execution_attempts
+                    SET status = ?,
+                        completed_at_utc = ?,
+                        error_type = ?,
+                        error_message = ?
+                    WHERE attempt_id = ?
+                      AND task_id = ?
+                      AND status = ?
+                    """,
+                    (outcome_val, now, error_type, error_message, attempt_id, task_id, att_status),
+                )
+                if cursor.rowcount != 1:
+                    raise ConcurrentStateMutationError(
+                        f"Attempt '{attempt_id}' update affected {cursor.rowcount} rows (expected 1)."
+                    )
+
+                # 4. Update trusted_approvals (if bound)
+                if approval_id:
+                    target_app_status = (
+                        "CONSUMED" if outcome_val == "SUCCEEDED" else "FAILED_EXECUTION"
+                    )
+                    cursor.execute(
+                        """
+                        UPDATE trusted_approvals
+                        SET status = ?,
+                            consumed_at_utc = ?
+                        WHERE approval_id = ?
+                          AND task_id = ?
+                          AND claimed_by_attempt_id = ?
+                          AND status = 'CLAIMED'
+                        """,
+                        (target_app_status, now, approval_id, task_id, attempt_id),
+                    )
+                    if cursor.rowcount != 1:
+                        raise ConcurrentStateMutationError(
+                            f"Approval '{approval_id}' update affected {cursor.rowcount} rows (expected 1)."
+                        )
+
+                # 5. Append audit ledger entry within same transaction
+                if audit_ledger:
+                    audit_ledger.append_entry_in_tx(
+                        cursor=cursor,
+                        event_type="EXECUTION_FINALIZED",
+                        task_id=task_id,
+                        attempt_id=attempt_id,
+                        approval_id=approval_id,
+                        process_instance_id=process_instance_id or att_proc_id,
+                        details={
+                            "outcome": outcome_val,
+                            "error_type": error_type,
+                            "error_message": error_message,
+                        },
+                        timestamp_utc=now,
+                    )
+
+                cursor.execute("COMMIT;")
+                return True
+            except Exception:
+                cursor.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
+
 def get_task_state_store(db_path: Optional[str] = None) -> TaskStateStore:
     return TaskStateStore.get_instance(db_path)
+
+

@@ -202,8 +202,6 @@ class TestWhatsAppConfirmationResumption:
             "contact_name": "harshith",
             "message": "I'm going for lunch",
             "recipient_type": "PERSON",
-            "confirmed": True,
-            "_confirmed": True,
         }
         task_id = "task_test_confirm_3"
 
@@ -214,11 +212,11 @@ class TestWhatsAppConfirmationResumption:
             tool_name="whatsapp.send_message",
             arguments=dict(params),
             task_id=task_id,
-            metadata={"confirmed": True, "_confirmed": True},
+            metadata={},
         )
         context = TaskContext(
             task_id=task_id,
-            metadata={"confirmed": True, "_confirmed": True},
+            metadata={},
         )
 
         with patch.object(calling_layer, "resolve_tool_and_operation", return_value=(tool, "whatsapp", "send_message", None, None)):
@@ -410,7 +408,6 @@ class TestWhatsAppConfirmationResumption:
             "message": "I'm going for lunch",
             "recipient_type": "PERSON",
             "task_id": "task_idempotency_123",
-            "confirmed": True,
         }
 
         # First send

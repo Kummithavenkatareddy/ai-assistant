@@ -16,6 +16,7 @@ class ExecutionStatus(str, Enum):
     CANCELLED = "CANCELLED"
     SKIPPED = "SKIPPED"
     WAITING_FOR_CONFIRMATION = "WAITING_FOR_CONFIRMATION"
+    OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
 
 
 class VerificationStatus(str, Enum):
@@ -156,6 +157,10 @@ class ActionResult(dict):
         return not self.is_success
 
     @property
+    def is_outcome_unknown(self) -> bool:
+        return self.get("execution_status") == ExecutionStatus.OUTCOME_UNKNOWN.value or self.get("status") == ExecutionStatus.OUTCOME_UNKNOWN.value
+
+    @property
     def is_cancelled(self) -> bool:
         return self.get("execution_status") == "CANCELLED" or self.get("status") == "CANCELLED"
 
@@ -277,7 +282,68 @@ class ActionResult(dict):
         )
 
 
+    @classmethod
+    def outcome_unknown(
+        cls,
+        action: str = "",
+        message: str = "Execution outcome could not be determined with certainty.",
+        data: Optional[Dict[str, Any]] = None,
+        duration_ms: float = 0.0,
+        task_id: Optional[str] = None,
+        output: Optional[str] = None,
+        error_type: Optional[str] = "OUTCOME_UNKNOWN",
+        **kwargs: Any,
+    ) -> "ActionResult":
+        """Special constructor for ambiguous outcomes where side effect may have occurred."""
+        msg = output if output is not None else message
+        return cls(
+            success=False,
+            action=action,
+            message=msg,
+            data=data or {},
+            duration_ms=duration_ms,
+            task_id=task_id,
+            verified=False,
+            verification_status=VerificationStatus.UNAVAILABLE.value,
+            execution_status=ExecutionStatus.OUTCOME_UNKNOWN.value,
+            status=ExecutionStatus.OUTCOME_UNKNOWN.value,
+            output=msg,
+            error=msg,
+            error_type=error_type,
+            **kwargs,
+        )
+
+    @classmethod
+    def requires_approval(
+        cls,
+        action: str,
+        message: str = "Execution requires trusted human approval",
+        approval_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> "ActionResult":
+        """Special constructor when an action requires trusted human confirmation before execution."""
+        meta = dict(data or {})
+        if approval_id:
+            meta["approval_id"] = approval_id
+        return cls(
+            success=False,
+            action=action,
+            message=message,
+            data=meta,
+            task_id=task_id,
+            verified=False,
+            verification_status=VerificationStatus.UNAVAILABLE.value,
+            execution_status=ExecutionStatus.WAITING_FOR_CONFIRMATION.value,
+            status=ExecutionStatus.WAITING_FOR_CONFIRMATION.value,
+            error=message,
+            error_type="REQUIRES_APPROVAL",
+            **kwargs,
+        )
+
 __all__ = [
+
     "ActionResult",
     "ExecutionStatus",
     "VerificationStatus",

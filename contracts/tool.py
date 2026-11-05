@@ -22,7 +22,15 @@ class BaseTool(ABC):
     
     Exposes complete metadata for deterministic scheduling, static permission evaluation,
     resource lock reservation, verification, and cooperative cancellation.
+    Enforces the authoritative template method pattern for capability-gated execution.
     """
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # Relocate direct execute overrides to _do_execute so template method gate cannot be bypassed
+        if "execute" in cls.__dict__ and "_do_execute" not in cls.__dict__:
+            cls._do_execute = cls.__dict__["execute"]
+            delattr(cls, "execute")
 
     def __init__(
         self,
@@ -50,8 +58,124 @@ class BaseTool(ABC):
         self.has_verification = has_verification
         self.supports_cancellation = supports_cancellation
 
-    @abstractmethod
+    def is_sensitive(self, params: Optional[Dict[str, Any]] = None) -> bool:
+        """Determines whether this tool requires trusted authorization for execution."""
+        perm = getattr(self, "permission_level", PermissionLevel.SAFE_WRITE)
+        if perm in (
+            PermissionLevel.CONFIRMATION_REQUIRED,
+            PermissionLevel.DANGEROUS,
+            PermissionLevel.ADMIN,
+        ) or perm in ("CONFIRMATION_REQUIRED", "DANGEROUS", "ADMIN"):
+            return True
+        if params is not None:
+            dyn_risk = self.evaluate_dynamic_risk(params)
+            if dyn_risk in (
+                PermissionLevel.CONFIRMATION_REQUIRED,
+                PermissionLevel.DANGEROUS,
+                PermissionLevel.ADMIN,
+                "CONFIRMATION_REQUIRED",
+                "DANGEROUS",
+                "ADMIN",
+            ):
+                return True
+        return False
+
+    def evaluate_dynamic_risk(self, params: Dict[str, Any]) -> Any:
+        """Subclasses can override to evaluate dynamic risk based on input parameters."""
+        return getattr(self, "permission_level", PermissionLevel.SAFE_WRITE)
+
     def execute(
+        self,
+        params: Dict[str, Any],
+        context: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+        capability: Optional[Any] = None,
+        attempt_id: Optional[str] = None,
+        operation: Optional[str] = None,
+        canonical_resource_id: Optional[str] = None,
+        **kwargs: Any,
+    ) -> ActionResult:
+        """
+        Authoritative template method enforcing capability validation for sensitive tools.
+        Delegates execution to _do_execute().
+        """
+        # 1. Reject untrusted caller-supplied confirmation flags (fail closed)
+        if "confirmed" in params or "_confirmed" in params:
+            from security.approval_manager import SecurityViolationError
+            raise SecurityViolationError(
+                f"Security violation: Untrusted caller confirmation flag supplied to tool '{self.name}'."
+            )
+
+        # 2. Check if sensitive
+        import inspect
+        sig = inspect.signature(self._do_execute)
+        subclass_handles_capability = "capability" in sig.parameters
+
+        if self.is_sensitive(params):
+            if capability is None:
+                if context is not None:
+                    if hasattr(context, "capability"):
+                        capability = context.capability
+                    elif isinstance(context, dict):
+                        capability = context.get("capability") or context.get("_capability")
+                if capability is None and isinstance(params, dict):
+                    capability = params.get("_capability") or params.get("capability")
+
+            if capability is None and not subclass_handles_capability:
+                from security.capability import MissingExecutionCapabilityError
+                raise MissingExecutionCapabilityError(
+                    f"Operation '{self.name}' requires trusted authorization capability. Direct invocation or caller bypass rejected."
+                )
+
+            # If the subclass does NOT handle capability verification internally, BaseTool verifies it here
+            if not subclass_handles_capability and capability is not None:
+                signer = getattr(self, "signer", None)
+                if signer is None:
+                    from security.capability import get_capability_signer
+                    signer = get_capability_signer()
+
+                from security.approval_manager import canonicalize_arguments, compute_payload_sha256
+
+                clean_params = {k: v for k, v in params.items() if k not in ("_capability", "capability", "attempt_id")}
+                canonical_args = canonicalize_arguments(clean_params)
+                arg_digest = compute_payload_sha256(canonical_args)
+
+                eff_attempt_id = attempt_id or capability.attempt_id
+                eff_operation = operation or params.get("operation") or (self.name.split(".", 1)[1] if "." in self.name else self.name)
+                eff_resource_id = canonical_resource_id or capability.canonical_resource_id
+
+                signer.verify_capability(
+                    capability=capability,
+                    attempt_id=eff_attempt_id,
+                    tool_name=self.name,
+                    operation=eff_operation,
+                    canonical_resource_id=eff_resource_id,
+                    canonical_arg_digest=arg_digest,
+                    consume=True,
+                )
+
+        # 3. Safe or verified execution
+        call_kwargs = {}
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        candidate_kwargs = {"context": context, "cancellation_token": cancellation_token}
+        if capability is not None or subclass_handles_capability:
+            candidate_kwargs["capability"] = capability
+        if attempt_id is not None:
+            candidate_kwargs["attempt_id"] = attempt_id
+        if operation is not None:
+            candidate_kwargs["operation"] = operation
+        if canonical_resource_id is not None:
+            candidate_kwargs["canonical_resource_id"] = canonical_resource_id
+        candidate_kwargs.update(kwargs)
+
+        for k, v in candidate_kwargs.items():
+            if has_varkw or k in sig.parameters:
+                call_kwargs[k] = v
+        return self._do_execute(params, **call_kwargs)
+
+
+
+    def _do_execute(
         self,
         params: Dict[str, Any],
         context: Optional[Any] = None,
@@ -62,7 +186,8 @@ class BaseTool(ABC):
         Must check cancellation_token periodically during long-running tasks.
         Must return a structured ActionResult.
         """
-        pass
+        raise NotImplementedError(f"Tool {self.name} must implement _do_execute()")
+
 
     def verify(
         self,

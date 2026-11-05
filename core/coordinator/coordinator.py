@@ -58,6 +58,7 @@ class Coordinator(ICoordinator):
         validator: Optional[PlanValidator] = None,
         router: Optional[FastRouter] = None,
         event_sink: Optional[Callable[[SystemEvent], None]] = None,
+        executive_agent: Optional[Any] = None,
     ):
         self.scheduler = scheduler
         self.model_manager = model_manager
@@ -67,7 +68,20 @@ class Coordinator(ICoordinator):
         self.validator = validator or PlanValidator(tool_registry=tool_registry)
         self.router = router or FastRouter(model_manager=model_manager)
         self.event_sink = event_sink
+        self._executive_agent = executive_agent
+        if executive_agent is not None and hasattr(executive_agent, "set_scheduler"):
+            executive_agent.set_scheduler(self.scheduler)
         self._lock = threading.RLock()
+
+    @property
+    def executive_agent(self) -> Optional[Any]:
+        return self._executive_agent
+
+    @executive_agent.setter
+    def executive_agent(self, agent: Optional[Any]) -> None:
+        self._executive_agent = agent
+        if agent is not None and hasattr(agent, "set_scheduler") and self.scheduler is not None:
+            agent.set_scheduler(self.scheduler)
 
     def handle_turn(
         self,

@@ -19,6 +19,7 @@ import threading
 from typing import Dict, List, Optional, Any, Tuple
 
 from logs.logger import logger
+from contracts.agents.planner import IPlanner
 from contracts.task_graph import (
     Goal,
     TaskGraphContract,
@@ -29,6 +30,10 @@ from contracts.task_graph import (
     TaskPriority,
     WorkflowType,
 )
+from core.task_graph.task import Task
+from core.task_graph.task_graph import TaskGraph
+from core.cancellation.token import CancellationToken, CancellationError
+from core.session.context import TurnContext
 from core.task_graph.validator import TaskGraphValidator, PlanValidationError
 
 
@@ -85,14 +90,113 @@ STRICT ARCHITECTURAL INVARIANTS:
 """
 
 
-class TaskGraphPlanner:
+class TaskGraphPlanner(IPlanner):
     """
-    Authoritative planner that transforms user requests into validated TaskGraphContracts.
+    Authoritative planner that transforms user requests into validated TaskGraphContracts
+    and TaskGraph DAGs. Conforms strictly to IPlanner.
     """
 
     def __init__(self, validator: Optional[TaskGraphValidator] = None, max_retries: int = 2):
         self.validator = validator or TaskGraphValidator()
         self.max_retries = max_retries
+
+    def create_plan(
+        self,
+        goal: str,
+        turn_context: Optional[TurnContext] = None,
+        available_tools: Optional[List[str]] = None,
+        cancellation_token: Optional[CancellationToken] = None,
+    ) -> TaskGraph:
+        """
+        Synthesize a valid TaskGraph (DAG) of discrete tasks required to achieve the goal.
+        Conforms strictly to IPlanner contract.
+        """
+        if cancellation_token is not None:
+            cancellation_token.throw_if_cancelled()
+
+        session_id = getattr(turn_context, "session_id", "default_session") if turn_context else "default_session"
+        turn_id = getattr(turn_context, "turn_id", "default_turn") if turn_context else "default_turn"
+
+        contract = self.plan(command=goal, session_id=session_id)
+
+        dag = TaskGraph(graph_id=contract.graph_id, session_id=session_id)
+        for node in contract.tasks:
+            op_name = node.operation
+            wf_type = node.workflow_type.value if hasattr(node.workflow_type, "value") else str(node.workflow_type)
+            tool_name = f"{wf_type}.{op_name}"
+            req_res = [r.value if hasattr(r, "value") else str(r) for r in (node.required_resources or [])]
+
+            task = Task(
+                task_id=node.task_id,
+                session_id=session_id,
+                turn_id=turn_id,
+                goal=node.description or goal,
+                tool_name=tool_name,
+                required_tools=[tool_name],
+                tool_arguments=dict(node.inputs or {}),
+                required_resources=req_res,
+                dependencies=[d.task_id for d in (node.dependencies or [])],
+                timeout=float(getattr(node, "timeout", 30.0) or 30.0),
+            )
+            dag.add_task(task)
+
+        dag.validate()
+        return dag
+
+    def replan(
+        self,
+        failed_task: Task,
+        error_message: str,
+        current_graph: TaskGraph,
+        turn_context: Optional[TurnContext] = None,
+        cancellation_token: Optional[CancellationToken] = None,
+    ) -> TaskGraph:
+        """
+        Produce a revised or patched TaskGraph to recover from a task failure.
+        Conforms strictly to IPlanner contract.
+        """
+        if cancellation_token is not None:
+            cancellation_token.throw_if_cancelled()
+
+        session_id = current_graph.session_id
+        turn_id = getattr(turn_context, "turn_id", failed_task.turn_id) if turn_context else failed_task.turn_id
+
+        # Construct revised DAG with recovery task replacing failed task
+        new_graph = TaskGraph(session_id=session_id)
+        recovery_task_id = f"{failed_task.task_id}_recovery"
+        recovery_task = Task(
+            task_id=recovery_task_id,
+            session_id=session_id,
+            turn_id=turn_id,
+            goal=f"Recover from failure: {error_message}",
+            tool_name=failed_task.tool_name,
+            required_tools=list(failed_task.required_tools),
+            tool_arguments=dict(failed_task.tool_arguments),
+            required_resources=list(failed_task.required_resources),
+            dependencies=list(failed_task.dependencies),
+            timeout=failed_task.timeout,
+        )
+        new_graph.add_task(recovery_task)
+
+        for t in current_graph.get_all_tasks():
+            if t.task_id != failed_task.task_id:
+                rewritten_deps = [recovery_task_id if d == failed_task.task_id else d for d in t.dependencies]
+                cloned_task = Task(
+                    task_id=t.task_id,
+                    session_id=t.session_id,
+                    turn_id=t.turn_id,
+                    goal=t.goal,
+                    tool_name=t.tool_name,
+                    required_tools=list(t.required_tools),
+                    tool_arguments=dict(t.tool_arguments),
+                    required_resources=list(t.required_resources),
+                    dependencies=rewritten_deps,
+                    timeout=t.timeout,
+                )
+                new_graph.add_task(cloned_task)
+
+        new_graph.validate()
+        return new_graph
 
     def is_fast_deterministic(self, text: str) -> bool:
         """Determines if the command is a simple deterministic command that can bypass the LLM."""

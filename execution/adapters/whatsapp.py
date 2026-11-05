@@ -153,7 +153,14 @@ class WhatsAppSendMessageTool(BaseTool):
         self._sent_cache: Dict[str, Any] = {}
         self._cache_lock = threading.Lock()
 
-    def execute(
+    def evaluate_dynamic_risk(self, params: Dict[str, Any]) -> PermissionLevel:
+        contact_name = (params.get("contact_name") or params.get("contact") or "").lower()
+        recipient_type = params.get("recipient_type", "NAME")
+        if recipient_type == "GROUP" or bool(params.get("is_group", False)) or any(k in contact_name.split() for k in ("group", "batch", "class", "team", "family")):
+            return PermissionLevel.CONFIRMATION_REQUIRED
+        return self.permission_level
+
+    def _do_execute(
         self,
         params: Dict[str, Any],
         context: Optional[TaskContext] = None,
@@ -280,14 +287,8 @@ class WhatsAppSendMessageTool(BaseTool):
             or any(k in contact_name.lower().split() for k in ("group", "batch", "class", "team", "family"))
         )
         is_confirmed = bool(
-            params.get("confirmed", False)
-            or params.get("_confirmed", False)
-            or is_cm_confirmed
-            or (context and (
-                getattr(context, "is_confirmed", False)
-                or getattr(context, "metadata", {}).get("confirmed", False)
-                or getattr(context, "metadata", {}).get("_confirmed", False)
-            ))
+            is_cm_confirmed
+            or (context and getattr(context, "is_confirmed", False))
         )
 
         if is_group_requested and not is_confirmed:

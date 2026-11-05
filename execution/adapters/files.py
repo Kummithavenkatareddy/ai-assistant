@@ -48,7 +48,7 @@ class FileListTool(BaseTool):
             supports_cancellation=True,
         )
 
-    def execute(
+    def _do_execute(
         self,
         params: Dict[str, Any],
         context: Optional[Any] = None,
@@ -60,6 +60,16 @@ class FileListTool(BaseTool):
                 action="files.list",
                 error="Parameter 'directory_path' must not be empty.",
                 error_type="InvalidParameterError",
+            )
+
+        try:
+            from execution.security.path_sanitizer import get_path_sanitizer
+            path = str(get_path_sanitizer().sanitize_path(path))
+        except Exception as e:
+            return ActionResult.execution_failure(
+                action="files.list",
+                error=f"Security violation: {e}",
+                error_type=type(e).__name__,
             )
 
         if not os.path.exists(path):
@@ -138,7 +148,7 @@ class FileReadTool(BaseTool):
             supports_cancellation=True,
         )
 
-    def execute(
+    def _do_execute(
         self,
         params: Dict[str, Any],
         context: Optional[Any] = None,
@@ -152,6 +162,16 @@ class FileReadTool(BaseTool):
                 action="files.read",
                 error="Parameter 'file_path' must not be empty.",
                 error_type="InvalidParameterError",
+            )
+
+        try:
+            from execution.security.path_sanitizer import get_path_sanitizer
+            file_path = str(get_path_sanitizer().sanitize_path(file_path))
+        except Exception as e:
+            return ActionResult.execution_failure(
+                action="files.read",
+                error=f"Security violation: {e}",
+                error_type=type(e).__name__,
             )
 
         if not os.path.exists(file_path):
@@ -221,7 +241,7 @@ class FileWriteTool(BaseTool):
             supports_cancellation=True,
         )
 
-    def execute(
+    def _do_execute(
         self,
         params: Dict[str, Any],
         context: Optional[Any] = None,
@@ -236,6 +256,16 @@ class FileWriteTool(BaseTool):
                 action="files.write",
                 error="Parameter 'file_path' must not be empty.",
                 error_type="InvalidParameterError",
+            )
+
+        try:
+            from execution.security.path_sanitizer import get_path_sanitizer
+            file_path = str(get_path_sanitizer().sanitize_path(file_path))
+        except Exception as e:
+            return ActionResult.execution_failure(
+                action="files.write",
+                error=f"Security violation: {e}",
+                error_type=type(e).__name__,
             )
 
         if os.path.exists(file_path) and not overwrite:
@@ -317,7 +347,7 @@ class FileDeleteTool(BaseTool):
             supports_cancellation=True,
         )
 
-    def execute(
+    def _do_execute(
         self,
         params: Dict[str, Any],
         context: Optional[Any] = None,
@@ -331,6 +361,16 @@ class FileDeleteTool(BaseTool):
                 action="files.delete",
                 error="Parameter 'path' must not be empty.",
                 error_type="InvalidParameterError",
+            )
+
+        try:
+            from execution.security.path_sanitizer import get_path_sanitizer
+            target_path = str(get_path_sanitizer().sanitize_path(target_path))
+        except Exception as e:
+            return ActionResult.execution_failure(
+                action="files.delete",
+                error=f"Security violation: {e}",
+                error_type=type(e).__name__,
             )
 
         if not os.path.exists(target_path):

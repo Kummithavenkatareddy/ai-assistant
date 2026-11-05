@@ -52,6 +52,65 @@ from security.permission_manager import PermissionManager, RiskLevel
 logger = logging.getLogger(__name__)
 
 
+
+FORBIDDEN_CALLER_FLAGS = frozenset({
+    "confirmed",
+    "_confirmed",
+    "approved",
+    "is_confirmed",
+    "bypass_approval",
+})
+
+
+def _scan_for_forbidden_flags(data: Any, max_depth: int = 5) -> Optional[str]:
+    """
+    Recursively scans nested dictionaries / structures for forbidden authorization flags.
+    Returns the name of the forbidden flag if found, else None.
+    
+    Protects against caller-supplied authorization bypasses while ensuring
+    legitimate business data (e.g. text containing 'confirmed') is not rejected.
+    """
+    if max_depth <= 0 or data is None:
+        return None
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if str(k).lower() in FORBIDDEN_CALLER_FLAGS:
+                if bool(v):
+                    return str(k)
+            if isinstance(v, (dict, list, tuple)):
+                found = _scan_for_forbidden_flags(v, max_depth - 1)
+                if found:
+                    return found
+    elif isinstance(data, (list, tuple)):
+        for item in data:
+            if isinstance(item, (dict, list, tuple)):
+                found = _scan_for_forbidden_flags(item, max_depth - 1)
+                if found:
+                    return found
+    return None
+
+
+def validate_caller_security(
+    arguments: Optional[Dict[str, Any]] = None,
+    action_metadata: Optional[Dict[str, Any]] = None,
+    context_metadata: Optional[Dict[str, Any]] = None,
+) -> None:
+    """
+    Validates that caller did not supply unauthorized confirmation/approval flags.
+    Raises SecurityViolationError if any forbidden flag is detected.
+    """
+    from security.approval_manager import SecurityViolationError
+    flag = (
+        _scan_for_forbidden_flags(arguments)
+        or _scan_for_forbidden_flags(action_metadata)
+        or _scan_for_forbidden_flags(context_metadata)
+    )
+    if flag:
+        raise SecurityViolationError(
+            f"Security violation: Caller-supplied authorization flag '{flag}' is strictly forbidden."
+        )
+
+
 class ToolCallingLayer:
     """
     Executes tool requests through the ToolRegistry with schema validation,
@@ -238,6 +297,27 @@ class ToolCallingLayer:
         """
         start_time = time.time()
 
+        # Step 0: Fail-closed caller-controlled authorization flag rejection
+        from security.approval_manager import SecurityViolationError
+        try:
+            validate_caller_security(
+                arguments=action.arguments if action else None,
+                action_metadata=getattr(action, "metadata", None),
+                context_metadata=getattr(context, "metadata", None) if context else None,
+            )
+        except SecurityViolationError as sec_err:
+            logger.error("[ToolCallingLayer] %s", sec_err)
+            res = ActionResult.execution_failure(
+                action=action.canonical_name if action else "",
+                error=str(sec_err),
+                error_type="SecurityViolationError",
+                task_id=action.task_id if action else "",
+                tool_name=action.canonical_name if action else "",
+            )
+            res.error_code = "SECURITY_VIOLATION"
+            res["error_type"] = "SecurityViolationError"
+            return res
+
         # Step 1: Reject actions targeting another task
         if context and context.task_id and action.task_id:
             if context.task_id != action.task_id:
@@ -349,12 +429,15 @@ class ToolCallingLayer:
         perm_res = self._evaluate_permissions(tool, validated_args, context, action=action)
         # Also check declared risk_level on action
         if action.risk_level == ActionRiskLevel.DANGEROUS.value:
-            is_confirmed = bool(
-                context
-                and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False))
-                or action.arguments.get("confirmed", False)
-                or action.metadata.get("confirmed", False)
-            )
+            is_confirmed = False
+            task_id = (context.task_id if context else None) or (action.task_id if action else None)
+            try:
+                from core.confirmation_manager import get_confirmation_manager
+                cm = get_confirmation_manager()
+                if task_id and cm.is_action_confirmed(task_id, tool.name, validated_args):
+                    is_confirmed = True
+            except Exception:
+                pass
             if not is_confirmed:
                 perm_res = {
                     "allowed": False,
@@ -559,18 +642,6 @@ class ToolCallingLayer:
             action_args = {}
 
         is_confirmed = False
-        if context and (context.metadata.get("confirmed", False) or context.metadata.get("_confirmed", False)):
-            is_confirmed = True
-        elif args.get("confirmed", False) or args.get("_confirmed", False):
-            is_confirmed = True
-        elif (
-            action_meta.get("confirmed", False)
-            or action_meta.get("_confirmed", False)
-            or action_args.get("confirmed", False)
-            or action_args.get("_confirmed", False)
-        ):
-            is_confirmed = True
-
         task_id = (context.task_id if context else None) or (action.task_id if action else None)
         try:
             from core.confirmation_manager import get_confirmation_manager

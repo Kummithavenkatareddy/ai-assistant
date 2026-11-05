@@ -56,6 +56,7 @@ class PendingConfirmation:
     action_name: str
     prompt_text: str
     parameters: Dict[str, Any]
+    approval_id: Optional[str] = None
     created_at: float = field(default_factory=time.time)
     timeout: float = 30.0
     resolved: bool = False
@@ -85,6 +86,40 @@ class ConfirmationManager:
             params_copy = dict(parameters) if isinstance(parameters, dict) else {}
             self._confirmed_actions[goal_id][action_name] = params_copy
             logger.info(f"[ConfirmationManager] Action '{action_name}' marked as CONFIRMED for goal_id={goal_id} params={params_copy}")
+
+            # Authoritative ApprovalManager bridge: ensure persistent trusted_approvals record
+            try:
+                from security.approval_manager import get_approval_manager
+                mgr = get_approval_manager()
+                appr_id = mgr.create_approval_request(
+                    task_id=goal_id,
+                    session_id="default_session",
+                    turn_id="turn_0",
+                    agent_identity="ConfirmationManager",
+                    tool_name=action_name,
+                    operation="execute",
+                    arguments=params_copy,
+                    human_preview_text=f"Confirmed action '{action_name}' for goal '{goal_id}'",
+                    ttl_seconds=300.0,
+                )
+                mgr.record_human_decision(
+                    approval_id=appr_id,
+                    decision="APPROVED",
+                    user_id="local_user",
+                    approved_arguments=params_copy,
+                )
+                self._confirmed_actions[goal_id][action_name]["_approval_id"] = appr_id
+            except Exception as exc:
+                logger.debug(f"[ConfirmationManager] ApprovalManager bridge on mark_confirmed: {exc}")
+
+    def get_approval_id(self, goal_id: str, action_name: str) -> Optional[str]:
+        """Returns the trusted approval_id for a confirmed action if available."""
+        with self._lock:
+            actions = self._confirmed_actions.get(goal_id, {})
+            params = actions.get(action_name)
+            if params and isinstance(params, dict):
+                return params.get("_approval_id")
+            return None
 
     def is_action_confirmed(self, goal_id: str, action_name: str, current_params: Optional[Dict[str, Any]] = None) -> bool:
         """

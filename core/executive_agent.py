@@ -75,9 +75,41 @@ class ExecutiveAgent:
         
         # Background scheduling loop: demoted/gated so TaskScheduler remains the sole canonical scheduler
         self._scheduler_loop_enabled = False
+        self._deterministic_scheduler = None
         self.scheduler_thread = threading.Thread(target=self._scheduler_loop, daemon=True, name="GoalSchedulerThread")
         self.scheduler_thread.start()
         logger.info("[ExecutiveAgent] OS Scheduler initialized (canonical scheduling owned by TaskScheduler).")
+
+    def set_scheduler(self, scheduler: Any) -> None:
+        """Sets the canonical DeterministicScheduler for DAG task coordination."""
+        self._deterministic_scheduler = scheduler
+
+    def get_scheduler(self) -> Optional[Any]:
+        """Returns the canonical DeterministicScheduler instance."""
+        return self._deterministic_scheduler
+
+    def execute_dag(
+        self,
+        graph: Any,
+        wait_for_completion: bool = True,
+        timeout: Optional[float] = None,
+        cancellation_token: Optional[Any] = None,
+    ) -> Any:
+        """
+        Coordinates execution of a TaskGraph DAG through the canonical DeterministicScheduler.
+        Preserves deterministic resource locking and cooperative cancellation semantics.
+        """
+        scheduler = self.get_scheduler()
+        if scheduler is None:
+            from core.scheduler.scheduler import DeterministicScheduler
+            scheduler = DeterministicScheduler()
+            self._deterministic_scheduler = scheduler
+
+        if cancellation_token and hasattr(cancellation_token, "is_cancelled") and cancellation_token.is_cancelled:
+            from core.cancellation.token import CancellationError
+            raise CancellationError("DAG execution cancelled before submission")
+
+        return scheduler.submit_graph(graph)
 
     def register_planner_plugin(self, plugin: GoalPlannerPlugin) -> None:
         """Registers an executive agent planner plugin."""

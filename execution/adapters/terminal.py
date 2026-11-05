@@ -57,7 +57,19 @@ class TerminalExecuteTool(BaseTool):
             supports_cancellation=True,
         )
 
-    def execute(
+    def evaluate_dynamic_risk(self, params: Dict[str, Any]) -> PermissionLevel:
+        """Evaluates shell command risk dynamically using terminal security rules."""
+        command = params.get("command", "").strip()
+        if not command:
+            return self.permission_level
+        is_allowed, risk_level, reason = evaluate_risk(command)
+        if not is_allowed or risk_level == RiskLevel.DANGEROUS:
+            return PermissionLevel.DANGEROUS
+        elif risk_level == RiskLevel.MODERATE:
+            return PermissionLevel.CONFIRMATION_REQUIRED
+        return PermissionLevel.SAFE_WRITE
+
+    def _do_execute(
         self,
         params: Dict[str, Any],
         context: Optional[Any] = None,
@@ -92,7 +104,7 @@ class TerminalExecuteTool(BaseTool):
             )
 
         # 3. Execute command synchronously via terminal_actions
-        ok, output = execute_command(command, timeout=timeout)
+        ok, output = execute_command(command, timeout=timeout, cancellation_token=cancellation_token)
         if ok:
             return ActionResult.execution_success(
                 action="terminal.execute",

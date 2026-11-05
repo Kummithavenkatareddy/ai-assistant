@@ -104,10 +104,11 @@ class CommandController:
                     try:
                         from core.executive_agent import get_executive_agent
                         agent = get_executive_agent()
-                        # Strictly preserve the original, unchanged recipient and message
+                        # Resume goal with approved action metadata (avoiding caller-flag injection)
+                        approval_id = cm.get_approval_id(target_goal_id, target_action)
                         agent.resume_goal_with_clarification(
                             goal_id=target_goal_id,
-                            filled_slots={"confirmed": True, "_confirmed": True, "confirmation": True},
+                            filled_slots={"confirmation": "confirmed", "_approval_id": approval_id},
                             follow_up_text="yes",
                         )
                         logger.info(f"[COMMAND_CONTROLLER] Resumed goal={target_goal_id} for approved action={target_action}.")
