@@ -1,0 +1,465 @@
+import { PendingApproval } from "../types/approvals";
+import { CanonicalTaskItem, TaskDetail, TaskEventItem } from "../types/tasks";
+import { isTauri, getNativeSessionToken, getNativeBackendPort } from "./tauriBridge";
+import { webSocketService } from "./websocketService";
+
+let BASE_URL = import.meta.env.VITE_BACKEND_URL || "http://127.0.0.1:8765";
+let sessionToken: string | null = null;
+let initPromise: Promise<void> | null = null;
+
+export async function ensureApiReady(): Promise<void> {
+  if (sessionToken && BASE_URL) return;
+  if (!initPromise) {
+    initPromise = (async () => {
+      if (isTauri()) {
+        try {
+          const [token, port] = await Promise.all([
+            getNativeSessionToken(),
+            getNativeBackendPort(),
+          ]);
+          if (port) {
+            BASE_URL = `http://127.0.0.1:${port}`;
+            webSocketService.setUrl(`ws://127.0.0.1:${port}/ws`);
+          }
+          if (token) {
+            sessionToken = token;
+            webSocketService.setSessionToken(token);
+          }
+        } catch (err) {
+          console.warn("[API] Failed to initialize Tauri auth context:", err);
+        }
+      }
+    })();
+  }
+  await initPromise;
+}
+
+export function setApiBaseUrl(url: string) {
+  BASE_URL = url;
+  const wsUrl = url.replace(/^http/, "ws") + "/ws";
+  webSocketService.setUrl(wsUrl);
+}
+
+export function getApiBaseUrl(): string {
+  return BASE_URL;
+}
+
+export function setApiSessionToken(token: string | null) {
+  sessionToken = token;
+  if (token) {
+    webSocketService.setSessionToken(token);
+  }
+}
+
+export function getApiSessionToken(): string | null {
+  return sessionToken;
+}
+
+function getHeaders(extraHeaders?: HeadersInit): HeadersInit {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (sessionToken) {
+    headers["X-Session-Token"] = sessionToken;
+  }
+  if (extraHeaders) {
+    Object.assign(headers, extraHeaders);
+  }
+  return headers;
+}
+
+/**
+ * Robust wrapper around fetch that guarantees auth initialization,
+ * attaches session token, and seamlessly handles token recovery on 401.
+ */
+async function authenticatedFetch(input: string, init?: RequestInit): Promise<Response> {
+  await ensureApiReady();
+  const headers = getHeaders(init?.headers);
+
+  let res: Response;
+  try {
+    res = await fetch(input, { ...init, headers });
+  } catch (networkErr: any) {
+    // If loopback fetch failed, retry once if Tauri environment might have assigned a dynamic port
+    if (isTauri()) {
+      const port = await getNativeBackendPort();
+      if (port && !input.includes(`:${port}`)) {
+        BASE_URL = `http://127.0.0.1:${port}`;
+        const updatedInput = input.replace(/http:\/\/127\.0\.0\.1:\d+/, BASE_URL);
+        return fetch(updatedInput, { ...init, headers });
+      }
+    }
+    throw networkErr;
+  }
+
+  // Handle ephemeral token mismatch in Tauri desktop runtime
+  if (res.status === 401 && isTauri()) {
+    const token = await getNativeSessionToken();
+    if (token && token !== sessionToken) {
+      setApiSessionToken(token);
+      const retryHeaders = getHeaders(init?.headers);
+      return fetch(input, { ...init, headers: retryHeaders });
+    }
+  }
+
+  return res;
+}
+
+export async function fetchHealth() {
+  const res = await authenticatedFetch(`${BASE_URL}/health`);
+  if (!res.ok) throw new Error(`Health check failed: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export async function submitCommand(text: string, metadata?: Record<string, any>) {
+  const res = await authenticatedFetch(`${BASE_URL}/api/commands`, {
+    method: "POST",
+    body: JSON.stringify({
+      text,
+      source: "REACT_DESKTOP",
+      metadata: metadata || {},
+    }),
+  });
+  if (!res.ok) throw new Error(`Failed to submit command: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export async function fetchPendingApprovals(): Promise<PendingApproval[]> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/approvals/pending`);
+  if (!res.ok) throw new Error(`Failed to fetch pending approvals: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export async function resolveApproval(
+  decision: "APPROVED" | "REJECTED",
+  approvalId?: string,
+  confirmationId?: string,
+  approvedArguments?: Record<string, any>
+) {
+  const res = await authenticatedFetch(`${BASE_URL}/api/approvals/resolve`, {
+    method: "POST",
+    body: JSON.stringify({
+      decision,
+      approval_id: approvalId,
+      confirmation_id: confirmationId,
+      user_id: "desktop_user",
+      approved_arguments: approvedArguments,
+    }),
+  });
+  if (!res.ok) throw new Error(`Failed to resolve approval: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export async function fetchTelemetry() {
+  const res = await authenticatedFetch(`${BASE_URL}/api/system/telemetry`);
+  if (!res.ok) throw new Error(`Failed to fetch telemetry: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export interface FileDiffResult {
+  file_path: string;
+  exists: boolean;
+  diff: string;
+  original_size_bytes: number;
+  proposed_size_bytes: number;
+}
+
+export async function fetchFileDiff(filePath: string, proposedContent: string): Promise<FileDiffResult> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/files/diff`, {
+    method: "POST",
+    body: JSON.stringify({
+      file_path: filePath,
+      proposed_content: proposedContent,
+    }),
+  });
+  if (!res.ok) throw new Error(`Failed to fetch file diff: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export interface FileScopeRequest {
+  paths: string[];
+  scopes?: string[];
+  session_id?: string;
+  recursive?: boolean;
+  ttl_seconds?: number;
+}
+
+export interface FileScopeResponse {
+  success: boolean;
+  granted: Array<{
+    path: string;
+    scopes: string[];
+    is_directory: boolean;
+    expires_at_utc?: string;
+  }>;
+  rejected: Array<{
+    path: string;
+    reason: string;
+  }>;
+  message: string;
+}
+
+export interface FileMetadata {
+  path: string;
+  exists: boolean;
+  is_directory: boolean;
+  size_bytes: number;
+  sha256?: string;
+  modified_at_utc?: string;
+  readable: boolean;
+  writable: boolean;
+  mime_type?: string;
+}
+
+export interface FileReadResult {
+  file_path: string;
+  content: string;
+  size_bytes: number;
+  truncated: boolean;
+  sha256: string;
+  encoding: string;
+}
+
+export async function scopeFiles(req: FileScopeRequest): Promise<FileScopeResponse> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/files/scope`, {
+    method: "POST",
+    body: JSON.stringify({
+      paths: req.paths,
+      scopes: req.scopes || ["READ"],
+      session_id: req.session_id || "desktop_session",
+      recursive: req.recursive || false,
+      ttl_seconds: req.ttl_seconds ?? 3600.0,
+    }),
+  });
+  if (!res.ok) throw new Error(`Failed to scope files: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export async function getFileMetadata(path: string, sessionId?: string): Promise<FileMetadata> {
+  const url = new URL(`${BASE_URL}/api/files/metadata`);
+  url.searchParams.set("path", path);
+  if (sessionId) url.searchParams.set("session_id", sessionId);
+
+  const res = await authenticatedFetch(url.toString());
+  if (!res.ok) throw new Error(`Failed to get file metadata: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export async function readFileContent(
+  filePath: string,
+  maxBytes?: number,
+  sessionId?: string
+): Promise<FileReadResult> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/files/read`, {
+    method: "POST",
+    body: JSON.stringify({
+      file_path: filePath,
+      max_bytes: maxBytes || 10 * 1024 * 1024,
+      session_id: sessionId || "desktop_session",
+    }),
+  });
+  if (!res.ok) throw new Error(`Failed to read file content: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export async function fetchTasks(
+  status?: string,
+  sessionId?: string,
+  limit: number = 50
+): Promise<{ tasks: CanonicalTaskItem[]; total: number }> {
+  const url = new URL(`${BASE_URL}/api/tasks`);
+  if (status) url.searchParams.set("status", status);
+  if (sessionId) url.searchParams.set("session_id", sessionId);
+  url.searchParams.set("limit", limit.toString());
+
+  const res = await authenticatedFetch(url.toString());
+  if (!res.ok) throw new Error(`Failed to fetch tasks: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export async function fetchTaskDetail(taskId: string): Promise<TaskDetail> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/tasks/${encodeURIComponent(taskId)}`);
+  if (!res.ok) throw new Error(`Failed to fetch task details: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export async function fetchTaskEvents(
+  taskId: string,
+  limit: number = 100
+): Promise<{ task_id: string; events: TaskEventItem[] }> {
+  const url = new URL(`${BASE_URL}/api/tasks/${encodeURIComponent(taskId)}/events`);
+  url.searchParams.set("limit", limit.toString());
+
+  const res = await authenticatedFetch(url.toString());
+  if (!res.ok) throw new Error(`Failed to fetch task events: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export async function cancelTask(
+  taskId: string,
+  reason?: string
+): Promise<{ task_id: string; success: boolean; message: string; status: string }> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    method: "POST",
+    body: JSON.stringify({
+      task_id: taskId,
+      reason: reason || "Cancelled by user via desktop UI",
+    }),
+  });
+  if (!res.ok) throw new Error(`Failed to cancel task: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export interface AgentPoolWorker {
+  agent_id: string;
+  task_id: string | null;
+  state: string;
+  current_operation: string;
+  resources: string[];
+  llm_usage: boolean;
+  started_at: number | null;
+  queue_position: number | null;
+}
+
+export interface SystemRole {
+  role: string;
+  status: string;
+  description: string;
+}
+
+export interface AgentsPanelState {
+  system_roles: SystemRole[];
+  actual_agent_pool: AgentPoolWorker[];
+  max_active_agents: number;
+  active_tasks_count: number;
+  queued_tasks: Array<{
+    task_id: string;
+    command: string;
+    status: string;
+    priority: string;
+    required_resources: string[];
+  }>;
+}
+
+export async function fetchAgents(): Promise<AgentsPanelState> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/agents`);
+  if (!res.ok) throw new Error(`Failed to fetch agents telemetry: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export interface FilePermissionsData {
+  project_root: string;
+  path_sanitizer_enabled: boolean;
+  protected_paths: string[];
+  active_grants: Array<{
+    path: string;
+    scopes: string[];
+    is_directory: boolean;
+    recursive: boolean;
+    session_id: string;
+    task_id: string | null;
+    granted_at: number;
+  }>;
+  recent_audit_records: Array<{
+    entry_id: string;
+    event_type: string;
+    target_resource: string;
+    decision: string;
+    user_id: string;
+    timestamp: number;
+  }>;
+}
+
+export async function fetchFilePermissions(): Promise<FilePermissionsData> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/files/permissions`);
+  if (!res.ok) throw new Error(`Failed to fetch file permissions: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export interface RuntimeSettingsData {
+  status: string;
+  settings: Record<string, any>;
+}
+
+export async function fetchSettings(): Promise<RuntimeSettingsData> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/settings`);
+  if (!res.ok) throw new Error(`Failed to fetch settings: ${res.statusText}`);
+  return res.json();
+}
+
+
+
+export async function updateSettings(
+  updates: Record<string, any>
+): Promise<{ status: string; message: string; settings: Record<string, any> }> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/settings`, {
+    method: "POST",
+    body: JSON.stringify(updates),
+  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData?.detail?.message || `Failed to update settings: ${res.statusText}`);
+  }
+  return res.json();
+}
+
+export interface MicrophoneStatusData {
+  status: "ON" | "MUTED" | "OFF";
+  listening: boolean;
+  streaming: boolean;
+  device_name?: string;
+}
+
+export async function fetchMicrophoneStatus(): Promise<MicrophoneStatusData> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/audio/microphone`);
+  if (!res.ok) throw new Error(`Failed to fetch microphone status: ${res.statusText}`);
+  return res.json();
+}
+
+export async function setMicrophoneListening(
+  actionOrEnabled: boolean | "toggle" | "enable" | "disable"
+): Promise<MicrophoneStatusData> {
+  const payload =
+    typeof actionOrEnabled === "boolean"
+      ? { listening: actionOrEnabled }
+      : { action: actionOrEnabled };
+  const res = await authenticatedFetch(`${BASE_URL}/api/audio/microphone`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`Failed to set microphone state: ${res.statusText}`);
+  return res.json();
+}
+
+
+

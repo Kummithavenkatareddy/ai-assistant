@@ -37,8 +37,8 @@ class AudioInput:
     def _get_bus(self):
         if self._event_bus is None:
             try:
-                from ui.events.event_bus import get_ui_event_bus
-                self._event_bus = get_ui_event_bus()
+                from core.event_bus import get_event_bus
+                self._event_bus = get_event_bus()
             except Exception:
                 pass
         return self._event_bus

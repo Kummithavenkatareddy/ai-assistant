@@ -26,7 +26,6 @@ from config.settings import load_settings
 from services.audio.audio_lock import audio_device_lock, release_microphone_lock, acquire_microphone_lock
 from services.audio.audio_utils import AudioDeviceManager, AudioInputDevice, AudioOutputDevice
 from core.events import emit_event
-from ui.events.events import EventType
 from services.wakeword.engine import is_hey_sam_match
 from pipelines.voice.voice_pipeline import VoicePipeline, VoicePipelineError
 from services.voice.events import VoiceInputEvent
@@ -316,7 +315,7 @@ class SarvamVoicePipeline(VoicePipeline):
                 self._playback_thread.join(timeout=1.0)
             self._playback_thread = None
 
-            emit_event(EventType.MIC_LEVEL.value, {"rms": 0.0, "status": "OFF"})
+            emit_event("MIC_LEVEL", {"rms": 0.0, "status": "OFF"})
             logger.info("[SarvamVoicePipeline] Stopped cleanly.")
 
     def interrupt(self) -> None:

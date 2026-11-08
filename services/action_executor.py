@@ -399,6 +399,20 @@ class ActionExecutor:
             elif "_vision_result" in parameters:
                 verif = parameters["_vision_result"]
             fail_reason = "" if ok else (parameters.get("_failure_reason") or f"Action {action} failed.")
+            if not ok and parameters.get("_error_type") != "CONFIRMATION_REQUIRED":
+                try:
+                    from core.orchestrator import get_orchestrator
+                    act_dict = {"action": action, "parameters": dict(parameters)}
+                    get_orchestrator().record_retryable_task(
+                        task_id=parameters.get("task_id") or f"action_{int(time.time())}",
+                        goal_id=goal_id or f"goal_{int(time.time())}",
+                        action=act_dict,
+                        command=raw_text or f"Execute {action}",
+                        plan=[act_dict],
+                        metadata={"error": fail_reason, "parameters": dict(parameters)}
+                    )
+                except Exception as _re_err:
+                    logger.debug(f"[ActionExecutor] Could not record retryable task: {_re_err}")
             return ActionExecutionResult(
                 success=ok,
                 action=action,
@@ -414,6 +428,19 @@ class ActionExecutor:
         except Exception as exc:
             logger.error(f"[ActionExecutor] Error executing {action}: {exc}")
             duration = round(time.time() - start_time, 3)
+            try:
+                from core.orchestrator import get_orchestrator
+                act_dict = {"action": action, "parameters": dict(parameters)}
+                get_orchestrator().record_retryable_task(
+                    task_id=parameters.get("task_id") or f"action_{int(time.time())}",
+                    goal_id=goal_id or f"goal_{int(time.time())}",
+                    action=act_dict,
+                    command=raw_text or f"Execute {action}",
+                    plan=[act_dict],
+                    metadata={"error": str(exc), "parameters": dict(parameters)}
+                )
+            except Exception as _re_err:
+                logger.debug(f"[ActionExecutor] Could not record retryable task on exception: {_re_err}")
             return ActionExecutionResult(
                 success=False,
                 action=action,

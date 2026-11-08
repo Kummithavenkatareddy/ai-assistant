@@ -22,10 +22,8 @@ from pipelines.voice.intentional_speech_gate import IntentionalSpeechGate, Speec
 from pipelines.voice.tts_runtime import TTSRuntime, get_tts_runtime
 from services.voice.runtime_state import TTSState, AudioDeviceStatus
 from core.events import emit_event
+from core.event_bus import get_event_bus
 from core.unified_input_pipeline import get_unified_pipeline
-from ui.controllers.ui_controller import UIController
-from ui.events.event_bus import get_ui_event_bus
-from ui.events.events import EventType
 
 
 class TestVoiceRuntimeHardening:
@@ -206,15 +204,20 @@ class TestVoiceRuntimeHardening:
         13. ACTIVE_LISTENING is reflected in UI.
         14. SPEAKING is reflected in UI.
         """
-        ui_ctrl = UIController()
+        bus = get_event_bus()
         states_received = []
         mic_statuses = []
 
-        ui_ctrl.sig_state_changed.connect(lambda st, data: states_received.append(st))
-        ui_ctrl.sig_mic_status.connect(lambda status: mic_statuses.append(status))
+        def _get_val(d, key):
+            payload = d.get("data") if isinstance(d, dict) and "data" in d else d
+            return payload.get(key) if isinstance(payload, dict) else payload
+
+        bus.subscribe("SESSION_STATE_CHANGED", lambda ev, d: states_received.append(_get_val(d, "state")))
+        bus.subscribe("MIC_STATUS_CHANGED", lambda ev, d: mic_statuses.append(_get_val(d, "status")))
+        bus.subscribe("MIC_LEVEL", lambda ev, d: mic_statuses.append(_get_val(d, "status")))
 
         # Emit hardware MIC ON
-        get_ui_event_bus().publish(EventType.MIC_LEVEL.value, {"rms": 0.05, "status": "ON"})
+        emit_event("MIC_STATUS_CHANGED", {"rms": 0.05, "status": "ON", "streaming": True})
         assert "ON" in mic_statuses
 
         # Emit ACTIVE_LISTENING session state
@@ -226,7 +229,7 @@ class TestVoiceRuntimeHardening:
         assert "SPEAKING" in states_received
 
         # Emit hardware MIC OFF
-        get_ui_event_bus().publish(EventType.MIC_LEVEL.value, {"rms": 0.0, "status": "OFF"})
+        emit_event("MIC_STATUS_CHANGED", {"rms": 0.0, "status": "OFF", "streaming": False})
         assert "OFF" in mic_statuses
 
     def test_15_tts_generation_reaches_actual_playback(self):

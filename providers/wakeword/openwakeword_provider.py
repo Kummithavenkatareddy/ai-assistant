@@ -43,6 +43,7 @@ class OpenWakeWordDetector(WakeDetector):
         self._debounce_seconds = float(debounce_seconds)
 
         self._running = False
+        self._is_fallback = False
         self._lock = threading.RLock()
         self._model_name = ""
         self._model_input_size = 16
@@ -62,6 +63,11 @@ class OpenWakeWordDetector(WakeDetector):
         with self._lock:
             return self._running
 
+    @property
+    def is_fallback(self) -> bool:
+        with self._lock:
+            return self._is_fallback
+
     def start(self) -> bool:
         """Loads ONNX model and initializes openWakeWord session."""
         with self._lock:
@@ -70,6 +76,7 @@ class OpenWakeWordDetector(WakeDetector):
 
             if self._oww_model is not None:
                 self._running = True
+                self._is_fallback = False
                 self._model_name = getattr(self._oww_model, "models", {}).keys()
                 self._model_name = list(self._model_name)[0] if self._model_name else "hey_sam"
                 logger.info(f"[OpenWakeWordDetector] Started with injected model '{self._model_name}'.")
@@ -78,18 +85,32 @@ class OpenWakeWordDetector(WakeDetector):
             if not self.model_path or not os.path.exists(self.model_path):
                 logger.warning(f"[OpenWakeWordDetector] Base model artifact missing: '{self.model_path}'")
                 self._running = False
+                self._is_fallback = True
                 return False
 
             try:
                 from openwakeword.model import Model as OWWModel
-                self._oww_model = OWWModel(
-                    wakeword_models=[self.model_path],
-                    inference_framework="onnx",
-                )
+
+                # Deterministically discover required auxiliary ONNX assets
+                model_dir = os.path.dirname(os.path.abspath(self.model_path))
+                melspec_candidate = os.path.join(model_dir, "melspectrogram.onnx")
+                embedding_candidate = os.path.join(model_dir, "embedding_model.onnx")
+
+                oww_kwargs = {
+                    "wakeword_models": [self.model_path],
+                    "inference_framework": "onnx",
+                }
+                if os.path.exists(melspec_candidate):
+                    oww_kwargs["melspec_model_path"] = melspec_candidate
+                if os.path.exists(embedding_candidate):
+                    oww_kwargs["embedding_model_path"] = embedding_candidate
+
+                self._oww_model = OWWModel(**oww_kwargs)
                 model_keys = list(self._oww_model.models.keys())
                 self._model_name = model_keys[0] if model_keys else "hey_sam"
                 self._model_input_size = self._oww_model.model_inputs.get(self._model_name, 16)
                 self._running = True
+                self._is_fallback = False
                 logger.info(
                     f"[OpenWakeWordDetector] Loaded custom base model: '{self.model_path}' "
                     f"(model_name='{self._model_name}', input_size={self._model_input_size}, threshold={self.wake_threshold:.3f})"
@@ -99,6 +120,7 @@ class OpenWakeWordDetector(WakeDetector):
                 logger.error(f"[OpenWakeWordDetector] Failed to initialize model '{self.model_path}': {exc}")
                 self._running = False
                 self._oww_model = None
+                self._is_fallback = True
                 return False
 
     def stop(self) -> None:
@@ -184,8 +206,12 @@ class OpenWakeWordDetector(WakeDetector):
                     f"cooldown={'ACTIVE' if cooldown_active else 'READY'}"
                 )
                 try:
-                    from core.events import emit_event
-                    emit_event("WAKE_FRAME_DIAGNOSTIC", {
+                    diag_data = {
+                        "best_model": self._model_name,
+                        "best_score": round(score, 4),
+                        "latest_score": round(score, 4),
+                        "threshold": round(self.wake_threshold, 4),
+                        "activated": score >= self.wake_threshold and not cooldown_active,
                         "total_frames": self._total_frames,
                         "last_frame_age_ms": round(frame_age_ms, 2),
                         "sample_rate": self.SAMPLE_RATE,
@@ -194,13 +220,13 @@ class OpenWakeWordDetector(WakeDetector):
                         "frame_length": len(audio_int16),
                         "expected_model_input_size": self._model_input_size,
                         "expected_model_shape": [1, self._model_input_size, 96],
-                        "latest_score": round(score, 4),
-                        "threshold": round(self.wake_threshold, 4),
                         "decision": decision,
                         "candidate_count": self._candidate_count,
                         "confirmed_count": self._confirmed_count,
                         "cooldown_active": cooldown_active,
-                    })
+                    }
+                    from core.event_bus import get_event_bus
+                    get_event_bus().publish("WAKE_FRAME_DIAGNOSTIC", diag_data)
                 except Exception:
                     pass
 

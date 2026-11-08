@@ -109,6 +109,7 @@ class TTSRuntime:
 
         self._audio_runtime = get_audio_runtime()
         self._event_bus = None
+        self._client_playback_event: Optional[threading.Event] = None
 
         # Start persistent TTS worker thread
         self._worker_thread = threading.Thread(
@@ -121,8 +122,8 @@ class TTSRuntime:
     def _get_bus(self):
         if self._event_bus is None:
             try:
-                from ui.events.event_bus import get_ui_event_bus
-                self._event_bus = get_ui_event_bus()
+                from core.event_bus import get_event_bus
+                self._event_bus = get_event_bus()
             except Exception:
                 pass
         return self._event_bus
@@ -263,11 +264,46 @@ class TTSRuntime:
         self._task_queue.put((req_id, text, completed_event))
         return req_id
 
+    def on_client_playback_started(self, request_id: Optional[str] = None) -> None:
+        """Called when connected frontend reports that audio playback has begun."""
+        if request_id and self._active_request_id and request_id != self._active_request_id:
+            return
+        req_id = request_id or self._active_request_id or "UNKNOWN"
+        self._set_state(TTSState.PLAYING, req_id)
+
+    def on_client_playback_completed(self, request_id: Optional[str] = None) -> None:
+        """Called when connected frontend reports that audio playback has completed."""
+        if request_id and self._active_request_id and request_id != self._active_request_id:
+            return
+        req_id = request_id or self._active_request_id or "UNKNOWN"
+        self._set_state(TTSState.COMPLETED, req_id)
+        if self._client_playback_event:
+            self._client_playback_event.set()
+
+    def on_client_playback_interrupted(self, request_id: Optional[str] = None) -> None:
+        """Called when connected frontend reports that audio playback was interrupted."""
+        if request_id and self._active_request_id and request_id != self._active_request_id:
+            return
+        req_id = request_id or self._active_request_id or "UNKNOWN"
+        self._set_state(TTSState.INTERRUPTED, req_id)
+        if self._client_playback_event:
+            self._client_playback_event.set()
+
     def stop(self) -> None:
         """Interrupts ongoing synthesis and playback immediately."""
         self._stop_event.set()
         req_id = self._active_request_id or "STOP"
         logger.debug(f"[TTS][{req_id}][INTERRUPTED]")
+
+        # Cancel frontend playback over WebSocket
+        try:
+            from server.ws import ws_manager
+            ws_manager.cancel_tts_audio_sync(req_id)
+        except Exception:
+            pass
+        if self._client_playback_event:
+            self._client_playback_event.set()
+
         # Clear queued tasks
         while not self._task_queue.empty():
             try:
@@ -378,39 +414,121 @@ class TTSRuntime:
                     self._set_state(TTSState.INTERRUPTED, req_id)
                     continue
 
-                # 2. Playback starting
-                self._set_state(TTSState.PLAYBACK_STARTING, req_id)
-                logger.debug(f"[TTS][{req_id}][PLAYBACK_START]")
+                # 2. Check if desktop frontend client is connected via WebSocket
+                try:
+                    from server.ws import ws_manager
+                    has_client = ws_manager.has_active_clients()
+                except Exception:
+                    has_client = False
 
-                # 3. Playing
-                self._set_state(TTSState.PLAYING, req_id)
-                logger.debug(f"[TTS][{req_id}][PLAYING]")
+                if has_client:
+                    # Client-Owned Audio: Stream audio egress to connected frontend
+                    self._set_state(TTSState.PLAYBACK_STARTING, req_id)
+                    logger.debug(f"[TTS][{req_id}][CLIENT_EGRESS] Streaming {len(samples)} samples to frontend (sr={sample_rate})...")
 
-                # Delegate to AudioRuntime (blocking so worker waits for full drain)
-                success = self._audio_runtime.play(
-                    pcm=samples,
-                    sample_rate=sample_rate,
-                    channels=2,
-                    request_id=req_id,
-                    audio_test_id=audio_test_id,
-                    blocking=True,
-                )
+                    self._client_playback_event = threading.Event()
+                    sent = ws_manager.send_tts_audio_sync(
+                        request_id=req_id,
+                        samples=samples,
+                        sample_rate=sample_rate,
+                    )
 
-                if self._stop_event.is_set():
-                    self._set_state(TTSState.INTERRUPTED, req_id)
-                    logger.debug(f"[TTS][{req_id}][INTERRUPTED]")
-                elif success:
-                    # 4. Draining
-                    self._set_state(TTSState.DRAINING, req_id)
-                    logger.debug(f"[TTS][{req_id}][DRAINING]")
-                    time.sleep(0.05)
-                    # 5. Completed
-                    self._set_state(TTSState.COMPLETED, req_id)
-                    logger.debug(f"[TTSRuntime][COMPLETED] request_id={req_id}")
-                    logger.debug(f"[TTS][{req_id}][COMPLETED]")
+                    if not sent:
+                        self._set_state(TTSState.FAILED, req_id, {"error": "Failed to stream TTS audio to client"})
+                        logger.error(f"[TTS][{req_id}][FAILED] WebSocket audio egress failed")
+                    else:
+                        expected_dur = (len(samples) / float(sample_rate)) if sample_rate > 0 else 1.0
+                        # Worker waits for frontend to signal completion or timeout
+                        self._client_playback_event.wait(timeout=expected_dur + 4.0)
+
+                        if self._stop_event.is_set():
+                            ws_manager.cancel_tts_audio_sync(req_id)
+                            self._set_state(TTSState.INTERRUPTED, req_id)
+                            logger.debug(f"[TTS][{req_id}][INTERRUPTED]")
+                        else:
+                            self._set_state(TTSState.COMPLETED, req_id)
+                            logger.debug(f"[TTSRuntime][COMPLETED] request_id={req_id}")
+                            logger.debug(f"[TTS][{req_id}][COMPLETED]")
+
                 else:
-                    self._set_state(TTSState.FAILED, req_id, {"error": "AudioRuntime playback returned False"})
-                    logger.error(f"[TTS][{req_id}][FAILED]")
+                    # Standalone hardware playback fallback (isolated tests or headless mode)
+                    self._set_state(TTSState.PLAYBACK_STARTING, req_id)
+                    logger.debug(f"[TTS][{req_id}][PLAYBACK_START]")
+
+                    self._set_state(TTSState.PLAYING, req_id)
+                    logger.debug(f"[TTS][{req_id}][PLAYING]")
+
+                    # Emit real TTS audio level for UI voice orb visualization
+                    tts_rms = float(np.sqrt(np.mean(samples ** 2))) if len(samples) > 0 else 0.0
+                    norm_tts_level = min(1.0, float(tts_rms * 3.5))
+
+                    def _tts_level_pulse():
+                        start_pulse_time = time.time()
+                        total_samples = len(samples)
+                        sample_stride = 96000
+                        while self._audio_runtime.is_playing() and not self._stop_event.is_set():
+                            try:
+                                elapsed = time.time() - start_pulse_time
+                                idx = int(elapsed * sample_stride)
+                                chunk = samples[idx : idx + 4800] if idx < total_samples else None
+                                if chunk is not None and len(chunk) > 0:
+                                    cur_rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
+                                    cur_level = min(1.0, float(cur_rms * 3.8))
+                                else:
+                                    cur_rms = tts_rms
+                                    cur_level = norm_tts_level
+
+                                from core.events import emit_event
+                                emit_event("AUDIO_LEVEL", {
+                                    "source": "TTS",
+                                    "level": round(cur_level, 3),
+                                    "rms": round(cur_rms, 4),
+                                    "is_speech": True,
+                                    "timestamp": time.time(),
+                                })
+                            except Exception:
+                                pass
+                            time.sleep(0.05)
+                        try:
+                            from core.events import emit_event
+                            emit_event("AUDIO_LEVEL", {
+                                "source": "TTS",
+                                "level": 0.0,
+                                "rms": 0.0,
+                                "is_speech": False,
+                                "timestamp": time.time(),
+                            })
+                        except Exception:
+                            pass
+
+                    pulse_thread = threading.Thread(target=_tts_level_pulse, daemon=True, name=f"TTSLevelPulse-{req_id}")
+                    pulse_thread.start()
+
+                    # Delegate to AudioRuntime (blocking so worker waits for full drain)
+                    success = self._audio_runtime.play(
+                        pcm=samples,
+                        sample_rate=sample_rate,
+                        channels=2,
+                        request_id=req_id,
+                        audio_test_id=audio_test_id,
+                        blocking=True,
+                    )
+
+                    if self._stop_event.is_set():
+                        self._set_state(TTSState.INTERRUPTED, req_id)
+                        logger.debug(f"[TTS][{req_id}][INTERRUPTED]")
+                    elif success:
+                        # 4. Draining
+                        self._set_state(TTSState.DRAINING, req_id)
+                        logger.debug(f"[TTS][{req_id}][DRAINING]")
+                        time.sleep(0.05)
+                        # 5. Completed
+                        self._set_state(TTSState.COMPLETED, req_id)
+                        logger.debug(f"[TTSRuntime][COMPLETED] request_id={req_id}")
+                        logger.debug(f"[TTS][{req_id}][COMPLETED]")
+                    else:
+                        self._set_state(TTSState.FAILED, req_id, {"error": "AudioRuntime playback returned False"})
+                        logger.error(f"[TTS][{req_id}][FAILED]")
 
             except Exception as e:
                 logger.error(f"[TTS][{req_id}][FAILED] error={e}", exc_info=True)

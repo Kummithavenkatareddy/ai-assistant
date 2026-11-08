@@ -3,7 +3,15 @@ import logging
 from logging.handlers import RotatingFileHandler
 
 # Define logs directory and file
-LOG_DIR = os.path.dirname(os.path.abspath(__file__))
+def get_canonical_log_dir() -> str:
+    """Resolves authoritative log directory prioritizing SAM_LOG_DIR, SAM_DATA_DIR/logs, or local logs/."""
+    if os.environ.get("SAM_LOG_DIR"):
+        return os.path.abspath(os.environ["SAM_LOG_DIR"])
+    if os.environ.get("SAM_DATA_DIR"):
+        return os.path.abspath(os.path.join(os.environ["SAM_DATA_DIR"], "logs"))
+    return os.path.abspath(os.path.dirname(os.path.abspath(__file__)))
+
+LOG_DIR = get_canonical_log_dir()
 LOG_FILE = os.path.join(LOG_DIR, "sam.log")
 
 # Ensure the logs directory exists

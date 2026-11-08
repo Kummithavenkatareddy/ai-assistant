@@ -29,8 +29,26 @@ from logs.logger import logger
 class ConfigManager:
     """Manages loading, validating, and persisting configuration files."""
 
-    def __init__(self, config_dir: str = "config") -> None:
-        self.config_dir = os.path.abspath(config_dir)
+    def __init__(self, config_dir: Optional[str] = None) -> None:
+        target_dir = config_dir or os.environ.get("SAM_CONFIG_DIR")
+        if not target_dir and os.environ.get("SAM_DATA_DIR"):
+            target_dir = os.path.join(os.environ["SAM_DATA_DIR"], "config")
+        default_dir = os.path.abspath("config")
+        self.config_dir = os.path.abspath(target_dir or default_dir)
+
+        # Seed initial config files from default template if custom dir does not have them
+        if self.config_dir != default_dir and os.path.exists(default_dir):
+            try:
+                os.makedirs(self.config_dir, exist_ok=True)
+                import shutil
+                for f in ("settings.json", "models_config.json", "config_schema.json", "apps.json"):
+                    src = os.path.join(default_dir, f)
+                    dst = os.path.join(self.config_dir, f)
+                    if os.path.exists(src) and not os.path.exists(dst):
+                        shutil.copy2(src, dst)
+            except Exception as seed_err:
+                logger.debug(f"[ConfigManager] Notice seeding config: {seed_err}")
+
         self.settings_path = os.path.join(self.config_dir, "settings.json")
         self.models_config_path = os.path.join(self.config_dir, "models_config.json")
         self.schema_path = os.path.join(self.config_dir, "config_schema.json")

@@ -1,0 +1,36 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  color-scheme: dark;
+  background-color: #0B0D10;
+  color: #E5EAF0;
+}
+
+code, pre {
+  font-family: 'JetBrains Mono', monospace;
+}
+
+/* Restrained graphite custom scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: #0B0D10;
+}
+::-webkit-scrollbar-thumb {
+  background: #1D242D;
+  border-radius: 2px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #29323E;
+}
+
+/* Subtle selection styling */
+::selection {
+  background-color: #527EAD33;
+  color: #E5EAF0;
+}

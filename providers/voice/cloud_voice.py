@@ -32,7 +32,6 @@ from config.settings import get_gemini_live_model, load_settings, is_gemini_real
 from services.audio.audio_lock import audio_device_lock, release_microphone_lock, acquire_microphone_lock
 from services.audio.audio_utils import AudioDeviceManager, AudioInputDevice, AudioOutputDevice
 from core.events import emit_event
-from ui.events.events import EventType
 from services.wakeword.engine import is_hey_sam_match
 from pipelines.voice.voice_pipeline import VoicePipeline, CloudVoicePipelineError
 from services.voice.events import VoiceInputEvent
@@ -376,7 +375,7 @@ class CloudVoicePipeline(VoicePipeline):
                 frames_per_buffer=self._mic_chunk_size,
             )
             logger.info(f"[CloudVoicePipeline] Native mic stream opened successfully (index={mic_idx}).")
-            emit_event(EventType.MIC_LEVEL.value, {"rms": 0.0, "status": "READY"})
+            emit_event("MIC_LEVEL", {"rms": 0.0, "status": "READY"})
         except Exception as exc:
             logger.warning(f"[CloudVoicePipeline] Could not open mic stream on device {mic_idx}: {exc}")
             self._mic_stream = None
@@ -582,7 +581,7 @@ class CloudVoicePipeline(VoicePipeline):
             self._async_audio_in_queue = None
 
             release_microphone_lock()
-            emit_event(EventType.MIC_LEVEL.value, {"rms": 0.0, "status": "OFF"})
+            emit_event("MIC_LEVEL", {"rms": 0.0, "status": "OFF"})
             logger.info("[CloudVoicePipeline] Stopped cleanly. Microphone lock released.")
 
     def interrupt(self) -> None:

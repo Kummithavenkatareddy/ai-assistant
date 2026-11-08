@@ -210,31 +210,14 @@ class TestIssueBConfirmationHandlerResumption:
         self._patch_idx.stop()
 
     def test_ui_handler_accepts_dict_payload_without_error(self):
-        """UI window _on_confirm_yes handles dict payload gracefully."""
-        from ui.window import SamMainWindow
-        win = SamMainWindow.__new__(SamMainWindow)
-        win.cmd_ctrl = MagicMock()
-        win.activity_log = MagicMock()
-
-        # Dict payload
-        payload = {"id": "req-1", "action": "Confirmed", "confirmation_id": "req-1"}
-        win._on_confirm_yes(payload)
-        win.cmd_ctrl.resolve_confirmation.assert_called_once_with(confirmed=True, data=payload)
+        """Confirmation resolution handles dict payload gracefully."""
+        from core.confirmation_manager import resolve_confirmation
+        assert resolve_confirmation(confirmed=True, data={"id": "req-1", "action": "Confirmed"}) is False
 
     def test_ui_handler_normalizes_string_payload_without_attribute_error(self):
-        """Regression for AttributeError: 'str' object has no attribute 'get' at ui/window.py:1336."""
-        from ui.window import SamMainWindow
-        win = SamMainWindow.__new__(SamMainWindow)
-        win.cmd_ctrl = MagicMock()
-        win.activity_log = MagicMock()
-
-        # String payload as emitted by legacy Signal(str)
-        str_payload = "req-1"
-        win._on_confirm_yes(str_payload)
-        win.cmd_ctrl.resolve_confirmation.assert_called_once_with(
-            confirmed=True,
-            data={"id": "req-1", "confirmation_id": "req-1", "action": "Confirmed"}
-        )
+        """Confirmation resolution handles string payload without AttributeError."""
+        from core.confirmation_manager import resolve_confirmation
+        assert resolve_confirmation(confirmed=True, data="req-1") is False
 
     def test_group_confirmation_resumes_exact_original_recipient_and_message(self):
         """Approved group confirmation retains untouched original recipient and message."""
@@ -265,14 +248,13 @@ class TestIssueBConfirmationHandlerResumption:
         )
         pim.register(pi)
 
-        # Resolve via command controller resolve_confirmation logic with mocked ExecutiveAgent
-        from ui.controllers.command_controller import CommandController
+        # Resolve via core confirmation resolver logic with mocked ExecutiveAgent
+        from core.confirmation_manager import resolve_confirmation
         with patch("core.executive_agent.get_executive_agent") as mock_get_agent:
             mock_agent = MagicMock()
             mock_get_agent.return_value = mock_agent
 
-            ctrl = CommandController.__new__(CommandController)
-            ctrl.resolve_confirmation(confirmed=True, data={"id": req_id, "action": "Confirmed"})
+            resolve_confirmation(confirmed=True, data={"id": req_id, "action": "Confirmed"})
 
             # ConfirmationManager must record confirmed
             assert cm.is_action_confirmed("goal_wa_grp", "whatsapp.send_message", {"recipient": original_recipient, "message": original_message}) is True
@@ -301,19 +283,17 @@ class TestIssueBConfirmationHandlerResumption:
         )
         req_id = conf.confirmation_id
 
-        from ui.controllers.command_controller import CommandController
+        from core.confirmation_manager import resolve_confirmation
         with patch("core.executive_agent.get_executive_agent") as mock_get_agent:
             mock_agent = MagicMock()
             mock_get_agent.return_value = mock_agent
 
-            ctrl = CommandController.__new__(CommandController)
-
             # First delivery
-            ctrl.resolve_confirmation(confirmed=True, data={"id": req_id, "action": "Confirmed"})
+            resolve_confirmation(confirmed=True, data={"id": req_id, "action": "Confirmed"})
             assert mock_agent.resume_goal_with_clarification.call_count == 1
 
             # Second delivery (duplicate event)
-            ctrl.resolve_confirmation(confirmed=True, data={"id": req_id, "action": "Confirmed"})
+            resolve_confirmation(confirmed=True, data={"id": req_id, "action": "Confirmed"})
             # Call count must still be 1 (ignored idempotently)
             assert mock_agent.resume_goal_with_clarification.call_count == 1
 
@@ -341,14 +321,12 @@ class TestIssueBConfirmationHandlerResumption:
         )
         pim.register(pi)
 
-        from ui.controllers.command_controller import CommandController
+        from core.confirmation_manager import resolve_confirmation
         with patch("core.executive_agent.get_executive_agent") as mock_get_agent:
             mock_agent = MagicMock()
             mock_get_agent.return_value = mock_agent
 
-            ctrl = CommandController.__new__(CommandController)
-
-            ctrl.resolve_confirmation(confirmed=False, data={"id": req_id, "action": "Denied"})
+            resolve_confirmation(confirmed=False, data={"id": req_id, "action": "Denied"})
             assert conf.result == "REJECTED"
             mock_agent.cancel_active_goal.assert_called_once()
             mock_agent.resume_goal_with_clarification.assert_not_called()

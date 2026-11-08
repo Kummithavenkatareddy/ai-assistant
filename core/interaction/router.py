@@ -526,14 +526,6 @@ class Layer1IntentRouter:
         except Exception:
             pass
 
-        try:
-            from ui.events.event_bus import get_ui_event_bus
-            bus = get_ui_event_bus()
-            if bus:
-                bus.publish("VOICE_INTERACTION_CLASSIFIED", payload)
-        except Exception:
-            pass
-
 
 # ---------------------------------------------------------------------------
 # Singleton Accessors

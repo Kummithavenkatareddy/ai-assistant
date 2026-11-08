@@ -53,6 +53,8 @@ def integrated_system(tmp_path):
         process_instance_id=proc_id,
     )
     signer = CapabilitySigner(process_instance_id=proc_id)
+    from security.capability import reset_capability_signer
+    reset_capability_signer(signer)
 
     tool_registry = create_default_tool_registry()
     tool_calling_layer = ToolCallingLayer(registry=tool_registry)
@@ -91,6 +93,7 @@ def integrated_system(tmp_path):
         "workspace": tmp_path,
         "proc_id": proc_id,
     }
+    reset_capability_signer(None)
 
     scheduler.shutdown(wait=False)
 
@@ -146,8 +149,9 @@ class TestEndToEndSystemIntegration:
 
         # 1. Direct unauthenticated deletion blocked by template method
         delete_tool = FileDeleteTool()
-        blocked_res = delete_tool.execute(params=params)
-        assert blocked_res.requires_confirmation is True
+        from security.capability import MissingExecutionCapabilityError
+        with pytest.raises(MissingExecutionCapabilityError):
+            delete_tool.execute(params=params)
         assert target_file.exists()
 
         # 2. Register approval request

@@ -1,12 +1,22 @@
 """
 File Management Tool Adapters for Sam V2.
-Migrated to execution/adapters/files.py during Phase E7.
-Provides sandboxed, deterministic filesystem interactions.
+execution/adapters/files.py
+
+Provides hardened, sandboxed, deterministic filesystem interaction tools:
+- files.list: Scoped directory listing with size and type detection.
+- files.read: Scoped text reading with size bounds and binary file protection.
+- files.write: Safe atomic writing with staged commit, rollback, and approval binding.
+- files.create: Explicit new-file creation enforcing non-overwrite semantics.
+- files.move: Scoped source and destination path validation and atomic move.
+- files.delete: Recoverable deletion to .sam_trash requiring trusted approval.
 """
 
+from __future__ import annotations
 import os
 import shutil
-from typing import Dict, Any, Optional, List
+import hashlib
+from pathlib import Path
+from typing import Dict, Any, Optional, List, Union
 
 from contracts.action_result import ActionResult, ExecutionStatus, VerificationStatus
 from contracts.tool import BaseTool
@@ -17,15 +27,27 @@ from contracts.schemas import (
     IdempotencyMode,
     RetryPolicy,
 )
+from execution.security.path_sanitizer import (
+    get_path_sanitizer,
+    PathTraversalError,
+    ForbiddenPathError,
+)
+from security.filesystem_policy import (
+    get_filesystem_policy,
+    FilePermissionScope,
+    ForbiddenResourceError,
+    PermissionDeniedError,
+)
+from execution.adapters.safe_writer import get_safe_file_writer
 
 
 class FileListTool(BaseTool):
-    """Tool for listing directory contents."""
+    """Tool for listing directory contents within authorized scope."""
 
     def __init__(self) -> None:
         schema = ToolSchema(
             name="files.list",
-            description="List files and directories within a given directory path.",
+            description="List files and directories within an authorized directory path.",
             parameters={
                 "directory_path": ToolParameter(
                     name="directory_path",
@@ -54,17 +76,23 @@ class FileListTool(BaseTool):
         context: Optional[Any] = None,
         cancellation_token: Optional[Any] = None,
     ) -> ActionResult:
-        path = params.get("directory_path", "").strip()
-        if not path:
+        raw_path = params.get("directory_path", "").strip()
+        if not raw_path:
             return ActionResult.execution_failure(
                 action="files.list",
                 error="Parameter 'directory_path' must not be empty.",
                 error_type="InvalidParameterError",
             )
 
+        sanitizer = get_path_sanitizer()
+        policy = get_filesystem_policy()
+        session_id = getattr(context, "session_id", "default_session") if context else "default_session"
+
         try:
-            from execution.security.path_sanitizer import get_path_sanitizer
-            path = str(get_path_sanitizer().sanitize_path(path))
+            canonical = sanitizer.sanitize_path(raw_path)
+            # If scoped policy has active grants for this session, enforce scoped check
+            if policy._grants.get(session_id):
+                policy.assert_permission(canonical, FilePermissionScope.LIST, session_id=session_id)
         except Exception as e:
             return ActionResult.execution_failure(
                 action="files.list",
@@ -72,37 +100,49 @@ class FileListTool(BaseTool):
                 error_type=type(e).__name__,
             )
 
-        if not os.path.exists(path):
+        if not canonical.exists():
             return ActionResult.execution_failure(
                 action="files.list",
-                error=f"Directory does not exist: {path}",
+                error=f"Directory does not exist: {canonical}",
                 error_type="FileNotFoundError",
             )
 
-        if not os.path.isdir(path):
+        if not canonical.is_dir():
             return ActionResult.execution_failure(
                 action="files.list",
-                error=f"Path is a file, not a directory: {path}",
+                error=f"Path is a file, not a directory: {canonical}",
                 error_type="NotADirectoryError",
             )
 
         try:
-            entries = os.listdir(path)
             items = []
-            for entry in entries:
-                full_p = os.path.join(path, entry)
-                is_dir = os.path.isdir(full_p)
-                size_bytes = os.path.getsize(full_p) if not is_dir else 0
-                items.append({
-                    "name": entry,
-                    "is_directory": is_dir,
-                    "size_bytes": size_bytes,
-                })
+            entries = os.listdir(canonical)
+            # Cap at 500 entries to prevent memory exhaustion
+            for entry in entries[:500]:
+                full_p = canonical / entry
+                # Ignore symlinks that resolve outside or cannot be accessed
+                try:
+                    is_dir = full_p.is_dir()
+                    size_bytes = full_p.stat().st_size if not is_dir else 0
+                    items.append({
+                        "name": entry,
+                        "is_directory": is_dir,
+                        "size_bytes": size_bytes,
+                        "extension": full_p.suffix.lower() if not is_dir else "",
+                    })
+                except Exception:
+                    continue
 
             return ActionResult.execution_success(
                 action="files.list",
-                message=f"Found {len(items)} items in {path}",
-                data={"path": path, "items": items, "entries": entries, "count": len(items)},
+                message=f"Found {len(items)} items in {canonical}",
+                data={
+                    "path": str(canonical),
+                    "items": items,
+                    "count": len(items),
+                    "total_entries": len(entries),
+                    "truncated": len(entries) > 500,
+                },
             )
         except Exception as exc:
             return ActionResult.execution_failure(
@@ -113,12 +153,12 @@ class FileListTool(BaseTool):
 
 
 class FileReadTool(BaseTool):
-    """Tool for reading file contents."""
+    """Tool for reading file contents safely."""
 
     def __init__(self) -> None:
         schema = ToolSchema(
             name="files.read",
-            description="Read text or code contents from a specified file path.",
+            description="Read text content safely from an authorized file path.",
             parameters={
                 "file_path": ToolParameter(
                     name="file_path",
@@ -129,7 +169,7 @@ class FileReadTool(BaseTool):
                 "max_bytes": ToolParameter(
                     name="max_bytes",
                     type_name="integer",
-                    description="Maximum bytes to read (default: 65536).",
+                    description="Maximum bytes to read (default: 65536, max: 10MB).",
                     required=False,
                     default=65536,
                 ),
@@ -148,25 +188,40 @@ class FileReadTool(BaseTool):
             supports_cancellation=True,
         )
 
+    @staticmethod
+    def is_binary_file(filepath: Path) -> bool:
+        """Inspects initial chunk to detect binary content (null bytes)."""
+        try:
+            with open(filepath, "rb") as f:
+                chunk = f.read(1024)
+                return b"\x00" in chunk
+        except Exception:
+            return False
+
     def _do_execute(
         self,
         params: Dict[str, Any],
         context: Optional[Any] = None,
         cancellation_token: Optional[Any] = None,
     ) -> ActionResult:
-        file_path = params.get("file_path", "").strip()
-        max_bytes = params.get("max_bytes", 65536)
+        raw_path = params.get("file_path", "").strip()
+        max_bytes = min(int(params.get("max_bytes") or 65536), 10 * 1024 * 1024)
 
-        if not file_path:
+        if not raw_path:
             return ActionResult.execution_failure(
                 action="files.read",
                 error="Parameter 'file_path' must not be empty.",
                 error_type="InvalidParameterError",
             )
 
+        sanitizer = get_path_sanitizer()
+        policy = get_filesystem_policy()
+        session_id = getattr(context, "session_id", "default_session") if context else "default_session"
+
         try:
-            from execution.security.path_sanitizer import get_path_sanitizer
-            file_path = str(get_path_sanitizer().sanitize_path(file_path))
+            canonical = sanitizer.sanitize_path(raw_path)
+            if policy._grants.get(session_id):
+                policy.assert_permission(canonical, FilePermissionScope.READ, session_id=session_id)
         except Exception as e:
             return ActionResult.execution_failure(
                 action="files.read",
@@ -174,38 +229,75 @@ class FileReadTool(BaseTool):
                 error_type=type(e).__name__,
             )
 
-        if not os.path.exists(file_path):
+        if not canonical.exists():
             return ActionResult.execution_failure(
                 action="files.read",
-                error=f"File not found: {file_path}",
+                error=f"File not found: {canonical}",
                 error_type="FileNotFoundError",
             )
 
+        if canonical.is_dir():
+            return ActionResult.execution_failure(
+                action="files.read",
+                error=f"Path is a directory, not a file: {canonical}",
+                error_type="IsADirectoryError",
+            )
+
+        # Detect binary files
+        if self.is_binary_file(canonical):
+            stat = canonical.stat()
+            return ActionResult.execution_failure(
+                action="files.read",
+                error=f"File '{canonical.name}' is a binary file ({stat.st_size} bytes). Text reading rejected.",
+                error_type="BinaryFileError",
+                data={
+                    "is_binary": True,
+                    "file_path": str(canonical),
+                    "size_bytes": stat.st_size,
+                },
+            )
+
         try:
-            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read(max_bytes)
+            file_size = canonical.stat().st_size
+            with open(canonical, "rb") as f:
+                raw_data = f.read(max_bytes)
+
+            # Safe decoding with fallback
+            try:
+                content = raw_data.decode("utf-8")
+            except UnicodeDecodeError:
+                content = raw_data.decode("cp1252", errors="replace")
+
+            sha256_hash = hashlib.sha256(raw_data).hexdigest()
 
             return ActionResult.execution_success(
                 action="files.read",
-                message=f"Successfully read {len(content)} characters from {file_path}",
+                message=f"Successfully read {len(content)} characters from {canonical.name}",
                 output=content,
-                data={"file_path": file_path, "content": content, "size": len(content)},
+                data={
+                    "file_path": str(canonical),
+                    "content": content,
+                    "size": len(content),
+                    "total_file_size": file_size,
+                    "truncated": file_size > max_bytes,
+                    "sha256": sha256_hash,
+                },
             )
         except Exception as exc:
             return ActionResult.execution_failure(
                 action="files.read",
-                error=f"Error reading file '{file_path}': {exc}",
+                error=f"Error reading file '{canonical}': {exc}",
                 error_type=type(exc).__name__,
             )
 
 
 class FileWriteTool(BaseTool):
-    """Tool for creating or overwriting files."""
+    """Tool for safely creating or modifying files using atomic staged replacement."""
 
     def __init__(self) -> None:
         schema = ToolSchema(
             name="files.write",
-            description="Write text content to a destination file path.",
+            description="Write text content to a destination file path safely.",
             parameters={
                 "file_path": ToolParameter(
                     name="file_path",
@@ -241,26 +333,46 @@ class FileWriteTool(BaseTool):
             supports_cancellation=True,
         )
 
+    def evaluate_dynamic_risk(self, params: Dict[str, Any]) -> Any:
+        """
+        Escalates risk to CONFIRMATION_REQUIRED when modifying an existing file
+        or explicitly requesting overwrite.
+        """
+        file_path = (params.get("file_path") or "").strip()
+        if file_path:
+            try:
+                sanitized = str(get_path_sanitizer().sanitize_path(file_path))
+                if os.path.exists(sanitized):
+                    return PermissionLevel.CONFIRMATION_REQUIRED
+            except Exception:
+                pass
+        return PermissionLevel.SAFE_WRITE
+
     def _do_execute(
         self,
         params: Dict[str, Any],
         context: Optional[Any] = None,
         cancellation_token: Optional[Any] = None,
     ) -> ActionResult:
-        file_path = params.get("file_path", "").strip()
+        raw_path = params.get("file_path", "").strip()
         content = params.get("content", "")
         overwrite = params.get("overwrite", False)
 
-        if not file_path:
+        if not raw_path:
             return ActionResult.execution_failure(
                 action="files.write",
                 error="Parameter 'file_path' must not be empty.",
                 error_type="InvalidParameterError",
             )
 
+        sanitizer = get_path_sanitizer()
+        policy = get_filesystem_policy()
+        session_id = getattr(context, "session_id", "default_session") if context else "default_session"
+
         try:
-            from execution.security.path_sanitizer import get_path_sanitizer
-            file_path = str(get_path_sanitizer().sanitize_path(file_path))
+            canonical = sanitizer.sanitize_path(raw_path)
+            if policy._grants.get(session_id):
+                policy.assert_permission(canonical, FilePermissionScope.WRITE, session_id=session_id)
         except Exception as e:
             return ActionResult.execution_failure(
                 action="files.write",
@@ -268,30 +380,312 @@ class FileWriteTool(BaseTool):
                 error_type=type(e).__name__,
             )
 
-        if os.path.exists(file_path) and not overwrite:
+        if canonical.exists() and not overwrite:
             return ActionResult.execution_failure(
                 action="files.write",
-                error=f"File already exists and overwrite=False: {file_path}",
+                error=f"File already exists and overwrite=False: {canonical}",
+                error_type="FileExistsError",
+            )
+
+        writer = get_safe_file_writer()
+        write_res = writer.write_atomic(
+            target_path=canonical,
+            content=content,
+            session_id=session_id,
+            create_backup=True,
+        )
+
+        if not write_res.success:
+            return ActionResult.execution_failure(
+                action="files.write",
+                error=write_res.error or "Safe write failed",
+                error_type="SafeWriteError",
+            )
+
+        return ActionResult.execution_success(
+            action="files.write",
+            message=f"Successfully wrote {write_res.bytes_written} bytes to {canonical.name}",
+            data={
+                "file_path": str(canonical),
+                "bytes_written": write_res.bytes_written,
+                "content_sha256": write_res.content_sha256,
+                "is_overwrite": write_res.is_overwrite,
+                "backup_path": str(write_res.backup_path) if write_res.backup_path else None,
+            },
+        )
+
+    def verify(
+        self,
+        params: Dict[str, Any],
+        result: ActionResult,
+        context: Optional[Any] = None,
+    ) -> ActionResult:
+        raw_path = params.get("file_path", "").strip()
+        try:
+            canonical = get_path_sanitizer().sanitize_path(raw_path)
+            if canonical.exists():
+                result.verification_status = VerificationStatus.VERIFIED.value
+                result.verified = True
+            else:
+                result.verification_status = VerificationStatus.FAILED.value
+                result.verified = False
+        except Exception:
+            result.verification_status = VerificationStatus.FAILED.value
+            result.verified = False
+        return result
+
+
+class FileCreateTool(BaseTool):
+    """Tool explicitly for creating new files (fails if file already exists)."""
+
+    def __init__(self) -> None:
+        schema = ToolSchema(
+            name="files.create",
+            description="Create a new file with content. Fails if the file already exists.",
+            parameters={
+                "file_path": ToolParameter(
+                    name="file_path",
+                    type_name="string",
+                    description="The destination file path to create.",
+                    required=True,
+                ),
+                "content": ToolParameter(
+                    name="content",
+                    type_name="string",
+                    description="Initial text content for the new file.",
+                    required=True,
+                ),
+            },
+        )
+        super().__init__(
+            name="files.create",
+            description="Create a new file.",
+            input_schema=schema,
+            permission_level=PermissionLevel.SAFE_WRITE,
+            required_resources=["filesystem"],
+            timeout=15.0,
+            retry_policy=RetryPolicy(max_retries=0),
+            idempotency_behavior=IdempotencyMode.NON_IDEMPOTENT,
+            has_verification=True,
+            supports_cancellation=True,
+        )
+
+    def _do_execute(
+        self,
+        params: Dict[str, Any],
+        context: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+    ) -> ActionResult:
+        raw_path = params.get("file_path", "").strip()
+        content = params.get("content", "")
+
+        if not raw_path:
+            return ActionResult.execution_failure(
+                action="files.create",
+                error="Parameter 'file_path' must not be empty.",
+                error_type="InvalidParameterError",
+            )
+
+        sanitizer = get_path_sanitizer()
+        policy = get_filesystem_policy()
+        session_id = getattr(context, "session_id", "default_session") if context else "default_session"
+
+        try:
+            canonical = sanitizer.sanitize_path(raw_path)
+            if policy._grants.get(session_id):
+                policy.assert_permission(canonical, FilePermissionScope.WRITE, session_id=session_id)
+        except Exception as e:
+            return ActionResult.execution_failure(
+                action="files.create",
+                error=f"Security violation: {e}",
+                error_type=type(e).__name__,
+            )
+
+        if canonical.exists():
+            return ActionResult.execution_failure(
+                action="files.create",
+                error=f"File already exists: {canonical}. Use files.write with overwrite=True to modify existing files.",
+                error_type="FileExistsError",
+            )
+
+        writer = get_safe_file_writer()
+        write_res = writer.write_atomic(
+            target_path=canonical,
+            content=content,
+            session_id=session_id,
+            create_backup=False,
+        )
+
+        if not write_res.success:
+            return ActionResult.execution_failure(
+                action="files.create",
+                error=write_res.error or "Failed to create file",
+                error_type="SafeWriteError",
+            )
+
+        return ActionResult.execution_success(
+            action="files.create",
+            message=f"Successfully created file {canonical.name} ({write_res.bytes_written} bytes)",
+            data={
+                "file_path": str(canonical),
+                "bytes_written": write_res.bytes_written,
+                "content_sha256": write_res.content_sha256,
+            },
+        )
+
+    def verify(
+        self,
+        params: Dict[str, Any],
+        result: ActionResult,
+        context: Optional[Any] = None,
+    ) -> ActionResult:
+        raw_path = params.get("file_path", "").strip()
+        try:
+            canonical = get_path_sanitizer().sanitize_path(raw_path)
+            result.verified = canonical.exists() and canonical.is_file()
+            result.verification_status = VerificationStatus.VERIFIED.value if result.verified else VerificationStatus.FAILED.value
+        except Exception:
+            result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
+        return result
+
+
+class FileMoveTool(BaseTool):
+    """Tool for moving or renaming files with source and destination validation."""
+
+    def __init__(self) -> None:
+        schema = ToolSchema(
+            name="files.move",
+            description="Move or rename a file or directory from source to destination.",
+            parameters={
+                "source_path": ToolParameter(
+                    name="source_path",
+                    type_name="string",
+                    description="The source file or directory path.",
+                    required=True,
+                ),
+                "destination_path": ToolParameter(
+                    name="destination_path",
+                    type_name="string",
+                    description="The destination path.",
+                    required=True,
+                ),
+                "overwrite": ToolParameter(
+                    name="overwrite",
+                    type_name="boolean",
+                    description="Whether to overwrite existing destination (default: False).",
+                    required=False,
+                    default=False,
+                ),
+            },
+        )
+        super().__init__(
+            name="files.move",
+            description="Move or rename a file or directory.",
+            input_schema=schema,
+            permission_level=PermissionLevel.SAFE_WRITE,
+            required_resources=["filesystem"],
+            timeout=15.0,
+            retry_policy=RetryPolicy(max_retries=0),
+            idempotency_behavior=IdempotencyMode.NON_IDEMPOTENT,
+            has_verification=True,
+            supports_cancellation=True,
+        )
+
+    def evaluate_dynamic_risk(self, params: Dict[str, Any]) -> Any:
+        """Escalates to confirmation required if destination already exists."""
+        dest = (params.get("destination_path") or "").strip()
+        if dest:
+            try:
+                sanitized = str(get_path_sanitizer().sanitize_path(dest))
+                if os.path.exists(sanitized):
+                    return PermissionLevel.CONFIRMATION_REQUIRED
+            except Exception:
+                pass
+        return PermissionLevel.SAFE_WRITE
+
+    def _do_execute(
+        self,
+        params: Dict[str, Any],
+        context: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+    ) -> ActionResult:
+        raw_src = params.get("source_path", "").strip()
+        raw_dest = params.get("destination_path", "").strip()
+        overwrite = params.get("overwrite", False)
+
+        if not raw_src or not raw_dest:
+            return ActionResult.execution_failure(
+                action="files.move",
+                error="Both 'source_path' and 'destination_path' are required.",
+                error_type="InvalidParameterError",
+            )
+
+        sanitizer = get_path_sanitizer()
+        policy = get_filesystem_policy()
+        session_id = getattr(context, "session_id", "default_session") if context else "default_session"
+
+        try:
+            can_src = sanitizer.sanitize_path(raw_src)
+            can_dest = sanitizer.sanitize_path(raw_dest)
+
+            if policy._grants.get(session_id):
+                policy.assert_permission(can_src, FilePermissionScope.READ, session_id=session_id)
+                policy.assert_permission(can_src, FilePermissionScope.DELETE, session_id=session_id)
+                policy.assert_permission(can_dest, FilePermissionScope.WRITE, session_id=session_id)
+        except Exception as e:
+            return ActionResult.execution_failure(
+                action="files.move",
+                error=f"Security violation: {e}",
+                error_type=type(e).__name__,
+            )
+
+        if not can_src.exists():
+            return ActionResult.execution_failure(
+                action="files.move",
+                error=f"Source path does not exist: {can_src}",
+                error_type="FileNotFoundError",
+            )
+
+        # Prevent moving a directory into its own descendant
+        if can_src.is_dir():
+            try:
+                if can_dest == can_src or can_dest.is_relative_to(can_src):
+                    return ActionResult.execution_failure(
+                        action="files.move",
+                        error=f"Cannot move directory '{can_src}' into its own descendant '{can_dest}'.",
+                        error_type="CircularMoveError",
+                    )
+            except (AttributeError, ValueError):
+                pass
+
+        if can_dest.exists() and not overwrite:
+            return ActionResult.execution_failure(
+                action="files.move",
+                error=f"Destination already exists and overwrite=False: {can_dest}",
                 error_type="FileExistsError",
             )
 
         try:
-            parent = os.path.dirname(file_path)
-            if parent and not os.path.exists(parent):
-                os.makedirs(parent, exist_ok=True)
+            can_dest.parent.mkdir(parents=True, exist_ok=True)
+            if can_dest.exists() and overwrite:
+                # Remove destination safely first
+                if can_dest.is_dir():
+                    shutil.rmtree(can_dest)
+                else:
+                    os.remove(can_dest)
 
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(content)
+            shutil.move(str(can_src), str(can_dest))
 
             return ActionResult.execution_success(
-                action="files.write",
-                message=f"Successfully wrote {len(content)} characters to {file_path}",
-                data={"file_path": file_path, "bytes_written": len(content)},
+                action="files.move",
+                message=f"Successfully moved '{can_src.name}' to '{can_dest}'",
+                data={"source_path": str(can_src), "destination_path": str(can_dest)},
             )
         except Exception as exc:
             return ActionResult.execution_failure(
-                action="files.write",
-                error=f"Error writing file '{file_path}': {exc}",
+                action="files.move",
+                error=f"Error moving path: {exc}",
                 error_type=type(exc).__name__,
             )
 
@@ -301,23 +695,24 @@ class FileWriteTool(BaseTool):
         result: ActionResult,
         context: Optional[Any] = None,
     ) -> ActionResult:
-        file_path = params.get("file_path", "").strip()
-        if os.path.exists(file_path):
-            result.verification_status = VerificationStatus.VERIFIED.value
-            result.verified = True
-        else:
-            result.verification_status = VerificationStatus.FAILED.value
+        raw_dest = params.get("destination_path", "").strip()
+        try:
+            can_dest = get_path_sanitizer().sanitize_path(raw_dest)
+            result.verified = can_dest.exists()
+            result.verification_status = VerificationStatus.VERIFIED.value if result.verified else VerificationStatus.FAILED.value
+        except Exception:
             result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
         return result
 
 
 class FileDeleteTool(BaseTool):
-    """Tool for deleting files with confirmation required."""
+    """Tool for deleting files with recoverable trash destination."""
 
     def __init__(self) -> None:
         schema = ToolSchema(
             name="files.delete",
-            description="Delete a file or directory at the specified path.",
+            description="Delete a file or directory at the specified path (moves to recoverable trash).",
             parameters={
                 "path": ToolParameter(
                     name="path",
@@ -353,19 +748,24 @@ class FileDeleteTool(BaseTool):
         context: Optional[Any] = None,
         cancellation_token: Optional[Any] = None,
     ) -> ActionResult:
-        target_path = (params.get("path") or params.get("file_path") or "").strip()
+        raw_path = (params.get("path") or params.get("file_path") or "").strip()
         recursive = params.get("recursive", False)
 
-        if not target_path:
+        if not raw_path:
             return ActionResult.execution_failure(
                 action="files.delete",
                 error="Parameter 'path' must not be empty.",
                 error_type="InvalidParameterError",
             )
 
+        sanitizer = get_path_sanitizer()
+        policy = get_filesystem_policy()
+        session_id = getattr(context, "session_id", "default_session") if context else "default_session"
+
         try:
-            from execution.security.path_sanitizer import get_path_sanitizer
-            target_path = str(get_path_sanitizer().sanitize_path(target_path))
+            canonical = sanitizer.sanitize_path(raw_path)
+            if policy._grants.get(session_id):
+                policy.assert_permission(canonical, FilePermissionScope.DELETE, session_id=session_id)
         except Exception as e:
             return ActionResult.execution_failure(
                 action="files.delete",
@@ -373,37 +773,36 @@ class FileDeleteTool(BaseTool):
                 error_type=type(e).__name__,
             )
 
-        if not os.path.exists(target_path):
+        if not canonical.exists():
             return ActionResult.execution_failure(
                 action="files.delete",
-                error=f"Path does not exist: {target_path}",
+                error=f"Path does not exist: {canonical}",
                 error_type="FileNotFoundError",
             )
 
-        if os.path.isdir(target_path) and not recursive:
+        writer = get_safe_file_writer()
+        success, msg, trash_path = writer.safe_delete(
+            target_path=canonical,
+            recursive=recursive,
+            session_id=session_id,
+        )
+
+        if not success:
             return ActionResult.execution_failure(
                 action="files.delete",
-                error=f"Path is a directory: {target_path}",
-                error_type="IsADirectoryError",
+                error=msg,
+                error_type="DeleteFailedError",
             )
 
-        try:
-            if os.path.isdir(target_path):
-                shutil.rmtree(target_path)
-            else:
-                os.remove(target_path)
-
-            return ActionResult.execution_success(
-                action="files.delete",
-                message=f"Successfully deleted {target_path}",
-                data={"deleted_path": target_path},
-            )
-        except Exception as exc:
-            return ActionResult.execution_failure(
-                action="files.delete",
-                error=f"Error deleting path '{target_path}': {exc}",
-                error_type=type(exc).__name__,
-            )
+        return ActionResult.execution_success(
+            action="files.delete",
+            message=f"Successfully deleted {canonical.name} (recoverable in trash)",
+            data={
+                "deleted_path": str(canonical),
+                "trash_destination": str(trash_path) if trash_path else None,
+                "recoverable": True,
+            },
+        )
 
     def verify(
         self,
@@ -411,13 +810,14 @@ class FileDeleteTool(BaseTool):
         result: ActionResult,
         context: Optional[Any] = None,
     ) -> ActionResult:
-        target_path = params.get("path", "").strip()
-        if not os.path.exists(target_path):
-            result.verification_status = VerificationStatus.VERIFIED.value
-            result.verified = True
-        else:
-            result.verification_status = VerificationStatus.FAILED.value
+        raw_path = (params.get("path") or params.get("file_path") or "").strip()
+        try:
+            canonical = get_path_sanitizer().sanitize_path(raw_path)
+            result.verified = not canonical.exists()
+            result.verification_status = VerificationStatus.VERIFIED.value if result.verified else VerificationStatus.FAILED.value
+        except Exception:
             result.verified = False
+            result.verification_status = VerificationStatus.FAILED.value
         return result
 
 
@@ -425,5 +825,7 @@ __all__ = [
     "FileListTool",
     "FileReadTool",
     "FileWriteTool",
+    "FileCreateTool",
+    "FileMoveTool",
     "FileDeleteTool",
 ]

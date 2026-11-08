@@ -57,6 +57,21 @@ def emit_event(state: str, data: Optional[Dict[str, Any]] = None) -> None:
     global _current_system_state
     data = data or {}
 
+    # High-frequency telemetry events do not alter conversational system state
+    if state in ("AUDIO_LEVEL", "MIC_LEVEL", "HEARTBEAT"):
+        direct_payload = {
+            "event": state,
+            "state": get_system_state(),
+            "data": data,
+            "timestamp": time.time(),
+            "request_id": get_request_id(),
+        }
+        for k, v in data.items():
+            if k not in direct_payload:
+                direct_payload[k] = v
+        get_event_bus().publish(state, direct_payload)
+        return
+
     with _state_lock:
         is_transition = (_current_system_state != state)
         prev_state = _current_system_state

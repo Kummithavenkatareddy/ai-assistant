@@ -1,0 +1,223 @@
+"""
+Pydantic Schemas for SAM Desktop Migration Server API and WebSocket Contracts.
+"""
+
+from typing import Optional, Dict, Any, List
+from pydantic import BaseModel, Field
+
+
+class HealthResponse(BaseModel):
+    status: str = "ok"
+    system_state: str = "IDLE"
+    uptime_seconds: float = 0.0
+    version: str = "2.0.0"
+    vad_active: bool = False
+    audio_frames_received: int = 0
+
+
+class CommandRequest(BaseModel):
+    text: str = Field(..., description="User prompt or command text")
+    source: str = Field("TEXT_UI", description="Source identifier (e.g. TEXT_UI, VOICE, ATTACHMENT)")
+    metadata: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Optional metadata dictionary")
+
+
+class CommandResponse(BaseModel):
+    request_id: str
+    status: str = "SUBMITTED"
+    message: str = "Command ingested into UnifiedInputPipeline"
+
+
+class ApprovalItem(BaseModel):
+    approval_id: str
+    confirmation_id: Optional[str] = None
+    task_id: Optional[str] = None
+    tool_name: str
+    operation: str
+    arguments: Dict[str, Any]
+    human_preview_text: str
+    risk_level: str
+    status: str
+    created_at_utc: str
+    expires_at_utc: Optional[str] = None
+
+
+class ApprovalResolutionRequest(BaseModel):
+    confirmation_id: Optional[str] = None
+    approval_id: Optional[str] = None
+    decision: str = Field(..., description="'APPROVED' or 'REJECTED'")
+    user_id: str = Field("desktop_user", description="Identity of the operator granting authorization")
+    approved_arguments: Optional[Dict[str, Any]] = None
+
+
+class ApprovalResolutionResponse(BaseModel):
+    success: bool
+    message: str
+    approval_id: Optional[str] = None
+    status: str
+
+
+class CancelTaskRequest(BaseModel):
+    task_id: str
+    reason: Optional[str] = "User requested cancellation via desktop UI"
+
+
+class FileDiffRequest(BaseModel):
+    file_path: str = Field(..., description="Target file path to compare")
+    proposed_content: str = Field(..., description="Proposed file content")
+
+
+class FileDiffResponse(BaseModel):
+    file_path: str
+    exists: bool
+    diff: str
+    original_size_bytes: int
+    proposed_size_bytes: int
+
+
+class FileScopeGrantItem(BaseModel):
+    path: str
+    scopes: List[str]
+    is_directory: bool
+    expires_at_utc: Optional[str] = None
+
+
+class FileScopeRejectedItem(BaseModel):
+    path: str
+    reason: str
+
+
+class FileScopeRequest(BaseModel):
+    paths: List[str] = Field(..., description="List of file or directory paths to authorize")
+    scopes: List[str] = Field(default_factory=lambda: ["READ"], description="Permission scopes to grant (READ, WRITE, DELETE, LIST, TRAVERSE)")
+    session_id: str = Field("desktop_session", description="Session identifier for scoping")
+    recursive: bool = Field(False, description="Whether directory grants apply recursively")
+    ttl_seconds: Optional[float] = Field(3600.0, description="Grant time-to-live in seconds")
+
+
+class FileScopeResponse(BaseModel):
+    success: bool
+    granted: List[FileScopeGrantItem] = Field(default_factory=list)
+    rejected: List[FileScopeRejectedItem] = Field(default_factory=list)
+    message: str
+
+
+class FileMetadataResponse(BaseModel):
+    path: str
+    exists: bool
+    is_directory: bool
+    size_bytes: int
+    sha256: Optional[str] = None
+    modified_at_utc: Optional[str] = None
+    readable: bool
+    writable: bool
+    mime_type: Optional[str] = None
+
+
+class FileReadRequest(BaseModel):
+    file_path: str = Field(..., description="Path of the file to read")
+    max_bytes: Optional[int] = Field(10 * 1024 * 1024, description="Maximum bytes to read (capped at 10MB)")
+    session_id: str = Field("desktop_session", description="Session identifier")
+
+
+class FileReadResponse(BaseModel):
+    file_path: str
+    content: str
+    size_bytes: int
+    truncated: bool
+    sha256: str
+    encoding: str = "utf-8"
+
+
+class SystemTelemetryResponse(BaseModel):
+    cpu_percent: float
+    memory_percent: float
+    memory_used_mb: float
+    memory_total_mb: float
+    disk_percent: float
+    system_state: str
+    active_tasks_count: int
+    completed_tasks_count: int
+
+
+class WebSocketMessage(BaseModel):
+    type: str = Field(..., description="Event type discriminator")
+    data: Optional[Dict[str, Any]] = Field(default_factory=dict)
+    content: Optional[str] = None
+    timestamp: Optional[float] = None
+    request_id: Optional[str] = None
+
+
+class TaskSummaryItem(BaseModel):
+    task_id: str
+    session_id: str = "default_session"
+    goal: str
+    status: str
+    active_agent: Optional[str] = None
+    active_tool: Optional[str] = None
+    created_at: float
+    updated_at: float
+    completed_at: Optional[float] = None
+    duration_seconds: Optional[float] = None
+
+
+class TaskListResponse(BaseModel):
+    tasks: List[TaskSummaryItem]
+    total: int
+
+
+class TaskDetailResponse(BaseModel):
+    task_id: str
+    session_id: str
+    conversation_id: str
+    goal: str
+    intent: str
+    status: str
+    priority: str
+    active_agent: Optional[str] = None
+    active_tool: Optional[str] = None
+    pending_question: Optional[str] = None
+    waiting_reason: Optional[str] = None
+    created_at: float
+    updated_at: float
+    completed_at: Optional[float] = None
+    duration_seconds: Optional[float] = None
+    variables: Dict[str, Any] = Field(default_factory=dict)
+    checkpoints: List[Dict[str, Any]] = Field(default_factory=list)
+    verified_artifacts: List[Dict[str, Any]] = Field(default_factory=list)
+    recovery_state: Dict[str, Any] = Field(default_factory=dict)
+
+
+class TaskEventItem(BaseModel):
+    event_id: Any
+    task_id: str
+    execution_id: Optional[str] = ""
+    event_type: str
+    timestamp: float
+    payload: Dict[str, Any] = Field(default_factory=dict)
+
+
+class TaskEventsResponse(BaseModel):
+    task_id: str
+    events: List[TaskEventItem]
+
+
+class TaskCancelResponse(BaseModel):
+    task_id: str
+    success: bool
+    message: str
+    status: str
+
+
+class MicrophoneStatusResponse(BaseModel):
+    status: str
+    listening: bool
+    streaming: bool
+    device_name: str = ""
+
+
+class MicrophoneControlRequest(BaseModel):
+    listening: Optional[bool] = None
+    action: Optional[str] = None
+
+
+

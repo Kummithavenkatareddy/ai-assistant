@@ -248,7 +248,7 @@ class VoiceSessionManager:
             return None
 
     def _emit_event(self, event_name: str, payload: Dict[str, Any]) -> None:
-        """Emits event through UI EventBus and registered sink."""
+        """Emits event through central EventBus and registered sink."""
         if self._event_sink:
             try:
                 self._event_sink(event_name, payload)
@@ -256,8 +256,8 @@ class VoiceSessionManager:
                 logger.error(f"[VoiceSessionManager] Error in event_sink: {exc}")
 
         try:
-            from ui.events.event_bus import get_ui_event_bus
-            bus = get_ui_event_bus()
+            from core.event_bus import get_event_bus
+            bus = get_event_bus()
             if bus:
                 bus.publish(event_name, payload)
         except Exception:

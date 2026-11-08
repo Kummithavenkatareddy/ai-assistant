@@ -857,13 +857,51 @@ Respond ONLY with a valid JSON object in the following format:
                     elif "whatsapp" in wf_type or "whatsapp" in pending.objective.lower() or "message" in pending.objective.lower():
                         from core.confirmation_manager import is_confirmation_token
                         c_candidate = filled_slots.get("contact") or pending.known_entities.get("contact", "")
+                        if not c_candidate and "contact" in pending.missing_slots:
+                            c_candidate = follow_up_text
                         contact_name = "" if is_confirmation_token(c_candidate) else c_candidate
                         msg_text = filled_slots.get("message") or pending.known_entities.get("message", "")
                         if not msg_text and "message" in pending.missing_slots:
                             msg_text = follow_up_text
+
+                        pre_resolved = (
+                            filled_slots.get("pre_resolved_identity")
+                            or pending.known_entities.get("pre_resolved_identity")
+                            or pending.known_entities.get("_resolved_identity")
+                        )
+                        disp_name = (
+                            filled_slots.get("display_name")
+                            or pending.known_entities.get("display_name")
+                            or getattr(pre_resolved, "display_name", None)
+                        )
+                        phone_val = (
+                            filled_slots.get("phone")
+                            or pending.known_entities.get("phone")
+                            or getattr(pre_resolved, "phone", None)
+                        )
+                        recip_type = (
+                            filled_slots.get("recipient_type")
+                            or pending.known_entities.get("recipient_type")
+                            or getattr(pre_resolved, "recipient_type", "NAME")
+                        )
+
+                        step_dict: Dict[str, Any] = {
+                            "action": "whatsapp_send",
+                            "contact": contact_name,
+                            "message": msg_text,
+                        }
+                        if disp_name:
+                            step_dict["display_name"] = disp_name
+                        if pre_resolved:
+                            step_dict["pre_resolved_identity"] = pre_resolved
+                        if phone_val:
+                            step_dict["phone"] = phone_val
+                        if recip_type:
+                            step_dict["recipient_type"] = recip_type
+
                         goal = Goal(
-                            goal_text=f"Send WhatsApp message to {contact_name}" if contact_name else pending.objective or "Send WhatsApp message",
-                            plan=[{"action": "whatsapp_send", "contact": contact_name, "message": msg_text}],
+                            goal_text=f"Send WhatsApp message to {disp_name or contact_name}" if (disp_name or contact_name) else pending.objective or "Send WhatsApp message",
+                            plan=[step_dict],
                             request_id=f"req_{goal_id[:8]}",
                             status="RUNNING"
                         )
@@ -1290,6 +1328,16 @@ Respond ONLY with a valid JSON object in the following format:
         from core.vision_manager import get_vision_manager
         
         logger.debug(f"[GoalExecutor] Started thread for Goal '{goal.goal_text}' (ID: {goal.goal_id})")
+        try:
+            from core.task_state_store import TaskStateStore
+            TaskStateStore.get_instance().record_task_created(
+                task_id=goal.goal_id,
+                workflow_id=getattr(goal, "workflow_type", "generic"),
+                action=goal.goal_text,
+                status="RUNNING"
+            )
+        except Exception as st_err:
+            logger.debug(f"[GoalExecutor] TaskStateStore record_task_created initial: {st_err}")
 
         # NOTE: No DESKTOP_INPUT pre-acquisition here.
         # Serialization is handled per-action via get_required_resources_for_action()
@@ -1474,26 +1522,34 @@ Respond ONLY with a valid JSON object in the following format:
                         f"[GoalExecutor] ACTION_IN_PROGRESS detected for '{action_name}'. "
                         f"Transferring execution to TailCallback thread."
                     )
-                    self._transition_goal_state(goal, GoalStatus.ACTION_IN_PROGRESS, "detached_tail_callback_handoff")
-                    with goal.lock:
-                        goal.execution_owner = "DETACHED_TAIL_CALLBACK"
+                    transferred = False
                     try:
                         from core.task_state_store import TaskStateStore
-                        TaskStateStore.get_instance().transition_execution_owner(
+                        transferred = TaskStateStore.get_instance().transition_execution_owner(
                             task_id=goal.goal_id,
                             from_owner="FOREGROUND",
                             to_owner="DETACHED_TAIL_CALLBACK"
                         )
                     except Exception as te:
-                        logger.debug(f"[GoalExecutor] Failed to transfer execution owner in store: {te}")
-                    tail_thread = threading.Thread(
-                        target=self._run_tail_callback,
-                        args=(goal, tail_worker, tail_result_container, [], tracking_task_str, action_name, params),
-                        daemon=True,
-                        name=f"TailCallback-{goal.goal_id[:8]}"
-                    )
-                    tail_thread.start()
-                    break  # Exit the goal loop; tail thread owns continuation.
+                        logger.error(f"[GoalExecutor] Failed to transfer execution owner in store: {te}")
+
+                    if transferred:
+                        self._transition_goal_state(goal, GoalStatus.ACTION_IN_PROGRESS, "detached_tail_callback_handoff")
+                        with goal.lock:
+                            goal.execution_owner = "DETACHED_TAIL_CALLBACK"
+                        tail_thread = threading.Thread(
+                            target=self._run_tail_callback,
+                            args=(goal, tail_worker, tail_result_container, [], tracking_task_str, action_name, params),
+                            daemon=True,
+                            name=f"TailCallback-{goal.goal_id[:8]}"
+                        )
+                        tail_thread.start()
+                        break  # Exit the goal loop; tail thread owns continuation.
+                    else:
+                        logger.warning(
+                            f"[GoalExecutor] Execution ownership transfer failed for {goal.goal_id}. "
+                            f"Retaining FOREGROUND execution ownership."
+                        )
                 # ── End Tail-Callback Path ─────────────────────────────────────────
 
                 success = step_res.get("success", False)
@@ -1649,13 +1705,15 @@ Respond ONLY with a valid JSON object in the following format:
                         goal.current_step = None
                     try:
                         from core.orchestrator import get_orchestrator
+                        failed_step_dict = {"action": action_name, "parameters": action_params} if isinstance(action_params, dict) else {"action": action_name}
+                        full_retry_plan = [failed_step_dict] + list(goal.task_queue or [])
                         get_orchestrator().record_retryable_task(
                             task_id=getattr(goal, "task_id", None) or f"task_{goal.goal_id[:8]}",
                             goal_id=goal.goal_id,
-                            action=action_name,
+                            action=failed_step_dict,
                             command=goal.goal_text,
-                            plan=goal.task_queue,
-                            metadata={"error": fail_reason or err_type, "summary": summary}
+                            plan=full_retry_plan,
+                            metadata={"error": fail_reason or err_type, "summary": summary, "parameters": action_params}
                         )
                     except Exception as re_err:
                         logger.debug(f"[ExecutiveAgent] Could not record retryable task in orchestrator: {re_err}")

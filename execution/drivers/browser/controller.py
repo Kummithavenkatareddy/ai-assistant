@@ -225,7 +225,7 @@ class BrowserController:
             if chrome_running:
                 logger.error(
                     f"[Browser] RUNTIME_BROWSER_MODE: Existing Chrome process found running without "
-                    f"remote debugging enabled. Cannot safely attach to CDP without restarting Chrome with --remote-debugging-port=9222. "
+                    f"remote debugging enabled on {self._cdp_url}. "
                     f"Refusing to launch a second browser."
                 )
                 self._started = False
@@ -239,7 +239,7 @@ class BrowserController:
 
             logger.info(
                 f"[Browser] Chrome not running. "
-                f"Launching Chrome with CDP (profile={profile_dir!r})."
+                f"Launching Chrome with CDP (profile={profile_dir!r}, endpoint={self._cdp_url})."
             )
 
             launched = _launch_chrome_with_cdp(profile_dir=profile_dir)

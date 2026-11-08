@@ -10,12 +10,19 @@ Guarantees:
 
 from __future__ import annotations
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
 from typing import Optional, List, Union
 
 from security.approval_manager import SecurityViolationError
+from security.filesystem_policy import (
+    WINDOWS_RESERVED_NAMES,
+    ScopedFileSystemPolicy,
+    get_filesystem_policy,
+    FilePermissionScope,
+)
 from logs.logger import logger
 
 
@@ -99,19 +106,42 @@ class PathSanitizer:
         if "\x00" in path_str:
             raise PathTraversalError(f"Null byte detected in path: {raw_path!r}")
 
+        # Guard against UNC and raw device prefix escapes
+        if ScopedFileSystemPolicy.contains_unc_or_device_escape(path_str):
+            raise PathTraversalError(f"UNC network paths and raw device escapes are rejected: {raw_path!r}")
+
+        # Guard against Windows DOS reserved device names (CON, NUL, AUX, PRN, COM*, LPT*)
+        parts = re.split(r"[\\/]", path_str)
+        for part in parts:
+            if ScopedFileSystemPolicy.is_dos_device_name(part):
+                raise ForbiddenPathError(f"Path segment '{part}' matches reserved Windows DOS device name.")
+
         # Expand user and resolve symlinks and relative references
         try:
             resolved = Path(path_str).expanduser().resolve()
         except Exception as e:
             raise PathTraversalError(f"Failed to resolve path '{raw_path}': {e}")
 
-        # Check for forbidden system directories
+        # Check for protected system directories
         for forbidden in PROTECTED_SYSTEM_PATHS:
             try:
                 if resolved == forbidden or resolved.is_relative_to(forbidden):
                     raise ForbiddenPathError(f"Path '{resolved}' targets protected system directory '{forbidden}'.")
             except (AttributeError, ValueError):
                 pass
+
+        # Check for SAM internal database and secret files
+        policy = get_filesystem_policy()
+        for internal in policy.internal_protected_paths:
+            try:
+                if resolved == internal or resolved.is_relative_to(internal):
+                    raise ForbiddenPathError(f"Path targets protected SAM internal state: {internal.name}")
+            except (AttributeError, ValueError):
+                pass
+
+        lower_name = resolved.name.lower()
+        if lower_name.startswith("memory.db") or lower_name.endswith((".db-wal", ".db-shm")):
+            raise ForbiddenPathError("Direct access to SQLite database files is strictly forbidden.")
 
         # Check against allowed roots
         effective_roots = (

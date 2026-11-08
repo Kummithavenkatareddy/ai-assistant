@@ -20,7 +20,7 @@ from contracts.execution_identity import ExecutionIdentity
 from core.events import emit_event
 from core.unified_input_pipeline import get_unified_pipeline
 from core.task_scheduler import get_task_scheduler
-from ui.controllers.ui_controller import UIController
+from core.event_bus import get_event_bus
 
 
 class TestAudioInputRuntimeExclusivity:
@@ -163,16 +163,17 @@ class TestMicStateIndependence:
 
 
 class TestAgentObservabilityAndUIBridge:
-    """Verify agent state events are emitted and received by UI controller."""
+    """Verify agent state events are emitted and received by event bus subscribers."""
 
     def test_agent_state_event_emission_and_ui_controller(self):
         events_received = []
 
-        def on_agent_state(role, payload):
-            events_received.append((role, payload))
+        def on_agent_state(ev, data):
+            payload = data.get("data") if isinstance(data, dict) and "data" in data else data
+            events_received.append((payload.get("role"), payload))
 
-        ui_ctrl = UIController()
-        ui_ctrl.sig_agent_state.connect(on_agent_state)
+        bus = get_event_bus()
+        bus.subscribe("AGENT_STATE", on_agent_state)
 
         emit_event("AGENT_STATE", {
             "role": "COORDINATOR",

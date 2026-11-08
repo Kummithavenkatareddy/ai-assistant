@@ -55,3 +55,24 @@ tools/wakeword_training/negative/*.wav
 tools/wakeword_training/background/*.wav
 tools/wakeword_training/validation/*.wav
 tools/wakeword_training/**/*.pkl
+
+# Frontend & Node
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.vite/
+**/.vite/
+*.local
+
+# Tauri & Rust
+src-tauri/target/
+**/target/
+src-tauri/binaries/
+**/binaries/
+
+# SAM Staging & Trash
+.sam_trash/
+**/.sam_trash/
+.sam_tmp_*
+.sam_bak_*

@@ -34,8 +34,8 @@ class SpeechInputRuntime:
     def _get_bus(self):
         if self._event_bus is None:
             try:
-                from ui.events.event_bus import get_ui_event_bus
-                self._event_bus = get_ui_event_bus()
+                from core.event_bus import get_event_bus
+                self._event_bus = get_event_bus()
                 if not self._subscribed:
                     self._event_bus.subscribe("TTS_STARTED", self._on_tts_started)
                     self._event_bus.subscribe("TTS_PLAYING", self._on_tts_started)
@@ -91,7 +91,9 @@ class SpeechInputRuntime:
         def _on_frame(samples: np.ndarray, rms: float) -> None:
             if self._ptt_active:
                 self._ptt_frames.append(samples.copy())
-                self._event_bus.publish(EventType.MIC_LEVEL.value, {"rms": rms})
+                bus = self._get_bus()
+                if bus:
+                    bus.publish("MIC_LEVEL", {"rms": rms})
 
         self._audio_input.start(frame_callback=_on_frame)
         logger.info("[SPEECH_INPUT] Push-to-talk capture STARTED.")
@@ -137,11 +139,13 @@ class SpeechInputRuntime:
                 from core.unified_input_pipeline import get_unified_pipeline
                 pipeline = get_unified_pipeline()
                 req_id = pipeline.submit(source="VOICE", text=text)
-                self._event_bus.publish(EventType.COMMAND_SUBMITTED.value, {
-                    "request_id": req_id,
-                    "text": text,
-                    "source": "VOICE",
-                })
+                bus = self._get_bus()
+                if bus:
+                    bus.publish("COMMAND_SUBMITTED", {
+                        "request_id": req_id,
+                        "text": text,
+                        "source": "VOICE",
+                    })
         except Exception as e:
             logger.error(f"[SPEECH_INPUT] Transcription error: {e}", exc_info=True)
         finally:

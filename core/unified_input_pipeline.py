@@ -83,7 +83,12 @@ class UnifiedInputPipeline:
 
         try:
             from core.user_event_stream import emit_user_event
-            emit_user_event("USER_MESSAGE", clean_text, {"source": norm_source, "request_id": req_id})
+            user_meta = {"source": norm_source, "request_id": req_id}
+            if metadata and isinstance(metadata, dict):
+                client_msg_id = metadata.get("client_message_id")
+                if client_msg_id:
+                    user_meta["client_message_id"] = client_msg_id
+            emit_user_event("USER_MESSAGE", clean_text, user_meta)
         except Exception:
             pass
 

@@ -191,7 +191,8 @@ class ApprovalManager:
             cursor = conn.cursor()
             cursor.execute(
                 "SELECT approval_id, task_id, status, tool_name, operation, canonical_resource_id, "
-                "canonical_arg_digest, claimed_by_attempt_id, expires_at_utc, created_at_utc "
+                "canonical_arg_digest, claimed_by_attempt_id, expires_at_utc, created_at_utc, "
+                "process_instance_id "
                 "FROM trusted_approvals WHERE approval_id = ?",
                 (approval_id,),
             )
@@ -209,7 +210,81 @@ class ApprovalManager:
                 "claimed_attempt_id": row[7],
                 "expires_at_utc": row[8],
                 "created_at_utc": row[9],
+                "process_instance_id": row[10],
             }
+        finally:
+            conn.close()
+
+    def list_pending_approvals(self, task_id: Optional[str] = None) -> list[Dict[str, Any]]:
+        """
+        Retrieves all active, unexpired PENDING approval records for the current process instance.
+        Optionally filtered by task_id.
+        """
+        now = time.time()
+        conn = self._get_connection()
+        conn.row_factory = sqlite3.Row
+        try:
+            cursor = conn.cursor()
+            if task_id:
+                cursor.execute(
+                    """
+                    SELECT approval_id, task_id, session_id, turn_id, agent_identity,
+                           tool_name, operation, resource_type, canonical_resource_id,
+                           canonical_arg_digest, canonical_args_json, human_preview_text,
+                           risk_level, status, process_instance_id, created_at_utc, expires_at_utc
+                    FROM trusted_approvals
+                    WHERE status = 'PENDING'
+                      AND expires_at_utc > ?
+                      AND process_instance_id = ?
+                      AND task_id = ?
+                    ORDER BY created_at_utc ASC
+                    """,
+                    (now, self.process_instance_id, task_id),
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT approval_id, task_id, session_id, turn_id, agent_identity,
+                           tool_name, operation, resource_type, canonical_resource_id,
+                           canonical_arg_digest, canonical_args_json, human_preview_text,
+                           risk_level, status, process_instance_id, created_at_utc, expires_at_utc
+                    FROM trusted_approvals
+                    WHERE status = 'PENDING'
+                      AND expires_at_utc > ?
+                      AND process_instance_id = ?
+                    ORDER BY created_at_utc ASC
+                    """,
+                    (now, self.process_instance_id),
+                )
+            rows = cursor.fetchall()
+            results = []
+            for r in rows:
+                args = {}
+                if r["canonical_args_json"]:
+                    try:
+                        args = json.loads(r["canonical_args_json"])
+                    except Exception:
+                        pass
+                results.append({
+                    "approval_id": r["approval_id"],
+                    "task_id": r["task_id"],
+                    "session_id": r["session_id"],
+                    "turn_id": r["turn_id"],
+                    "agent_identity": r["agent_identity"],
+                    "tool_name": r["tool_name"],
+                    "operation": r["operation"],
+                    "resource_type": r["resource_type"],
+                    "canonical_resource_id": r["canonical_resource_id"],
+                    "canonical_arg_digest": r["canonical_arg_digest"],
+                    "arguments": args,
+                    "human_preview_text": r["human_preview_text"],
+                    "risk_level": r["risk_level"],
+                    "status": r["status"],
+                    "process_instance_id": r["process_instance_id"],
+                    "created_at_utc": r["created_at_utc"],
+                    "expires_at_utc": r["expires_at_utc"],
+                })
+            return results
         finally:
             conn.close()
 
@@ -855,7 +930,7 @@ _APPROVAL_MANAGER_LOCK = threading.Lock()
 
 
 def get_approval_manager(
-    db_path: str = "database/memory.db",
+    db_path: Optional[str] = None,
     process_instance_id: Optional[str] = None,
     audit_ledger: Optional[SecurityAuditLedger] = None,
 ) -> ApprovalManager:
@@ -865,9 +940,11 @@ def get_approval_manager(
         with _APPROVAL_MANAGER_LOCK:
             if _CANONICAL_APPROVAL_MANAGER is None:
                 from security.capability import get_capability_signer
+                from core.task_state_store import get_canonical_database_path
+                effective_db_path = db_path or get_canonical_database_path()
                 proc_id = process_instance_id or get_capability_signer().process_instance_id
                 _CANONICAL_APPROVAL_MANAGER = ApprovalManager(
-                    db_path=db_path,
+                    db_path=effective_db_path,
                     process_instance_id=proc_id,
                     audit_ledger=audit_ledger,
                 )

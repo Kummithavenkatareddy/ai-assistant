@@ -1305,7 +1305,8 @@ class Orchestrator:
                     target_tid_retry = retryable.get("task_id", "")
                     retry_plan = retryable.get("plan", [])
                     retry_act = retryable.get("action", {})
-                    logger.info(f"[Orchestrator] RETRY_REQUEST: Retrying task {target_tid_retry} (goal {target_gid})")
+                    orig_command = retryable.get("command") or clean_text
+                    logger.info(f"[Orchestrator] RETRY_REQUEST: Retrying task {target_tid_retry} (goal {target_gid}, orig_cmd='{orig_command}')")
                     logger.info(f"[ROUTING] arbitration action=RETRY_TASK target={target_tid_retry}")
                     logger.info(f"[ROUTING] destination delegate={'ExecutiveAgent' if len(retry_plan) > 1 else 'ActionExecutor'} route={'WORKFLOW' if len(retry_plan) > 1 else 'APPLICATION_ACTION'}")
                     return OrchestrationDecision(
@@ -1313,7 +1314,7 @@ class Orchestrator:
                         execution_route=ExecutionRoute.WORKFLOW if len(retry_plan) > 1 else ExecutionRoute.APPLICATION_ACTION,
                         execution_mode=ExecutionMode.PLANNED if len(retry_plan) > 1 else ExecutionMode.DIRECT,
                         delegate="ExecutiveAgent" if len(retry_plan) > 1 else "ActionExecutor",
-                        command=clean_text,
+                        command=orig_command,
                         source=norm_source,
                         request_id=req_id,
                         target_goal_id=target_gid,

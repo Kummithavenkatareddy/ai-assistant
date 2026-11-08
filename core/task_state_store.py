@@ -32,6 +32,15 @@ from contracts.task_state import (
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _DEFAULT_DB_PATH = os.path.join(_REPO_ROOT, "database", "memory.db")
 
+
+def get_canonical_database_path() -> str:
+    """Resolves authoritative database path prioritizing SAM_DATABASE_PATH, SAM_DATA_DIR, and repo root."""
+    if os.environ.get("SAM_DATABASE_PATH"):
+        return os.path.abspath(os.environ["SAM_DATABASE_PATH"])
+    if os.environ.get("SAM_DATA_DIR"):
+        return os.path.abspath(os.path.join(os.environ["SAM_DATA_DIR"], "database", "memory.db"))
+    return os.path.abspath(_DEFAULT_DB_PATH)
+
 TERMINAL_STATES = frozenset({"COMPLETED", "SUCCEEDED", "FAILED", "CANCELLED"})
 
 
@@ -44,7 +53,7 @@ class TaskStateStore:
     _lock = threading.Lock()
 
     def __init__(self, db_path: Optional[str] = None) -> None:
-        self.db_path = db_path or _DEFAULT_DB_PATH
+        self.db_path = db_path or get_canonical_database_path()
         db_dir = os.path.dirname(self.db_path)
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
@@ -437,6 +446,14 @@ class TaskStateStore:
         with self._db_lock:
             try:
                 with self._conn() as conn:
+                    # Verify/ensure parent task exists in tasks table to satisfy FK constraint
+                    cur = conn.execute("SELECT task_id FROM tasks WHERE task_id = ?", (task_id,))
+                    if not cur.fetchone():
+                        conn.execute("""
+                            INSERT INTO tasks (task_id, workflow_id, action, status, created_at, updated_at)
+                            VALUES (?, 'execution_handoff', 'execution_handoff', 'RUNNING', ?, ?)
+                        """, (task_id, now, now))
+
                     # Mark existing running executions from old owner as HANDED_OFF
                     conn.execute("""
                         UPDATE task_executions
@@ -1625,6 +1642,204 @@ class TaskStateStore:
         finally:
             conn.close()
 
+    def record_capability_issued(
+        self,
+        attempt_id: str,
+        capability_id: str,
+        capability_token_hash: str,
+        capability_expires_at_utc: float,
+        process_instance_id: Optional[str] = None,
+        audit_ledger: Optional[Any] = None,
+    ) -> bool:
+        """
+        Transitions an execution attempt from PREPARING to CAPABILITY_ISSUED within
+        an explicit BEGIN IMMEDIATE transaction and records an audit log entry.
+        """
+        from security.approval_manager import (
+            AttemptNotFoundError,
+            ProcessInstanceMismatchError,
+            InvalidAttemptStateError,
+            ConcurrentStateMutationError,
+        )
+
+        now = time.time()
+        with self._db_lock:
+            conn = sqlite3.connect(self.db_path, timeout=30.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 30000;")
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE;")
+            try:
+                cursor.execute(
+                    """
+                    SELECT task_id, approval_id, status, process_instance_id, capability_id
+                    FROM execution_attempts
+                    WHERE attempt_id = ?
+                    """,
+                    (attempt_id,),
+                )
+                att_row = cursor.fetchone()
+                if not att_row:
+                    raise AttemptNotFoundError(f"Attempt '{attempt_id}' does not exist.")
+
+                att_task_id = att_row["task_id"]
+                att_approval_id = att_row["approval_id"]
+                att_status = att_row["status"]
+                att_proc_id = att_row["process_instance_id"]
+                att_cap_id = att_row["capability_id"]
+
+                if process_instance_id is not None and att_proc_id != process_instance_id:
+                    raise ProcessInstanceMismatchError(
+                        f"Process mismatch: attempt belongs to '{att_proc_id}', current is '{process_instance_id}'."
+                    )
+
+                if att_status == "CAPABILITY_ISSUED":
+                    if att_cap_id == capability_id:
+                        cursor.execute("ROLLBACK;")
+                        return True
+                    raise InvalidAttemptStateError(
+                        f"Attempt '{attempt_id}' is already CAPABILITY_ISSUED with different capability '{att_cap_id}'."
+                    )
+
+                if att_status != "PREPARING":
+                    raise InvalidAttemptStateError(
+                        f"Cannot issue capability for attempt '{attempt_id}' in state '{att_status}'. Expected 'PREPARING'."
+                    )
+
+                cursor.execute(
+                    """
+                    UPDATE execution_attempts
+                    SET status = 'CAPABILITY_ISSUED',
+                        capability_id = ?,
+                        capability_token_hash = ?,
+                        capability_expires_at_utc = ?
+                    WHERE attempt_id = ?
+                      AND status = 'PREPARING'
+                    """,
+                    (capability_id, capability_token_hash, capability_expires_at_utc, attempt_id),
+                )
+                if cursor.rowcount != 1:
+                    raise ConcurrentStateMutationError(
+                        f"Attempt '{attempt_id}' update affected {cursor.rowcount} rows (expected 1)."
+                    )
+
+                if audit_ledger:
+                    audit_ledger.append_entry_in_tx(
+                        cursor=cursor,
+                        event_type="CAPABILITY_ISSUED",
+                        task_id=att_task_id,
+                        attempt_id=attempt_id,
+                        approval_id=att_approval_id,
+                        process_instance_id=process_instance_id or att_proc_id,
+                        details={
+                            "capability_id": capability_id,
+                            "capability_token_hash": capability_token_hash,
+                            "capability_expires_at_utc": capability_expires_at_utc,
+                        },
+                        timestamp_utc=now,
+                    )
+
+                cursor.execute("COMMIT;")
+                return True
+            except Exception:
+                cursor.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
+    def record_invoking_boundary(
+        self,
+        attempt_id: str,
+        process_instance_id: Optional[str] = None,
+        audit_ledger: Optional[Any] = None,
+    ) -> bool:
+        """
+        Transitions an execution attempt from CAPABILITY_ISSUED to INVOKING within
+        an explicit BEGIN IMMEDIATE transaction and records an audit log entry.
+        """
+        from security.approval_manager import (
+            AttemptNotFoundError,
+            ProcessInstanceMismatchError,
+            InvalidAttemptStateError,
+            ConcurrentStateMutationError,
+        )
+
+        now = time.time()
+        with self._db_lock:
+            conn = sqlite3.connect(self.db_path, timeout=30.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 30000;")
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE;")
+            try:
+                cursor.execute(
+                    """
+                    SELECT task_id, approval_id, status, process_instance_id
+                    FROM execution_attempts
+                    WHERE attempt_id = ?
+                    """,
+                    (attempt_id,),
+                )
+                att_row = cursor.fetchone()
+                if not att_row:
+                    raise AttemptNotFoundError(f"Attempt '{attempt_id}' does not exist.")
+
+                att_task_id = att_row["task_id"]
+                att_approval_id = att_row["approval_id"]
+                att_status = att_row["status"]
+                att_proc_id = att_row["process_instance_id"]
+
+                if process_instance_id is not None and att_proc_id != process_instance_id:
+                    raise ProcessInstanceMismatchError(
+                        f"Process mismatch: attempt belongs to '{att_proc_id}', current is '{process_instance_id}'."
+                    )
+
+                if att_status == "INVOKING":
+                    cursor.execute("ROLLBACK;")
+                    return True
+
+                if att_status != "CAPABILITY_ISSUED":
+                    raise InvalidAttemptStateError(
+                        f"Cannot record invoking boundary for attempt '{attempt_id}' in state '{att_status}'. Expected 'CAPABILITY_ISSUED'."
+                    )
+
+                cursor.execute(
+                    """
+                    UPDATE execution_attempts
+                    SET status = 'INVOKING',
+                        invoked_at_utc = ?
+                    WHERE attempt_id = ?
+                      AND status = 'CAPABILITY_ISSUED'
+                    """,
+                    (now, attempt_id),
+                )
+                if cursor.rowcount != 1:
+                    raise ConcurrentStateMutationError(
+                        f"Attempt '{attempt_id}' update affected {cursor.rowcount} rows (expected 1)."
+                    )
+
+                if audit_ledger:
+                    audit_ledger.append_entry_in_tx(
+                        cursor=cursor,
+                        event_type="EXECUTION_INVOKING",
+                        task_id=att_task_id,
+                        attempt_id=attempt_id,
+                        approval_id=att_approval_id,
+                        process_instance_id=process_instance_id or att_proc_id,
+                        details={"invoked_at_utc": now},
+                        timestamp_utc=now,
+                    )
+
+                cursor.execute("COMMIT;")
+                return True
+            except Exception:
+                cursor.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
     def finalize_execution_and_approval(
         self,
         attempt_id: str,
@@ -1792,6 +2007,92 @@ class TaskStateStore:
                 raise
             finally:
                 conn.close()
+
+    def list_canonical_tasks(
+        self,
+        status: Optional[str] = None,
+        session_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[CanonicalTaskState]:
+        """
+        Retrieves canonical tasks with optional status and session filtering.
+        Supports status filtering by 'ACTIVE', 'COMPLETED', 'FAILED', 'CANCELLED', etc.
+        """
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    query = "SELECT * FROM canonical_tasks"
+                    params: List[Any] = []
+                    clauses: List[str] = []
+
+                    if session_id:
+                        clauses.append("session_id = ?")
+                        params.append(session_id)
+
+                    if status:
+                        s_upper = status.upper().strip()
+                        if s_upper == "ACTIVE":
+                            clauses.append("status NOT IN ('COMPLETED', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'EXPIRED')")
+                        elif s_upper == "COMPLETED":
+                            clauses.append("status IN ('COMPLETED', 'SUCCEEDED')")
+                        elif s_upper == "FAILED":
+                            clauses.append("status = 'FAILED'")
+                        elif s_upper == "CANCELLED":
+                            clauses.append("status = 'CANCELLED'")
+                        else:
+                            clauses.append("status = ?")
+                            params.append(s_upper)
+
+                    if clauses:
+                        query += " WHERE " + " AND ".join(clauses)
+
+                    query += " ORDER BY created_at DESC LIMIT ?"
+                    params.append(limit)
+
+                    cur = conn.execute(query, tuple(params))
+                    rows = cur.fetchall()
+                    return [CanonicalTaskState.from_dict(dict(r)) for r in rows]
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to list canonical tasks: {e}")
+                return []
+
+    def get_task_events(self, task_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+        """
+        Retrieves persisted chronological timeline events for a given task.
+        """
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute(
+                        """
+                        SELECT event_id, task_id, execution_id, event_type, timestamp, payload
+                        FROM task_events
+                        WHERE task_id = ?
+                        ORDER BY timestamp ASC, event_id ASC
+                        LIMIT ?
+                        """,
+                        (task_id, limit),
+                    )
+                    rows = cur.fetchall()
+                    result = []
+                    for r in rows:
+                        p = r["payload"]
+                        try:
+                            payload_dict = json.loads(p) if isinstance(p, str) else (p or {})
+                        except Exception:
+                            payload_dict = {"raw": p}
+                        result.append({
+                            "event_id": r["event_id"],
+                            "task_id": r["task_id"],
+                            "execution_id": r["execution_id"],
+                            "event_type": r["event_type"],
+                            "timestamp": r["timestamp"],
+                            "payload": payload_dict,
+                        })
+                    return result
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to get events for task {task_id}: {e}")
+                return []
 
 
 def get_task_state_store(db_path: Optional[str] = None) -> TaskStateStore:

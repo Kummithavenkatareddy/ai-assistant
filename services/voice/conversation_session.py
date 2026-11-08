@@ -154,8 +154,8 @@ class ConversationSession:
 
     def _subscribe_lifecycle_events(self) -> None:
         try:
-            from ui.events.event_bus import get_ui_event_bus
-            bus = get_ui_event_bus()
+            from core.event_bus import get_event_bus
+            bus = get_event_bus()
             if bus:
                 bus.subscribe("TTS_STARTED", self._on_tts_started)
                 bus.subscribe("TTS_PLAYING", self._on_tts_started)
@@ -254,17 +254,6 @@ class ConversationSession:
                 "state": new_state.value,
                 "previous_state": old_state.value,
             })
-            try:
-                from ui.events.event_bus import get_ui_event_bus
-                get_ui_event_bus().publish("SESSION_STATE_CHANGED", {
-                    "session_id": self.session_id,
-                    "turn_id": self._active_turn_id,
-                    "request_id": self._active_request_id,
-                    "state": new_state.value,
-                    "previous_state": old_state.value,
-                })
-            except Exception:
-                pass
 
     def start(self) -> bool:
         """Starts the session and registers as an audio frame consumer."""
@@ -330,14 +319,19 @@ class ConversationSession:
             self._last_wake_ack_time = now
 
             if self.wake_detector:
-                if hasattr(self.wake_detector, "reset_scores"):
+                if hasattr(self.wake_detector, "reset"):
                     try:
-                        self.wake_detector.reset_scores()
+                        self.wake_detector.reset()
+                    except TypeError:
+                        try:
+                            self.wake_detector.reset(clear_preprocessor=False)
+                        except Exception:
+                            pass
                     except Exception:
                         pass
-                elif hasattr(self.wake_detector, "reset"):
+                elif hasattr(self.wake_detector, "reset_scores"):
                     try:
-                        self.wake_detector.reset(clear_preprocessor=False)
+                        self.wake_detector.reset_scores()
                     except Exception:
                         pass
 

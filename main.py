@@ -47,16 +47,6 @@ def _install_exception_hooks() -> None:
     threading.excepthook = _threading_excepthook
 
 
-def run_terminal_console(shutdown_event: threading.Event, assistant_mgr, pipeline=None) -> None:
-    """
-    Dedicated terminal console loop.
-    Decoupled from application lifetime: EOF or stdin unavailability will NOT terminate Sam.
-    """
-    from ui.terminal_ui import TerminalUI
-    ui = TerminalUI(assistant_mgr, shutdown_event=shutdown_event, pipeline=pipeline)
-    ui._console_loop()
-
-
 def main() -> None:
     _install_exception_hooks()
     
@@ -65,6 +55,13 @@ def main() -> None:
     logger.info(f"[PROCESS] PID={pid} PARENT_PID={parent_pid}")
     logger.info(f"[MAIN] PID={pid}")
     logger.info(f"[MAIN] THREAD={threading.current_thread().name}")
+    from core.task_state_store import get_canonical_database_path
+    from logs.logger import get_canonical_log_dir
+    logger.info(
+        f"[ENVIRONMENT] SAM_DATA_DIR={os.environ.get('SAM_DATA_DIR', '(repo)')} "
+        f"SAM_LOG_DIR={get_canonical_log_dir()} "
+        f"DATABASE={get_canonical_database_path()}"
+    )
     if "--setup-local-conversation-model" in sys.argv:
         from services.voice.local_conversation_runtime import get_local_conversation_runtime
         runtime = get_local_conversation_runtime()
@@ -86,70 +83,60 @@ def main() -> None:
     from services.assistant_manager import assistant
     assistant.shutdown_event = shutdown_event
 
-    # 2. Start core services immediately on application launch
+    # 2. Start desktop integration API server (FastAPI REST + WebSocket)
+    # SAM runs as a headless backend service powering the Tauri 2 desktop application.
+    server_instance = None
+    if "--no-server" not in sys.argv:
+        from server.lifecycle import start_server_in_thread, stop_server
+        port = 8765
+        host = "127.0.0.1"
+        token = os.getenv("SAM_AUTH_TOKEN")
+        for i, arg in enumerate(sys.argv):
+            if arg == "--port" and i + 1 < len(sys.argv):
+                try:
+                    port = int(sys.argv[i + 1])
+                except ValueError:
+                    pass
+            elif arg == "--host" and i + 1 < len(sys.argv):
+                host = sys.argv[i + 1]
+            elif arg == "--token" and i + 1 < len(sys.argv):
+                token = sys.argv[i + 1]
+
+        logger.info(f"[MAIN] Starting Tauri backend desktop API server on http://{host}:{port}")
+        server_instance = start_server_in_thread(host=host, port=port, token=token)
+
+    # 3. Start core services immediately on application launch
     assistant.start()
 
     try:
-        # 3. Check for headless mode flag / environment
-        is_headless = "--headless" in sys.argv or os.getenv("HEADLESS", "false").lower() == "true"
+        logger.info("[MAIN] ENTERING_RUNTIME_LOOP (HEADLESS_TAURI_BACKEND)")
+        logger.info(
+            "[STARTUP] FULLY_READY\n"
+            "core=true\n"
+            "desktop_frontend=tauri\n"
+            "pyside_gui=removed\n"
+            "terminal_ui=removed\n"
+            "headless_backend=true"
+        )
+        logger.info("[Main] SAM backend service active (Tauri desktop integration). Press Ctrl+C to terminate.")
 
-        if not is_headless:
-            # 4. Canonical Desktop GUI Control Center
-            logger.info("[MAIN] LAUNCHING_DESKTOP_GUI")
-            from PySide6.QtWidgets import QApplication
-            from PySide6.QtCore import QTimer
-            from ui.window import SamMainWindow
-
-            app = QApplication.instance() or QApplication(sys.argv)
-            app.setApplicationName("Sam AI Assistant")
-            window = SamMainWindow(assistant, shutdown_event=shutdown_event)
-            window.show()
-
-            # Keep Python signal processing alive for Ctrl+C via Qt timer tick
-            signal_timer = QTimer()
-            signal_timer.timeout.connect(lambda: None)
-            signal_timer.start(500)
-
-            logger.info("[MAIN] ENTERING_QT_EVENT_LOOP")
-            logger.info(
-                "[STARTUP] FULLY_READY\n"
-                "core=true\n"
-                "ui=true"
-            )
-            logger.info("[Main] Sam Desktop Control Center is active and running. Close window or press Ctrl+C to terminate.")
-
-            try:
-                app.exec()
-            except KeyboardInterrupt:
-                logger.info("[MAIN] SHUTDOWN_REQUESTED reason=\"keyboard_interrupt\" via Ctrl+C.")
-                shutdown_event.set()
-            finally:
-                shutdown_event.set()
-        else:
-            # Fallback headless loop
-            logger.info("[MAIN] ENTERING_RUNTIME_LOOP (HEADLESS)")
-            logger.info(
-                "[STARTUP] FULLY_READY\n"
-                "core=true\n"
-                "ui=false\n"
-                "headless=true"
-            )
-            logger.info("[Main] Sam assistant headless runtime active. Press Ctrl+C to terminate.")
-            try:
-                while not shutdown_event.is_set():
-                    shutdown_event.wait(timeout=1.0)
-            except KeyboardInterrupt:
-                logger.info("[MAIN] SHUTDOWN_REQUESTED reason=\"keyboard_interrupt\" via Ctrl+C.")
-                shutdown_event.set()
-            except Exception as e:
-                logger.error(f"[MAIN] Unhandled error in main loop: {e}", exc_info=True)
-                shutdown_event.set()
+        while not shutdown_event.is_set():
+            shutdown_event.wait(timeout=1.0)
+    except KeyboardInterrupt:
+        logger.info("[MAIN] SHUTDOWN_REQUESTED reason=\"keyboard_interrupt\" via Ctrl+C.")
+        shutdown_event.set()
     except Exception as e:
         logger.error(f"[MAIN] Fatal error in main application loop: {e}", exc_info=True)
         shutdown_event.set()
     finally:
         logger.info("[MAIN] RUNTIME_LOOP_EXIT reason=\"shutdown_event_set\"")
         logger.info("[MAIN] SHUTDOWN_REQUESTED reason=\"system_shutdown\"")
+        if server_instance:
+            try:
+                from server.lifecycle import stop_server
+                stop_server()
+            except Exception:
+                pass
         logger.info("[SAM_SHUTDOWN] STEP=1_STOP_ACCEPTING_COMMANDS")
         logger.info("[SAM_SHUTDOWN] STEP=2_STOP_WAKE_DETECTION")
         logger.info("[SAM_SHUTDOWN] STEP=3_STOP_MICROPHONE")

@@ -156,7 +156,14 @@ class WhatsAppSendMessageTool(BaseTool):
     def evaluate_dynamic_risk(self, params: Dict[str, Any]) -> PermissionLevel:
         contact_name = (params.get("contact_name") or params.get("contact") or "").lower()
         recipient_type = params.get("recipient_type", "NAME")
-        if recipient_type == "GROUP" or bool(params.get("is_group", False)) or any(k in contact_name.split() for k in ("group", "batch", "class", "team", "family")):
+        if (
+            recipient_type == "GROUP"
+            or bool(params.get("is_group", False))
+            or bool(params.get("is_bulk", False))
+            or bool(params.get("bulk", False))
+            or bool(params.get("sensitive", False))
+            or any(k in contact_name.split() for k in ("group", "batch", "class", "team", "family", "all", "broadcast"))
+        ):
             return PermissionLevel.CONFIRMATION_REQUIRED
         return self.permission_level
 
@@ -221,16 +228,25 @@ class WhatsAppSendMessageTool(BaseTool):
         # Stage 1: Resolve recipient identity and check ambiguity before typing or sending.
         # Skip resolution when:
         #   - A phone number is already provided (explicit phone path)
+        #   - Pre-resolved recipient identity object is provided
         #   - recipient_type is "PERSON" or "PHONE_NUMBER" (caller has already resolved)
         #   - recipient_type is "GROUP" (group handling is done in Stage 2 below)
         #   - contact_name looks like a phone number
+        _pre_resolved_obj = params.get("pre_resolved_identity") or params.get("_resolved_identity")
+        original_query = params.get("original_query") or contact_name
         _pre_resolved = (
             bool(params.get("_recipient_validated"))
+            or bool(_pre_resolved_obj)
             or bool(requested_phone)
             or recipient_type == "GROUP"
             or (contact_name.startswith("+") and contact_name[1:].isdigit())
             or (contact_name.isdigit() and len(contact_name) >= 10)
         )
+        if _pre_resolved_obj and not bool(params.get("_recipient_validated")):
+            contact_name = getattr(_pre_resolved_obj, "display_name", None) or getattr(_pre_resolved_obj, "name", contact_name)
+            params["contact_name"] = contact_name
+            params["_recipient_validated"] = True
+
         if contact_name and not _pre_resolved:
             resolved = self._automation.resolve_recipient(contact_name, recipient_type=recipient_type)
             if resolved.status == "AMBIGUOUS_CONTACT":
@@ -260,6 +276,8 @@ class WhatsAppSendMessageTool(BaseTool):
                     data={"status_code": "UNKNOWN_CONTACT"}
                 )
             elif resolved.status == "RESOLVED":
+                _pre_resolved_obj = resolved
+                params["_resolved_identity"] = resolved
                 contact_name = resolved.display_name or resolved.name
                 params["contact_name"] = contact_name
                 params["_recipient_validated"] = True
@@ -331,6 +349,8 @@ class WhatsAppSendMessageTool(BaseTool):
                 message=message,
                 requested_phone=requested_phone,
                 recipient_type=recipient_type,
+                pre_resolved_identity=_pre_resolved_obj,
+                original_query=original_query,
             )
 
             if success:

@@ -354,13 +354,11 @@ class PendingInteractionManager:
                     else:
                         return pending
 
-                # Fallback: check all active interactions across sessions (e.g. registered under 'default_session')
-                for sid, p in list(self._pending_by_session.items()):
-                    if not (p.is_expired or p.resolved or p.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED", "ABANDONED")):
-                        return p
-                for tid, p in list(self._pending_by_task.items()):
-                    if not (p.is_expired or p.resolved or p.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED", "ABANDONED")):
-                        return p
+                # Fallback: check only 'default_session' if requested session has no active interaction
+                if session_id != "default_session":
+                    default_p = self._pending_by_session.get("default_session")
+                    if default_p is not None and not (default_p.is_expired or default_p.resolved or default_p.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED", "ABANDONED")):
+                        return default_p
                 return None
             else:
                 active_list = list(self._pending_by_session.values())

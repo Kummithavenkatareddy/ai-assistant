@@ -23,6 +23,7 @@ import time
 import traceback
 import logging
 import threading
+import hashlib
 from typing import Dict, Any, Optional, List, Union
 
 from contracts.action_result import ActionResult, ExecutionStatus, VerificationStatus
@@ -239,6 +240,8 @@ class ToolCallingLayer:
         # Handle compound notation (e.g. tool="spotify.search", operation="")
         if "." in norm_tool and not norm_op:
             norm_tool, norm_op = norm_tool.split(".", 1)
+        elif "." in norm_tool and norm_op and norm_tool.endswith(f".{norm_op}"):
+            norm_tool = norm_tool[:-len(norm_op) - 1]
 
         # 1. Direct registry lookup
         target_name = f"{norm_tool}.{norm_op}" if norm_op else norm_tool
@@ -460,6 +463,19 @@ class ToolCallingLayer:
 
         if perm_res.get("confirmation_required", False) and not perm_res.get("confirmed", False):
             prompt = perm_res.get("prompt", f"Confirmation required to execute '{action.canonical_name}'")
+            try:
+                from core.confirmation_manager import get_confirmation_manager
+                cm = get_confirmation_manager()
+                task_id = (context.task_id if context else None) or (action.task_id if action else None) or "default_task"
+                cm.register_confirmation(
+                    goal_id=task_id,
+                    action_name=tool.name,
+                    prompt_text=prompt,
+                    parameters=validated_args,
+                )
+            except Exception as conf_err:
+                logger.warning(f"[ToolCallingLayer] Failed to register pending confirmation: {conf_err}")
+
             res = ActionResult(
                 success=False,
                 action=action.canonical_name,
@@ -527,16 +543,135 @@ class ToolCallingLayer:
                 cancellation_token=token,
             ):
                 # 7. Execute Registered Tool (LLM never directly invokes Python/system functionality)
+                cap = None
+                attempt_id = None
+                approval_id = None
+                store = None
+                proc_id = None
+
+                # Check if tool requires execution capability
+                is_sensitive = tool.is_sensitive(validated_args)
+                if is_sensitive:
+                    if context is not None and getattr(context, "capability", None):
+                        cap = context.capability
+                    elif isinstance(validated_args, dict) and validated_args.get("capability"):
+                        cap = validated_args.get("capability")
+
+                    # If no capability yet, attempt authoritative claim from ApprovalManager
+                    if cap is None:
+                        try:
+                            from core.confirmation_manager import get_confirmation_manager
+                            from security.approval_manager import (
+                                get_approval_manager,
+                                canonicalize_arguments,
+                                compute_payload_sha256,
+                            )
+                            from security.capability import get_capability_signer
+                            from core.task_state_store import TaskStateStore
+                            import uuid
+
+                            cm = get_confirmation_manager()
+                            approval_id = cm.get_approval_id(effective_owner, tool.name)
+                            if approval_id:
+                                signer = getattr(tool, "signer", None) or get_capability_signer()
+                                proc_id = signer.process_instance_id
+                                store = TaskStateStore.get_instance()
+
+                                clean_params = {
+                                    k: v for k, v in validated_args.items()
+                                    if not str(k).startswith("_") and k not in ("capability", "attempt_id")
+                                }
+                                canonical_args = canonicalize_arguments(clean_params)
+                                arg_digest = compute_payload_sha256(canonical_args)
+                                eff_op = action.operation or (tool.name.split(".", 1)[1] if "." in tool.name else tool.name)
+                                eff_resource_id = str(clean_params.get("path") or clean_params.get("file_path") or tool.name)
+                                lease_id = f"lease-{uuid.uuid4().hex[:8]}"
+
+                                attempt_id = store.create_execution_attempt(
+                                    task_id=effective_owner,
+                                    tool_name=tool.name,
+                                    operation=eff_op,
+                                    canonical_resource_id=eff_resource_id,
+                                    canonical_arg_digest=arg_digest,
+                                    lease_id=lease_id,
+                                    status="PREPARING",
+                                    process_instance_id=proc_id,
+                                )
+
+                                am = get_approval_manager()
+                                am.claim_approval_for_attempt(
+                                    attempt_id=attempt_id,
+                                    approval_id=approval_id,
+                                    lease_id=lease_id,
+                                )
+
+                                cap = signer.sign_capability(
+                                    task_id=effective_owner,
+                                    attempt_id=attempt_id,
+                                    approval_id=approval_id,
+                                    tool_name=tool.name,
+                                    operation=eff_op,
+                                    canonical_resource_id=eff_resource_id,
+                                    canonical_arg_digest=arg_digest,
+                                )
+
+                                # Persist capability issuance: PREPARING -> CAPABILITY_ISSUED
+                                cap_token_hash = hashlib.sha256(cap.signature.encode("utf-8")).hexdigest()
+                                cap_expires_at = time.time() + (cap.valid_until_monotonic - time.monotonic())
+                                store.record_capability_issued(
+                                    attempt_id=attempt_id,
+                                    capability_id=cap.capability_id,
+                                    capability_token_hash=cap_token_hash,
+                                    capability_expires_at_utc=cap_expires_at,
+                                    process_instance_id=proc_id,
+                                    audit_ledger=getattr(am, "audit_ledger", None),
+                                )
+
+                                # Persist execution boundary: CAPABILITY_ISSUED -> INVOKING
+                                store.record_invoking_boundary(
+                                    attempt_id=attempt_id,
+                                    process_instance_id=proc_id,
+                                    audit_ledger=getattr(am, "audit_ledger", None),
+                                )
+                        except Exception as auth_claim_err:
+                            logger.warning(
+                                f"[ToolCallingLayer] Failed to claim approval/issue capability for '{tool.name}': {auth_claim_err}"
+                            )
+
+                eff_op = action.operation or (tool.name.split(".", 1)[1] if "." in tool.name else tool.name)
+                eff_res = str(validated_args.get("path") or validated_args.get("file_path") or tool.name)
+
+                raw_result = None
                 try:
-                    raw_result: ActionResult = tool.execute(
+                    raw_result = tool.execute(
                         params=validated_args,
                         context=task_ctx,
                         cancellation_token=token,
+                        capability=cap,
+                        attempt_id=attempt_id,
+                        operation=eff_op,
+                        canonical_resource_id=eff_res,
                     )
                 except Exception as exc:
                     duration_ms = (time.time() - start_time) * 1000.0
                     tb = traceback.format_exc()
                     logger.error(f"[ToolCallingLayer] Unhandled exception during execution of '{tool.name}': {exc}\n{tb}")
+                    if attempt_id and approval_id and store:
+                        try:
+                            from security.approval_manager import get_approval_manager
+                            curr_am = get_approval_manager()
+                            store.finalize_execution_and_approval(
+                                attempt_id=attempt_id,
+                                task_id=effective_owner,
+                                approval_id=approval_id,
+                                outcome="FAILED",
+                                error_type=type(exc).__name__,
+                                error_message=str(exc),
+                                process_instance_id=proc_id,
+                                audit_ledger=getattr(curr_am, "audit_ledger", None),
+                            )
+                        except Exception as fin_exc:
+                            logger.error(f"[ToolCallingLayer] Finalization error on exception for attempt '{attempt_id}': {fin_exc}")
                     return ActionResult.execution_failure(
                         action=action.canonical_name,
                         error=f"Unhandled exception during tool execution '{tool.name}': {str(exc)}",
@@ -545,6 +680,28 @@ class ToolCallingLayer:
                         task_id=action.task_id,
                         tool_name=tool.name,
                     )
+                finally:
+                    if attempt_id and approval_id and store:
+                        try:
+                            outcome = "SUCCEEDED" if (raw_result and raw_result.success) else "FAILED"
+                            err_t = raw_result.error_type if (raw_result and not raw_result.success) else None
+                            err_m = raw_result.error if (raw_result and not raw_result.success) else None
+                            from security.approval_manager import get_approval_manager
+                            curr_am = get_approval_manager()
+                            store.finalize_execution_and_approval(
+                                attempt_id=attempt_id,
+                                task_id=effective_owner,
+                                approval_id=approval_id,
+                                outcome=outcome,
+                                error_type=err_t,
+                                error_message=err_m,
+                                process_instance_id=proc_id,
+                                audit_ledger=getattr(curr_am, "audit_ledger", None),
+                            )
+                            from core.confirmation_manager import get_confirmation_manager
+                            get_confirmation_manager().consume_confirmed(effective_owner, tool.name)
+                        except Exception as final_err:
+                            logger.error(f"[ToolCallingLayer] Finalization error for attempt '{attempt_id}': {final_err}")
 
                 # 8. Tool Verification Probe
                 final_result = raw_result
@@ -706,6 +863,17 @@ class ToolCallingLayer:
                 "confirmation_required": True,
                 "confirmed": False,
                 "prompt": f"Are you sure you want to execute {tool.name} with parameters: {args}?",
+            }
+
+        # 3b. Dynamic risk sensitivity (e.g. overwriting existing file or parameter escalation)
+        if tool.is_sensitive(args):
+            if is_confirmed:
+                return {"allowed": True, "confirmation_required": True, "confirmed": True}
+            return {
+                "allowed": True,
+                "confirmation_required": True,
+                "confirmed": False,
+                "prompt": f"Action '{tool.name}' requires confirmation with parameters: {args}",
             }
 
         # 4. READ_ONLY and SAFE_WRITE tools (except terminal.execute) are allowed by default contract

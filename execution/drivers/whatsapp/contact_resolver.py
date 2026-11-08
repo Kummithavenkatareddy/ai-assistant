@@ -167,6 +167,22 @@ class ResolvedWhatsAppRecipient:
         elif self.is_group:
             self.recipient_type = "GROUP"
 
+    @property
+    def phone_number(self) -> Optional[str]:
+        return self.phone
+
+    @phone_number.setter
+    def phone_number(self, value: Optional[str]) -> None:
+        self.phone = value
+
+    @property
+    def phone_source(self) -> str:
+        return getattr(self, "source", "WHATSAPP_SEARCH")
+
+    @property
+    def normalized_name(self) -> str:
+        return normalize_name(self.display_name or self.name)
+
 
 @dataclass
 class RecipientIdentity:

@@ -25,6 +25,8 @@ from execution.adapters.files import (
     FileListTool,
     FileReadTool,
     FileWriteTool,
+    FileCreateTool,
+    FileMoveTool,
     FileDeleteTool,
 )
 from execution.adapters.spotify import (
@@ -77,6 +79,8 @@ def create_default_tool_registry() -> ToolRegistry:
     registry.register(FileListTool())
     registry.register(FileReadTool())
     registry.register(FileWriteTool())
+    registry.register(FileCreateTool())
+    registry.register(FileMoveTool())
     registry.register(FileDeleteTool())
 
     # Spotify

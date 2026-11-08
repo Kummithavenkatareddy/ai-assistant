@@ -1398,6 +1398,8 @@ class WhatsAppAutomation:
         cached_phone: Optional[str] = None,
         phone_source: Optional[str] = None,
         phone_verified: bool = False,
+        pre_resolved_identity: Optional[Any] = None,
+        original_query: Optional[str] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Executes identity-safe contact resolution & WhatsApp message delivery.
@@ -1423,7 +1425,8 @@ class WhatsAppAutomation:
         logger.info(
             f"[WhatsAppAutomation] Starting send_message for target='{contact_name}' "
             f"recipient_type='{recipient_type}' requested_phone='{mask_phone(requested_phone)}' "
-            f"cached_phone='{mask_phone(cached_phone)}' phone_source='{phone_source}' phone_verified={phone_verified}"
+            f"cached_phone='{mask_phone(cached_phone)}' phone_source='{phone_source}' phone_verified={phone_verified} "
+            f"pre_resolved={bool(pre_resolved_identity)}"
         )
 
         # Stage 0: Validate recipient identity is present
@@ -1458,7 +1461,9 @@ class WhatsAppAutomation:
             recipient_type=recipient_type,
             cached_phone=cached_phone,
             phone_source=phone_source,
-            phone_verified=phone_verified
+            phone_verified=phone_verified,
+            pre_resolved_identity=pre_resolved_identity,
+            original_query=original_query,
         )
         return res.success, res.verification_reason, res.to_dict()
 
@@ -1471,6 +1476,8 @@ class WhatsAppAutomation:
         cached_phone: Optional[str] = None,
         phone_source: Optional[str] = None,
         phone_verified: bool = False,
+        pre_resolved_identity: Optional[Any] = None,
+        original_query: Optional[str] = None,
     ) -> WhatsAppExecutionResult:
         """
         Deterministic UI Automation state machine:
@@ -1517,6 +1524,13 @@ class WhatsAppAutomation:
         )
 
         # Check if already in the correct chat from previous verified send in this session (Section 14)
+        if pre_resolved_identity and not self._last_resolved_identity:
+            self._last_resolved_identity = pre_resolved_identity
+
+        import re
+        effective_query = original_query or contact_name
+        clean_type_query = re.sub(r'[^\w\s]', '', effective_query).strip() or effective_query
+
         already_in_correct_chat = False
         if (
             current_chat and
@@ -1551,7 +1565,7 @@ class WhatsAppAutomation:
                         search_box.value = ""
                     if hasattr(search_box, "typed_text"):
                         search_box.typed_text = ""
-                    search_box.SendKeys(contact_name)
+                    search_box.SendKeys(clean_type_query)
                     search_activated = True
                 else:
                     logger.warning(
@@ -1560,12 +1574,12 @@ class WhatsAppAutomation:
                         "reason=\"No EditControl/SearchControl with name containing 'search' found in mock tree\""
                     )
                     # Fallback: try typing directly on root (for mock compatibility)
-                    root.SendKeys(contact_name)
+                    root.SendKeys(clean_type_query)
                     search_activated = True
                 self.current_state = WhatsAppState.SEARCH_CONTROL_FOUND
                 self.current_state = WhatsAppState.SEARCH_QUERY_ENTERED
             else:
-                search_ok = self._activate_and_type_search_live(hwnd, contact_name)
+                search_ok = self._activate_and_type_search_live(hwnd, clean_type_query)
                 if not search_ok:
                     self.current_state = WhatsAppState.SEARCH_CONTROL_NOT_FOUND
                     return WhatsAppExecutionResult(
@@ -1639,11 +1653,12 @@ class WhatsAppAutomation:
             selected_identity = resolution.selected_contact
 
             # Stage 1: Validate resolved identity against requested identity
+            sel_phone = getattr(selected_identity, "phone_number", None) or getattr(selected_identity, "phone", None)
             is_match, reason = check_recipient_integrity(
                 requested_name=contact_name,
                 requested_phone=requested_phone,
                 actual_name=selected_identity.display_name,
-                actual_phone=selected_identity.phone_number
+                actual_phone=sel_phone
             )
             if not is_match:
                 self.current_state = WhatsAppState.CONTACT_RESOLUTION_FAILED
@@ -1769,7 +1784,7 @@ class WhatsAppAutomation:
                 success=False,
                 contact=selected_identity.display_name,
                 message=message,
-                phone=mask_phone(selected_identity.phone_number or cached_phone),
+                phone=mask_phone(sel_phone or cached_phone),
                 verified=False,
                 verification_status="CHAT_NOT_VERIFIED",
                 verification_reason=f"Active chat header '{header_title}' did not match requested recipient '{contact_name}'. Send strictly BLOCKED.",
@@ -1798,8 +1813,8 @@ class WhatsAppAutomation:
             if len(digits_in_header) >= 10:
                 verified_phone = normalize_phone(digits_in_header)
 
-        if not verified_phone and selected_identity.phone_number and eff_phone_verified and eff_phone_source in ("WHATSAPP_VERIFIED", "USER_PROVIDED"):
-            verified_phone = normalize_phone(selected_identity.phone_number)
+        if not verified_phone and sel_phone and eff_phone_verified and eff_phone_source in ("WHATSAPP_VERIFIED", "USER_PROVIDED"):
+            verified_phone = normalize_phone(sel_phone)
 
         # Check CONTACT_CACHE_MISMATCH
         if cached_phone and verified_phone:
@@ -1859,7 +1874,7 @@ class WhatsAppAutomation:
                 success=False,
                 contact=selected_identity.display_name,
                 message=message,
-                phone=mask_phone(selected_identity.phone_number or cached_phone),
+                phone=mask_phone(sel_phone or cached_phone),
                 verified=False,
                 verification_status="IDENTITY_UNVERIFIED",
                 verification_reason=safe_msg,
@@ -2014,7 +2029,7 @@ class WhatsAppAutomation:
                 success=True,
                 action="whatsapp_send",
                 contact=selected_identity.display_name,
-                phone=selected_identity.phone_number,
+                phone=sel_phone,
                 message=message,
                 verified=True,
                 verification_status="MESSAGE_SEND_VERIFIED",
@@ -2031,7 +2046,7 @@ class WhatsAppAutomation:
                 success=True,
                 action="whatsapp_send",
                 contact=selected_identity.display_name,
-                phone=selected_identity.phone_number,
+                phone=sel_phone,
                 message=message,
                 verified=False,
                 verification_status="UNAVAILABLE",
@@ -2227,14 +2242,16 @@ class WhatsAppAutomation:
                 time.sleep(0.03)
                 pyautogui.press('backspace')
                 time.sleep(0.05)
-                # Type the search query
-                pyautogui.write(query, interval=0.02)
+                # Type the search query (ensuring emojis/symbols are stripped for keystroke compatibility)
+                import re
+                clean_q = re.sub(r'[^\w\s]', '', query).strip() or query
+                pyautogui.write(clean_q, interval=0.02)
                 time.sleep(0.4)
                 logger.info(
                     f"[WHATSAPP][SEARCH]\n"
                     f"search_control=\"Search or start a new chat\"\n"
                     f"method={'UIA' if search_control_found else 'geometry_fallback'}\n"
-                    f"query=\"{query}\""
+                    f"query=\"{clean_q}\""
                 )
                 return True
             finally:
@@ -2311,9 +2328,10 @@ class WhatsAppAutomation:
         if not header_title:
             return False
         from execution.drivers.whatsapp.contact_resolver import check_recipient_integrity, similarity_ratio
+        target_phone = getattr(target_identity, "phone_number", None) or getattr(target_identity, "phone", None)
         is_match_sel, _ = check_recipient_integrity(
             requested_name=target_identity.display_name,
-            requested_phone=target_identity.phone_number,
+            requested_phone=target_phone,
             actual_name=header_title
         )
         is_match_req, _ = check_recipient_integrity(

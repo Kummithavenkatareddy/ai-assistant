@@ -8,6 +8,7 @@ cleanly via granular resource locks.
 """
 
 import os
+import re
 import time
 import uuid
 import queue

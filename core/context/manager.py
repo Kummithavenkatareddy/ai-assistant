@@ -92,6 +92,9 @@ class DefaultMemoryProvider:
         return memories[:limit]
 
 
+_UNSET_MEMORY_PROVIDER = object()
+
+
 class ContextManager:
     """
     Authoritative factory for constructing selective, bounded ContextPackages.
@@ -124,7 +127,7 @@ class ContextManager:
         turn_context: Optional[TurnContext] = None,
         interaction_decision: Optional[InteractionDecision] = None,
         custom_policy: Optional[ContextPolicy] = None,
-        memory_provider: Optional[MemoryProvider] = None,
+        memory_provider: Any = _UNSET_MEMORY_PROVIDER,
         retrieval_provider: Optional[RetrievalProvider] = None,
         available_tools: Optional[List[ToolDefinition]] = None,
         instructions: Optional[str] = None,
@@ -294,7 +297,11 @@ class ContextManager:
         # 8. Assemble Long-Term Memory (Bounded)
         # ------------------------------------------------------------------
         memory_list: List[MemoryItem] = []
-        actual_mem_provider = memory_provider or self._memory_provider
+        if memory_provider is _UNSET_MEMORY_PROVIDER:
+            actual_mem_provider = self._memory_provider
+        else:
+            actual_mem_provider = memory_provider
+
         if config.include_long_term_memory and actual_mem_provider:
             query = norm_text or orig_text
             try:

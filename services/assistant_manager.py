@@ -39,6 +39,8 @@ class AssistantManager:
         # Uptime and Greeting attributes
         self.start_time = time.time()
         self.last_greeting_time = None
+        self._greeting_delivered = False
+        self._greeting_lock = threading.Lock()
 
         # Proactive Suggestion attributes
         self.active_suggestion = None
@@ -68,6 +70,39 @@ class AssistantManager:
             emit_event("EXECUTING", data)
         elif event_type in ("goal_completed", "goal_cancelled", "goal_failed"):
             emit_event("IDLE")
+
+    def release_initial_greeting(self, speak_tts: bool = True) -> Optional[str]:
+        """
+        Releases the initial startup greeting exactly once when the frontend signals readiness.
+        Guarantees:
+        - Delivered only once per application lifecycle.
+        - Not duplicated on reconnects or route changes.
+        - Emits GREETING on EventBus for UI display.
+        - Plays spoken TTS audio asynchronously.
+        """
+        with self._greeting_lock:
+            if self._greeting_delivered:
+                return None
+            self._greeting_delivered = True
+
+            greeting = "Hey! I'm Sam. I'm ready to help. What are we working on?"
+            self.last_greeting_time = time.time()
+            logger.info(f"[StartupGreeting] status=RELEASED text=\"{greeting}\" speak={speak_tts}")
+
+            # Emit GREETING so WebSocket forwards to frontend as SAM_RESPONSE
+            emit_event("GREETING", {"text": greeting})
+
+            if speak_tts:
+                def _speak():
+                    try:
+                        completed = threading.Event()
+                        self.speech.speak(greeting, completed)
+                        completed.wait(timeout=10.0)
+                    except Exception as e:
+                        logger.debug(f"[StartupGreeting] Spoken greeting error: {e}")
+                threading.Thread(target=_speak, daemon=True, name="StartupGreetingTTS").start()
+
+            return greeting
 
     def trigger_startup_greeting(self) -> None:
         """Triggers the startup greeting process in a background thread."""
@@ -336,8 +371,10 @@ class AssistantManager:
             
             emit_event("PASSIVE_MODE")
             
-            # Trigger deterministic spoken startup greeting before emitting SAM READY (LOCAL only)
-            if pipeline_type == "LOCAL":
+            # If running with desktop server, defer spoken greeting until frontend signals CLIENT_READY
+            # In standalone CLI mode (--no-server), trigger immediately
+            is_headless_server = ("--no-server" not in sys.argv)
+            if pipeline_type == "LOCAL" and not is_headless_server:
                 self.trigger_startup_greeting()
             logger.info(
                 "[STARTUP] CORE_READY\n"
@@ -346,26 +383,11 @@ class AssistantManager:
                 "stt=true\n"
                 "microphone=true\n"
                 "wake=true\n"
-                "ui=pending"
+                "ui=tauri"
             )
             logger.info("[STARTUP] READY")
         except Exception as e:
             logger.error(f"Failed to start supervisor loop: {e}")
-
-
-    def start_desktop_ui(self, shutdown_event: Optional[threading.Event] = None):
-        """Starts the canonical desktop GUI control center."""
-        from ui.window import SamMainWindow
-        self.gui_window = SamMainWindow(self, shutdown_event=shutdown_event)
-        self.gui_window.show()
-        return self.gui_window
-
-    def start_terminal_ui(self, shutdown_event: Optional[threading.Event] = None):
-        """Starts the canonical interactive terminal console (developer fallback)."""
-        from ui.terminal_ui import TerminalUI
-        self.terminal_ui = TerminalUI(self, shutdown_event=shutdown_event)
-        self.terminal_ui.start()
-        return self.terminal_ui
 
     def stop(self) -> None:
         """Deactivates session when frontend disconnects."""

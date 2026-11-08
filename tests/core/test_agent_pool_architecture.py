@@ -432,10 +432,14 @@ def test_27_voice_and_text_equivalent_specifications():
 
 
 def test_28_agents_ui_reflects_actual_workers():
-    """28. Agents UI reflects actual worker instances rather than logical roles."""
-    from ui.window import SamMainWindow
-    # Verify window class has worker cards and separation
-    assert hasattr(SamMainWindow, "_create_agents_page")
+    """28. Agents observability reflects actual worker instances rather than logical roles."""
+    from core.agent_pool import AgentPool
+    pool = AgentPool(max_active_agents=3)
+    worker = pool.acquire_idle_worker()
+    status = pool.get_pool_status()
+    assert status["max_active_agents"] == 3
+    assert len(pool.get_all_agents()) == 1
+    assert pool.get_all_agents()[0].agent_id == worker.agent_id
 
 
 def test_29_no_stale_agent_active_after_completion():
