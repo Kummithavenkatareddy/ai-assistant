@@ -25,7 +25,7 @@ def ingress(tmp_path, monkeypatch):
     monkeypatch.setattr(orchestrator, 'plan_task_graph', plan)
     monkeypatch.setattr('core.orchestrator.get_orchestrator', lambda: orchestrator)
     legacy = MagicMock(side_effect=AssertionError('legacy scheduler admission'))
-    monkeypatch.setattr('core.unified_input_pipeline.get_task_scheduler', legacy)
+    monkeypatch.setattr('core.task_scheduler.get_task_scheduler', legacy)
     pipeline = UnifiedInputPipeline()
     monkeypatch.setattr('core.unified_input_pipeline.get_unified_pipeline', lambda: pipeline)
     monkeypatch.setattr('server.router.get_unified_pipeline', lambda: pipeline)

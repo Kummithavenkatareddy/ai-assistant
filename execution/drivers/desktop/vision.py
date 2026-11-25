@@ -101,17 +101,12 @@ class VisionAutomationCapability(AutomationCapability):
                 ambiguity = AmbiguityResolver.resolve(matches, target)
                 if ambiguity and attempt == 1:
                     from core.conversation_manager import get_conversation_manager
-                    from core.executive_agent import get_executive_agent
 
                     get_conversation_manager().visual_candidates = [m.to_dict() for m in matches]
 
                     speech = self._get_speech_service()
                     if speech:
                         speech.speak(ambiguity.question)
-
-                    exec_agent = get_executive_agent()
-                    exec_agent.goal_status = "PAUSED"
-                    exec_agent.pending_question = ambiguity.question
 
                     duration = round(time.time() - start_time, 3)
                     return ActionResult.execution_success(

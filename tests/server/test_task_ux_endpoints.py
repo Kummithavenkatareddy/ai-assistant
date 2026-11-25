@@ -152,14 +152,7 @@ def test_cancel_task_endpoint(client, isolated_task_store):
     )
     isolated_task_store.save_canonical_task(task)
 
-    with patch("core.task_scheduler.get_task_scheduler") as mock_sched_getter:
-        mock_sched = MagicMock()
-        mock_sched.cancel_task.return_value = True
-        mock_sched_getter.return_value = mock_sched
-
-        # After scheduler cancels, store is updated
-        isolated_task_store.transition_canonical_task("task_cancel_target", to_state="CANCELLED", reason="User cancel")
-
+    with patch("core.task_scheduler.get_task_scheduler", side_effect=AssertionError("Legacy TaskScheduler must not be called")):
         payload = {"task_id": "task_cancel_target", "reason": "Operator abort"}
         res = client.post("/api/tasks/task_cancel_target/cancel", json=payload)
         assert res.status_code == 200
@@ -167,4 +160,7 @@ def test_cancel_task_endpoint(client, isolated_task_store):
         assert data["task_id"] == "task_cancel_target"
         assert data["success"] is True
         assert data["status"] == "CANCELLED"
+        persisted = isolated_task_store.get_canonical_task("task_cancel_target")
+        assert persisted is not None
+        assert persisted.status == "CANCELLED"
 

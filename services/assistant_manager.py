@@ -607,59 +607,31 @@ class AssistantManager:
 
                     req_id = getattr(event, "request_id", None) or f"req_{event.input_id}"
                     with request_scope(req_id):
-                        logger.info(f"[Consumer] Processing UserInputEvent id={event.input_id} request_id={req_id} | text='{event.text}'")
-                        logger.info(f"[AssistantManager] Processing request_id={req_id} text='{event.text}'")
+                        logger.info(f"[Consumer] Processing UserInputEvent id={event.input_id} request_id={req_id} text_len={len(event.text or '')}")
 
-                        # 1. Fast-path interrupt check
+                        # 1. Fast-path speech interrupt check (decoupled from unrelated task cancellation)
                         if InterruptRouter.is_interrupt(event.text):
                             logger.info(f"[Consumer] Event {event.input_id} classified as INTERRUPT.")
                             InterruptRouter.handle_interrupt(event.text, event.source)
                             continue
 
-                        # 2. Check for pending confirmation or waiting goal awaiting user response
+                        # 2. Check for pending confirmation awaiting user response via canonical store/Orchestrator
                         from core.confirmation_manager import get_confirmation_manager
-                        from core.goal import GoalStatus
-                        from core.executive_agent import get_executive_agent
+                        from core.task_state_store import TaskStateStore
 
                         conf_mgr = get_confirmation_manager()
-                        agent = get_executive_agent()
-                        active_goal = agent._get_active_goal()
+                        store = TaskStateStore.get_instance()
+                        active_canonical = store.get_nonterminal_canonical_tasks()
 
                         if conf_mgr.has_pending():
                             pending = conf_mgr.get_pending()
-                            target_goal_id = pending.goal_id if pending else (active_goal.goal_id if active_goal else None)
+                            target_goal_id = pending.goal_id if pending else (active_canonical[0].task_id if active_canonical else None)
                             outcome = conf_mgr.resolve_with_answer(event.text)
                             if outcome:
-                                logger.info(f"[Consumer] Event {event.input_id} ({event.source}) resolved pending confirmation as {outcome} (text: '{event.text}') for goal_id={target_goal_id}.")
-                                if outcome == "CONFIRMED":
-                                    agent.resume_goal(goal_id=target_goal_id)
-                                elif outcome == "REJECTED":
-                                    agent.cancel_goal(goal_id=target_goal_id, reason="User rejected confirmation")
-                                continue
-
-                        if active_goal and active_goal.status in (
-                            "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED",
-                            GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.PAUSED
-                        ):
-                            lower_input = event.text.lower().strip()
-                            conf_outcome = conf_mgr.is_confirmation_phrase(lower_input)
-                            if conf_outcome == "REJECTED" or lower_input in ("cancel", "never mind", "stop", "abort", "no"):
-                                logger.info(f"[Consumer] Cancelling waiting goal '{active_goal.goal_text}' due to user response: '{event.text}'")
-                                agent.cancel_goal(goal_id=active_goal.goal_id, reason="User cancelled waiting goal")
-                                continue
-                            elif conf_outcome == "CONFIRMED" or lower_input in ("yes", "yeah", "sure", "proceed", "confirm", "ok", "okay"):
-                                if active_goal.pending_question:
-                                    logger.info(f"[Consumer] Waiting goal has pending question '{active_goal.pending_question}'. Confirmation phrase '{event.text}' does not resolve ambiguity.")
-                                    try:
-                                        self.speech.speak(f"Please specify which contact you mean. {active_goal.pending_question}")
-                                    except Exception:
-                                        pass
-                                    continue
-                                logger.info(f"[Consumer] Resuming waiting goal '{active_goal.goal_text}' due to positive user confirmation: '{event.text}'")
-                                agent.resume_goal(goal_id=active_goal.goal_id)
-                                continue
-                            elif agent.answer_waiting_goal(event.text, goal_id=active_goal.goal_id):
-                                logger.info(f"[Consumer] Event {event.input_id} answered pending goal {active_goal.goal_id}.")
+                                logger.info(f"[Consumer] Event {event.input_id} ({event.source}) resolved pending confirmation as {outcome} for task_id={target_goal_id}.")
+                                if outcome == "REJECTED" and target_goal_id:
+                                    from core.orchestrator import get_orchestrator
+                                    get_orchestrator().cancel_task(target_goal_id, reason="User rejected confirmation")
                                 continue
 
                         # 2.5 Transcript Quality Gate & Foreground execution protection
@@ -667,26 +639,24 @@ class AssistantManager:
                         conf_val = str(event.confidence).upper() if event.confidence else "HIGH"
                         is_valid, qg_reason = TranscriptQualityGate.evaluate(event.text, confidence=conf_val)
                         if not is_valid:
-                            logger.info(f"[Consumer] Rejected transcript via Quality Gate: '{event.text}' ({qg_reason})")
+                            logger.info(f"[Consumer] Rejected transcript via Quality Gate ({qg_reason}, text_len={len(event.text or '')})")
                             continue
 
                         clean_text = event.text.lower().strip().rstrip(".")
                         is_noise = clean_text in ("you", "i'm gonna leave", "go ahead", "uh", "um", "ah")
 
                         from core.request_context import is_foreground_active
-                        is_fg = is_foreground_active() or (active_goal and active_goal.status in ("PLANNING", "RUNNING"))
+                        is_fg = is_foreground_active() or any(
+                            str(getattr(ct, "status", "")).upper() in ("PLANNING", "RUNNING")
+                            for ct in active_canonical
+                        )
                         if is_fg and (conf_val == "LOW" or is_noise):
-                            logger.info(f"[Consumer] Foreground action executing: routed uncertain fragment '{event.text}' to BACKGROUND/UNCONFIRMED INPUT.")
+                            logger.info(f"[Consumer] Foreground action executing: filtered uncertain fragment (text_len={len(event.text or '')}).")
                             continue
 
-                        # 3. Standard command pipeline execution
+                        # 3. Standard canonical command pipeline execution
                         from core.unified_input_pipeline import get_unified_pipeline
-                        get_unified_pipeline().submit(source=event.source, text=event.text)
-                        if "process_text_pipeline" in self.__dict__:
-                            try:
-                                self.process_text_pipeline(event.text)
-                            except Exception:
-                                pass
+                        get_unified_pipeline().submit(source=event.source, text=event.text, metadata={"request_id": req_id})
 
                 except Exception as exc:
                     logger.error(f"[AssistantManager] Error in input consumer loop: {exc}", exc_info=True)
@@ -750,8 +720,12 @@ class AssistantManager:
             except Exception:
                 pass
                 
-            from core.executive_agent import get_executive_agent
-            is_goal_active = get_executive_agent().goal_status in ("PLANNING", "RUNNING")
+            from core.task_state_store import TaskStateStore
+            active_canonical = TaskStateStore.get_instance().get_nonterminal_canonical_tasks()
+            is_goal_active = any(
+                str(getattr(ct, "status", "")).upper() in ("PLANNING", "RUNNING", "VERIFYING")
+                for ct in active_canonical
+            )
             if not is_goal_active:
                 if self.conversation_mode:
                     emit_event("CONVERSATION_SESSION")
@@ -761,121 +735,25 @@ class AssistantManager:
 
     def _process_text_pipeline_impl(self, text: str) -> None:
         """
-        Core command pipeline with workflow support.
-        
-        Flow:
-        Text → ConversationManager → CHAT (Speak, Return)
-                                   → ACTION → WorkflowPlanner → WorkflowEngine → Executor
+        Compatibility text entrypoint delegating exclusively through UnifiedInputPipeline.
         """
         if not self.lifecycle.is_active:
             return
 
-        logger.info(f"[AssistantManager] Processing: '{text}'")
-        
-        # Check for explicit session termination commands
+        logger.info(f"[AssistantManager] Processing text_len={len(text or '')}")
+
         termination_phrases = ["goodbye", "stop listening", "exit conversation"]
         text_clean = text.lower().strip().rstrip('.')
         if text_clean in termination_phrases:
-            logger.info(f"[SESSION] Termination command received: '{text}'")
+            logger.info("[SESSION] Termination command received.")
             completed_event = threading.Event()
             self.speech.speak("Alright. I'll be here if you need me.", completed_event)
             completed_event.wait()
             self.stop_conversation_mode(reason="explicit_exit")
             return
 
-        # Intercept pending confirmation or waiting goal before ConversationManager / LLM
-        from core.confirmation_manager import get_confirmation_manager
-        from core.executive_agent import get_executive_agent
-        from core.goal import GoalStatus
-
-        conf_mgr = get_confirmation_manager()
-        agent = get_executive_agent()
-        active_goal = agent._get_active_goal()
-
-        if conf_mgr.has_pending():
-            pending = conf_mgr.get_pending()
-            target_goal_id = pending.goal_id if pending else (active_goal.goal_id if active_goal else None)
-            outcome = conf_mgr.resolve_with_answer(text)
-            if outcome:
-                logger.info(f"[AssistantManager] Text input resolved pending confirmation as {outcome} (text: '{text}') for goal_id={target_goal_id}.")
-                if outcome == "CONFIRMED":
-                    agent.resume_goal(goal_id=target_goal_id)
-                elif outcome == "REJECTED":
-                    agent.cancel_goal(goal_id=target_goal_id, reason="User rejected confirmation")
-                return
-
-        if active_goal and active_goal.status in (
-            "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED",
-            GoalStatus.WAITING, GoalStatus.WAITING_FOR_USER, GoalStatus.WAITING_CONFIRMATION, GoalStatus.PAUSED
-        ):
-            lower_input = text.lower().strip()
-            conf_outcome = conf_mgr.is_confirmation_phrase(lower_input)
-            if conf_outcome == "REJECTED" or lower_input in ("cancel", "never mind", "stop", "abort", "no"):
-                logger.info(f"[AssistantManager] Cancelling waiting goal '{active_goal.goal_text}' due to user response: '{text}'")
-                agent.cancel_goal(goal_id=active_goal.goal_id, reason="User cancelled waiting goal")
-                return
-            elif conf_outcome == "CONFIRMED" or lower_input in ("yes", "yeah", "sure", "proceed", "confirm", "ok", "okay"):
-                logger.info(f"[AssistantManager] Resuming waiting goal '{active_goal.goal_text}' due to positive user confirmation: '{text}'")
-                agent.resume_goal(goal_id=active_goal.goal_id)
-                return
-            elif agent.answer_waiting_goal(text, goal_id=active_goal.goal_id):
-                logger.info(f"[AssistantManager] Text input answered pending goal {active_goal.goal_id}.")
-                return
-
-        logger.info("[SESSION] Thinking")
-        # Speech Recognized: Emit THINKING state
-        emit_event("THINKING", {"text": text})
-
-        # Intercept with ConversationManager
-        from core.conversation_manager import get_conversation_manager
-        conv_mgr = get_conversation_manager()
-        conv_res = conv_mgr.process_message(text)
-        
-        if conv_res["classification"] == "CHAT":
-            response_text = conv_res["response"]
-            logger.info(f"[AssistantManager] Handled as CHAT. Response: {response_text}")
-            
-            try:
-                from core.event_bus import get_event_bus
-                get_event_bus().publish("assistant_response", {"role": "sam", "content": response_text})
-            except Exception:
-                pass
-
-            # Speak the response
-            completed_event = threading.Event()
-            self.speech.speak(response_text, completed_event)
-            completed_event.wait()
-            
-            # Record log
-            get_memory().log(
-                command=text,
-                action="chat_response",
-                params={"response": response_text},
-                result="success"
-            )
-            return
-
-        if conv_res["classification"] == "ACTION":
-            logger.info(f"[AssistantManager] Handled as ACTION. Routing to ExecutiveAgent: '{text}'")
-            logger.info("[SESSION] Executing goal")
-            acknowledgment = conv_res.get("response", "")
-            if acknowledgment:
-                try:
-                    from core.event_bus import get_event_bus
-                    get_event_bus().publish("assistant_response", {"role": "sam", "content": acknowledgment})
-                except Exception:
-                    pass
-                completed_event = threading.Event()
-                self.speech.speak(acknowledgment, completed_event)
-                completed_event.wait()
-            from core.executive_agent import get_executive_agent
-            get_executive_agent().set_goal(text, plan=conv_res.get("plan", []))
-            return
-
-        # NOTE: ConversationManager always classifies as CHAT or ACTION.
-        # If we reach here, it indicates an unexpected classification value.
-        logger.error(f"[AssistantManager] Unexpected classification: {conv_res.get('classification')}")
-        emit_event("PASSIVE_MODE")
+        from core.unified_input_pipeline import get_unified_pipeline
+        get_unified_pipeline().submit(source="TEXT", text=text)
 
     def speak_text(self, text: str) -> None:
         """TTS playback triggered by the event system."""

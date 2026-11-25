@@ -32,12 +32,20 @@ class ApprovalItem(BaseModel):
     approval_id: str
     confirmation_id: Optional[str] = None
     task_id: Optional[str] = None
+    parent_task_id: Optional[str] = None
+    step_id: Optional[str] = None
+    plan_id: Optional[str] = None
+    plan_version: Optional[str] = None
+    session_id: Optional[str] = None
     tool_name: str
     operation: str
     arguments: Dict[str, Any]
+    canonical_resource_id: Optional[str] = None
+    canonical_arg_digest: Optional[str] = None
     human_preview_text: str
     risk_level: str
     status: str
+    reason: Optional[str] = None
     created_at_utc: str
     expires_at_utc: Optional[str] = None
 
@@ -47,6 +55,11 @@ class ApprovalResolutionRequest(BaseModel):
     approval_id: Optional[str] = None
     decision: str = Field(..., description="'APPROVED' or 'REJECTED'")
     user_id: str = Field("desktop_user", description="Identity of the operator granting authorization")
+    session_id: Optional[str] = None
+    parent_task_id: Optional[str] = None
+    plan_id: Optional[str] = None
+    plan_version: Optional[str] = None
+    reason: Optional[str] = None
     approved_arguments: Optional[Dict[str, Any]] = None
 
 
@@ -55,6 +68,12 @@ class ApprovalResolutionResponse(BaseModel):
     message: str
     approval_id: Optional[str] = None
     status: str
+    task_id: Optional[str] = None
+    parent_task_id: Optional[str] = None
+    step_id: Optional[str] = None
+    resumed: bool = False
+    idempotent: bool = False
+    error_code: Optional[str] = None
 
 
 class CancelTaskRequest(BaseModel):

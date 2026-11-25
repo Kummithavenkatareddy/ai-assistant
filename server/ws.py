@@ -83,13 +83,25 @@ class WebSocketConnectionManager:
         # Send initial handshake state
         from core.task_state_store import get_task_state_store
         from server.task_presentation import task_summary
+        from security.approval_manager import ApprovalManager, get_approval_manager
         store = get_task_state_store()
         task_snapshots = [task_summary(t, store.get_latest_task_plan(t.task_id) if t.status == "RUNNING" else None).model_dump() for t in
                           store.list_canonical_tasks(limit=10000)]
+        pending_approvals_pub: List[Dict[str, Any]] = []
+        try:
+            am = get_approval_manager()
+            am.expire_overdue_approvals()
+            pending_approvals_pub = [
+                ApprovalManager.to_public_approval_dict(r)
+                for r in am.list_pending_approvals()
+            ]
+        except Exception:
+            pass
         initial_state = {
             "type": "INITIAL_STATE",
             "state": get_system_state(),
             "tasks": task_snapshots,
+            "pending_approvals": pending_approvals_pub,
             "mic_status": mic_status,
             "timestamp": time.time(),
             "time_str": time.strftime("%H:%M:%S"),
@@ -349,7 +361,12 @@ class WebSocketConnectionManager:
             conf_id = msg.get("confirmation_id")
             appr_id = msg.get("approval_id")
             user_id = msg.get("user_id", "desktop_user")
+            session_id = msg.get("session_id")
+            parent_task_id = msg.get("parent_task_id")
+            plan_id = msg.get("plan_id")
+            plan_version = msg.get("plan_version")
             approved_args = msg.get("approved_arguments")
+            reason = msg.get("reason")
 
             if decision not in ("APPROVED", "REJECTED"):
                 await websocket.send_text(json.dumps({
@@ -367,7 +384,7 @@ class WebSocketConnectionManager:
             if not appr_id and pending_conf:
                 appr_id = pending_conf.approval_id
 
-            if not appr_id:
+            if not appr_id and not conf_id:
                 logger.info(f"[WS_MANAGER] No pending approval found to resolve (id={conf_id or appr_id}).")
                 await websocket.send_text(json.dumps({
                     "type": "APPROVAL_ERROR",
@@ -376,53 +393,65 @@ class WebSocketConnectionManager:
                 }))
                 return
 
-            # Authoritative resolution in ApprovalManager first
-            from security.approval_manager import get_approval_manager
-            try:
-                am = get_approval_manager()
-                am.record_human_decision(
-                    approval_id=appr_id,
-                    decision=decision,
-                    user_id=user_id,
-                    approved_arguments=approved_args,
-                )
-            except Exception as am_err:
-                logger.warning(f"[WS_MANAGER] Failed to record decision in ApprovalManager: {am_err}")
+            from core.orchestrator import get_orchestrator
+            res = get_orchestrator().resolve_approval(
+                decision=decision,
+                approval_id=appr_id,
+                confirmation_id=conf_id,
+                user_id=user_id,
+                session_id=session_id,
+                parent_task_id=parent_task_id,
+                plan_id=plan_id,
+                plan_version=plan_version,
+                approved_arguments=approved_args,
+                approval_method="UI_BUTTON",
+                reason=reason,
+            )
+
+            if not res.get("success") and not res.get("idempotent"):
+                logger.warning(f"[WS_MANAGER] Failed to resolve approval via Orchestrator: {res.get('message')}")
                 await websocket.send_text(json.dumps({
                     "type": "APPROVAL_ERROR",
-                    "message": str(am_err),
-                    "approval_id": appr_id,
+                    "message": str(res.get("message") or "Approval resolution failed"),
+                    "error_code": res.get("error_code"),
+                    "approval_id": res.get("approval_id") or appr_id,
                 }))
                 return
 
-            outcome = "CONFIRMED" if decision == "APPROVED" else "REJECTED"
-            cm.resolve_explicit(outcome, reason=f"REACT_DESKTOP_{outcome}", approval_id=appr_id)
-
-            # Resume or cancel active goal in PendingInteractionManager
-            pim = get_pending_interaction_manager()
-            pi = pim.get_active()
-            if pi:
-                pi.resolved = True
-                pi.status = outcome
-
-            await websocket.send_text(json.dumps({
+            outcome = "CONFIRMED" if res.get("status") == "APPROVED" else str(res.get("status") or decision)
+            ws_msg = {
                 "type": "APPROVAL_RESOLVED",
                 "outcome": outcome,
                 "confirmation_id": conf_id,
-                "approval_id": appr_id,
-                "timestamp": time.time()
-            }))
+                "approval_id": res.get("approval_id") or appr_id,
+                "data": res,
+                "timestamp": time.time(),
+            }
+            lock = self._connection_locks.get(websocket)
+            if lock:
+                async with lock:
+                    await websocket.send_text(json.dumps(ws_msg))
+            else:
+                await websocket.send_text(json.dumps(ws_msg))
+            await self.broadcast(ws_msg)
 
         elif msg_type == "CANCEL_TASK":
-            task_id = msg.get("task_id")
+            task_id = str(msg.get("task_id") or "").strip()
             reason = msg.get("reason", "Cancelled by user via desktop UI")
-            from core.task_scheduler import get_task_scheduler
-            scheduler = get_task_scheduler()
-            cancelled = scheduler.cancel_task(task_id, reason=reason)
+            session_id = msg.get("session_id")
+            from core.orchestrator import get_orchestrator
+            res = get_orchestrator().cancel_task_detailed(
+                task_id,
+                reason=reason,
+                session_id=session_id,
+            )
             await websocket.send_text(json.dumps({
                 "type": "TASK_CANCELLED",
                 "task_id": task_id,
-                "success": cancelled,
+                "success": bool(res.get("success", False)),
+                "status": res.get("status", "UNKNOWN"),
+                "cancellation_state": res.get("cancellation_state", ""),
+                "message": res.get("message", ""),
                 "timestamp": time.time()
             }))
 
@@ -610,13 +639,17 @@ class WebSocketConnectionManager:
         request_id: str,
         samples: Any,
         sample_rate: int = 24000,
-        chunk_samples: int = 2400
+        chunk_samples: int = 2400,
+        should_abort: Optional[Any] = None,
     ) -> bool:
         """
         Thread-safe helper called by TTSRuntime worker thread.
         Sends TTS_AUDIO_START metadata, chunked binary SAM2 frames, and TTS_AUDIO_END.
+        Stops immediately if should_abort() indicates this TTS generation was interrupted.
         """
         if not self._active_connections or not self._loop or not self._loop.is_running():
+            return False
+        if should_abort and should_abort():
             return False
 
         try:
@@ -642,6 +675,9 @@ class WebSocketConnectionManager:
             idx = 0
             chunk_idx = 0
             while idx < total_samples:
+                if should_abort and should_abort():
+                    self.cancel_tts_audio_sync(request_id)
+                    return False
                 end_idx = min(idx + chunk_samples, total_samples)
                 chunk_slice = arr[idx:end_idx]
                 is_last = (end_idx >= total_samples)
@@ -656,6 +692,10 @@ class WebSocketConnectionManager:
                 asyncio.run_coroutine_threadsafe(self.broadcast_bytes(binary_chunk), self._loop)
                 idx = end_idx
                 chunk_idx += 1
+
+            if should_abort and should_abort():
+                self.cancel_tts_audio_sync(request_id)
+                return False
 
             # 3. End event
             end_msg = {

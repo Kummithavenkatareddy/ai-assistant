@@ -146,6 +146,7 @@ class ApprovalManager:
         self.db_path = db_path
         self.process_instance_id = process_instance_id
         self.audit_ledger = audit_ledger or SecurityAuditLedger()
+        self._ensure_phase9d_columns()
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
@@ -168,6 +169,13 @@ class ApprovalManager:
         risk_level: str = "CONFIRMATION_REQUIRED",
         resource_type: str = "",
         ttl_seconds: float = 300.0,
+        parent_task_id: str = "",
+        step_id: str = "",
+        plan_id: str = "",
+        plan_version: str = "",
+        attempt_id: str = "",
+        request_id: str = "",
+        confirmation_id: str = "",
     ) -> str:
         return self.create_pending_approval(
             task_id=task_id,
@@ -182,109 +190,66 @@ class ApprovalManager:
             risk_level=risk_level,
             resource_type=resource_type,
             ttl_seconds=ttl_seconds,
+            parent_task_id=parent_task_id,
+            step_id=step_id,
+            plan_id=plan_id,
+            plan_version=plan_version,
+            attempt_id=attempt_id,
+            request_id=request_id,
+            confirmation_id=confirmation_id,
         )
 
     def get_approval(self, approval_id: str) -> Optional[Dict[str, Any]]:
         """Retrieves a trusted approval record by its approval_id."""
         conn = self._get_connection()
+        conn.row_factory = sqlite3.Row
         try:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT approval_id, task_id, status, tool_name, operation, canonical_resource_id, "
-                "canonical_arg_digest, claimed_by_attempt_id, expires_at_utc, created_at_utc, "
-                "process_instance_id "
-                "FROM trusted_approvals WHERE approval_id = ?",
+                "SELECT * FROM trusted_approvals WHERE approval_id = ?",
                 (approval_id,),
             )
             row = cursor.fetchone()
             if not row:
                 return None
-            return {
-                "approval_id": row[0],
-                "task_id": row[1],
-                "status": row[2],
-                "tool_name": row[3],
-                "operation": row[4],
-                "canonical_resource_id": row[5],
-                "canonical_arg_digest": row[6],
-                "claimed_attempt_id": row[7],
-                "expires_at_utc": row[8],
-                "created_at_utc": row[9],
-                "process_instance_id": row[10],
-            }
+            d = self._row_to_dict(row)
+            d["claimed_attempt_id"] = d.get("claimed_by_attempt_id")
+            return d
         finally:
             conn.close()
 
-    def list_pending_approvals(self, task_id: Optional[str] = None) -> list[Dict[str, Any]]:
+    def list_pending_approvals(
+        self,
+        task_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        parent_task_id: Optional[str] = None,
+    ) -> list[Dict[str, Any]]:
         """
         Retrieves all active, unexpired PENDING approval records for the current process instance.
-        Optionally filtered by task_id.
+        Optionally filtered by task_id, session_id, or parent_task_id.
         """
         now = time.time()
         conn = self._get_connection()
         conn.row_factory = sqlite3.Row
         try:
-            cursor = conn.cursor()
+            clauses = ["status = 'PENDING'", "expires_at_utc > ?", "process_instance_id = ?"]
+            params: list[Any] = [now, self.process_instance_id]
             if task_id:
-                cursor.execute(
-                    """
-                    SELECT approval_id, task_id, session_id, turn_id, agent_identity,
-                           tool_name, operation, resource_type, canonical_resource_id,
-                           canonical_arg_digest, canonical_args_json, human_preview_text,
-                           risk_level, status, process_instance_id, created_at_utc, expires_at_utc
-                    FROM trusted_approvals
-                    WHERE status = 'PENDING'
-                      AND expires_at_utc > ?
-                      AND process_instance_id = ?
-                      AND task_id = ?
-                    ORDER BY created_at_utc ASC
-                    """,
-                    (now, self.process_instance_id, task_id),
-                )
-            else:
-                cursor.execute(
-                    """
-                    SELECT approval_id, task_id, session_id, turn_id, agent_identity,
-                           tool_name, operation, resource_type, canonical_resource_id,
-                           canonical_arg_digest, canonical_args_json, human_preview_text,
-                           risk_level, status, process_instance_id, created_at_utc, expires_at_utc
-                    FROM trusted_approvals
-                    WHERE status = 'PENDING'
-                      AND expires_at_utc > ?
-                      AND process_instance_id = ?
-                    ORDER BY created_at_utc ASC
-                    """,
-                    (now, self.process_instance_id),
-                )
-            rows = cursor.fetchall()
-            results = []
-            for r in rows:
-                args = {}
-                if r["canonical_args_json"]:
-                    try:
-                        args = json.loads(r["canonical_args_json"])
-                    except Exception:
-                        pass
-                results.append({
-                    "approval_id": r["approval_id"],
-                    "task_id": r["task_id"],
-                    "session_id": r["session_id"],
-                    "turn_id": r["turn_id"],
-                    "agent_identity": r["agent_identity"],
-                    "tool_name": r["tool_name"],
-                    "operation": r["operation"],
-                    "resource_type": r["resource_type"],
-                    "canonical_resource_id": r["canonical_resource_id"],
-                    "canonical_arg_digest": r["canonical_arg_digest"],
-                    "arguments": args,
-                    "human_preview_text": r["human_preview_text"],
-                    "risk_level": r["risk_level"],
-                    "status": r["status"],
-                    "process_instance_id": r["process_instance_id"],
-                    "created_at_utc": r["created_at_utc"],
-                    "expires_at_utc": r["expires_at_utc"],
-                })
-            return results
+                clauses.append("task_id = ?")
+                params.append(task_id)
+            if session_id:
+                clauses.append("session_id = ?")
+                params.append(session_id)
+            if parent_task_id:
+                clauses.append("parent_task_id = ?")
+                params.append(parent_task_id)
+            sql = (
+                "SELECT * FROM trusted_approvals WHERE "
+                + " AND ".join(clauses)
+                + " ORDER BY created_at_utc ASC"
+            )
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [self._row_to_dict(r) for r in rows]
         finally:
             conn.close()
 
@@ -302,9 +267,17 @@ class ApprovalManager:
         risk_level: str = "CONFIRMATION_REQUIRED",
         resource_type: str = "",
         ttl_seconds: float = 300.0,
+        parent_task_id: str = "",
+        step_id: str = "",
+        plan_id: str = "",
+        plan_version: str = "",
+        attempt_id: str = "",
+        request_id: str = "",
+        confirmation_id: str = "",
     ) -> str:
         """
-        Creates a new PENDING approval record in trusted_approvals and logs an audit event.
+        Creates a new PENDING approval record in trusted_approvals and logs an audit event,
+        deduplicating active unexpired PENDING requests for identical step/payload bindings.
         """
         now = time.time()
         expires_at = now + ttl_seconds
@@ -316,11 +289,66 @@ class ApprovalManager:
         cursor = conn.cursor()
         cursor.execute("BEGIN IMMEDIATE;")
         try:
+            # Idempotent deduplication for active unexpired PENDING approval
+            cursor.execute(
+                """
+                SELECT approval_id FROM trusted_approvals
+                WHERE task_id = ?
+                  AND tool_name = ?
+                  AND operation = ?
+                  AND canonical_resource_id = ?
+                  AND canonical_arg_digest = ?
+                  AND parent_task_id = ?
+                  AND step_id = ?
+                  AND plan_id = ?
+                  AND plan_version = ?
+                  AND status = 'PENDING'
+                  AND process_instance_id = ?
+                  AND expires_at_utc > ?
+                LIMIT 1
+                """,
+                (
+                    task_id,
+                    tool_name,
+                    operation,
+                    canonical_resource_id,
+                    canonical_arg_digest,
+                    parent_task_id or "",
+                    step_id or "",
+                    plan_id or "",
+                    str(plan_version or ""),
+                    self.process_instance_id,
+                    now,
+                ),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                existing_id = existing[0] if not isinstance(existing, sqlite3.Row) else existing["approval_id"]
+                if confirmation_id or attempt_id:
+                    cursor.execute(
+                        """
+                        UPDATE trusted_approvals
+                        SET confirmation_id = COALESCE(NULLIF(?, ''), confirmation_id),
+                            attempt_id = COALESCE(NULLIF(?, ''), attempt_id)
+                        WHERE approval_id = ?
+                        """,
+                        (confirmation_id or "", attempt_id or "", existing_id),
+                    )
+                cursor.execute("COMMIT;")
+                return existing_id
+
             cursor.execute(
                 """
                 INSERT INTO trusted_approvals (
                     approval_id,
                     task_id,
+                    parent_task_id,
+                    step_id,
+                    plan_id,
+                    plan_version,
+                    attempt_id,
+                    request_id,
+                    confirmation_id,
                     session_id,
                     turn_id,
                     agent_identity,
@@ -336,11 +364,18 @@ class ApprovalManager:
                     process_instance_id,
                     created_at_utc,
                     expires_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
                 """,
                 (
                     approval_id,
                     task_id,
+                    parent_task_id or "",
+                    step_id or "",
+                    plan_id or "",
+                    str(plan_version or ""),
+                    attempt_id or "",
+                    request_id or "",
+                    confirmation_id or "",
                     session_id,
                     turn_id,
                     agent_identity,
@@ -364,10 +399,14 @@ class ApprovalManager:
                 cursor=cursor,
                 event_type="APPROVAL_REQUESTED",
                 task_id=task_id,
-                attempt_id=None,
+                attempt_id=attempt_id or None,
                 approval_id=approval_id,
                 process_instance_id=self.process_instance_id,
                 details={
+                    "parent_task_id": parent_task_id or "",
+                    "step_id": step_id or "",
+                    "plan_id": plan_id or "",
+                    "plan_version": str(plan_version or ""),
                     "tool_name": tool_name,
                     "operation": operation,
                     "canonical_resource_id": canonical_resource_id,
@@ -393,10 +432,17 @@ class ApprovalManager:
         decision: Optional[str] = None,
         user_id: Optional[str] = None,
         approved_arguments: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
+        expected_parent_task_id: Optional[str] = None,
+        expected_step_id: Optional[str] = None,
+        expected_plan_id: Optional[str] = None,
+        expected_plan_version: Optional[str] = None,
+        reason: str = "",
         **kwargs: Any,
     ) -> bool:
         """
-        Transitions a PENDING approval to APPROVED or REJECTED.
+        Transitions a PENDING approval to APPROVED or REJECTED after strict identity
+        and payload digest verification.
         """
         if decision is not None:
             approved = (str(decision).upper() in ("APPROVED", "CONFIRMED", "TRUE"))
@@ -409,7 +455,9 @@ class ApprovalManager:
         try:
             cursor.execute(
                 """
-                SELECT task_id, status, process_instance_id, expires_at_utc
+                SELECT task_id, status, process_instance_id, expires_at_utc,
+                       session_id, parent_task_id, step_id, plan_id, plan_version,
+                       tool_name, canonical_arg_digest
                 FROM trusted_approvals
                 WHERE approval_id = ?
                 """,
@@ -419,19 +467,76 @@ class ApprovalManager:
             if not row:
                 raise ApprovalNotFoundError(f"Approval '{approval_id}' does not exist.")
 
-            task_id, current_status, proc_id, expires_at = row
+            (
+                task_id,
+                current_status,
+                proc_id,
+                expires_at,
+                row_session_id,
+                row_parent_task_id,
+                row_step_id,
+                row_plan_id,
+                row_plan_version,
+                row_tool_name,
+                row_arg_digest,
+            ) = row
             if proc_id != self.process_instance_id:
                 raise ProcessInstanceMismatchError(
                     f"Approval belongs to process '{proc_id}', not '{self.process_instance_id}'."
                 )
+            if session_id and row_session_id and session_id != row_session_id:
+                raise ApprovalBindingMismatchError(
+                    f"Session mismatch: caller='{session_id}' != bound='{row_session_id}'."
+                )
+            if expected_parent_task_id and row_parent_task_id and expected_parent_task_id != row_parent_task_id:
+                raise ApprovalBindingMismatchError(
+                    f"Parent task mismatch: caller='{expected_parent_task_id}' != bound='{row_parent_task_id}'."
+                )
+            if expected_step_id and row_step_id and expected_step_id != row_step_id:
+                raise ApprovalBindingMismatchError(
+                    f"Step mismatch: caller='{expected_step_id}' != bound='{row_step_id}'."
+                )
+            if expected_plan_id and row_plan_id and expected_plan_id != row_plan_id:
+                raise ApprovalBindingMismatchError(
+                    f"Plan mismatch: caller='{expected_plan_id}' != bound='{row_plan_id}'."
+                )
+            if expected_plan_version and row_plan_version and str(expected_plan_version) != str(row_plan_version):
+                raise ApprovalBindingMismatchError(
+                    f"Plan version mismatch: caller='{expected_plan_version}' != bound='{row_plan_version}'."
+                )
+            if approved_arguments is not None:
+                clean_approved_args = {
+                    k: v for k, v in approved_arguments.items()
+                    if not str(k).startswith("_") and k not in ("capability", "attempt_id")
+                }
+                caller_digest = compute_payload_sha256(canonicalize_arguments(clean_approved_args))
+                if caller_digest != row_arg_digest:
+                    # Normalize omitted optional schema defaults (e.g., recursive=False) deterministically
+                    normalized_with_defaults = dict(clean_approved_args)
+                    try:
+                        from execution.tools.registry import get_tool_registry
+                        reg_tool = get_tool_registry().get(row_tool_name)
+                        if reg_tool is None:
+                            from execution.tools.builtins import create_default_tool_registry
+                            reg_tool = create_default_tool_registry().get(row_tool_name)
+                        if reg_tool and getattr(reg_tool, "input_schema", None):
+                            for p_name, p_def in (reg_tool.input_schema.parameters or {}).items():
+                                if p_name not in normalized_with_defaults and p_def.default is not None:
+                                    normalized_with_defaults[p_name] = p_def.default
+                    except Exception:
+                        pass
+                    norm_digest = compute_payload_sha256(canonicalize_arguments(normalized_with_defaults))
+                    if norm_digest != row_arg_digest:
+                        raise ApprovalBindingMismatchError(
+                            f"Approved arguments SHA-256 mismatch for approval '{approval_id}'."
+                        )
             if current_status != "PENDING":
                 raise InvalidApprovalStateError(
                     f"Approval '{approval_id}' is in status '{current_status}', expected 'PENDING'."
                 )
             if expires_at <= now:
-                # Mark expired
                 cursor.execute(
-                    "UPDATE trusted_approvals SET status = 'EXPIRED' WHERE approval_id = ?",
+                    "UPDATE trusted_approvals SET status = 'EXPIRED', reason = 'Approval expired' WHERE approval_id = ?",
                     (approval_id,),
                 )
                 cursor.execute("COMMIT;")
@@ -444,7 +549,10 @@ class ApprovalManager:
                 SET status = ?,
                     approved_at_utc = ?,
                     approved_by = ?,
-                    approval_method = ?
+                    approval_method = ?,
+                    resolved_by = ?,
+                    resolved_at_utc = ?,
+                    reason = ?
                 WHERE approval_id = ?
                   AND status = 'PENDING'
                   AND process_instance_id = ?
@@ -452,9 +560,12 @@ class ApprovalManager:
                 """,
                 (
                     target_status,
-                    now,
+                    now if approved else None,
                     approved_by,
                     approval_method,
+                    approved_by,
+                    now,
+                    reason or "",
                     approval_id,
                     self.process_instance_id,
                     now,
@@ -476,6 +587,9 @@ class ApprovalManager:
                     "decision": target_status,
                     "approved_by": approved_by,
                     "approval_method": approval_method,
+                    "parent_task_id": row_parent_task_id or "",
+                    "step_id": row_step_id or "",
+                    "reason": reason or "",
                 },
                 timestamp_utc=now,
             )
@@ -923,6 +1037,361 @@ class ApprovalManager:
         finally:
             if close_conn:
                 conn.close()
+
+    def _ensure_phase9d_columns(self) -> None:
+        """Backward-compatible migration ensuring Phase 9D binding columns exist on trusted_approvals."""
+        conn = self._get_connection()
+        try:
+            cur = conn.execute("PRAGMA table_info(trusted_approvals)")
+            cols = {row[1] if not isinstance(row, sqlite3.Row) else row["name"] for row in cur.fetchall()}
+            if not cols:
+                return
+            needed = {
+                "parent_task_id": "TEXT NOT NULL DEFAULT ''",
+                "step_id": "TEXT NOT NULL DEFAULT ''",
+                "plan_id": "TEXT NOT NULL DEFAULT ''",
+                "plan_version": "TEXT NOT NULL DEFAULT ''",
+                "attempt_id": "TEXT NOT NULL DEFAULT ''",
+                "request_id": "TEXT NOT NULL DEFAULT ''",
+                "confirmation_id": "TEXT NOT NULL DEFAULT ''",
+                "resolved_by": "TEXT",
+                "resolved_at_utc": "REAL",
+                "reason": "TEXT NOT NULL DEFAULT ''",
+            }
+            changed = False
+            for col_name, col_def in needed.items():
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE trusted_approvals ADD COLUMN {col_name} {col_def}")
+                    changed = True
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ta_parent ON trusted_approvals(parent_task_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ta_session ON trusted_approvals(session_id)")
+            if changed:
+                conn.commit()
+        finally:
+            conn.close()
+
+    def _row_to_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
+        """Normalizes a trusted_approvals SQLite row into a clean dictionary with safe arguments."""
+        d = dict(row)
+        raw_args = d.get("canonical_args_json") or "{}"
+        try:
+            parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+        except Exception:
+            parsed = {}
+        d["arguments"] = {
+            k: v for k, v in parsed.items()
+            if not str(k).startswith("_") and k not in ("capability", "signature", "secret", "token")
+        } if isinstance(parsed, dict) else {}
+        return d
+
+    def find_valid_approved_approval(
+        self,
+        task_id: str,
+        tool_name: str,
+        operation: str,
+        canonical_resource_id: str,
+        canonical_arg_digest: str,
+        parent_task_id: str = "",
+        step_id: str = "",
+        plan_id: str = "",
+        plan_version: str = "",
+        session_id: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Finds an unexpired APPROVED record strictly matching task, tool, operation,
+        resource, normalized payload SHA-256, and any bound parent/step/plan/session identity.
+        """
+        now = time.time()
+        conn = self._get_connection()
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                """
+                SELECT * FROM trusted_approvals
+                WHERE task_id = ?
+                  AND tool_name = ?
+                  AND operation = ?
+                  AND canonical_resource_id = ?
+                  AND canonical_arg_digest = ?
+                  AND status = 'APPROVED'
+                  AND expires_at_utc >= ?
+                ORDER BY approved_at_utc DESC, created_at_utc DESC
+                """,
+                (task_id, tool_name, operation, canonical_resource_id, canonical_arg_digest, now),
+            ).fetchall()
+            for r in rows:
+                d = self._row_to_dict(r)
+                if d.get("parent_task_id") and parent_task_id and d["parent_task_id"] != parent_task_id:
+                    continue
+                if d.get("step_id") and step_id and d["step_id"] != step_id:
+                    continue
+                if d.get("plan_id") and plan_id and d["plan_id"] != plan_id:
+                    continue
+                if d.get("plan_version") and plan_version and str(d["plan_version"]) != str(plan_version):
+                    continue
+                if d.get("session_id") and session_id and d["session_id"] != session_id:
+                    continue
+                return d
+            return None
+        finally:
+            conn.close()
+
+    def find_approval_by_confirmation_id(self, confirmation_id: str) -> Optional[Dict[str, Any]]:
+        """Looks up an approval record by linked confirmation_id."""
+        if not confirmation_id:
+            return None
+        conn = self._get_connection()
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT * FROM trusted_approvals WHERE confirmation_id = ? ORDER BY created_at_utc DESC LIMIT 1",
+                (confirmation_id,),
+            ).fetchone()
+            return self._row_to_dict(row) if row else None
+        finally:
+            conn.close()
+
+    def expire_overdue_approvals(self, now: Optional[float] = None) -> list[Dict[str, Any]]:
+        """Transitions expired PENDING approvals to EXPIRED and returns their records."""
+        ts = now if now is not None else time.time()
+        expired: list[Dict[str, Any]] = []
+        conn = self._get_connection()
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        try:
+            cursor.execute("BEGIN IMMEDIATE;")
+            rows = cursor.execute(
+                """
+                SELECT * FROM trusted_approvals
+                WHERE status = 'PENDING' AND expires_at_utc < ?
+                """,
+                (ts,),
+            ).fetchall()
+            for r in rows:
+                d = self._row_to_dict(r)
+                cursor.execute(
+                    """
+                    UPDATE trusted_approvals
+                    SET status = 'EXPIRED',
+                        revoked_at_utc = ?,
+                        revocation_reason = 'APPROVAL_TTL_EXPIRED',
+                        reason = 'Approval expired'
+                    WHERE approval_id = ? AND status = 'PENDING'
+                    """,
+                    (ts, d["approval_id"]),
+                )
+                if cursor.rowcount == 1:
+                    d["status"] = "EXPIRED"
+                    d["reason"] = "Approval expired"
+                    expired.append(d)
+                    if self.audit_ledger:
+                        self.audit_ledger.append_entry_in_tx(
+                            cursor=cursor,
+                            event_type="APPROVAL_EXPIRED",
+                            task_id=d["task_id"],
+                            attempt_id=None,
+                            approval_id=d["approval_id"],
+                            process_instance_id=self.process_instance_id,
+                            details={"expires_at_utc": d.get("expires_at_utc"), "expired_at_utc": ts},
+                            timestamp_utc=ts,
+                        )
+            cursor.execute("COMMIT;")
+            return expired
+        except Exception:
+            cursor.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def revoke_approvals_for_task(self, task_or_parent_id: str, reason: str = "TASK_CANCELLED") -> int:
+        """Revokes all PENDING and unclaimed APPROVED approvals belonging to a task or parent task."""
+        if not task_or_parent_id:
+            return 0
+        now = time.time()
+        conn = self._get_connection()
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        count = 0
+        try:
+            cursor.execute("BEGIN IMMEDIATE;")
+            rows = cursor.execute(
+                """
+                SELECT approval_id, task_id, status
+                FROM trusted_approvals
+                WHERE (task_id = ? OR parent_task_id = ? OR task_id LIKE ?)
+                  AND status IN ('PENDING', 'APPROVED')
+                """,
+                (task_or_parent_id, task_or_parent_id, f"{task_or_parent_id}:%"),
+            ).fetchall()
+            for r in rows:
+                appr_id = r["approval_id"]
+                tid = r["task_id"]
+                cursor.execute(
+                    """
+                    UPDATE trusted_approvals
+                    SET status = 'REVOKED',
+                        revoked_at_utc = ?,
+                        revocation_reason = ?,
+                        reason = ?
+                    WHERE approval_id = ? AND status IN ('PENDING', 'APPROVED')
+                    """,
+                    (now, reason, reason, appr_id),
+                )
+                if cursor.rowcount == 1:
+                    count += 1
+                    if self.audit_ledger:
+                        self.audit_ledger.append_entry_in_tx(
+                            cursor=cursor,
+                            event_type="APPROVAL_REVOKED",
+                            task_id=tid,
+                            attempt_id=None,
+                            approval_id=appr_id,
+                            process_instance_id=self.process_instance_id,
+                            details={"reason": reason, "previous_status": r["status"]},
+                            timestamp_utc=now,
+                        )
+            cursor.execute("COMMIT;")
+            return count
+        except Exception:
+            cursor.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+            conn.close()
+
+    def rebind_approved_approval_for_recovery(self, approval_id: str) -> bool:
+        """
+        Safely rebinds an unclaimed, unexpired APPROVED record from a dead process
+        to the current live process_instance_id during durable recovery, writing an
+        audit ledger entry. Refuses claimed, consumed, expired, or non-APPROVED rows.
+        """
+        now = time.time()
+        conn = self._get_connection()
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        try:
+            cursor.execute("BEGIN IMMEDIATE;")
+            row = cursor.execute(
+                """
+                SELECT task_id, status, process_instance_id, expires_at_utc, claimed_by_attempt_id
+                FROM trusted_approvals
+                WHERE approval_id = ?
+                """,
+                (approval_id,),
+            ).fetchone()
+            if not row:
+                cursor.execute("ROLLBACK;")
+                return False
+            if row["status"] != "APPROVED" or row["claimed_by_attempt_id"] is not None:
+                cursor.execute("ROLLBACK;")
+                return False
+            if row["expires_at_utc"] <= now:
+                cursor.execute(
+                    "UPDATE trusted_approvals SET status = 'EXPIRED', reason = 'Expired before recovery' WHERE approval_id = ?",
+                    (approval_id,),
+                )
+                cursor.execute("COMMIT;")
+                return False
+            old_proc = row["process_instance_id"]
+            if old_proc == self.process_instance_id:
+                cursor.execute("ROLLBACK;")
+                return True
+            cursor.execute(
+                """
+                UPDATE trusted_approvals
+                SET process_instance_id = ?
+                WHERE approval_id = ? AND status = 'APPROVED' AND claimed_by_attempt_id IS NULL AND expires_at_utc > ?
+                """,
+                (self.process_instance_id, approval_id, now),
+            )
+            if cursor.rowcount != 1:
+                cursor.execute("ROLLBACK;")
+                return False
+            if self.audit_ledger:
+                self.audit_ledger.append_entry_in_tx(
+                    cursor=cursor,
+                    event_type="APPROVAL_RECOVERED_BINDING",
+                    task_id=row["task_id"],
+                    attempt_id=None,
+                    approval_id=approval_id,
+                    process_instance_id=self.process_instance_id,
+                    details={"previous_process_instance_id": old_proc},
+                    timestamp_utc=now,
+                )
+            cursor.execute("COMMIT;")
+            return True
+        except Exception:
+            cursor.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def get_approvals_for_parent_or_task(self, task_or_parent_id: str) -> list[Dict[str, Any]]:
+        """Returns all approval records associated with a parent_task_id or child task_id."""
+        if not task_or_parent_id:
+            return []
+        conn = self._get_connection()
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                """
+                SELECT * FROM trusted_approvals
+                WHERE task_id = ? OR parent_task_id = ? OR task_id LIKE ?
+                ORDER BY created_at_utc ASC
+                """,
+                (task_or_parent_id, task_or_parent_id, f"{task_or_parent_id}:%"),
+            ).fetchall()
+            return [self._row_to_dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def to_public_approval_dict(rec: Dict[str, Any]) -> Dict[str, Any]:
+        """Projects an internal approval row into a UI/API-safe dictionary without capabilities or secrets."""
+        from datetime import datetime, timezone
+
+        def _iso(val: Any) -> Optional[str]:
+            if not val:
+                return None
+            if isinstance(val, str):
+                return val
+            try:
+                return datetime.fromtimestamp(float(val), tz=timezone.utc).isoformat()
+            except Exception:
+                return None
+
+        raw_args = rec.get("arguments")
+        if not isinstance(raw_args, dict):
+            try:
+                raw_args = json.loads(rec.get("canonical_args_json") or "{}")
+            except Exception:
+                raw_args = {}
+        safe_args = {
+            k: v for k, v in (raw_args or {}).items()
+            if not str(k).startswith("_") and k not in ("capability", "signature", "secret", "token", "password", "api_key")
+        }
+        return {
+            "approval_id": rec.get("approval_id", ""),
+            "confirmation_id": rec.get("confirmation_id") or None,
+            "task_id": rec.get("task_id"),
+            "parent_task_id": rec.get("parent_task_id") or None,
+            "step_id": rec.get("step_id") or None,
+            "plan_id": rec.get("plan_id") or None,
+            "plan_version": rec.get("plan_version") or None,
+            "session_id": rec.get("session_id") or None,
+            "tool_name": rec.get("tool_name", ""),
+            "operation": rec.get("operation", ""),
+            "arguments": safe_args,
+            "canonical_resource_id": rec.get("canonical_resource_id") or None,
+            "canonical_arg_digest": rec.get("canonical_arg_digest") or None,
+            "human_preview_text": rec.get("human_preview_text", ""),
+            "risk_level": rec.get("risk_level", "CONFIRMATION_REQUIRED"),
+            "status": rec.get("status", "PENDING"),
+            "reason": rec.get("reason") or rec.get("revocation_reason") or None,
+            "created_at_utc": _iso(rec.get("created_at_utc")) or "",
+            "expires_at_utc": _iso(rec.get("expires_at_utc")),
+        }
 
 
 _CANONICAL_APPROVAL_MANAGER: Optional[ApprovalManager] = None

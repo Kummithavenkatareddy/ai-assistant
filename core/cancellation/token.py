@@ -4,6 +4,7 @@ Cooperative cancellation primitive for Sam V2.
 
 from __future__ import annotations
 import threading
+import time
 from typing import Optional, List, Callable, Any
 
 
@@ -24,6 +25,7 @@ class CancellationToken:
         name: str = "RootToken",
         parent: Optional["CancellationToken"] = None,
         can_be_cancelled: bool = True,
+        deadline_seconds: Optional[float] = None,
     ):
         self._name = name
         self._event = threading.Event()
@@ -33,6 +35,9 @@ class CancellationToken:
         self._children: List["CancellationToken"] = []
         self._parent = parent
         self._can_be_cancelled = can_be_cancelled
+        self._deadline_monotonic: Optional[float] = (
+            (time.monotonic() + deadline_seconds) if deadline_seconds is not None else None
+        )
 
         if parent is not None:
             parent._register_child(self)
@@ -54,10 +59,13 @@ class CancellationToken:
 
     @property
     def is_cancelled(self) -> bool:
-        """Returns True if cancellation has been requested."""
+        """Returns True if cancellation has been requested or deadline has elapsed."""
         if not self._can_be_cancelled:
             return False
         if self._event.is_set():
+            return True
+        if self._deadline_monotonic is not None and time.monotonic() >= self._deadline_monotonic:
+            self.cancel("Cancellation deadline exceeded")
             return True
         if self._parent and self._parent.is_cancelled:
             return True
@@ -75,6 +83,11 @@ class CancellationToken:
         if self._parent and self._parent.cancellation_reason:
             return self._parent.cancellation_reason
         return ""
+
+    @property
+    def reason(self) -> str:
+        """Compatibility alias matching legacy harness CancellationToken.reason."""
+        return self.cancellation_reason
 
     def is_set(self) -> bool:
         """Compatibility helper matching threading.Event.is_set()."""
@@ -95,6 +108,7 @@ class CancellationToken:
                 self._reason = reason
                 self._event.set()
                 callbacks_to_invoke = list(self._callbacks)
+                self._callbacks.clear()
 
         # Notify callbacks outside lock to avoid deadlocks
         for cb in callbacks_to_invoke:

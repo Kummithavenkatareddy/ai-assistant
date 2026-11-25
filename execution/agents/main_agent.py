@@ -19,6 +19,7 @@ Governing Architectural Invariants:
 
 from __future__ import annotations
 
+import os
 import re
 import time
 import uuid
@@ -223,7 +224,7 @@ class MainAgent:
         max_retries: int = 2,
     ):
         self.model = model or SamGatewayModel()
-        self.task_store = task_store or get_task_state_store()
+        self._explicit_task_store = task_store
         self.min_confidence = min_confidence_threshold
         self.max_retries = max_retries
 
@@ -274,6 +275,11 @@ class MainAgent:
                 classification_reason="Deterministic empty or STT noise token",
                 metadata={"layer": "L1_DETERMINISTIC", "source": context.source},
             )
+
+        # 1b. Bounded conversational approval / rejection routing (WP7)
+        appr_decision = self._classify_pending_approval_reply(text, clean_text, lower_text, context)
+        if appr_decision is not None:
+            return appr_decision
 
         # 2. Explicit Task Control: Cancellation / Abort
         for pat in _CONTROL_CANCEL_PATTERNS:
@@ -489,14 +495,152 @@ class MainAgent:
     # -----------------------------------------------------------------------
     # Helpers & Fallback
     # -----------------------------------------------------------------------
+    @property
+    def task_store(self) -> TaskStateStore:
+        return self._explicit_task_store if self._explicit_task_store is not None else get_task_state_store()
+
+    @task_store.setter
+    def task_store(self, value: Optional[TaskStateStore]) -> None:
+        self._explicit_task_store = value
+
+    def _classify_pending_approval_reply(
+        self,
+        raw_text: str,
+        clean_text: str,
+        lower_text: str,
+        context: MainAgentContext,
+    ) -> Optional[IntentDecisionContract]:
+        """
+        Bounded conversational approval/rejection router (WP7):
+        - Rejects untrusted content sources (TOOL_OUTPUT, WEB, DOCUMENT, ASSISTANT, SYSTEM).
+        - Fails closed into CLARIFICATION_REQUIRED when multiple pending approvals match ambiguously.
+        - Never mints authorization (IntentDecisionContract.is_authorization remains False).
+        """
+        src = (context.source or "").upper().strip()
+        if src in ("TOOL", "TOOL_OUTPUT", "WEB", "WEB_CONTENT", "DOCUMENT", "ASSISTANT", "UNTRUSTED", "SYSTEM"):
+            return IntentDecisionContract(
+                intent_type=IntentType.IGNORE,
+                confidence=1.0,
+                normalized_user_request="",
+                original_text=raw_text,
+                session_id=context.session_id,
+                conversation_id=context.conversation_id,
+                classification_reason=f"Untrusted approval source '{src}' ignored deterministically",
+                metadata={"layer": "L1_DETERMINISTIC", "source": src, "untrusted_blocked": True},
+            )
+
+        positive_exact = {
+            "yes", "yeah", "yep", "sure", "ok", "okay", "approve", "approved", "confirm",
+            "confirmed", "authorize", "go ahead", "proceed", "do it", "yes approve",
+            "yes confirm", "yes proceed", "yes go ahead", "approve it", "confirm it",
+            "please approve", "please proceed", "send it", "yes send it",
+        }
+        negative_exact = {
+            "no", "nope", "reject", "rejected", "deny", "denied", "decline", "don't approve",
+            "dont approve", "do not approve", "don't do it", "dont do it", "reject it",
+            "deny it", "abort", "never mind", "nevermind", "no cancel", "cancel it",
+        }
+        is_pos = lower_text in positive_exact or bool(re.match(r"^(?:yes[,\s]+)?(?:approve|confirm|authorize)\b", lower_text))
+        is_neg = lower_text in negative_exact or bool(re.match(r"^(?:no[,\s]+)?(?:reject|deny|decline|do not approve|don'?t approve)\b", lower_text))
+        if not (is_pos or is_neg):
+            return None
+
+        pending_list = []
+        try:
+            from security.approval_manager import get_approval_manager
+            am = get_approval_manager()
+            pending_list = am.list_pending_approvals(session_id=context.session_id)
+        except Exception:
+            pending_list = []
+
+        if not pending_list:
+            return None
+
+        # Disambiguate if utterance mentions specific approval_id, step_id, tool_name, or resource basename
+        matched = []
+        if len(pending_list) > 1:
+            for item in pending_list:
+                tokens = [
+                    str(item.get("approval_id") or "").lower(),
+                    str(item.get("step_id") or "").lower(),
+                    str(item.get("tool_name") or "").lower(),
+                    os.path.basename(str(item.get("canonical_resource_id") or "")).lower(),
+                ]
+                if any(tok and len(tok) >= 3 and tok in lower_text for tok in tokens):
+                    matched.append(item)
+        else:
+            matched = list(pending_list)
+
+        if len(matched) != 1:
+            options = [
+                f"{p.get('tool_name')} ({os.path.basename(str(p.get('canonical_resource_id') or '')) or p.get('step_id') or p.get('approval_id', '')[:10]})"
+                for p in pending_list[:5]
+            ]
+            return IntentDecisionContract(
+                intent_type=IntentType.CLARIFICATION_REQUIRED,
+                confidence=0.95,
+                normalized_user_request=clean_text,
+                original_text=raw_text,
+                session_id=context.session_id,
+                conversation_id=context.conversation_id,
+                user_facing_clarification=(
+                    f"Multiple approvals are pending ({'; '.join(options)}). "
+                    "Please specify which action you want to approve or reject."
+                ),
+                classification_reason="Ambiguous conversational approval across multiple pending approvals",
+                metadata={
+                    "layer": "L1_DETERMINISTIC",
+                    "pending_approval_count": len(pending_list),
+                    "ambiguous_approval": True,
+                },
+            )
+
+        target = matched[0]
+        target_task = target.get("parent_task_id") or target.get("task_id")
+        return IntentDecisionContract(
+            intent_type=IntentType.TASK_CONTROL,
+            confidence=0.99,
+            normalized_user_request=clean_text,
+            original_text=raw_text,
+            session_id=context.session_id,
+            conversation_id=context.conversation_id,
+            active_task_id=target_task,
+            target_task_id=target_task,
+            classification_reason=f"Bounded conversational {'approval' if is_pos else 'rejection'} for pending approval",
+            metadata={
+                "control_action": "APPROVE_PENDING" if is_pos else "REJECT_PENDING",
+                "candidate_approval_id": target.get("approval_id"),
+                "candidate_task_id": target.get("task_id"),
+                "candidate_parent_task_id": target.get("parent_task_id") or "",
+                "layer": "L1_DETERMINISTIC",
+            },
+        )
+
     def _resolve_target_task_id(self, context: MainAgentContext) -> Optional[str]:
-        """Resolves target task ID from context active tasks or TaskStateStore."""
+        """Resolves target task ID from context active tasks, TaskStateStore, PendingInteractionManager, or Session."""
         if context.active_tasks:
             return context.active_tasks[0].get("task_id")
         try:
             active_list = self.task_store.get_active_tasks(session_id=context.session_id)
             if active_list:
                 return active_list[0].task_id
+        except Exception:
+            pass
+        try:
+            from core.pending_interaction import get_pending_interaction_manager
+            active_pi = get_pending_interaction_manager().get_active(session_id=context.session_id)
+            if active_pi:
+                return getattr(active_pi, "task_id", None) or getattr(active_pi, "goal_id", None)
+        except Exception:
+            pass
+        try:
+            from core.session.manager import get_session_manager
+            sess = get_session_manager().get_session(context.session_id)
+            if sess:
+                if getattr(sess, "active_task_id", None):
+                    return sess.active_task_id
+                if getattr(sess, "pending_interaction", None):
+                    return f"pending_{context.session_id}"
         except Exception:
             pass
         return None
@@ -547,7 +691,10 @@ class MainAgent:
         Asynchronously classifies the incoming user request into a validated IntentDecisionContract.
         """
         t0 = time.time()
-        logger.info(f"[MainAgent] Classifying request for turn '{context.turn_id}': '{context.user_text[:60]}'")
+        logger.info(
+            f"[MainAgent] Classifying request for turn '{context.turn_id}' "
+            f"(source={context.source}, len={len(context.user_text or '')})"
+        )
 
         # Layer 1: Deterministic Fast-Path
         decision = self._classify_deterministic(context.user_text, context)

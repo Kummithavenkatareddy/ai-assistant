@@ -6,6 +6,7 @@ Guarantees sub-10ms command acceptance, instant request ID generation, and immed
 without blocking for reasoning, network, or desktop execution.
 """
 
+import os
 import re
 import time
 import uuid
@@ -14,8 +15,37 @@ from typing import Optional, Dict, Any
 
 from logs.logger import logger
 from core.events import emit_event
-from core.task_scheduler import get_task_scheduler, Task
-from core.runtime_mode import RuntimeMode, get_runtime_mode
+
+
+_UNTRUSTED_CONTROL_METADATA_KEYS = frozenset({
+    "intent_decision",
+    "intent_type",
+    "interaction_decision",
+    "interaction_type",
+    "confirmation_resolved",
+    "task_id",
+    "parent_task_id",
+    "attempt_id",
+    "approval_id",
+    "capability",
+    "_capability",
+    "confirmed",
+    "_confirmed",
+    "approved",
+    "is_confirmed",
+    "is_approved",
+    "bypass_approval",
+    "skip_verification",
+    "bypass_verification",
+    "assume_verified",
+    "force_verified",
+    "trust_execution",
+})
+
+
+def _diagnostic_content_logging_enabled() -> bool:
+    """Explicit opt-in diagnostic content logging flag (disabled by default)."""
+    return os.environ.get("SAM_DIAGNOSTIC_LOG_CONTENT", "").strip().lower() in ("1", "true", "yes")
 
 
 class UnifiedInputPipeline:
@@ -59,7 +89,16 @@ class UnifiedInputPipeline:
         """
         t0 = time.time()
         clean_text = text.strip() if text else ""
-        meta_dict = dict(metadata or {})
+        # Strip untrusted caller-supplied routing/classification overrides from public metadata.
+        meta_dict = {
+            k: v for k, v in (metadata or {}).items()
+            if k not in _UNTRUSTED_CONTROL_METADATA_KEYS
+        }
+        if metadata and any(k in metadata for k in _UNTRUSTED_CONTROL_METADATA_KEYS):
+            logger.warning(
+                f"[UnifiedInputPipeline] Stripped untrusted classification metadata override(s) "
+                f"from external submission (source={source.upper().strip()})"
+            )
         req_id = meta_dict.get("request_id") or f"req_{uuid.uuid4().hex[:8]}"
         norm_source = source.upper().strip()
 
@@ -67,19 +106,21 @@ class UnifiedInputPipeline:
             if req_id in self._active_requests or (req_id in self._completed_requests and not meta_dict.get("is_retry")):
                 logger.warning(f"[UnifiedInputPipeline] Duplicate request_id='{req_id}' already active/completed. Rejecting duplicate ingestion.")
                 return req_id
-            self._active_requests[req_id] = clean_text
+            self._active_requests[req_id] = norm_source
 
-        logger.info(f"[REQUEST] User: {clean_text}")
-        logger.debug(
-            f"[INPUT]\n"
-            f"request_id={req_id}\n"
-            f"source={norm_source}\n"
-            f"text=\"{clean_text}\""
-        )
+        logger.info(f"[REQUEST] accepted request_id={req_id} source={norm_source} text_len={len(clean_text)}")
+        if _diagnostic_content_logging_enabled():
+            from security.log_redaction import redact_secret_text, redact_structured_data
+            safe_content = redact_secret_text(clean_text)
+            safe_meta = redact_structured_data(meta_dict)
+            logger.debug(
+                f"[INPUT] request_id={req_id} source={norm_source} text_len={len(clean_text)} "
+                f"content={safe_content!r} meta={safe_meta!r}"
+            )
 
         if not clean_text:
-            logger.warning(f"[UnifiedInputPipeline] Received empty input from source={norm_source}. Discarding.")
-            self._complete_request(req_id, clean_text)
+            logger.warning(f"[UnifiedInputPipeline] Received empty input from source={norm_source} request_id={req_id}. Discarding.")
+            self._complete_request(req_id, norm_source)
             return req_id
 
         try:
@@ -100,10 +141,9 @@ class UnifiedInputPipeline:
         except Exception:
             pass
 
-        # Phase 4: Authoritative Canonical Main Agent Intent and Routing Boundary
+        # Phase 4/9B: Authoritative Main Agent Intent Classification (untrusted caller overrides forbidden)
         from execution.agents.main_agent import get_main_agent, MainAgentContext
         from contracts.agents.intent import IntentDecisionContract, IntentType
-        from core.interaction.types import InteractionType, InteractionDecision
         from core.session.manager import get_session_manager
 
         session_id = meta_dict.get("session_id", "default_session")
@@ -147,7 +187,7 @@ class UnifiedInputPipeline:
             "session_id": session_id,
             "turn_id": turn_id,
             "source": norm_source,
-            "text": clean_text,
+            "text_length": len(clean_text),
         })
         emit_event("MAIN_AGENT_CLASSIFICATION_STARTED", {
             "request_id": req_id,
@@ -155,16 +195,135 @@ class UnifiedInputPipeline:
             "turn_id": turn_id,
         })
 
-        intent_contract = meta_dict.get("intent_decision")
-        if isinstance(intent_contract, dict):
-            try:
-                intent_contract = IntentDecisionContract.from_dict(intent_contract)
-            except Exception:
-                intent_contract = None
+        main_agent = get_main_agent()
+        intent_contract = main_agent.classify_sync(main_ctx)
 
-        if not intent_contract or not isinstance(intent_contract, IntentDecisionContract):
-            main_agent = get_main_agent()
-            intent_contract = main_agent.classify_sync(main_ctx)
+        return self._dispatch_classified_submission(
+            req_id=req_id,
+            t0=t0,
+            norm_source=norm_source,
+            clean_text=clean_text,
+            session_id=session_id,
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            sess=sess,
+            meta_dict=meta_dict,
+            metadata=metadata,
+            intent_contract=intent_contract,
+        )
+
+    def _submit_preclassified(
+        self,
+        source: str,
+        text: str,
+        intent_decision: Any,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """
+        Internal-only typed submission path for trusted server-side components
+        that already hold a validated IntentDecisionContract.
+        External REST/WebSocket/public callers must NEVER invoke this directly.
+        """
+        from contracts.agents.intent import IntentDecisionContract
+        from core.session.manager import get_session_manager
+
+        if not isinstance(intent_decision, IntentDecisionContract):
+            raise TypeError(
+                "Internal preclassified submission requires a validated IntentDecisionContract instance."
+            )
+
+        t0 = time.time()
+        clean_text = text.strip() if text else ""
+        meta_dict = {
+            k: v for k, v in (metadata or {}).items()
+            if k not in _UNTRUSTED_CONTROL_METADATA_KEYS
+        }
+        req_id = meta_dict.get("request_id") or f"req_{uuid.uuid4().hex[:8]}"
+        norm_source = source.upper().strip()
+
+        with self._request_guard_lock:
+            if req_id in self._active_requests or (req_id in self._completed_requests and not meta_dict.get("is_retry")):
+                logger.warning(f"[UnifiedInputPipeline] Duplicate request_id='{req_id}' already active/completed. Rejecting duplicate ingestion.")
+                return req_id
+            self._active_requests[req_id] = norm_source
+
+        session_id = meta_dict.get("session_id", intent_decision.session_id or "default_session")
+        conversation_id = meta_dict.get("conversation_id", intent_decision.conversation_id or "default_conversation")
+        turn_id = meta_dict.get("turn_id") or req_id
+        sess = get_session_manager().get_session(session_id)
+
+        emit_event("MAIN_AGENT_REQUEST_RECEIVED", {
+            "request_id": req_id,
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "source": norm_source,
+            "text_length": len(clean_text),
+            "preclassified": True,
+        })
+
+        return self._dispatch_classified_submission(
+            req_id=req_id,
+            t0=t0,
+            norm_source=norm_source,
+            clean_text=clean_text,
+            session_id=session_id,
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            sess=sess,
+            meta_dict=meta_dict,
+            metadata=metadata,
+            intent_contract=intent_decision,
+        )
+
+    def _dispatch_classified_submission(
+        self,
+        req_id: str,
+        t0: float,
+        norm_source: str,
+        clean_text: str,
+        session_id: str,
+        conversation_id: str,
+        turn_id: str,
+        sess: Any,
+        meta_dict: Dict[str, Any],
+        metadata: Optional[Dict[str, Any]],
+        intent_contract: Any,
+    ) -> str:
+        """
+        Validates a MainAgent IntentDecisionContract and dispatches strictly along
+        authoritative routes, failing closed against malformed or legacy paths.
+        """
+        from contracts.agents.intent import IntentDecisionContract, IntentType
+        from core.interaction.types import InteractionType
+        from core.session.manager import get_session_manager
+
+        supported_intents = {
+            IntentType.TASK_CONTROL,
+            IntentType.TASK_MODIFICATION,
+            IntentType.ACTIONABLE_TASK,
+            IntentType.IGNORE,
+            IntentType.CHAT,
+            IntentType.CLARIFICATION_REQUIRED,
+        }
+
+        if (
+            not isinstance(intent_contract, IntentDecisionContract)
+            or not isinstance(getattr(intent_contract, "intent_type", None), IntentType)
+            or intent_contract.intent_type not in supported_intents
+        ):
+            logger.warning(
+                f"[UnifiedInputPipeline] Rejecting malformed or unsupported intent decision "
+                f"for request_id={req_id} (type={type(intent_contract).__name__})."
+            )
+            emit_event("INPUT_REJECTED", {
+                "request_id": req_id,
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "source": norm_source,
+                "status": "REJECTED_MALFORMED_INTENT",
+            })
+            self._complete_request(req_id, norm_source)
+            return req_id
 
         inter_dec = intent_contract.to_interaction_decision()
 
@@ -198,14 +357,124 @@ class UnifiedInputPipeline:
         })
         logger.info(
             f"[UnifiedInputPipeline] MainAgent Routing: {intent_contract.intent_type.value} "
-            f"(confidence={intent_contract.confidence:.2f}, reason='{intent_contract.classification_reason}')"
+            f"(request_id={req_id}, confidence={intent_contract.confidence:.2f}, "
+            f"reason='{intent_contract.classification_reason}')"
         )
 
         if intent_contract.intent_type in (IntentType.TASK_CONTROL, IntentType.TASK_MODIFICATION):
             from core.orchestrator import get_orchestrator
+            from core.pending_interaction import get_pending_interaction_manager
+
             orchestrator = get_orchestrator()
+            ctrl_action = (intent_contract.metadata or {}).get("control_action")
+
+            # WP7: Bounded conversational approval/rejection routing through Orchestrator
+            if intent_contract.intent_type == IntentType.TASK_CONTROL and ctrl_action in ("APPROVE_PENDING", "REJECT_PENDING"):
+                untrusted_sources = {"TOOL", "TOOL_OUTPUT", "WEB", "WEB_CONTENT", "DOCUMENT", "ASSISTANT", "UNTRUSTED", "SYSTEM"}
+                if norm_source in untrusted_sources:
+                    emit_event("INPUT_REJECTED", {
+                        "request_id": req_id,
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "source": norm_source,
+                        "status": "REJECTED_UNTRUSTED_APPROVAL_SOURCE",
+                    })
+                    self._complete_request(req_id, norm_source)
+                    return req_id
+
+                cand_appr_id = (intent_contract.metadata or {}).get("candidate_approval_id")
+                try:
+                    from security.approval_manager import get_approval_manager
+                    am = get_approval_manager()
+                    active_pendings = am.list_pending_approvals(session_id=session_id)
+                except Exception:
+                    active_pendings = []
+
+                # Re-verify bounded target deterministically before resolving
+                if not cand_appr_id and len(active_pendings) == 1:
+                    cand_appr_id = active_pendings[0].get("approval_id")
+                elif cand_appr_id and active_pendings and not any(p.get("approval_id") == cand_appr_id for p in active_pendings):
+                    cand_appr_id = None
+
+                if not cand_appr_id:
+                    msg = (
+                        "Multiple approvals are pending; please specify which action to approve or reject."
+                        if len(active_pendings) > 1
+                        else "No matching pending approval is available in this session."
+                    )
+                    emit_event("MAIN_AGENT_CLARIFICATION_REQUIRED", {
+                        "request_id": req_id,
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "reason": "ambiguous_or_missing_pending_approval",
+                    })
+                    emit_event("INPUT_ACCEPTED", {
+                        "request_id": req_id,
+                        "task_id": f"clarify_{req_id}",
+                        "source": norm_source,
+                        "status": "CLARIFICATION_REQUIRED",
+                    })
+                    if turn_id:
+                        try:
+                            get_session_manager().complete_turn(
+                                turn_id=turn_id,
+                                response_text=msg,
+                                response_status="CLARIFICATION_REQUIRED",
+                                session_id=session_id,
+                            )
+                        except Exception:
+                            pass
+                    self._complete_request(req_id, norm_source)
+                    return req_id
+
+                decision_val = "APPROVED" if ctrl_action == "APPROVE_PENDING" else "REJECTED"
+                appr_method = "VOICE_AFFIRMATION" if norm_source == "VOICE" else "UI_BUTTON"
+                user_actor = "voice_user" if norm_source == "VOICE" else "conversation_user"
+                res = orchestrator.resolve_approval(
+                    decision=decision_val,
+                    approval_id=cand_appr_id,
+                    session_id=session_id,
+                    user_id=user_actor,
+                    approval_method=appr_method,
+                    reason=f"Conversational {norm_source} {decision_val.lower()}",
+                )
+                emit_event("INPUT_ACCEPTED", {
+                    "request_id": req_id,
+                    "task_id": res.get("parent_task_id") or res.get("task_id") or f"approval_{req_id}",
+                    "approval_id": cand_appr_id,
+                    "source": norm_source,
+                    "status": res.get("status", decision_val),
+                })
+                if turn_id:
+                    try:
+                        get_session_manager().complete_turn(
+                            turn_id=turn_id,
+                            response_text=res.get("message") or f"Approval {decision_val.lower()}.",
+                            response_status=str(res.get("status") or decision_val),
+                            session_id=session_id,
+                        )
+                    except Exception:
+                        pass
+                self._complete_request(req_id, norm_source)
+                return req_id
+
             target = intent_contract.target_task_id or intent_contract.active_task_id
+            if not target and sess and getattr(sess, "active_task_id", None):
+                target = sess.active_task_id
+            if not target:
+                try:
+                    store = orchestrator.get_task_store()
+                    active_parents = [
+                        at for at in store.get_active_tasks(session_id=session_id)
+                        if not getattr(at, "parent_task_id", None)
+                    ]
+                    if len(active_parents) == 1:
+                        target = active_parents[0].task_id
+                except Exception:
+                    pass
+
             success = False
+            control_status = "CONTROL_PENDING_OR_REJECTED"
             if intent_contract.intent_type == IntentType.TASK_CONTROL:
                 try:
                     from services.voice.speak import interrupt_speech
@@ -214,13 +483,42 @@ class UnifiedInputPipeline:
                     pass
                 if sess:
                     sess.invalidate_generation(reason="User cancellation")
+                    sess.pending_interaction = None
+                try:
+                    pim = get_pending_interaction_manager()
+                    active_pi = pim.get_active(session_id=session_id)
+                    if active_pi:
+                        pim.cancel(active_pi.goal_id, session_id=session_id)
+                        success = True
+                        control_status = "CANCELLED"
+                except Exception:
+                    pass
                 if target:
-                    success = orchestrator.cancel_task(target, reason="User cancellation")
+                    cancel_res = orchestrator.cancel_task_detailed(
+                        target, reason="User cancellation", session_id=session_id
+                    )
+                    success = bool(cancel_res.get("success", False))
+                    control_status = cancel_res.get("cancellation_state") or control_status
+                if turn_id:
+                    try:
+                        get_session_manager().complete_turn(
+                            turn_id=turn_id,
+                            response_text="Cancelled." if success else "Cancellation request processed.",
+                            response_status="CANCELLED" if success else "REJECTED",
+                            session_id=session_id,
+                        )
+                    except Exception:
+                        pass
             elif target:
                 success = orchestrator.modify_task(target, intent_contract.modification_details)
-            emit_event("INPUT_ACCEPTED", {"request_id": req_id, "task_id": target,
-                       "status": "CONTROL_APPLIED" if success else "CONTROL_PENDING_OR_REJECTED"})
-            self._complete_request(req_id, clean_text)
+                control_status = "CONTROL_APPLIED" if success else "MODIFICATION_REJECTED"
+            emit_event("INPUT_ACCEPTED", {
+                "request_id": req_id,
+                "task_id": target or f"control_{req_id}",
+                "source": norm_source,
+                "status": "CONTROL_APPLIED" if success else control_status,
+            })
+            self._complete_request(req_id, norm_source)
             return req_id
 
         if intent_contract.intent_type == IntentType.ACTIONABLE_TASK:
@@ -236,116 +534,36 @@ class UnifiedInputPipeline:
             emit_event("INPUT_ACCEPTED", {"request_id": req_id, "correlation_id": req_id,
                        "task_id": parent_id, "source": norm_source,
                        "status": getattr(result, "status", getattr(result, "outcome", "FAILED"))})
-            self._complete_request(req_id, clean_text)
+            self._complete_request(req_id, norm_source)
             return req_id
 
         # ------------------------------------------------------------------
         # Branch 1: IGNORE (cheap discard)
         # ------------------------------------------------------------------
-        if inter_dec.interaction_type == InteractionType.IGNORE:
-            logger.info(f"[UnifiedInputPipeline] Discarding IGNORE utterance: '{clean_text}'")
+        if intent_contract.intent_type == IntentType.IGNORE or inter_dec.interaction_type == InteractionType.IGNORE:
+            logger.info(f"[UnifiedInputPipeline] Discarding IGNORE utterance (request_id={req_id}, text_len={len(clean_text)})")
             acceptance_dur_ms = (time.time() - t0) * 1000
             emit_event("INPUT_ACCEPTED", {
                 "request_id": req_id,
                 "task_id": f"ignore_{req_id}",
                 "source": norm_source,
-                "text": clean_text,
+                "text_length": len(clean_text),
                 "status": "IGNORED",
                 "latency_ms": acceptance_dur_ms,
             })
-            self._complete_request(req_id, clean_text)
-            return req_id
-
-        # ------------------------------------------------------------------
-        # Branch 2: TASK_CONTROL (deterministic control & cancellation)
-        # ------------------------------------------------------------------
-        if inter_dec.interaction_type == InteractionType.TASK_CONTROL:
-            logger.info(f"[UnifiedInputPipeline] Executing TASK_CONTROL: '{clean_text}'")
-            emit_event("MAIN_AGENT_TASK_CONTROL_ROUTED", {
-                "request_id": req_id,
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "target_task_id": intent_contract.target_task_id or inter_dec.active_task_id,
-                "command": clean_text,
-            })
-            emit_event("TASK_CONTROL_REQUESTED", {
-                "request_id": req_id,
-                "session_id": session_id,
-                "command": clean_text,
-            })
-            try:
-                from services.voice.speak import interrupt_speech
-                interrupt_speech()
-            except Exception:
-                pass
-
-            sess = get_session_manager().get_session(session_id)
-            if sess:
-                sess.invalidate_generation(reason=f"TASK_CONTROL: {clean_text}")
-                sess.pending_interaction = None
-
-            target_goal_id = None
-            try:
-                from core.pending_interaction import get_pending_interaction_manager
-                pim = get_pending_interaction_manager()
-                active_pi = pim.get_active(session_id=session_id)
-                if active_pi:
-                    target_goal_id = active_pi.goal_id
-                    pim.cancel(target_goal_id, session_id=session_id)
-            except Exception:
-                pass
-
-            if inter_dec.active_task_id:
-                try:
-                    from core.task_state_store import get_task_state_store
-                    get_task_state_store().transition_canonical_task(
-                        inter_dec.active_task_id, target_state="CANCELLED", reason=inter_dec.reason
-                    )
-                except Exception:
-                    pass
-
-            try:
-                from core.executive_agent import get_executive_agent
-                ea = get_executive_agent()
-                if hasattr(ea, "cancel_active_goal"):
-                    ea.cancel_active_goal(reason=inter_dec.reason or "TASK_CONTROL cancellation")
-            except Exception:
-                pass
-
-            turn_id = meta_dict.get("turn_id")
-            if turn_id:
-                try:
-                    get_session_manager().complete_turn(
-                        turn_id=turn_id,
-                        response_text="Cancelled.",
-                        response_status="CANCELLED",
-                        session_id=session_id,
-                    )
-                except Exception:
-                    pass
-
-            acceptance_dur_ms = (time.time() - t0) * 1000
-            emit_event("INPUT_ACCEPTED", {
-                "request_id": req_id,
-                "task_id": f"cancel_{req_id}",
-                "source": norm_source,
-                "text": clean_text,
-                "status": "CANCELLED",
-                "latency_ms": acceptance_dur_ms,
-            })
-            self._complete_request(req_id, clean_text)
+            self._complete_request(req_id, norm_source)
             return req_id
 
         # ------------------------------------------------------------------
         # Branch 3: CHAT (direct conversational reasoning fast-path)
         # ------------------------------------------------------------------
-        if inter_dec.interaction_type == InteractionType.CHAT:
-            logger.info(f"[UnifiedInputPipeline] Routing CHAT to Conversational Fast-Path: '{clean_text}'")
+        if intent_contract.intent_type == IntentType.CHAT:
+            logger.info(f"[UnifiedInputPipeline] Routing CHAT to Conversational Fast-Path (request_id={req_id}, text_len={len(clean_text)})")
             emit_event("MAIN_AGENT_CHAT_ROUTED", {
                 "request_id": req_id,
                 "session_id": session_id,
                 "turn_id": turn_id,
-                "prompt": clean_text,
+                "prompt_length": len(clean_text),
             })
             emit_event("CHAT_REASONING_STARTED", {
                 "request_id": req_id,
@@ -447,11 +665,11 @@ class UnifiedInputPipeline:
                     "request_id": req_id,
                     "task_id": f"chat_{req_id}",
                     "source": norm_source,
-                    "text": clean_text,
+                    "text_length": len(clean_text),
                     "status": "INTERRUPTED",
                     "latency_ms": acceptance_dur_ms,
                 })
-                self._complete_request(req_id, clean_text)
+                self._complete_request(req_id, norm_source)
                 return req_id
 
             try:
@@ -488,70 +706,11 @@ class UnifiedInputPipeline:
                 "request_id": req_id,
                 "task_id": f"chat_{req_id}",
                 "source": norm_source,
-                "text": clean_text,
+                "text_length": len(clean_text),
                 "status": "COMPLETED",
                 "latency_ms": acceptance_dur_ms,
             })
-            self._complete_request(req_id, clean_text)
-            return req_id
-
-        # ------------------------------------------------------------------
-        # Branch 3.5: CONFIRMATION RESOLUTION
-        # ------------------------------------------------------------------
-        if inter_dec.metadata.get("confirmation_resolved") == "CONFIRMED":
-            action_name = inter_dec.metadata.get("action_name") or inter_dec.metadata.get("action") or "action"
-            logger.info(f"[UnifiedInputPipeline] Confirmation resolved as CONFIRMED for action '{action_name}'. Unblocking task.")
-            resp_text = f"Confirmed. Proceeding with {action_name}."
-            turn_id = meta_dict.get("turn_id")
-            sess = get_session_manager().get_session(session_id)
-            if sess:
-                if turn_id and any(t.turn_id == turn_id for t in sess.turns):
-                    sess.complete_turn(
-                        turn_id=turn_id,
-                        response_text=resp_text,
-                        response_status="CONFIRMED",
-                    )
-                else:
-                    sess.add_history_message("user", clean_text)
-                    sess.add_history_message("assistant", resp_text)
-            try:
-                from services.voice.speak import speak
-                speak(resp_text)
-            except Exception:
-                pass
-
-            target_goal_id = inter_dec.metadata.get("goal_id")
-            if not target_goal_id:
-                try:
-                    from core.pending_interaction import get_pending_interaction_manager
-                    pi = get_pending_interaction_manager().get_active(session_id)
-                    if pi:
-                        target_goal_id = pi.goal_id
-                except Exception:
-                    pass
-
-            if target_goal_id:
-                try:
-                    from core.executive_agent import get_executive_agent
-                    agent = get_executive_agent()
-                    agent.resume_goal_with_clarification(
-                        goal_id=target_goal_id,
-                        filled_slots={"confirmed": True, "confirmation": True},
-                        follow_up_text=clean_text
-                    )
-                except Exception as ex:
-                    logger.warning(f"[UnifiedInputPipeline] Error resuming goal on confirmation: {ex}")
-
-            acceptance_dur_ms = (time.time() - t0) * 1000
-            emit_event("INPUT_ACCEPTED", {
-                "request_id": req_id,
-                "task_id": f"confirm_{req_id}",
-                "source": norm_source,
-                "text": clean_text,
-                "status": "CONFIRMED",
-                "latency_ms": acceptance_dur_ms,
-            })
-            self._complete_request(req_id, clean_text)
+            self._complete_request(req_id, norm_source)
             return req_id
 
         # ------------------------------------------------------------------
@@ -559,12 +718,12 @@ class UnifiedInputPipeline:
         # ------------------------------------------------------------------
         if intent_contract.intent_type == IntentType.CLARIFICATION_REQUIRED:
             q_text = intent_contract.user_facing_clarification or "Could you please clarify what you would like me to do?"
-            logger.info(f"[UnifiedInputPipeline] Main Agent clarification needed: '{q_text}'")
+            logger.info(f"[UnifiedInputPipeline] Main Agent clarification needed (request_id={req_id}, text_len={len(q_text)})")
             emit_event("MAIN_AGENT_CLARIFICATION_REQUIRED", {
                 "request_id": req_id,
                 "session_id": session_id,
                 "turn_id": turn_id,
-                "clarification": q_text,
+                "clarification_length": len(q_text),
                 "reason": intent_contract.classification_reason,
             })
             try:
@@ -582,7 +741,7 @@ class UnifiedInputPipeline:
                 "request_id": req_id,
                 "task_id": f"clarify_{req_id}",
                 "source": norm_source,
-                "text": clean_text,
+                "text_length": len(clean_text),
                 "status": "CLARIFICATION_REQUIRED",
                 "latency_ms": acceptance_dur_ms,
             })
@@ -596,350 +755,20 @@ class UnifiedInputPipeline:
                     )
                 except Exception:
                     pass
-            self._complete_request(req_id, clean_text)
+            self._complete_request(req_id, norm_source)
             return req_id
 
-        # ------------------------------------------------------------------
-        # Branch 4: TASK & TASK_MODIFICATION (Authoritative Task Execution Route)
-        # ------------------------------------------------------------------
-        if intent_contract.intent_type == IntentType.TASK_MODIFICATION:
-            emit_event("MAIN_AGENT_TASK_MODIFICATION_ROUTED", {
-                "request_id": req_id,
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "target_task_id": intent_contract.target_task_id,
-                "command": clean_text,
-            })
-        else:
-            emit_event("MAIN_AGENT_TASK_ROUTED", {
-                "request_id": req_id,
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "command": clean_text,
-            })
-
-        emit_event("TASK_REQUESTED", {
+        # Defensive fail-closed guard: never allow unhandled classified intents to fall through to legacy execution.
+        logger.warning(f"[UnifiedInputPipeline] Rejecting unhandled intent route (request_id={req_id}, intent={intent_contract.intent_type.value}).")
+        emit_event("INPUT_REJECTED", {
             "request_id": req_id,
             "session_id": session_id,
-            "interaction_type": inter_dec.interaction_type.value,
-            "command": clean_text,
-        })
-
-        from core.conversation_task_router import get_conversation_task_router
-        router = get_conversation_task_router()
-        routing_decision = router.route_message(
-            text=clean_text,
-            session_id=session_id,
-            conversation_id=conversation_id,
-            metadata=meta_dict,
-        )
-        self._last_routing_decision = routing_decision
-        meta_dict["conversation_task_routing"] = routing_decision.to_dict()
-        if metadata is not None:
-            metadata["conversation_task_routing"] = routing_decision.to_dict()
-        logger.info(
-            f"[UnifiedInputPipeline] ConversationTaskRouter: {routing_decision.classification} "
-            f"(task_id={routing_decision.task_id}, confidence={routing_decision.confidence:.2f}, reason={routing_decision.reason})"
-        )
-
-        # Handle AMBIGUOUS routing: request clarification directly
-        if routing_decision.classification == "AMBIGUOUS":
-            q_text = routing_decision.clarification_prompt or "Could you please clarify what you would like me to do?"
-            logger.info(f"[UnifiedInputPipeline] Ambiguous routing clarification needed: '{q_text}'")
-            try:
-                from services.voice.speak import speak
-                speak(q_text)
-            except Exception as se:
-                logger.debug(f"[UnifiedInputPipeline] Speak error: {se}")
-            try:
-                from core.user_event_stream import emit_user_event
-                emit_user_event("SAM_RESPONSE", q_text)
-            except Exception:
-                pass
-            acceptance_dur_ms = (time.time() - t0) * 1000
-            emit_event("INPUT_ACCEPTED", {
-                "request_id": req_id,
-                "task_id": f"clarify_{req_id}",
-                "source": norm_source,
-                "text": clean_text,
-                "status": "CLARIFICATION_REQUIRED",
-                "latency_ms": acceptance_dur_ms,
-                "routing": routing_decision.to_dict(),
-            })
-            turn_id = meta_dict.get("turn_id")
-            if turn_id:
-                try:
-                    from core.session.manager import get_session_manager
-                    get_session_manager().complete_turn(
-                        turn_id=turn_id,
-                        response_text=q_text,
-                        response_status="CLARIFICATION_REQUIRED",
-                        session_id=session_id,
-                    )
-                except Exception:
-                    pass
-            self._complete_request(req_id, clean_text)
-            return req_id
-
-        # Orchestrator is the single authoritative decision maker for execution dispatch
-        from core.orchestrator import get_orchestrator, OrchestrationDecisionType
-        orchestrator = get_orchestrator()
-        decision = orchestrator.process_turn(
-            text=clean_text,
-            source=norm_source,
-            request_id=req_id,
-            metadata=meta_dict
-        )
-
-        if decision.decision_type == OrchestrationDecisionType.NO_ACTION:
-            logger.warning(f"[UnifiedInputPipeline] Received empty input from source={norm_source}. Discarding.")
-            self._complete_request(req_id, clean_text)
-            return req_id
-
-        if decision.decision_type == OrchestrationDecisionType.INTERRUPT_TASK:
-            logger.info(f"[TTS][INTERRUPT_REQUESTED] source=unified_input_pipeline reason={decision.reason}")
-            from services.voice.speak import interrupt_speech
-            interrupt_speech()
-            acceptance_dur_ms = (time.time() - t0) * 1000
-            emit_event("INPUT_ACCEPTED", {
-                "request_id": req_id,
-                "task_id": f"interrupt_{req_id}",
-                "source": norm_source,
-                "text": clean_text,
-                "status": "INTERRUPTED",
-                "latency_ms": acceptance_dur_ms
-            })
-            self._complete_request(req_id, clean_text)
-            return req_id
-
-        if decision.decision_type == OrchestrationDecisionType.CANCEL_TASK:
-            logger.info(f"[TTS][INTERRUPT_REQUESTED] source=unified_input_pipeline reason={decision.reason}")
-            from services.voice.speak import interrupt_speech
-            interrupt_speech()
-            if decision.target_goal_id:
-                from core.pending_interaction import get_pending_interaction_manager
-                get_pending_interaction_manager().cancel(decision.target_goal_id)
-            acceptance_dur_ms = (time.time() - t0) * 1000
-            emit_event("INPUT_ACCEPTED", {
-                "request_id": req_id,
-                "task_id": f"cancel_{req_id}",
-                "source": norm_source,
-                "text": clean_text,
-                "status": "CANCELLED",
-                "latency_ms": acceptance_dur_ms
-            })
-            self._complete_request(req_id, clean_text)
-            return req_id
-
-        if decision.decision_type == OrchestrationDecisionType.CONTINUE_TASK:
-            logger.info(
-                f"[UnifiedInputPipeline] Resuming existing goal {decision.target_goal_id} with slots={decision.filled_slots}"
-            )
-            from core.executive_agent import get_executive_agent
-            agent = get_executive_agent()
-            resumed = agent.resume_goal_with_clarification(
-                goal_id=decision.target_goal_id,
-                filled_slots=decision.filled_slots,
-                follow_up_text=clean_text
-            )
-            acceptance_dur_ms = (time.time() - t0) * 1000
-            target_t_id = decision.target_task_id or (f"task_{decision.target_goal_id[:8]}" if decision.target_goal_id else f"task_{req_id[:8]}")
-            emit_event("INPUT_ACCEPTED", {
-                "request_id": req_id,
-                "task_id": target_t_id,
-                "goal_id": decision.target_goal_id,
-                "source": norm_source,
-                "text": clean_text,
-                "status": "RESUMED",
-                "latency_ms": acceptance_dur_ms
-            })
-            logger.info(f"[UnifiedInputPipeline] Resumed existing goal {decision.target_goal_id} in {acceptance_dur_ms:.1f}ms")
-            self._complete_request(req_id, clean_text)
-            return req_id
-
-        if decision.decision_type == OrchestrationDecisionType.CLARIFICATION_REQUIRED:
-            q_text = decision.deterministic_response or "Could you please clarify?"
-            logger.info(f"[UnifiedInputPipeline] Clarification needed: '{q_text}'")
-            try:
-                from services.voice.speak import speak
-                speak(q_text)
-            except Exception as se:
-                logger.debug(f"[UnifiedInputPipeline] Speak error: {se}")
-            try:
-                from core.user_event_stream import emit_user_event
-                emit_user_event("SAM_RESPONSE", q_text)
-            except Exception:
-                pass
-            try:
-                from core.event_bus import get_event_bus
-                get_event_bus().publish("assistant_response", {"role": "sam", "content": q_text})
-            except Exception:
-                pass
-
-            acceptance_dur_ms = (time.time() - t0) * 1000
-            emit_event("INPUT_ACCEPTED", {
-                "request_id": req_id,
-                "task_id": decision.target_task_id or f"clarify_{req_id}",
-                "goal_id": decision.target_goal_id,
-                "source": norm_source,
-                "text": clean_text,
-                "status": "WAITING_FOR_USER",
-                "latency_ms": acceptance_dur_ms
-            })
-            self._complete_request(req_id, clean_text)
-            return req_id
-
-        if decision.decision_type == OrchestrationDecisionType.CONVERSATION:
-            resp_text = decision.deterministic_response
-            if not resp_text and decision.delegate == "ConversationManager":
-                try:
-                    from core.conversation_manager import get_conversation_manager
-                    cm = get_conversation_manager()
-                    resp_text = cm.handle_message(clean_text, session_id=session_id)
-                except Exception as ce:
-                    logger.debug(f"[UnifiedInputPipeline] ConversationManager notice: {ce}")
-            resp_text = resp_text or "Understood."
-            try:
-                from services.voice.speak import speak
-                speak(resp_text)
-            except Exception:
-                pass
-            try:
-                from core.user_event_stream import emit_user_event
-                emit_user_event("SAM_RESPONSE", resp_text)
-            except Exception:
-                pass
-            try:
-                from core.event_bus import get_event_bus
-                get_event_bus().publish("assistant_response", {"role": "sam", "content": resp_text})
-            except Exception:
-                pass
-
-            acceptance_dur_ms = (time.time() - t0) * 1000
-            emit_event("INPUT_ACCEPTED", {
-                "request_id": req_id,
-                "task_id": f"conv_{req_id}",
-                "source": norm_source,
-                "text": clean_text,
-                "status": "COMPLETED",
-                "latency_ms": acceptance_dur_ms
-            })
-            turn_id = meta_dict.get("turn_id")
-            if turn_id:
-                try:
-                    from core.session.manager import get_session_manager
-                    get_session_manager().complete_turn(
-                        turn_id=turn_id,
-                        response_text=resp_text,
-                        response_status="COMPLETED",
-                        session_id=session_id,
-                    )
-                except Exception:
-                    pass
-            self._complete_request(req_id, clean_text)
-            return req_id
-
-        mode = get_runtime_mode()
-
-        if norm_source == "TEXT" and mode == RuntimeMode.V2:
-            # Mode V2: Sole execution through V2 Production Adapter
-            threading.Thread(
-                target=self._dispatch_v2_text,
-                args=(clean_text, req_id, metadata, False),
-                name=f"V2Dispatch-{req_id}",
-                daemon=True,
-            ).start()
-
-            acceptance_dur_ms = (time.time() - t0) * 1000
-            emit_event("INPUT_ACCEPTED", {
-                "request_id": req_id,
-                "task_id": f"task_v2_{req_id}",
-                "source": norm_source,
-                "text": clean_text,
-                "status": "QUEUED_V2",
-                "latency_ms": acceptance_dur_ms,
-            })
-            logger.info(f"[UnifiedInputPipeline] Accepted {norm_source} command into V2 in {acceptance_dur_ms:.1f}ms")
-            self._complete_request(req_id, clean_text)
-            return req_id
-
-        # Canonical execution authority: TaskScheduler -> AgentHarness
-        task_metadata = dict(metadata or {})
-        if decision.deterministic_response:
-            task_metadata["deterministic_response"] = decision.deterministic_response
-            task_metadata["harness_managed"] = True
-        task_metadata["execution_route"] = decision.execution_route.value
-        task_metadata["execution_mode"] = decision.execution_mode.value
-        task_metadata["delegate"] = "TaskScheduler" if decision.delegate in ("SamHarness", "TaskScheduler") else decision.delegate
-
-        task = self._scheduler.create_task(
-            command=decision.command,
-            source=norm_source,
-            request_id=req_id,
-            metadata=task_metadata,
-            pre_classified_intent=decision.intent_type,
-            pre_classified_plan=list(decision.plan) if decision.plan else None,
-            pre_classified_resources=list(decision.metadata.get("required_resources", [])) if decision.metadata else None,
-            pre_classified_classification=decision.classification,
-        )
-
-        # In SHADOW mode for TEXT, run V2 dry-run asynchronously (zero duplicate side-effects)
-        if norm_source == "TEXT" and mode == RuntimeMode.SHADOW:
-            threading.Thread(
-                target=self._dispatch_v2_text,
-                args=(clean_text, req_id, metadata, True),
-                name=f"V2ShadowDispatch-{req_id}",
-                daemon=True,
-            ).start()
-            logger.info(f"[UnifiedInputPipeline] Enqueued parallel V2 SHADOW dry-run for req_id={req_id}")
-
-        acceptance_dur_ms = (time.time() - t0) * 1000
-
-        turn_id = meta_dict.get("turn_id")
-        if turn_id:
-            try:
-                from core.session.manager import get_session_manager
-                get_session_manager().complete_turn(
-                    turn_id=turn_id,
-                    response_text=f"Task queued: {task.task_id}",
-                    response_status="QUEUED",
-                    task_id=task.task_id,
-                    session_id=session_id,
-                )
-            except Exception:
-                pass
-        self._complete_request(req_id, clean_text)
-
-        # Emit INPUT_ACCEPTED event to all frontends
-        emit_event("INPUT_ACCEPTED", {
-            "request_id": req_id,
-            "task_id": task.task_id,
+            "turn_id": turn_id,
             "source": norm_source,
-            "text": clean_text,
-            "status": "QUEUED",
-            "latency_ms": acceptance_dur_ms
+            "status": "REJECTED_UNHANDLED_ROUTE",
         })
-
-        logger.info(f"[UnifiedInputPipeline] Accepted {norm_source} command in {acceptance_dur_ms:.1f}ms -> task_id={task.task_id}")
-
+        self._complete_request(req_id, norm_source)
         return req_id
-
-    def _dispatch_v2_text(
-        self,
-        clean_text: str,
-        req_id: str,
-        metadata: Optional[Dict[str, Any]] = None,
-        is_shadow: bool = False,
-    ) -> None:
-        """Runs V2 turn in background thread to satisfy the sub-10ms input acceptance contract."""
-        try:
-            from core.integration.production_adapter import get_v2_production_adapter
-            adapter = get_v2_production_adapter()
-            turn_meta = dict(metadata or {})
-            turn_meta["request_id"] = req_id
-            adapter.submit_text(clean_text, metadata=turn_meta, is_shadow=is_shadow)
-        except Exception as exc:
-            logger.error(f"[UnifiedInputPipeline][V2_DISPATCH_ERROR] {exc}", exc_info=True)
 
     def accept(
         self,

@@ -265,6 +265,37 @@ class PydanticAIExecutionAgent(IExecutionAgent):
                 f"Stale plan version '{request.plan_version}' rejected. Active versions: {known_plan_versions}"
             )
 
+        # Persisted parent / plan identity verification (WP0)
+        parent_id = (request.metadata or {}).get("parent_task_id") or (context.metadata.get("parent_task_id") if context else None)
+        if parent_id:
+            try:
+                from core.task_state_store import TaskStateStore
+                store = TaskStateStore.get_instance()
+                parent_state = store.get_canonical_task(str(parent_id))
+                if parent_state is not None:
+                    if parent_state.status in ("CANCELLED", "FAILED", "COMPLETED", "EXPIRED", "PARTIALLY_COMPLETED"):
+                        raise ValueError(
+                            f"Cannot execute step for non-active parent task '{parent_id}' (status={parent_state.status})."
+                        )
+                    if request.session_id and parent_state.session_id and request.session_id != parent_state.session_id:
+                        raise ValueError(
+                            f"Session mismatch between parent task '{parent_id}' ({parent_state.session_id}) and step ({request.session_id})."
+                        )
+                latest_plan = store.get_latest_task_plan(str(parent_id))
+                if latest_plan is not None:
+                    if request.plan_id and str(latest_plan.get("plan_id")) != str(request.plan_id):
+                        raise ValueError(
+                            f"Plan mismatch: step plan_id='{request.plan_id}' != latest '{latest_plan.get('plan_id')}'."
+                        )
+                    if request.plan_version and str(latest_plan.get("version")) != str(request.plan_version):
+                        raise ValueError(
+                            f"Plan version mismatch: step plan_version='{request.plan_version}' != latest '{latest_plan.get('version')}'."
+                        )
+            except ValueError:
+                raise
+            except Exception as id_err:
+                logger.debug(f"[ExecutionAgent] Persisted identity lookup note: {id_err}")
+
         # Execution deadline check
         eff_deadline = request.cancellation_deadline or (context.deadline if context else None)
         if eff_deadline is not None and time.time() > eff_deadline:
@@ -675,8 +706,16 @@ class PydanticAIExecutionAgent(IExecutionAgent):
         tool_call_req = request.to_tool_call_request()
         tool_call_req.tool_name = tool.name
         tool_call_req.arguments = clean_args
-        if "attempt_id" in request.metadata:
-            tool_call_req.metadata["attempt_id"] = request.metadata["attempt_id"]
+        merged_req_meta = {
+            "correlation_id": corr_id,
+            "attempt_id": request.attempt_id,
+            "step_id": request.step_id,
+            "plan_id": request.plan_id,
+            "plan_version": request.plan_version,
+            "session_id": session_id,
+            **(request.metadata or {}),
+        }
+        tool_call_req.metadata.update(merged_req_meta)
         if "capability" in request.metadata:
             tool_call_req.metadata["capability"] = request.metadata["capability"]
         if eff_token is not None:
@@ -685,8 +724,9 @@ class PydanticAIExecutionAgent(IExecutionAgent):
         task_ctx = TaskContext(
             task_id=request.task_id,
             session_id=session_id,
+            turn_id=str(merged_req_meta.get("turn_id") or "turn_0"),
             parameters=clean_args,
-            metadata={"correlation_id": corr_id, "attempt_id": request.attempt_id, **request.metadata},
+            metadata=merged_req_meta,
         )
         if "capability" in request.metadata:
             setattr(task_ctx, "capability", request.metadata["capability"])
@@ -783,6 +823,50 @@ class PydanticAIExecutionAgent(IExecutionAgent):
                 duration_seconds=duration_s,
                 evidence_references=evidence,
                 metadata=dict(raw_result.get("metadata") or {}),
+            )
+
+        raw_status_val = raw_result.get("execution_status") or raw_result.get("status")
+        if hasattr(raw_status_val, "value"):
+            raw_status_val = raw_status_val.value
+        raw_status_upper = str(raw_status_val or "").upper()
+        is_waiting_confirmation = (
+            raw_status_upper in ("WAITING_FOR_CONFIRMATION", "WAITING_USER")
+            or str(raw_result.get("error_code") or "").upper() == "CONFIRMATION_REQUIRED"
+        )
+
+        if is_waiting_confirmation:
+            approval_meta = dict(raw_result.get("metadata") or {})
+            if isinstance(res_data, dict):
+                for k in ("approval_id", "confirmation_id", "risk_level", "canonical_resource_id", "canonical_arg_digest"):
+                    if k in res_data and k not in approval_meta:
+                        approval_meta[k] = res_data[k]
+            self._emit_event(
+                SystemEventType.EXECUTOR_APPROVAL_REQUIRED,
+                {
+                    "tool": tool.name,
+                    "attempt_id": request.attempt_id,
+                    "approval_id": approval_meta.get("approval_id"),
+                    "confirmation_id": approval_meta.get("confirmation_id"),
+                },
+                task_id=request.task_id,
+                step_id=request.step_id,
+                attempt_id=request.attempt_id,
+                session_id=session_id,
+                correlation_id=corr_id,
+            )
+            return StepExecutionReport(
+                task_id=request.task_id,
+                step_id=request.step_id,
+                attempt_id=request.attempt_id,
+                tool_name=tool.name,
+                outcome=ExecutionOutcome.WAITING_FOR_CONFIRMATION,
+                result_data=res_data or {},
+                error_message=raw_result.get("message") or raw_result.get("error") or "Awaiting human approval",
+                error_code=raw_result.get("error_code") or "CONFIRMATION_REQUIRED",
+                error_classification=FailureClassification.USER_INPUT_REQUIRED,
+                duration_seconds=duration_s,
+                evidence_references=evidence,
+                metadata=approval_meta,
             )
 
         if raw_result.success:

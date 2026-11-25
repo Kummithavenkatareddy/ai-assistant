@@ -26,11 +26,13 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-from typing import Optional, Dict, Any, List, Set, Tuple
+from typing import Optional, Dict, Any, List, Set, Tuple, TYPE_CHECKING
 
 from logs.logger import logger
 from contracts.task_state import CanonicalTaskState
-from core.task_state_store import TaskStateStore, get_task_state_store
+
+if TYPE_CHECKING:
+    from core.task_state_store import TaskStateStore
 from memory.memory_layers import (
     MemoryLayerType,
     MemoryLayerSpec,
@@ -168,7 +170,10 @@ class LayeredMemoryManager:
         self.db_path = db_path or _DEFAULT_DB_PATH
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._db_lock = threading.RLock()
-        self._task_store = task_store or get_task_state_store(self.db_path)
+        if task_store is None:
+            from core.task_state_store import get_task_state_store
+            task_store = get_task_state_store(self.db_path)
+        self._task_store = task_store
         self._bootstrap()
 
     @classmethod

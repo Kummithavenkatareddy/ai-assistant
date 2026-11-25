@@ -99,25 +99,19 @@ class ProactiveEngine:
             logger.debug(f"[ProactiveEngine] cannot interrupt: state={get_system_state()}")
             return False
             
-        # 4. ExecutiveAgent is planning, executing, or waiting for user/confirmation
+        # 4. Canonical Orchestrator / TaskStateStore has active or waiting tasks
         try:
-            from core.executive_agent import get_executive_agent
-            agent = get_executive_agent()
-            exec_status = str(getattr(agent, "goal_status", "")).upper()
-            if exec_status in ("PLANNING", "RUNNING", "EXECUTING", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED"):
-                logger.debug(f"[ProactiveEngine] cannot interrupt: ExecutiveAgent status='{exec_status}'.")
-                return False
-            if hasattr(agent, "_lock") and hasattr(agent, "goals") and isinstance(agent.goals, dict):
-                with agent._lock:
-                    for g in agent.goals.values():
-                        g_status = getattr(g, "status", "")
-                        g_status_str = g_status.value if hasattr(g_status, "value") else str(g_status)
-                        if g_status_str.upper() in (
-                            "PLANNING", "RUNNING", "EXECUTING", "WAITING",
-                            "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED"
-                        ):
-                            logger.debug(f"[ProactiveEngine] cannot interrupt: active/waiting goal {getattr(g, 'goal_id', '')[:8]} with status '{g_status_str}'.")
-                            return False
+            from core.task_state_store import get_task_state_store
+            active_canonical = get_task_state_store().get_nonterminal_canonical_tasks()
+            for ct in active_canonical:
+                ct_status = str(getattr(ct, "status", "")).upper()
+                if ct_status in (
+                    "QUEUED", "PLANNING", "RUNNING", "EXECUTING", "VERIFYING",
+                    "RECOVERING", "WAITING", "WAITING_FOR_USER", "WAITING_FOR_RESOURCE",
+                    "WAITING_CONFIRMATION", "WAITING_FOR_CONFIRMATION", "PAUSED"
+                ):
+                    logger.debug(f"[ProactiveEngine] cannot interrupt: active canonical task {ct.task_id[:8]} status='{ct_status}'.")
+                    return False
         except Exception:
             pass
 

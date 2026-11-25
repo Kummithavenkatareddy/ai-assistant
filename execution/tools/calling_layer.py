@@ -180,18 +180,48 @@ class ToolCallingLayer:
         """
         tool_name = request.tool_name
 
-        # Idempotency and Deduplication Check
+        # Fail-closed caller-supplied security flag validation BEFORE any cache lookup
+        from security.approval_manager import SecurityViolationError
+        try:
+            validate_caller_security(
+                arguments=request.arguments,
+                action_metadata=getattr(request, "metadata", None),
+                context_metadata=getattr(context, "metadata", None) if context else None,
+            )
+        except SecurityViolationError as sec_err:
+            logger.error("[ToolCallingLayer] %s", sec_err)
+            res = ActionResult.execution_failure(
+                action=tool_name,
+                error=str(sec_err),
+                error_type="SecurityViolationError",
+                task_id=request.task_id or (context.task_id if context else ""),
+                tool_name=tool_name,
+            )
+            res.error_code = "SECURITY_VIOLATION"
+            res["error_type"] = "SecurityViolationError"
+            return res
+
+        resolved_tool, _, _, _, _ = self.resolve_tool_and_operation(tool_name, "")
+        is_sensitive_call = False
+        if resolved_tool is not None:
+            try:
+                is_sensitive_call = bool(resolved_tool.is_sensitive(request.arguments or {}))
+            except Exception:
+                is_sensitive_call = True
+
+        # Idempotency and Deduplication Check (NEVER serve cached results for sensitive operations)
         cache_key = (
             f"{request.request_id}:{tool_name}:{sorted((k, str(v)) for k, v in (request.arguments or {}).items())}"
             if request.request_id else None
         )
-        with self._cache_lock:
-            if request.idempotency_key and request.idempotency_key in self._idempotency_cache:
-                logger.info(f"[ToolCallingLayer] Returning cached result for idempotency_key: {request.idempotency_key}")
-                return self._idempotency_cache[request.idempotency_key]
-            if cache_key and cache_key in self._request_cache:
-                logger.info(f"[ToolCallingLayer] Returning cached result for {tool_name} (request_id: {request.request_id})")
-                return self._request_cache[cache_key]
+        if not is_sensitive_call:
+            with self._cache_lock:
+                if request.idempotency_key and request.idempotency_key in self._idempotency_cache:
+                    logger.info(f"[ToolCallingLayer] Returning cached result for idempotency_key: {request.idempotency_key}")
+                    return self._idempotency_cache[request.idempotency_key]
+                if cache_key and cache_key in self._request_cache:
+                    logger.info(f"[ToolCallingLayer] Returning cached result for {tool_name} (request_id: {request.request_id})")
+                    return self._request_cache[cache_key]
 
         # Convert ToolCallRequest to StructuredAction
         structured_action = StructuredAction(
@@ -220,8 +250,8 @@ class ToolCallingLayer:
         if attempt_id and not res.get("attempt_id"):
             res["attempt_id"] = attempt_id
 
-        # Cache on success
-        if res.success:
+        # Cache on success (non-sensitive operations only)
+        if res.success and not is_sensitive_call:
             with self._cache_lock:
                 if request.idempotency_key:
                     self._idempotency_cache[request.idempotency_key] = res
@@ -468,23 +498,37 @@ class ToolCallingLayer:
         perm_res = self._evaluate_permissions(tool, validated_args, context, action=action)
         # Also check declared risk_level on action
         if action.risk_level == ActionRiskLevel.DANGEROUS.value:
-            is_confirmed = False
+            is_confirmed = bool(perm_res.get("confirmed", False))
             task_id = (context.task_id if context else None) or (action.task_id if action else None)
-            try:
-                from core.confirmation_manager import get_confirmation_manager
-                cm = get_confirmation_manager()
-                if task_id and cm.is_action_confirmed(task_id, tool.name, validated_args):
-                    is_confirmed = True
-            except Exception:
-                pass
+            if not is_confirmed:
+                try:
+                    from core.confirmation_manager import get_confirmation_manager
+                    cm = get_confirmation_manager()
+                    if task_id and cm.is_action_confirmed(task_id, tool.name, validated_args):
+                        is_confirmed = True
+                except Exception:
+                    pass
+            if not is_confirmed:
+                is_confirmed = bool(self._has_valid_durable_approval(tool, validated_args, context, action))
             if not is_confirmed and context is not None and getattr(context, "capability", None) is not None:
                 is_confirmed = True
             if not is_confirmed:
-                perm_res = {
-                    "allowed": False,
-                    "reason": f"Execution of dangerous action '{action.canonical_name}' is blocked without explicit confirmation.",
-                    "error_type": "PermissionDeniedError",
-                }
+                ctx_meta = dict(getattr(context, "metadata", {}) or {}) if context else {}
+                act_meta = dict(getattr(action, "metadata", {}) or {}) if action else {}
+                is_orchestrated = bool((ctx_meta.get("parent_task_id") or act_meta.get("parent_task_id") or "").strip())
+                if is_orchestrated:
+                    perm_res = {
+                        "allowed": True,
+                        "confirmation_required": True,
+                        "confirmed": False,
+                        "prompt": f"Execution of dangerous action '{action.canonical_name}' requires explicit human approval.",
+                    }
+                else:
+                    perm_res = {
+                        "allowed": False,
+                        "reason": f"Execution of dangerous action '{action.canonical_name}' is blocked without explicit confirmation.",
+                        "error_type": "PermissionDeniedError",
+                    }
 
         if not perm_res.get("allowed", True):
             err_msg = perm_res.get("reason", "Permission denied")
@@ -501,16 +545,83 @@ class ToolCallingLayer:
 
         if perm_res.get("confirmation_required", False) and not perm_res.get("confirmed", False):
             prompt = perm_res.get("prompt", f"Confirmation required to execute '{action.canonical_name}'")
+            ctx_meta = dict(getattr(context, "metadata", {}) or {}) if context else {}
+            act_meta = dict(getattr(action, "metadata", {}) or {}) if action else {}
+            merged_meta = {**ctx_meta, **act_meta}
+            task_id = (context.task_id if context else None) or (action.task_id if action else None) or "default_task"
+            session_id = str((context.session_id if context else None) or merged_meta.get("session_id") or "default_session")
+            turn_id = str((context.turn_id if context else None) or merged_meta.get("turn_id") or "turn_0")
+            parent_task_id = str(merged_meta.get("parent_task_id") or "")
+            step_id = str(merged_meta.get("step_id") or "")
+            plan_id = str(merged_meta.get("plan_id") or "")
+            plan_version = str(merged_meta.get("plan_version") or "")
+            attempt_id = str(getattr(action, "attempt_id", None) or merged_meta.get("attempt_id") or "")
+            request_id = str(merged_meta.get("request_id") or merged_meta.get("correlation_id") or "")
+            agent_identity = str(merged_meta.get("agent_identity") or "ExecutionAgent")
+            eff_op = action.operation or (tool.name.split(".", 1)[1] if "." in tool.name else tool.name)
+            clean_params = {
+                k: v for k, v in validated_args.items()
+                if not str(k).startswith("_") and k not in ("capability", "attempt_id")
+            }
+            eff_res = self._derive_canonical_resource_id(tool, clean_params)
+            risk_lvl = (
+                "DANGEROUS"
+                if (tool.permission_level == PermissionLevel.DANGEROUS or action.risk_level == ActionRiskLevel.DANGEROUS.value)
+                else "CONFIRMATION_REQUIRED"
+            )
+
+            approval_id = None
+            arg_digest = None
+            conf_id = None
+            try:
+                from security.approval_manager import (
+                    get_approval_manager,
+                    canonicalize_arguments,
+                    compute_payload_sha256,
+                )
+                arg_digest = compute_payload_sha256(canonicalize_arguments(clean_params))
+                am = get_approval_manager()
+                approval_id = am.create_pending_approval(
+                    task_id=task_id,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    agent_identity=agent_identity,
+                    tool_name=tool.name,
+                    operation=eff_op,
+                    canonical_resource_id=eff_res,
+                    arguments=clean_params,
+                    human_preview_text=prompt,
+                    risk_level=risk_lvl,
+                    parent_task_id=parent_task_id,
+                    step_id=step_id,
+                    plan_id=plan_id,
+                    plan_version=plan_version,
+                    attempt_id=attempt_id,
+                    request_id=request_id,
+                )
+            except Exception as am_err:
+                logger.warning(f"[ToolCallingLayer] Failed to create durable pending approval: {am_err}")
+
             try:
                 from core.confirmation_manager import get_confirmation_manager
                 cm = get_confirmation_manager()
-                task_id = (context.task_id if context else None) or (action.task_id if action else None) or "default_task"
-                cm.register_confirmation(
+                pending_obj = cm.register_confirmation(
                     goal_id=task_id,
                     action_name=tool.name,
                     prompt_text=prompt,
                     parameters=validated_args,
+                    existing_approval_id=approval_id,
+                    session_id=session_id,
+                    parent_task_id=parent_task_id,
+                    step_id=step_id,
+                    plan_id=plan_id,
+                    plan_version=plan_version,
+                    attempt_id=attempt_id,
+                    risk_level=risk_lvl,
                 )
+                conf_id = getattr(pending_obj, "confirmation_id", None)
+                if not approval_id:
+                    approval_id = getattr(pending_obj, "approval_id", None)
             except Exception as conf_err:
                 logger.warning(f"[ToolCallingLayer] Failed to register pending confirmation: {conf_err}")
 
@@ -527,7 +638,26 @@ class ToolCallingLayer:
                 verification_status="CONFIRMATION_REQUIRED",
                 error_type="ConfirmationRequiredError",
                 error_code="CONFIRMATION_REQUIRED",
-                data={"confirmation_prompt": prompt, "parameters": validated_args},
+                data={
+                    "confirmation_prompt": prompt,
+                    "parameters": clean_params,
+                    "approval_id": approval_id,
+                    "confirmation_id": conf_id,
+                    "canonical_resource_id": eff_res,
+                    "canonical_arg_digest": arg_digest,
+                    "risk_level": risk_lvl,
+                },
+                metadata={
+                    "approval_id": approval_id,
+                    "confirmation_id": conf_id,
+                    "parent_task_id": parent_task_id,
+                    "step_id": step_id,
+                    "plan_id": plan_id,
+                    "plan_version": plan_version,
+                    "canonical_resource_id": eff_res,
+                    "canonical_arg_digest": arg_digest,
+                    "risk_level": risk_lvl,
+                },
             )
             return res
 
@@ -589,98 +719,254 @@ class ToolCallingLayer:
                 approval_id = None
                 store = None
                 proc_id = None
+                invoking_persisted = False
+                claimed_approval = False
 
-                # Check if tool requires execution capability
+                eff_op = action.operation or (tool.name.split(".", 1)[1] if "." in tool.name else tool.name)
+                eff_res = self._derive_canonical_resource_id(tool, validated_args)
+
+                # Fail-closed capability & approval enforcement for sensitive operations
                 is_sensitive = tool.is_sensitive(validated_args)
                 if is_sensitive:
-                    if context is not None and getattr(context, "capability", None):
+                    from security.approval_manager import (
+                        get_approval_manager,
+                        canonicalize_arguments,
+                        compute_payload_sha256,
+                    )
+                    from security.capability import get_capability_signer
+
+                    signer = getattr(tool, "signer", None) or get_capability_signer()
+                    clean_params = {
+                        k: v for k, v in validated_args.items()
+                        if not str(k).startswith("_") and k not in ("capability", "attempt_id")
+                    }
+                    canonical_args = canonicalize_arguments(clean_params)
+                    arg_digest = compute_payload_sha256(canonical_args)
+                    eff_res = self._derive_canonical_resource_id(tool, clean_params)
+
+                    if context is not None and getattr(context, "capability", None) is not None:
                         cap = context.capability
-                    elif isinstance(validated_args, dict) and validated_args.get("capability"):
+                    elif isinstance(validated_args, dict) and validated_args.get("capability") is not None:
                         cap = validated_args.get("capability")
 
-                    # If no capability yet, attempt authoritative claim from ApprovalManager
-                    if cap is None:
+                    if cap is not None:
+                        # Caller supplied a capability directly (e.g. scoped test/internal caller): verify before dispatch
+                        try:
+                            signer.verify_capability(
+                                capability=cap,
+                                attempt_id=attempt_id or getattr(cap, "attempt_id", ""),
+                                tool_name=tool.name,
+                                operation=eff_op,
+                                canonical_resource_id=eff_res,
+                                canonical_arg_digest=arg_digest,
+                                task_id=effective_owner or None,
+                                consume=False,
+                            )
+                        except Exception as cap_err:
+                            duration_ms = (time.time() - start_time) * 1000.0
+                            logger.error(
+                                "[ToolCallingLayer] Pre-invocation capability verification failed closed for '%s': %s",
+                                tool.name,
+                                type(cap_err).__name__,
+                            )
+                            res = ActionResult.execution_failure(
+                                action=action.canonical_name,
+                                error=f"Authorization failed closed: {cap_err}",
+                                error_type=type(cap_err).__name__,
+                                duration_ms=duration_ms,
+                                task_id=action.task_id,
+                                tool_name=tool.name,
+                            )
+                            res.error_code = "AUTHORIZATION_FAILED"
+                            return res
+                    else:
+                        # Authoritative ApprovalManager claim -> CapabilitySigner -> TaskStateStore audit path
                         try:
                             from core.confirmation_manager import get_confirmation_manager
-                            from security.approval_manager import (
-                                get_approval_manager,
-                                canonicalize_arguments,
-                                compute_payload_sha256,
-                            )
-                            from security.capability import get_capability_signer
                             from core.task_state_store import TaskStateStore
                             import uuid
 
+                            ctx_meta = dict(getattr(context, "metadata", {}) or {}) if context else {}
+                            act_meta = dict(getattr(action, "metadata", {}) or {}) if action else {}
+                            merged_meta = {**ctx_meta, **act_meta}
+                            parent_task_id = str(merged_meta.get("parent_task_id") or "")
+                            step_id = str(merged_meta.get("step_id") or "")
+                            plan_id = str(merged_meta.get("plan_id") or "")
+                            plan_version = str(merged_meta.get("plan_version") or "")
+                            session_id = str((context.session_id if context else None) or merged_meta.get("session_id") or "")
+
+                            am = get_approval_manager()
+                            audit_ledger = getattr(am, "audit_ledger", None)
+                            if audit_ledger is None:
+                                raise RuntimeError(
+                                    f"Security audit ledger unavailable for sensitive tool '{tool.name}'."
+                                )
+
                             cm = get_confirmation_manager()
-                            approval_id = cm.get_approval_id(effective_owner, tool.name)
+                            approval_id = merged_meta.get("approval_id") or cm.get_approval_id(effective_owner, tool.name)
+                            # Only treat non-default sessions as strict explicit bindings when comparing against TaskContext
+                            explicit_session = session_id if (session_id and session_id != "default_session") else ""
                             if approval_id:
-                                signer = getattr(tool, "signer", None) or get_capability_signer()
-                                proc_id = signer.process_instance_id
-                                store = TaskStateStore.get_instance()
+                                rec = am.get_approval(approval_id)
+                                if not rec:
+                                    approval_id = None
+                                elif (
+                                    rec.get("canonical_arg_digest") != arg_digest
+                                    or rec.get("canonical_resource_id") != eff_res
+                                    or rec.get("tool_name") != tool.name
+                                    or (rec.get("parent_task_id") and parent_task_id and rec["parent_task_id"] != parent_task_id)
+                                    or (rec.get("step_id") and step_id and rec["step_id"] != step_id)
+                                    or (rec.get("plan_id") and plan_id and rec["plan_id"] != plan_id)
+                                    or (rec.get("plan_version") and plan_version and str(rec["plan_version"]) != str(plan_version))
+                                    or (rec.get("session_id") and explicit_session and rec["session_id"] != explicit_session)
+                                ):
+                                    raise RuntimeError(
+                                        f"Approval '{approval_id}' failed canonical binding/payload revalidation for task '{effective_owner}'."
+                                    )
 
-                                clean_params = {
-                                    k: v for k, v in validated_args.items()
-                                    if not str(k).startswith("_") and k not in ("capability", "attempt_id")
-                                }
-                                canonical_args = canonicalize_arguments(clean_params)
-                                arg_digest = compute_payload_sha256(canonical_args)
-                                eff_op = action.operation or (tool.name.split(".", 1)[1] if "." in tool.name else tool.name)
-                                eff_resource_id = str(clean_params.get("path") or clean_params.get("file_path") or tool.name)
-                                lease_id = f"lease-{uuid.uuid4().hex[:8]}"
-
-                                attempt_id = store.create_execution_attempt(
+                            if not approval_id and hasattr(am, "find_valid_approved_approval"):
+                                matched = am.find_valid_approved_approval(
                                     task_id=effective_owner,
                                     tool_name=tool.name,
                                     operation=eff_op,
-                                    canonical_resource_id=eff_resource_id,
+                                    canonical_resource_id=eff_res,
                                     canonical_arg_digest=arg_digest,
-                                    lease_id=lease_id,
-                                    status="PREPARING",
-                                    process_instance_id=proc_id,
+                                    parent_task_id=parent_task_id,
+                                    step_id=step_id,
+                                    plan_id=plan_id,
+                                    plan_version=plan_version,
+                                    session_id=explicit_session,
+                                )
+                                if matched:
+                                    approval_id = matched.get("approval_id")
+
+                            if not approval_id:
+                                raise RuntimeError(
+                                    f"Sensitive tool '{tool.name}' lacks trusted approval_id for task '{effective_owner}'."
                                 )
 
-                                am = get_approval_manager()
-                                am.claim_approval_for_attempt(
-                                    attempt_id=attempt_id,
-                                    approval_id=approval_id,
-                                    lease_id=lease_id,
-                                )
+                            proc_id = signer.process_instance_id
+                            store = TaskStateStore.get_instance()
+                            lease_id = f"lease-{uuid.uuid4().hex[:8]}"
 
-                                cap = signer.sign_capability(
-                                    task_id=effective_owner,
-                                    attempt_id=attempt_id,
-                                    approval_id=approval_id,
-                                    tool_name=tool.name,
-                                    operation=eff_op,
-                                    canonical_resource_id=eff_resource_id,
-                                    canonical_arg_digest=arg_digest,
-                                )
-
-                                # Persist capability issuance: PREPARING -> CAPABILITY_ISSUED
-                                cap_token_hash = hashlib.sha256(cap.signature.encode("utf-8")).hexdigest()
-                                cap_expires_at = time.time() + (cap.valid_until_monotonic - time.monotonic())
-                                store.record_capability_issued(
-                                    attempt_id=attempt_id,
-                                    capability_id=cap.capability_id,
-                                    capability_token_hash=cap_token_hash,
-                                    capability_expires_at_utc=cap_expires_at,
-                                    process_instance_id=proc_id,
-                                    audit_ledger=getattr(am, "audit_ledger", None),
-                                )
-
-                                # Persist execution boundary: CAPABILITY_ISSUED -> INVOKING
-                                store.record_invoking_boundary(
-                                    attempt_id=attempt_id,
-                                    process_instance_id=proc_id,
-                                    audit_ledger=getattr(am, "audit_ledger", None),
-                                )
-                        except Exception as auth_claim_err:
-                            logger.warning(
-                                f"[ToolCallingLayer] Failed to claim approval/issue capability for '{tool.name}': {auth_claim_err}"
+                            attempt_id = store.create_execution_attempt(
+                                task_id=effective_owner,
+                                tool_name=tool.name,
+                                operation=eff_op,
+                                canonical_resource_id=eff_res,
+                                canonical_arg_digest=arg_digest,
+                                lease_id=lease_id,
+                                status="PREPARING",
+                                process_instance_id=proc_id,
                             )
 
-                eff_op = action.operation or (tool.name.split(".", 1)[1] if "." in tool.name else tool.name)
-                eff_res = str(validated_args.get("path") or validated_args.get("file_path") or tool.name)
+                            am.claim_approval_for_attempt(
+                                attempt_id=attempt_id,
+                                approval_id=approval_id,
+                                lease_id=lease_id,
+                            )
+                            claimed_approval = True
+
+                            cap = signer.sign_capability(
+                                task_id=effective_owner,
+                                attempt_id=attempt_id,
+                                approval_id=approval_id,
+                                tool_name=tool.name,
+                                operation=eff_op,
+                                canonical_resource_id=eff_res,
+                                canonical_arg_digest=arg_digest,
+                            )
+
+                            # Verify issued capability before recording or invoking adapter
+                            signer.verify_capability(
+                                capability=cap,
+                                attempt_id=attempt_id,
+                                tool_name=tool.name,
+                                operation=eff_op,
+                                canonical_resource_id=eff_res,
+                                canonical_arg_digest=arg_digest,
+                                task_id=effective_owner,
+                                consume=False,
+                            )
+
+                            # Persist capability issuance: PREPARING -> CAPABILITY_ISSUED
+                            cap_token_hash = hashlib.sha256(cap.signature.encode("utf-8")).hexdigest()
+                            cap_expires_at = time.time() + (cap.valid_until_monotonic - time.monotonic())
+                            store.record_capability_issued(
+                                attempt_id=attempt_id,
+                                capability_id=cap.capability_id,
+                                capability_token_hash=cap_token_hash,
+                                capability_expires_at_utc=cap_expires_at,
+                                process_instance_id=proc_id,
+                                audit_ledger=audit_ledger,
+                            )
+
+                            # Persist execution boundary: CAPABILITY_ISSUED -> INVOKING
+                            store.record_invoking_boundary(
+                                attempt_id=attempt_id,
+                                process_instance_id=proc_id,
+                                audit_ledger=audit_ledger,
+                            )
+                            invoking_persisted = True
+                            if parent_task_id:
+                                store.persist_lifecycle_event(parent_task_id, "STEP_INVOKING", {
+                                    "parent_task_id": parent_task_id,
+                                    "child_task_id": effective_owner,
+                                    "step_id": step_id,
+                                    "plan_id": plan_id,
+                                    "plan_version": plan_version,
+                                    "attempt_id": attempt_id,
+                                    "approval_id": approval_id,
+                                })
+                        except Exception as auth_claim_err:
+                            duration_ms = (time.time() - start_time) * 1000.0
+                            logger.error(
+                                "[ToolCallingLayer] Pre-invocation security failure (fail closed) for '%s': %s",
+                                tool.name,
+                                type(auth_claim_err).__name__,
+                            )
+                            if attempt_id and store:
+                                try:
+                                    curr_am = get_approval_manager()
+                                    store.finalize_execution_and_approval(
+                                        attempt_id=attempt_id,
+                                        task_id=effective_owner,
+                                        approval_id=approval_id if claimed_approval else None,
+                                        outcome="FAILED",
+                                        error_type=type(auth_claim_err).__name__,
+                                        error_message=str(auth_claim_err),
+                                        process_instance_id=proc_id,
+                                        audit_ledger=getattr(curr_am, "audit_ledger", None),
+                                    )
+                                except Exception as fin_pre_err:
+                                    logger.error(
+                                        "[ToolCallingLayer] Pre-invocation cleanup failure for attempt '%s': %s",
+                                        attempt_id,
+                                        type(fin_pre_err).__name__,
+                                    )
+                            res = ActionResult.execution_failure(
+                                action=action.canonical_name,
+                                error=f"Sensitive execution denied (fail closed): {auth_claim_err}",
+                                error_type=type(auth_claim_err).__name__,
+                                duration_ms=duration_ms,
+                                task_id=action.task_id,
+                                tool_name=tool.name,
+                            )
+                            res.error_code = "AUTHORIZATION_FAILED"
+                            return res
+
+                    if cap is None:
+                        duration_ms = (time.time() - start_time) * 1000.0
+                        res = ActionResult.execution_failure(
+                            action=action.canonical_name,
+                            error=f"Sensitive execution denied: missing capability for '{tool.name}'.",
+                            error_type="MissingExecutionCapabilityError",
+                            duration_ms=duration_ms,
+                            task_id=action.task_id,
+                            tool_name=tool.name,
+                        )
+                        res.error_code = "MISSING_CAPABILITY"
+                        return res
 
                 raw_result = None
                 try:
@@ -697,7 +983,10 @@ class ToolCallingLayer:
                     duration_ms = (time.time() - start_time) * 1000.0
                     tb = traceback.format_exc()
                     logger.error(f"[ToolCallingLayer] Unhandled exception during execution of '{tool.name}': {exc}\n{tb}")
-                    if attempt_id and approval_id and store:
+                    # Failure after entering INVOKING boundary must preserve uncertainty (no blind replay)
+                    uncertain = invoking_persisted
+                    fin_outcome = "OUTCOME_UNKNOWN" if uncertain else "FAILED"
+                    if attempt_id and approval_id and store and invoking_persisted:
                         try:
                             from security.approval_manager import get_approval_manager
                             curr_am = get_approval_manager()
@@ -705,7 +994,7 @@ class ToolCallingLayer:
                                 attempt_id=attempt_id,
                                 task_id=effective_owner,
                                 approval_id=approval_id,
-                                outcome="FAILED",
+                                outcome=fin_outcome,
                                 error_type=type(exc).__name__,
                                 error_message=str(exc),
                                 process_instance_id=proc_id,
@@ -713,7 +1002,7 @@ class ToolCallingLayer:
                             )
                         except Exception as fin_exc:
                             logger.error(f"[ToolCallingLayer] Finalization error on exception for attempt '{attempt_id}': {fin_exc}")
-                    return ActionResult.execution_failure(
+                    res = ActionResult.execution_failure(
                         action=action.canonical_name,
                         error=f"Unhandled exception during tool execution '{tool.name}': {str(exc)}",
                         error_type=type(exc).__name__,
@@ -721,10 +1010,23 @@ class ToolCallingLayer:
                         task_id=action.task_id,
                         tool_name=tool.name,
                     )
+                    if uncertain:
+                        res.status = ExecutionStatus.OUTCOME_UNKNOWN
+                        res.execution_status = "OUTCOME_UNKNOWN"
+                        res.error_code = "OUTCOME_UNKNOWN"
+                    return res
                 finally:
-                    if attempt_id and approval_id and store:
+                    if attempt_id and approval_id and store and invoking_persisted:
                         try:
-                            outcome = "SUCCEEDED" if (raw_result and raw_result.success) else "FAILED"
+                            raw_status = str(
+                                raw_result.get("execution_status") or raw_result.get("status", "")
+                            ).upper() if raw_result is not None else "OUTCOME_UNKNOWN"
+                            if raw_result is None or "OUTCOME_UNKNOWN" in raw_status or getattr(raw_result, "is_outcome_unknown", False):
+                                outcome = "OUTCOME_UNKNOWN"
+                            elif raw_result.success:
+                                outcome = "SUCCEEDED"
+                            else:
+                                outcome = "FAILED"
                             err_t = raw_result.error_type if (raw_result and not raw_result.success) else None
                             err_m = raw_result.error if (raw_result and not raw_result.success) else None
                             from security.approval_manager import get_approval_manager
@@ -823,6 +1125,92 @@ class ToolCallingLayer:
 
         return filled_args, None
 
+    @staticmethod
+    def _derive_canonical_resource_id(tool: BaseTool, params: Optional[Dict[str, Any]]) -> str:
+        """Single shared helper deriving canonical_resource_id identically across pending creation and invocation claim."""
+        clean = params if isinstance(params, dict) else {}
+        return str(
+            clean.get("path")
+            or clean.get("file_path")
+            or clean.get("source_path")
+            or clean.get("target")
+            or clean.get("contact")
+            or clean.get("contact_name")
+            or tool.name
+        )
+
+    def _has_valid_durable_approval(
+        self,
+        tool: BaseTool,
+        args: Dict[str, Any],
+        context: Optional[TaskContext] = None,
+        action: Optional[ToolCallRequest] = None,
+    ) -> bool:
+        """Checks whether an unexpired, payload-bound APPROVED record exists in ApprovalManager."""
+        task_id = (context.task_id if context else None) or (action.task_id if action else None)
+        if not task_id:
+            return False
+        ctx_meta = dict(getattr(context, "metadata", {}) or {}) if context else {}
+        act_meta = dict(getattr(action, "metadata", {}) or {}) if action else {}
+        merged_meta = {**ctx_meta, **act_meta}
+        eff_op = (action.operation if action else None) or (tool.name.split(".", 1)[1] if "." in tool.name else tool.name)
+        clean_params = {
+            k: v for k, v in (args or {}).items()
+            if not str(k).startswith("_") and k not in ("capability", "attempt_id")
+        }
+        eff_res = self._derive_canonical_resource_id(tool, clean_params)
+        try:
+            from security.approval_manager import (
+                get_approval_manager,
+                canonicalize_arguments,
+                compute_payload_sha256,
+            )
+            arg_digest = compute_payload_sha256(canonicalize_arguments(clean_params))
+            am = get_approval_manager()
+            explicit_id = merged_meta.get("approval_id")
+            if explicit_id:
+                rec = am.get_approval(explicit_id)
+                if (
+                    rec
+                    and rec.get("status") == "APPROVED"
+                    and rec.get("task_id") == task_id
+                    and rec.get("tool_name") == tool.name
+                    and rec.get("canonical_resource_id") == eff_res
+                    and rec.get("canonical_arg_digest") == arg_digest
+                    and rec.get("expires_at_utc", 0.0) >= time.time()
+                ):
+                    if rec.get("parent_task_id") and merged_meta.get("parent_task_id") and rec["parent_task_id"] != str(merged_meta["parent_task_id"]):
+                        return False
+                    if rec.get("step_id") and merged_meta.get("step_id") and rec["step_id"] != str(merged_meta["step_id"]):
+                        return False
+                    if rec.get("plan_id") and merged_meta.get("plan_id") and rec["plan_id"] != str(merged_meta["plan_id"]):
+                        return False
+                    if rec.get("plan_version") and merged_meta.get("plan_version") and str(rec["plan_version"]) != str(merged_meta["plan_version"]):
+                        return False
+                    sess = (context.session_id if context else None) or merged_meta.get("session_id")
+                    if rec.get("session_id") and sess and str(sess) != "default_session" and rec["session_id"] != str(sess):
+                        return False
+                    return True
+                return False
+            if hasattr(am, "find_valid_approved_approval"):
+                sess = (context.session_id if context else None) or merged_meta.get("session_id") or ""
+                explicit_sess = str(sess) if (sess and str(sess) != "default_session") else ""
+                return am.find_valid_approved_approval(
+                    task_id=task_id,
+                    tool_name=tool.name,
+                    operation=eff_op,
+                    canonical_resource_id=eff_res,
+                    canonical_arg_digest=arg_digest,
+                    parent_task_id=str(merged_meta.get("parent_task_id") or ""),
+                    step_id=str(merged_meta.get("step_id") or ""),
+                    plan_id=str(merged_meta.get("plan_id") or ""),
+                    plan_version=str(merged_meta.get("plan_version") or ""),
+                    session_id=explicit_sess,
+                ) is not None
+        except Exception:
+            return False
+        return False
+
     def _evaluate_permissions(
         self,
         tool: BaseTool,
@@ -835,11 +1223,15 @@ class ToolCallingLayer:
         """
         # Determine explicit confirmation status
         action_meta = getattr(action, "metadata", {}) if action else {}
+        ctx_meta = getattr(context, "metadata", {}) if context else {}
         action_args = getattr(action, "arguments", {}) if action else {}
         if not isinstance(action_meta, dict):
             action_meta = {}
+        if not isinstance(ctx_meta, dict):
+            ctx_meta = {}
         if not isinstance(action_args, dict):
             action_args = {}
+        is_orchestrated = bool((ctx_meta.get("parent_task_id") or action_meta.get("parent_task_id") or "").strip())
 
         is_confirmed = False
         task_id = (context.task_id if context else None) or (action.task_id if action else None)
@@ -849,14 +1241,11 @@ class ToolCallingLayer:
             if task_id:
                 if cm.is_action_confirmed(task_id, tool.name, args):
                     is_confirmed = True
-                elif is_confirmed and not cm.is_action_confirmed(task_id, tool.name, args):
-                    # Parameters changed after confirmation was recorded! Fresh confirmation required.
-                    logger.warning(
-                        f"[ToolCallingLayer] Parameters mutated for confirmed task '{task_id}' (tool={tool.name}). Fresh confirmation required."
-                    )
-                    is_confirmed = False
         except Exception:
             pass
+
+        if not is_confirmed:
+            is_confirmed = self._has_valid_durable_approval(tool, args, context, action)
 
         if not is_confirmed and context is not None and getattr(context, "capability", None) is not None:
             is_confirmed = True
@@ -873,6 +1262,13 @@ class ToolCallingLayer:
             if perm_res.risk == RiskLevel.DANGEROUS and ("Unrecognized" not in perm_res.reason or tool.permission_level == PermissionLevel.DANGEROUS):
                 if is_confirmed:
                     return {"allowed": True, "confirmation_required": True, "confirmed": True}
+                if is_orchestrated:
+                    return {
+                        "allowed": True,
+                        "confirmation_required": True,
+                        "confirmed": False,
+                        "prompt": f"Action {tool.name} requires explicit human approval: {perm_res.reason}",
+                    }
                 return {
                     "allowed": False,
                     "reason": f"Execution of dangerous action '{tool.name}' is blocked without explicit confirmation: {perm_res.reason}",
@@ -894,6 +1290,13 @@ class ToolCallingLayer:
         if tool.permission_level == PermissionLevel.DANGEROUS:
             if is_confirmed:
                 return {"allowed": True, "confirmation_required": True, "confirmed": True}
+            if is_orchestrated:
+                return {
+                    "allowed": True,
+                    "confirmation_required": True,
+                    "confirmed": False,
+                    "prompt": f"Dangerous action '{tool.name}' requires explicit human approval with parameters: {args}",
+                }
             return {
                 "allowed": False,
                 "reason": f"Execution of dangerous tool '{tool.name}' is blocked without explicit confirmation.",

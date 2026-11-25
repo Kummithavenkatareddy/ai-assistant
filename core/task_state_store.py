@@ -253,6 +253,13 @@ class TaskStateStore:
                     CREATE TABLE IF NOT EXISTS trusted_approvals (
                         approval_id             TEXT PRIMARY KEY,
                         task_id                 TEXT NOT NULL,
+                        parent_task_id          TEXT NOT NULL DEFAULT '',
+                        step_id                 TEXT NOT NULL DEFAULT '',
+                        plan_id                 TEXT NOT NULL DEFAULT '',
+                        plan_version            TEXT NOT NULL DEFAULT '',
+                        attempt_id              TEXT NOT NULL DEFAULT '',
+                        request_id              TEXT NOT NULL DEFAULT '',
+                        confirmation_id         TEXT NOT NULL DEFAULT '',
                         session_id              TEXT NOT NULL,
                         turn_id                 TEXT NOT NULL DEFAULT '',
                         agent_identity          TEXT NOT NULL,
@@ -266,6 +273,9 @@ class TaskStateStore:
                         risk_level              TEXT NOT NULL CHECK (risk_level IN ('SAFE', 'CONFIRMATION_REQUIRED', 'DANGEROUS')),
                         approval_method         TEXT CHECK (approval_method IS NULL OR approval_method IN ('UI_BUTTON', 'VOICE_AFFIRMATION', 'SYSTEM_POLICY')),
                         approved_by             TEXT,
+                        resolved_by             TEXT,
+                        resolved_at_utc         REAL,
+                        reason                  TEXT NOT NULL DEFAULT '',
                         status                  TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED', 'CLAIMED', 'CONSUMED', 'FAILED_EXECUTION', 'EXPIRED', 'REVOKED')),
                         process_instance_id     TEXT NOT NULL,
                         created_at_utc          REAL NOT NULL,
@@ -405,6 +415,27 @@ class TaskStateStore:
                         conn.execute("ALTER TABLE canonical_tasks ADD COLUMN waiting_since REAL")
                     if "resumable" not in ct_cols:
                         conn.execute("ALTER TABLE canonical_tasks ADD COLUMN resumable INTEGER NOT NULL DEFAULT 1")
+
+                    # Backward-compatible Phase 9D column migrations for trusted_approvals
+                    cur = conn.execute("PRAGMA table_info(trusted_approvals)")
+                    ta_cols = {r["name"] for r in cur.fetchall()}
+                    ta_new_cols = {
+                        "parent_task_id": "TEXT NOT NULL DEFAULT ''",
+                        "step_id": "TEXT NOT NULL DEFAULT ''",
+                        "plan_id": "TEXT NOT NULL DEFAULT ''",
+                        "plan_version": "TEXT NOT NULL DEFAULT ''",
+                        "attempt_id": "TEXT NOT NULL DEFAULT ''",
+                        "request_id": "TEXT NOT NULL DEFAULT ''",
+                        "confirmation_id": "TEXT NOT NULL DEFAULT ''",
+                        "resolved_by": "TEXT",
+                        "resolved_at_utc": "REAL",
+                        "reason": "TEXT NOT NULL DEFAULT ''",
+                    }
+                    for col_name, col_def in ta_new_cols.items():
+                        if col_name not in ta_cols:
+                            conn.execute(f"ALTER TABLE trusted_approvals ADD COLUMN {col_name} {col_def}")
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_ta_parent ON trusted_approvals(parent_task_id)")
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_ta_session ON trusted_approvals(session_id)")
                 except Exception as mig_err:
                     logger.debug(f"[TaskStateStore] Column migration notice: {mig_err}")
 

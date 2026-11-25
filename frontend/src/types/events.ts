@@ -87,6 +87,11 @@ export interface WebSocketEventMessage {
   status?: string;
   request_id?: string;
   session_id?: string;
+  approval_id?: string;
+  confirmation_id?: string;
+  outcome?: string;
+  message?: string;
+  error_code?: string;
   sample_rate?: number;
   channels?: number;
   encoding?: string;

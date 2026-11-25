@@ -557,12 +557,12 @@ class ConversationSession:
 
     def _handle_barge_in(self, trigger_frame: np.ndarray) -> None:
         """
-        Executes immediate, real-time barge-in interruption:
+        Executes immediate, real-time speech barge-in interruption:
         1. Transitions to INTERRUPTING.
         2. Emits VOICE_BARGE_IN_DETECTED.
-        3. Invalidates active generation and requests cooperative cancellation.
+        3. Invalidates active conversational generation and cancels speech-scoped token.
         4. Halts active TTS playback immediately.
-        5. Notifies active task execution of cancellation.
+        5. Leaves independent background tasks untouched (task cancellation is explicit).
         6. Preserves session continuity and transitions to TRANSCRIBING for the new turn.
         """
         old_state = self.state
@@ -598,14 +598,6 @@ class ConversationSession:
             interrupt_speech()
         except Exception as se:
             logger.debug(f"[ConversationSession] TTS interrupt error: {se}")
-
-        try:
-            from core.executive_agent import get_executive_agent
-            ea = get_executive_agent()
-            if hasattr(ea, "cancel_active_goal"):
-                ea.cancel_active_goal(reason="Barge-in interrupt")
-        except Exception:
-            pass
 
         pre_roll = [pre.copy() for pre in self.turn_manager.get_pre_roll()]
         self.turn_manager.reset()
@@ -762,7 +754,9 @@ class ConversationSession:
                 metadata=inter_meta,
             )
 
-            logger.info(f'[INPUT] UnifiedInputPipeline.submit(source="VOICE", text="{submission_text}", request_id="{req_id}")')
+            logger.info(
+                f'[INPUT] UnifiedInputPipeline.submit(source="VOICE", len={len(submission_text)}, request_id="{req_id}")'
+            )
             logger.info("[SESSION] ACTIVE_LISTENING -> PROCESSING")
             self._set_state(ConversationSessionState.PROCESSING)
             self._start_processing_watchdog()

@@ -150,6 +150,11 @@ VALID_TASK_TRANSITIONS["PARTIALLY_COMPLETED"] = set()
 VALID_TASK_TRANSITIONS["OUTCOME_UNKNOWN"] = {"VERIFYING", "WAITING_FOR_USER"}
 for _state in ("RUNNING", "VERIFYING", "RECOVERING"):
     VALID_TASK_TRANSITIONS[_state].update({"PARTIALLY_COMPLETED", "OUTCOME_UNKNOWN", "WAITING_FOR_USER"})
+VALID_TASK_TRANSITIONS[TaskStateEnum.WAITING_FOR_USER.value].update({
+    TaskStateEnum.RECOVERING.value,
+    TaskStateEnum.PARTIALLY_COMPLETED.value,
+    TaskStateEnum.OUTCOME_UNKNOWN.value,
+})
 
 
 def is_valid_task_transition(
@@ -186,6 +191,8 @@ CANONICAL_TO_GRAPH_STATUS_MAP: Dict[str, str] = {
     TaskStateEnum.FAILED.value: "FAILED",
     TaskStateEnum.CANCELLED.value: "CANCELLED",
     TaskStateEnum.EXPIRED.value: "TIMEOUT",
+    TaskStateEnum.PARTIALLY_COMPLETED.value: "PARTIALLY_COMPLETED",
+    TaskStateEnum.OUTCOME_UNKNOWN.value: "OUTCOME_UNKNOWN",
 }
 
 GRAPH_TO_CANONICAL_STATUS_MAP: Dict[str, str] = {
@@ -199,6 +206,8 @@ GRAPH_TO_CANONICAL_STATUS_MAP: Dict[str, str] = {
     "EXECUTING": TaskStateEnum.RUNNING.value,
     "VERIFYING": TaskStateEnum.VERIFYING.value,
     "COMPLETED": TaskStateEnum.COMPLETED.value,
+    "PARTIALLY_COMPLETED": TaskStateEnum.PARTIALLY_COMPLETED.value,
+    "OUTCOME_UNKNOWN": TaskStateEnum.OUTCOME_UNKNOWN.value,
     "FAILED": TaskStateEnum.FAILED.value,
     "CANCELLED": TaskStateEnum.CANCELLED.value,
     "SKIPPED": TaskStateEnum.COMPLETED.value,
@@ -216,6 +225,7 @@ CANONICAL_TO_ATTEMPT_STATUS_MAP: Dict[str, str] = {
     TaskStateEnum.FAILED.value: "FAILED",
     TaskStateEnum.CANCELLED.value: "FAILED",
     TaskStateEnum.EXPIRED.value: "TIMEOUT",
+    TaskStateEnum.OUTCOME_UNKNOWN.value: "OUTCOME_UNKNOWN",
 }
 
 # Mapping between Canonical TaskStateEnum and trusted_approvals status

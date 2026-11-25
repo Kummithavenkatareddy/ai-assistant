@@ -38,6 +38,8 @@ class TaskStatus(str, Enum):
     EXECUTING                = "EXECUTING"
     VERIFYING                = "VERIFYING"
     COMPLETED                = "COMPLETED"
+    PARTIALLY_COMPLETED      = "PARTIALLY_COMPLETED"
+    OUTCOME_UNKNOWN          = "OUTCOME_UNKNOWN"
     FAILED                   = "FAILED"
     CANCELLED                = "CANCELLED"
     SKIPPED                  = "SKIPPED"
@@ -50,12 +52,18 @@ class TaskStatus(str, Enum):
         """Returns True if this state is a terminal end state."""
         return self in (
             TaskStatus.COMPLETED,
+            TaskStatus.PARTIALLY_COMPLETED,
             TaskStatus.FAILED,
             TaskStatus.CANCELLED,
             TaskStatus.SKIPPED,
             TaskStatus.REJECTED,
             TaskStatus.TIMEOUT,
         )
+
+    @property
+    def is_settled(self) -> bool:
+        """Returns True if this step has finished its graph run (terminal or uncertain)."""
+        return self.is_terminal or self == TaskStatus.OUTCOME_UNKNOWN
 
     @property
     def is_active(self) -> bool:
@@ -129,6 +137,8 @@ LEGAL_TASK_TRANSITIONS: Dict[TaskStatus, Set[TaskStatus]] = {
     TaskStatus.EXECUTING: {
         TaskStatus.VERIFYING,
         TaskStatus.COMPLETED,
+        TaskStatus.PARTIALLY_COMPLETED,
+        TaskStatus.OUTCOME_UNKNOWN,
         TaskStatus.FAILED,
         TaskStatus.TIMEOUT,
         TaskStatus.CANCELLED,
@@ -136,11 +146,19 @@ LEGAL_TASK_TRANSITIONS: Dict[TaskStatus, Set[TaskStatus]] = {
     },
     TaskStatus.VERIFYING: {
         TaskStatus.COMPLETED,
+        TaskStatus.PARTIALLY_COMPLETED,
+        TaskStatus.OUTCOME_UNKNOWN,
         TaskStatus.FAILED,
+        TaskStatus.CANCELLED,
+    },
+    TaskStatus.OUTCOME_UNKNOWN: {
+        TaskStatus.VERIFYING,
+        TaskStatus.WAITING_FOR_CONFIRMATION,
         TaskStatus.CANCELLED,
     },
     # Terminal states have no further transitions
     TaskStatus.COMPLETED: set(),
+    TaskStatus.PARTIALLY_COMPLETED: set(),
     TaskStatus.FAILED: set(),
     TaskStatus.CANCELLED: set(),
     TaskStatus.SKIPPED: set(),

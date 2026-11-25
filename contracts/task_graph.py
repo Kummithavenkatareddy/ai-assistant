@@ -64,6 +64,8 @@ class TaskStatus(str, Enum):
     VERIFYING                = "VERIFYING"
     RECOVERING               = "RECOVERING"
     COMPLETED                = "COMPLETED"
+    PARTIALLY_COMPLETED      = "PARTIALLY_COMPLETED"
+    OUTCOME_UNKNOWN          = "OUTCOME_UNKNOWN"
     FAILED                   = "FAILED"
     CANCELLED                = "CANCELLED"
     SKIPPED                  = "SKIPPED"
@@ -72,6 +74,7 @@ class TaskStatus(str, Enum):
     def is_terminal(self) -> bool:
         return self in (
             TaskStatus.COMPLETED,
+            TaskStatus.PARTIALLY_COMPLETED,
             TaskStatus.FAILED,
             TaskStatus.CANCELLED,
             TaskStatus.SKIPPED,
@@ -173,11 +176,15 @@ LEGAL_TASK_TRANSITIONS: Dict[TaskStatus, Set[TaskStatus]] = {
         TaskStatus.WAITING_FOR_USER,
         TaskStatus.RECOVERING,
         TaskStatus.COMPLETED,
+        TaskStatus.PARTIALLY_COMPLETED,
+        TaskStatus.OUTCOME_UNKNOWN,
         TaskStatus.FAILED,
         TaskStatus.CANCELLED,
     },
     TaskStatus.VERIFYING: {
         TaskStatus.COMPLETED,
+        TaskStatus.PARTIALLY_COMPLETED,
+        TaskStatus.OUTCOME_UNKNOWN,
         TaskStatus.RECOVERING,
         TaskStatus.FAILED,
         TaskStatus.CANCELLED,
@@ -186,10 +193,18 @@ LEGAL_TASK_TRANSITIONS: Dict[TaskStatus, Set[TaskStatus]] = {
         TaskStatus.READY,
         TaskStatus.EXECUTING,
         TaskStatus.COMPLETED,
+        TaskStatus.PARTIALLY_COMPLETED,
+        TaskStatus.OUTCOME_UNKNOWN,
         TaskStatus.FAILED,
         TaskStatus.CANCELLED,
     },
+    TaskStatus.OUTCOME_UNKNOWN: {
+        TaskStatus.VERIFYING,
+        TaskStatus.WAITING_FOR_USER,
+        TaskStatus.CANCELLED,
+    },
     TaskStatus.COMPLETED: set(),
+    TaskStatus.PARTIALLY_COMPLETED: set(),
     TaskStatus.FAILED: set(),
     TaskStatus.CANCELLED: set(),
     TaskStatus.SKIPPED: set(),

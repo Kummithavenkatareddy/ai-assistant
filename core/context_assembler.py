@@ -35,7 +35,7 @@ import re
 import time
 import uuid
 import json
-from typing import Optional, Dict, Any, List, Set, Union
+from typing import Optional, Dict, Any, List, Set, Union, TYPE_CHECKING
 
 from logs.logger import logger
 from contracts.task_state import CanonicalTaskState, TaskStateEnum
@@ -51,7 +51,9 @@ from contracts.context import (
     RecoveryContext,
     DecisionContext,
 )
-from memory.layered_memory_manager import MemoryContextBundle
+
+if TYPE_CHECKING:
+    from memory.layered_memory_manager import MemoryContextBundle
 
 
 def _scope_element_id(obs_id: str, raw_id: str, index: int) -> str:

@@ -1731,17 +1731,17 @@ class TaskScheduler:
         # 4. Cancellation Bridge
         class TaskSchedulerCancellationToken(CancellationToken):
             def __init__(self, task_event: threading.Event, task_id_str: str):
-                super().__init__()
+                super().__init__(name=f"Task_{task_id_str}")
                 self._task_event = task_event
                 self._task_id_str = task_id_str
 
             @property
             def is_cancelled(self) -> bool:
-                return self._task_event.is_set() or self._cancelled.is_set()
+                return self._task_event.is_set() or super().is_cancelled
 
             @property
             def reason(self) -> str:
-                return self._reason or "User cancelled task"
+                return super().reason or "User cancelled task"
 
         harness_token = TaskSchedulerCancellationToken(task.cancellation_token, task.task_id)
 

@@ -121,38 +121,48 @@ class BaseTool(ABC):
                 if capability is None and isinstance(params, dict):
                     capability = params.get("_capability") or params.get("capability")
 
-            if capability is None and not subclass_handles_capability:
+            if capability is None:
                 from security.capability import MissingExecutionCapabilityError
                 raise MissingExecutionCapabilityError(
                     f"Operation '{self.name}' requires trusted authorization capability. Direct invocation or caller bypass rejected."
                 )
 
-            # If the subclass does NOT handle capability verification internally, BaseTool verifies it here
-            if not subclass_handles_capability and capability is not None:
-                signer = getattr(self, "signer", None)
-                if signer is None:
-                    from security.capability import get_capability_signer
-                    signer = get_capability_signer()
+            signer = getattr(self, "signer", None)
+            if signer is None:
+                from security.capability import get_capability_signer
+                signer = get_capability_signer()
 
-                from security.approval_manager import canonicalize_arguments, compute_payload_sha256
+            from security.approval_manager import canonicalize_arguments, compute_payload_sha256
 
-                clean_params = {k: v for k, v in params.items() if k not in ("_capability", "capability", "attempt_id")}
-                canonical_args = canonicalize_arguments(clean_params)
-                arg_digest = compute_payload_sha256(canonical_args)
+            clean_params = {k: v for k, v in params.items() if k not in ("_capability", "capability", "attempt_id")}
+            canonical_args = canonicalize_arguments(clean_params)
+            arg_digest = compute_payload_sha256(canonical_args)
 
-                eff_attempt_id = attempt_id or capability.attempt_id
-                eff_operation = operation or params.get("operation") or (self.name.split(".", 1)[1] if "." in self.name else self.name)
-                eff_resource_id = canonical_resource_id or capability.canonical_resource_id
+            default_sub_op = None
+            if subclass_handles_capability:
+                op_param = sig.parameters.get("operation")
+                if op_param is not None and op_param.default is not inspect.Parameter.empty:
+                    default_sub_op = op_param.default
 
-                signer.verify_capability(
-                    capability=capability,
-                    attempt_id=eff_attempt_id,
-                    tool_name=self.name,
-                    operation=eff_operation,
-                    canonical_resource_id=eff_resource_id,
-                    canonical_arg_digest=arg_digest,
-                    consume=True,
-                )
+            eff_attempt_id = attempt_id or capability.attempt_id
+            eff_operation = (
+                operation
+                or params.get("operation")
+                or default_sub_op
+                or (self.name.split(".", 1)[1] if "." in self.name else self.name)
+            )
+            eff_resource_id = canonical_resource_id or capability.canonical_resource_id
+
+            signer.verify_capability(
+                capability=capability,
+                attempt_id=eff_attempt_id,
+                tool_name=self.name,
+                operation=eff_operation,
+                canonical_resource_id=eff_resource_id,
+                canonical_arg_digest=arg_digest,
+                consume=(not subclass_handles_capability),
+                reserve=subclass_handles_capability,
+            )
 
         # 3. Safe or verified execution
         call_kwargs = {}
@@ -171,7 +181,19 @@ class BaseTool(ABC):
         for k, v in candidate_kwargs.items():
             if has_varkw or k in sig.parameters:
                 call_kwargs[k] = v
-        return self._do_execute(params, **call_kwargs)
+        try:
+            return self._do_execute(params, **call_kwargs)
+        finally:
+            if self.is_sensitive(params) and capability is not None:
+                signer = getattr(self, "signer", None)
+                if signer is None:
+                    from security.capability import get_capability_signer
+                    signer = get_capability_signer()
+                if hasattr(signer, "consume_capability"):
+                    signer.consume_capability(capability.capability_id)
+                else:
+                    with signer._lock:
+                        signer._consumed_capability_ids.add(capability.capability_id)
 
 
 

@@ -121,6 +121,33 @@ export const TaskList: React.FC<TaskListProps> = ({
             APPROVAL NEEDED
           </span>
         );
+      case "OUTCOME_UNKNOWN":
+        return (
+          <span className="flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded uppercase tracking-wider font-bold bg-amber-950/60 text-amber-300 border border-amber-700">
+            <AlertCircle className="w-2.5 h-2.5" />
+            OUTCOME UNKNOWN
+          </span>
+        );
+      case "PARTIALLY_COMPLETED":
+        return (
+          <span className="flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded uppercase tracking-wider font-bold bg-amber-950/50 text-amber-300 border border-amber-800">
+            PARTIAL
+          </span>
+        );
+      case "EXPIRED":
+        return (
+          <span className="flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded uppercase tracking-wider font-bold bg-graphite-850 text-amber-400 border border-amber-900">
+            EXPIRED
+          </span>
+        );
+      case "PAUSED":
+      case "WAITING_FOR_RESOURCE":
+      case "RECOVERING":
+        return (
+          <span className="flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded uppercase tracking-wider font-bold bg-graphite-850 text-sam-text-secondary border border-graphite-600">
+            {status}
+          </span>
+        );
       case "VERIFYING":
         return (
           <span className="flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded uppercase tracking-wider font-bold bg-graphite-850 text-muted-blue-300 border border-muted-blue-600">

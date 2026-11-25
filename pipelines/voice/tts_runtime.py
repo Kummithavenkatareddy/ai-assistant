@@ -105,6 +105,9 @@ class TTSRuntime:
         self._stop_event = threading.Event()
         self._running = True
         self._active_request_id: Optional[str] = None
+        self._last_request_id: Optional[str] = None
+        self._stream_generation: int = 0
+        self._interrupted_generations: set[int] = set()
         self._last_speech_time = 0.0
 
         self._audio_runtime = get_audio_runtime()
@@ -292,7 +295,10 @@ class TTSRuntime:
     def stop(self) -> None:
         """Interrupts ongoing synthesis and playback immediately."""
         self._stop_event.set()
-        req_id = self._active_request_id or "STOP"
+        with self._state_lock:
+            self._interrupted_generations.add(self._stream_generation)
+            self._stream_generation += 1
+            req_id = self._active_request_id or self._last_request_id or "STOP"
         logger.debug(f"[TTS][{req_id}][INTERRUPTED]")
 
         # Cancel frontend playback over WebSocket
@@ -330,7 +336,11 @@ class TTSRuntime:
                 continue
 
             req_id, raw_text, completed_evt = item
-            self._active_request_id = req_id
+            with self._state_lock:
+                self._active_request_id = req_id
+                self._last_request_id = req_id
+                self._stream_generation += 1
+                current_generation = self._stream_generation
             audio_test_id = _generate_audio_test_id()
             latency_request_id = _latency_request_by_tts.get(req_id)
             if latency_request_id:
@@ -431,6 +441,9 @@ class TTSRuntime:
                         request_id=req_id,
                         samples=samples,
                         sample_rate=sample_rate,
+                        should_abort=lambda gen=current_generation: (
+                            self._stop_event.is_set() or gen in self._interrupted_generations
+                        ),
                     )
 
                     if not sent:

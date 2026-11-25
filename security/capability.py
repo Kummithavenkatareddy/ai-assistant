@@ -12,7 +12,7 @@ import logging
 import secrets
 import threading
 import time
-from typing import Optional, Set
+from typing import Dict, Optional, Set
 import uuid
 
 logger = logging.getLogger(__name__)
@@ -94,6 +94,7 @@ class CapabilitySigner:
         self._master_secret = master_secret or secrets.token_bytes(32)
         self.default_ttl_seconds = default_ttl_seconds
         self._consumed_capability_ids: Set[str] = set()
+        self._reserved_capability_ids: Dict[str, int] = {}
         self._lock = threading.Lock()
 
     def compute_signature(self, payload: str) -> str:
@@ -158,11 +159,12 @@ class CapabilitySigner:
         canonical_arg_digest: str,
         task_id: Optional[str] = None,
         consume: bool = True,
+        reserve: bool = False,
     ) -> None:
         """
         Validates an ExecutionCapability against execution parameters, cryptographic signature,
-        expiration, and single-use constraints.
-        
+        expiration, and single-use / atomic execution-reservation constraints.
+
         Raises:
             MissingExecutionCapabilityError: If capability is None.
             ExpiredExecutionCapabilityError: If monotonic expiration window has passed.
@@ -223,14 +225,40 @@ class CapabilitySigner:
                 "Cryptographic verification failed: capability HMAC signature is invalid or tampered with."
             )
 
-        # 5. Single-use consumption verification (Replay prevention)
-        if consume:
-            with self._lock:
-                if capability.capability_id in self._consumed_capability_ids:
+        # 5. Atomic single-use reservation and consumption verification (Replay & race prevention)
+        current_tid = threading.get_ident()
+        with self._lock:
+            if capability.capability_id in self._consumed_capability_ids:
+                raise InvalidExecutionCapabilityError(
+                    f"Capability '{capability.capability_id}' has already been consumed (replay attack rejected)."
+                )
+            reserver_tid = self._reserved_capability_ids.get(capability.capability_id)
+            if reserve:
+                if reserver_tid is not None:
                     raise InvalidExecutionCapabilityError(
-                        f"Capability '{capability.capability_id}' has already been consumed (replay attack rejected)."
+                        f"Capability '{capability.capability_id}' is already reserved by an active execution (concurrent replay rejected)."
                     )
+                if consume:
+                    self._consumed_capability_ids.add(capability.capability_id)
+                else:
+                    self._reserved_capability_ids[capability.capability_id] = current_tid
+            elif consume:
+                if reserver_tid is not None and reserver_tid != current_tid:
+                    raise InvalidExecutionCapabilityError(
+                        f"Capability '{capability.capability_id}' is reserved by another execution thread."
+                    )
+                self._reserved_capability_ids.pop(capability.capability_id, None)
                 self._consumed_capability_ids.add(capability.capability_id)
+            elif reserver_tid is not None and reserver_tid != current_tid:
+                raise InvalidExecutionCapabilityError(
+                    f"Capability '{capability.capability_id}' is currently reserved for active execution."
+                )
+
+    def consume_capability(self, capability_id: str) -> None:
+        """Atomically promotes a reserved or verified capability to permanently consumed."""
+        with self._lock:
+            self._reserved_capability_ids.pop(capability_id, None)
+            self._consumed_capability_ids.add(capability_id)
 
 
 _CANONICAL_SIGNER: Optional[CapabilitySigner] = None

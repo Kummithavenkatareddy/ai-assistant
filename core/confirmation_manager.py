@@ -232,10 +232,28 @@ class ConfirmationManager:
         action_name: str,
         prompt_text: str,
         parameters: Dict[str, Any],
-        timeout: float = 30.0
+        timeout: float = 300.0,
+        existing_approval_id: Optional[str] = None,
+        session_id: str = "default_session",
+        parent_task_id: str = "",
+        step_id: str = "",
+        plan_id: str = "",
+        plan_version: str = "",
+        attempt_id: str = "",
+        risk_level: str = "CONFIRMATION_REQUIRED",
     ) -> PendingConfirmation:
-        """Registers a new pending confirmation for an active goal and creates PENDING approval in ApprovalManager."""
+        """Registers a pending confirmation for an active goal, linking an authoritative ApprovalManager record."""
         with self._lock:
+            if (
+                self._pending
+                and not self._pending.resolved
+                and not self._pending.is_expired
+                and self._pending.goal_id == goal_id
+                and self._pending.action_name == action_name
+                and (not existing_approval_id or self._pending.approval_id == existing_approval_id)
+            ):
+                return self._pending
+
             if self._pending and not self._pending.resolved and not self._pending.is_expired:
                 logger.warning(
                     f"[ConfirmationManager] Overwriting unresolved confirmation "
@@ -245,29 +263,35 @@ class ConfirmationManager:
                 self._pending.resolved = True
                 self._pending.event.set()
 
-            # Create PENDING record in authoritative ApprovalManager first
-            appr_id = None
-            try:
-                from security.approval_manager import get_approval_manager
-                mgr = get_approval_manager()
-                eff_op = action_name.split(".", 1)[1] if "." in action_name else action_name
-                clean_params = {k: v for k, v in parameters.items() if not str(k).startswith("_")}
-                eff_res = str(clean_params.get("path") or clean_params.get("file_path") or action_name)
-                appr_id = mgr.create_pending_approval(
-                    task_id=goal_id,
-                    session_id="default_session",
-                    turn_id="turn_0",
-                    agent_identity="ConfirmationManager",
-                    tool_name=action_name,
-                    operation=eff_op,
-                    canonical_resource_id=eff_res,
-                    arguments=clean_params,
-                    human_preview_text=prompt_text,
-                    risk_level="CONFIRMATION_REQUIRED",
-                    ttl_seconds=timeout,
-                )
-            except Exception as e:
-                logger.warning(f"[ConfirmationManager] Could not create pending approval in ApprovalManager: {e}")
+            # Reuse existing durable PENDING approval if provided, else create in ApprovalManager
+            appr_id = existing_approval_id
+            if not appr_id:
+                try:
+                    from security.approval_manager import get_approval_manager
+                    mgr = get_approval_manager()
+                    eff_op = action_name.split(".", 1)[1] if "." in action_name else action_name
+                    clean_params = {k: v for k, v in parameters.items() if not str(k).startswith("_")}
+                    eff_res = str(clean_params.get("path") or clean_params.get("file_path") or action_name)
+                    appr_id = mgr.create_pending_approval(
+                        task_id=goal_id,
+                        session_id=session_id or "default_session",
+                        turn_id="turn_0",
+                        agent_identity="ConfirmationManager",
+                        tool_name=action_name,
+                        operation=eff_op,
+                        canonical_resource_id=eff_res,
+                        arguments=clean_params,
+                        human_preview_text=prompt_text,
+                        risk_level=risk_level or "CONFIRMATION_REQUIRED",
+                        ttl_seconds=timeout,
+                        parent_task_id=parent_task_id,
+                        step_id=step_id,
+                        plan_id=plan_id,
+                        plan_version=plan_version,
+                        attempt_id=attempt_id,
+                    )
+                except Exception as e:
+                    logger.warning(f"[ConfirmationManager] Could not create pending approval in ApprovalManager: {e}")
 
             conf_id = str(uuid.uuid4())[:8]
             pending = PendingConfirmation(
@@ -283,7 +307,18 @@ class ConfirmationManager:
             logger.info(f"[CONFIRMATION] required action={action_name} prompt={prompt_text!r} approval_id={appr_id}")
             try:
                 from core.user_event_stream import emit_user_event
-                emit_user_event("CONFIRMATION_REQUIRED", prompt_text, {"confirmation_id": conf_id, "action": action_name, "approval_id": appr_id})
+                emit_user_event("CONFIRMATION_REQUIRED", prompt_text, {
+                    "confirmation_id": conf_id,
+                    "action": action_name,
+                    "approval_id": appr_id,
+                    "goal_id": goal_id,
+                    "parent_task_id": parent_task_id,
+                    "step_id": step_id,
+                    "plan_id": plan_id,
+                    "plan_version": plan_version,
+                    "risk_level": risk_level,
+                    "arguments": {k: v for k, v in (parameters or {}).items() if not str(k).startswith("_")},
+                })
             except Exception:
                 pass
             logger.debug(

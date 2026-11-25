@@ -589,11 +589,7 @@ class ConversationManager:
         except Exception:
             pass
         
-        # Intercept ExecutiveAgent control commands and confirmations
-        from core.executive_agent import get_executive_agent
-        exec_agent = get_executive_agent()
-        
-        # Intercept visual candidate selections if there's a pending visual ambiguity check
+        # Intercept canonical control commands and confirmations (no ExecutiveAgent bypass)
         if self.visual_candidates:
             from core.vision_manager import get_vision_manager
             from services.vision.ui_grounding import GroundedElement
@@ -618,14 +614,7 @@ class ConversationManager:
             if match_idx is not None:
                 selected_elem = candidates[match_idx]
                 self.visual_candidates = [] # clear candidates
-                
-                # Store selected target in ExecutiveAgent
-                exec_agent.last_visual_target = selected_elem.to_dict()
-                
-                # Check if executive agent was paused due to ambiguity
-                if exec_agent.goal_status == "PAUSED" and exec_agent.pending_question:
-                    exec_agent.pending_question = None
-                    exec_agent.resume_goal()
+                self.last_visual_target = selected_elem.to_dict()
                     
                 response = f"I've selected the '{selected_elem.label}' element ({selected_elem.type}) located on the {selected_elem.relative_position.replace('_', ' ').lower()}."
                 self.messages.append({"role": "user", "content": text})
@@ -643,12 +632,8 @@ class ConversationManager:
         conf_decision = conf_mgr.is_confirmation_phrase(lower_text)
 
         if conf_decision == "CONFIRMED":
-            has_waiting = any(g.status in ("PAUSED", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION") for g in exec_agent.goals.values())
-            if conf_mgr.has_pending() or has_waiting:
-                if conf_mgr.has_pending():
-                    conf_mgr.resolve_with_answer(text)
-                exec_agent.pending_question = None
-                exec_agent.resume_goal()
+            if conf_mgr.has_pending():
+                conf_mgr.resolve_with_answer(text)
                 response = "Okay, proceeding."
                 self.messages.append({"role": "user", "content": text})
                 self.messages.append({"role": "assistant", "content": response})
@@ -660,12 +645,15 @@ class ConversationManager:
                     "response": response
                 }
         elif conf_decision == "REJECTED":
-            has_active = any(g.status in ("PAUSED", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "RUNNING") for g in exec_agent.goals.values())
-            if conf_mgr.has_pending() or has_active:
-                if conf_mgr.has_pending():
-                    conf_mgr.resolve_with_answer(text)
-                exec_agent.pending_question = None
-                exec_agent.cancel_active_goal(reason="User rejected in conversation")
+            if conf_mgr.has_pending():
+                pending = conf_mgr.get_pending()
+                conf_mgr.resolve_with_answer(text)
+                if pending and pending.goal_id:
+                    try:
+                        from core.orchestrator import get_orchestrator
+                        get_orchestrator().cancel_task(pending.goal_id, reason="User rejected in conversation")
+                    except Exception:
+                        pass
                 response = "Okay, cancelled."
                 self.messages.append({"role": "user", "content": text})
                 self.messages.append({"role": "assistant", "content": response})
@@ -677,15 +665,26 @@ class ConversationManager:
                     "response": response
                 }
 
-        # Check target-specific pause/resume/cancel commands
+        # Check target-specific cancel commands via canonical Orchestrator / TaskStateStore
         if lower_text.startswith("cancel ") or lower_text.startswith("stop "):
             target_goal_text = lower_text[7:].strip() if lower_text.startswith("cancel ") else lower_text[5:].strip()
             if target_goal_text:
-                cancelled_names = exec_agent.cancel_goal(target_goal_text)
+                cancelled_names = []
+                try:
+                    from core.task_state_store import get_task_state_store
+                    from core.orchestrator import get_orchestrator
+                    store = get_task_state_store()
+                    orch = get_orchestrator()
+                    for ct in store.get_nonterminal_canonical_tasks():
+                        if target_goal_text in (ct.goal or "").lower() or target_goal_text == ct.task_id.lower():
+                            if orch.cancel_task(ct.task_id, reason="Cancelled via conversation command"):
+                                cancelled_names.append(ct.goal or ct.task_id)
+                except Exception:
+                    pass
                 if cancelled_names:
-                    response = f"I've cancelled the goal: {', '.join(cancelled_names)}."
+                    response = f"I've cancelled the task: {', '.join(cancelled_names)}."
                 else:
-                    response = f"I couldn't find any goals matching '{target_goal_text}'."
+                    response = f"I couldn't find any active tasks matching '{target_goal_text}'."
                 self.messages.append({"role": "user", "content": text})
                 self.messages.append({"role": "assistant", "content": response})
                 self.last_user_message = text
@@ -693,35 +692,14 @@ class ConversationManager:
                 self.save_state()
                 return {"classification": "CHAT", "response": response}
 
-        if lower_text.startswith("pause "):
-            target_goal_text = lower_text[6:].strip()
-            if target_goal_text:
-                paused_names = exec_agent.pause_goal(target_goal_text)
-                if paused_names:
-                    response = f"I've paused the goal: {', '.join(paused_names)}."
-                else:
-                    response = f"I couldn't find any goals matching '{target_goal_text}'."
-                self.messages.append({"role": "user", "content": text})
-                self.messages.append({"role": "assistant", "content": response})
-                self.last_user_message = text
-                self.last_assistant_message = response
-                self.save_state()
-                return {"classification": "CHAT", "response": response}
-
-        if lower_text.startswith("resume "):
-            target_goal_text = lower_text[7:].strip()
-            if target_goal_text:
-                resumed_names = exec_agent.resume_goal(target_goal_text)
-                if resumed_names:
-                    response = f"I've resumed the goal: {', '.join(resumed_names)}."
-                else:
-                    response = f"I couldn't find any goals matching '{target_goal_text}'."
-                self.messages.append({"role": "user", "content": text})
-                self.messages.append({"role": "assistant", "content": response})
-                self.last_user_message = text
-                self.last_assistant_message = response
-                self.save_state()
-                return {"classification": "CHAT", "response": response}
+        if lower_text.startswith("pause ") or lower_text.startswith("resume "):
+            response = "Live pause and resume control for tasks is handled through canonical task controls."
+            self.messages.append({"role": "user", "content": text})
+            self.messages.append({"role": "assistant", "content": response})
+            self.last_user_message = text
+            self.last_assistant_message = response
+            self.save_state()
+            return {"classification": "CHAT", "response": response}
 
         if lower_text in ("pause goal", "pause execution", "pause sam", "pause"):
             paused_names = exec_agent.pause_goal()

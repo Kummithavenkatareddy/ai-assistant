@@ -21,18 +21,20 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from contracts.action_result import ActionResult, ExecutionStatus
+from contracts.action_schema import ToolCallRequest
 from contracts.task_state import FailureClassification
-from execution.tools.request import ToolCallRequest
 
 
 class ExecutionOutcome(str, Enum):
     """
     Explicit execution outcome states.
-    CRITICAL: OUTCOME_UNKNOWN must NEVER be collapsed into FAILED or SUCCEEDED.
+    CRITICAL: OUTCOME_UNKNOWN must NEVER be collapsed into FAILED or SUCCEEDED,
+    and WAITING_FOR_CONFIRMATION must NEVER be collapsed into FAILED.
     """
     SUCCEEDED = "SUCCEEDED"
     FAILED = "FAILED"
     OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
+    WAITING_FOR_CONFIRMATION = "WAITING_FOR_CONFIRMATION"
 
 
 def _utc_now_iso() -> str:
@@ -167,19 +169,32 @@ class StepExecutionReport(BaseModel):
         if self.outcome == ExecutionOutcome.SUCCEEDED:
             status = ExecutionStatus.SUCCESS
             success = True
+            verif_status = ""
+        elif self.outcome == ExecutionOutcome.WAITING_FOR_CONFIRMATION:
+            status = ExecutionStatus.WAITING_FOR_CONFIRMATION
+            success = False
+            verif_status = "CONFIRMATION_REQUIRED"
         elif self.outcome == ExecutionOutcome.OUTCOME_UNKNOWN:
             status = ExecutionStatus.OUTCOME_UNKNOWN
             success = False
+            verif_status = ""
         else:
             status = ExecutionStatus.FAILURE
             success = False
+            verif_status = ""
 
         res = ActionResult(
             success=success,
             action=self.tool_name,
+            message=self.error_message or (
+                "Awaiting human approval"
+                if self.outcome == ExecutionOutcome.WAITING_FOR_CONFIRMATION
+                else f"Step {self.step_id} {self.outcome.value}"
+            ),
             data=self.result_data or {},
             error=self.error_message,
             execution_status=status,
+            verification_status=verif_status,
             error_code=self.error_code,
             duration_ms=self.duration_seconds * 1000.0,
             metadata={
@@ -202,19 +217,37 @@ class StepExecutionReport(BaseModel):
         attempt_id: str,
         duration_seconds: float = 0.0,
     ) -> StepExecutionReport:
-        """Adapts an ActionResult to StepExecutionReport, preserving OUTCOME_UNKNOWN."""
+        """Adapts an ActionResult to StepExecutionReport, preserving OUTCOME_UNKNOWN and WAITING_FOR_CONFIRMATION."""
         raw_status = action_result.get("execution_status")
+        if hasattr(raw_status, "value"):
+            raw_status = raw_status.value
+        raw_status_str = str(raw_status or "").upper()
+        alt_status = action_result.get("status")
+        if hasattr(alt_status, "value"):
+            alt_status = alt_status.value
+        alt_status_str = str(alt_status or "").upper()
+        err_code_raw = str(action_result.get("error_code") or "").upper()
+
+        is_waiting = (
+            raw_status_str in (ExecutionStatus.WAITING_FOR_CONFIRMATION.value, "WAITING_USER")
+            or alt_status_str in (ExecutionStatus.WAITING_FOR_CONFIRMATION.value, "WAITING_USER")
+            or err_code_raw == "CONFIRMATION_REQUIRED"
+        )
+
         # Support both property and method forms of ActionResult
         is_unknown_prop = getattr(action_result, "is_outcome_unknown", False)
         is_unknown = (
             raw_status == ExecutionStatus.OUTCOME_UNKNOWN
+            or raw_status_str == ExecutionStatus.OUTCOME_UNKNOWN.value
             or (is_unknown_prop() if callable(is_unknown_prop) else bool(is_unknown_prop))
         )
 
         is_succ_prop = getattr(action_result, "is_success", False)
-        is_succ = is_succ_prop() if callable(is_succ_prop) else bool(is_succ_prop)
+        is_succ = (is_succ_prop() if callable(is_succ_prop) else bool(is_succ_prop)) and not is_waiting and not is_unknown
 
-        if is_unknown:
+        if is_waiting:
+            outcome = ExecutionOutcome.WAITING_FOR_CONFIRMATION
+        elif is_unknown:
             outcome = ExecutionOutcome.OUTCOME_UNKNOWN
         elif is_succ:
             outcome = ExecutionOutcome.SUCCEEDED
@@ -233,10 +266,12 @@ class StepExecutionReport(BaseModel):
         resolved_tool_name = act_type() if callable(act_type) else (act_type or action_result.get("action") or action_result.get("tool_name") or "")
 
         err_msg_prop = getattr(action_result, "error_message", None)
-        resolved_err_msg = err_msg_prop() if callable(err_msg_prop) else (err_msg_prop or action_result.get("error"))
+        resolved_err_msg = err_msg_prop() if callable(err_msg_prop) else (err_msg_prop or action_result.get("error") or action_result.get("message"))
 
         err_cd_prop = getattr(action_result, "error_code", None)
         resolved_err_cd = err_cd_prop() if callable(err_cd_prop) else (err_cd_prop or action_result.get("error_code"))
+        if is_waiting and not resolved_err_cd:
+            resolved_err_cd = "CONFIRMATION_REQUIRED"
 
         return cls(
             task_id=task_id,

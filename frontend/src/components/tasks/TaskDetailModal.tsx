@@ -129,13 +129,33 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                 </div>
               </div>
 
-              {/* Error Box if Failed */}
-              {detail?.status === "FAILED" && (
+              {/* Status-Specific Attention Banners */}
+              {detail?.status === "WAITING_FOR_USER" && (
+                <div className="p-3 bg-status-warning-bg border border-status-warning-border rounded text-xs font-mono text-amber-300 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-bold">Awaiting Human Approval: </span>
+                    {formatConversationContent(detail?.waiting_reason || detail?.pending_question || "Action paused pending user authorization")}
+                  </div>
+                </div>
+              )}
+
+              {detail?.status === "OUTCOME_UNKNOWN" && (
+                <div className="p-3 bg-amber-950/50 border border-amber-700 rounded text-xs font-mono text-amber-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-bold">Outcome Uncertain: </span>
+                    Execution outcome could not be confirmed safely; blind retry blocked pending reconciliation.
+                  </div>
+                </div>
+              )}
+
+              {(detail?.status === "FAILED" || detail?.status === "PARTIALLY_COMPLETED" || detail?.status === "EXPIRED") && (
                 <div className="p-3 bg-status-error-bg border border-status-error-border rounded text-xs font-mono text-rose-300 flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
                   <div>
-                    <span className="font-bold">Execution Error: </span>
-                    {formatConversationContent(detail?.failure_reason || "Deterministic task execution failed")}
+                    <span className="font-bold">{detail?.status === "PARTIALLY_COMPLETED" ? "Partial Execution: " : detail?.status === "EXPIRED" ? "Approval Expired: " : "Execution Error: "}</span>
+                    {formatConversationContent(detail?.failure_reason || detail?.waiting_reason || "Deterministic task execution stopped")}
                   </div>
                 </div>
               )}

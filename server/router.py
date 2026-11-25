@@ -105,47 +105,47 @@ def submit_command(cmd: CommandRequest) -> CommandResponse:
 
 
 @router.get("/api/approvals/pending", response_model=List[ApprovalItem], dependencies=[Depends(verify_token)])
-def get_pending_approvals() -> List[ApprovalItem]:
+def get_pending_approvals(
+    session_id: Optional[str] = Query(None, description="Optional session filter"),
+    parent_task_id: Optional[str] = Query(None, description="Optional parent task filter"),
+) -> List[ApprovalItem]:
     """
     Retrieves the list of active operations currently awaiting human approval.
     Authoritatively backed by ApprovalManager (SQLite trusted_approvals).
+    Only exposes UI-safe fields (never capabilities, signatures, or secrets).
     """
     items: List[ApprovalItem] = []
-    from security.approval_manager import get_approval_manager
+    from security.approval_manager import ApprovalManager, get_approval_manager
     am = get_approval_manager()
-    pending_approvals = am.list_pending_approvals()
+    try:
+        am.expire_overdue_approvals()
+    except Exception:
+        pass
+    pending_approvals = am.list_pending_approvals(session_id=session_id, parent_task_id=parent_task_id)
 
     cm = get_confirmation_manager()
     pending_cm = cm.get_pending()
 
     for app in pending_approvals:
-        conf_id = None
-        if pending_cm and pending_cm.approval_id == app["approval_id"]:
+        conf_id = app.get("confirmation_id") or None
+        if not conf_id and pending_cm and pending_cm.approval_id == app["approval_id"]:
             conf_id = pending_cm.confirmation_id
-        elif pending_cm and pending_cm.goal_id == app["task_id"] and pending_cm.action_name == app["tool_name"]:
+        elif not conf_id and pending_cm and pending_cm.goal_id == app["task_id"] and pending_cm.action_name == app["tool_name"]:
             conf_id = pending_cm.confirmation_id
 
-        created_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(app["created_at_utc"]))
-        expires_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(app["expires_at_utc"])) if app.get("expires_at_utc") else None
-
-        items.append(
-            ApprovalItem(
-                approval_id=app["approval_id"],
-                confirmation_id=conf_id,
-                task_id=app["task_id"],
-                tool_name=app["tool_name"],
-                operation=app["operation"],
-                arguments=app.get("arguments") or {},
-                human_preview_text=app["human_preview_text"] or f"Authorize {app['tool_name']}",
-                risk_level=app["risk_level"],
-                status=app["status"],
-                created_at_utc=created_iso,
-                expires_at_utc=expires_iso,
-            )
-        )
+        pub = ApprovalManager.to_public_approval_dict(app)
+        if conf_id and not pub.get("confirmation_id"):
+            pub["confirmation_id"] = conf_id
+        if not pub.get("human_preview_text"):
+            pub["human_preview_text"] = f"Authorize {app['tool_name']}"
+        items.append(ApprovalItem(**pub))
 
     # Include in-flight confirmation if not yet in SQLite items
     if pending_cm and not any(it.approval_id == (pending_cm.approval_id or pending_cm.confirmation_id) for it in items):
+        safe_cm_args = {
+            k: v for k, v in (pending_cm.parameters or {}).items()
+            if not str(k).startswith("_") and k not in ("capability", "signature", "secret", "token")
+        }
         items.append(
             ApprovalItem(
                 approval_id=(pending_cm.approval_id or pending_cm.confirmation_id or "pending_1"),
@@ -153,7 +153,7 @@ def get_pending_approvals() -> List[ApprovalItem]:
                 task_id=pending_cm.goal_id,
                 tool_name=pending_cm.action_name,
                 operation=pending_cm.action_name.split(".", 1)[-1] if "." in pending_cm.action_name else pending_cm.action_name,
-                arguments=pending_cm.parameters or {},
+                arguments=safe_cm_args,
                 human_preview_text=pending_cm.prompt_text or f"Authorize {pending_cm.action_name}",
                 risk_level=getattr(pending_cm, "risk_level", "CONFIRMATION_REQUIRED"),
                 status="PENDING",
@@ -168,16 +168,9 @@ def get_pending_approvals() -> List[ApprovalItem]:
 def resolve_approval(req: ApprovalResolutionRequest) -> ApprovalResolutionResponse:
     """
     Authoritatively records the human operator's decision (APPROVED / REJECTED)
-    in ApprovalManager and unblocks the pending task.
+    via the canonical Orchestrator control plane and triggers safe resumption or rejection.
     """
-    from security.approval_manager import (
-        get_approval_manager,
-        ApprovalNotFoundError,
-        ApprovalExpiredError,
-        ProcessInstanceMismatchError,
-        InvalidApprovalStateError,
-        SecurityViolationError,
-    )
+    from core.orchestrator import get_orchestrator
 
     decision = req.decision.upper().strip()
     if decision not in ("APPROVED", "REJECTED"):
@@ -189,7 +182,7 @@ def resolve_approval(req: ApprovalResolutionRequest) -> ApprovalResolutionRespon
     cm = get_confirmation_manager()
     pending = cm.get_pending()
 
-    # Determine authoritative approval_id
+    # Determine authoritative approval_id when omitted
     appr_id = req.approval_id
     if not appr_id and req.confirmation_id:
         if pending and pending.confirmation_id == req.confirmation_id:
@@ -197,49 +190,86 @@ def resolve_approval(req: ApprovalResolutionRequest) -> ApprovalResolutionRespon
     if not appr_id and pending:
         appr_id = pending.approval_id
 
-    if not appr_id:
+    if not appr_id and not req.confirmation_id:
         return ApprovalResolutionResponse(
             success=False,
             message="No active confirmation pending on server.",
             approval_id=req.approval_id,
             status="NOT_FOUND",
+            error_code="APPROVAL_NOT_FOUND",
         )
 
-    # 1. Authoritatively record decision in ApprovalManager first
-    am = get_approval_manager()
-    try:
-        am.record_human_decision(
-            approval_id=appr_id,
-            decision=decision,
-            user_id=req.user_id,
-            approved_arguments=req.approved_arguments,
-        )
-    except ApprovalNotFoundError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except ApprovalExpiredError as e:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
-    except ProcessInstanceMismatchError as e:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
-    except InvalidApprovalStateError as e:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
-    except (SecurityViolationError, ValueError) as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-
-    # 2. Only on authoritative success, unblock ConfirmationManager and PendingInteractionManager
-    outcome = "CONFIRMED" if decision == "APPROVED" else "REJECTED"
-    cm.resolve_explicit(outcome, reason=f"REST_API_{outcome}", approval_id=appr_id)
-
-    pim = get_pending_interaction_manager()
-    pi = pim.get_active()
-    if pi:
-        pi.resolved = True
-        pi.status = outcome
-
-    return ApprovalResolutionResponse(
-        success=True,
-        message=f"Approval decision '{decision}' recorded successfully.",
+    res = get_orchestrator().resolve_approval(
+        decision=decision,
         approval_id=appr_id,
+        confirmation_id=req.confirmation_id,
+        user_id=req.user_id,
+        session_id=req.session_id,
+        parent_task_id=req.parent_task_id,
+        plan_id=req.plan_id,
+        plan_version=req.plan_version,
+        approved_arguments=req.approved_arguments,
+        approval_method="UI_BUTTON",
+        reason=req.reason,
+    )
+
+    err_code = res.get("error_code")
+    if err_code == "APPROVAL_NOT_FOUND":
+        # Check PendingInteractionManager fallback for legacy clarification dialogs
+        pim = get_pending_interaction_manager()
+        pi = pim.get_active()
+        if pi and (not req.confirmation_id or pi.interaction_id == req.confirmation_id):
+            outcome = "CONFIRMED" if decision == "APPROVED" else "REJECTED"
+            pi.resolved = True
+            pi.status = outcome
+            return ApprovalResolutionResponse(
+                success=True,
+                message=f"Pending interaction {decision.lower()}.",
+                approval_id=pi.interaction_id,
+                status=outcome,
+            )
+        if req.approval_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=res.get("message", "Approval not found."))
+        return ApprovalResolutionResponse(
+            success=False,
+            message="No active confirmation pending on server.",
+            approval_id=req.approval_id,
+            status="NOT_FOUND",
+            error_code="APPROVAL_NOT_FOUND",
+        )
+
+    if not res.get("success") and not res.get("idempotent"):
+        if err_code in (
+            "APPROVAL_EXPIRED",
+            "ProcessInstanceMismatchError",
+            "InvalidApprovalStateError",
+            "CONFLICTING_DECISION",
+            "SESSION_MISMATCH",
+            "PARENT_TASK_MISMATCH",
+            "PLAN_MISMATCH",
+            "PLAN_VERSION_MISMATCH",
+            "STALE_PLAN_VERSION",
+            "ALREADY_IN_FLIGHT_OR_CONSUMED",
+            "PARENT_CANCELLED",
+            "PARENT_COMPLETED",
+            "PARENT_FAILED",
+        ):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=res.get("message", "Approval conflict."))
+        if err_code in ("ApprovalBindingMismatchError", "SecurityViolationError", "INVALID_DECISION"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=res.get("message", "Invalid approval resolution."))
+
+    outcome = "CONFIRMED" if res.get("status") == "APPROVED" else str(res.get("status") or decision)
+    return ApprovalResolutionResponse(
+        success=bool(res.get("success", False)),
+        message=str(res.get("message") or f"Approval decision '{decision}' processed."),
+        approval_id=res.get("approval_id") or appr_id,
         status=outcome,
+        task_id=res.get("task_id"),
+        parent_task_id=res.get("parent_task_id"),
+        step_id=res.get("step_id"),
+        resumed=bool(res.get("resumed", False)),
+        idempotent=bool(res.get("idempotent", False)),
+        error_code=err_code,
     )
 
 
@@ -251,10 +281,12 @@ def get_telemetry() -> SystemTelemetryResponse:
     mem = psutil.virtual_memory()
     disk = psutil.disk_usage(".")
 
-    from core.task_scheduler import get_task_scheduler
-    scheduler = get_task_scheduler()
-    active_count = len(scheduler.active_tasks) if hasattr(scheduler, "active_tasks") else 0
-    completed_count = len(scheduler.completed_tasks) if hasattr(scheduler, "completed_tasks") else 0
+    from core.task_state_store import get_task_state_store
+    store = get_task_state_store()
+    active_count = len(store.get_nonterminal_canonical_tasks())
+    completed_count = len(store.list_canonical_tasks(status="COMPLETED", limit=500)) + len(
+        store.list_canonical_tasks(status="PARTIALLY_COMPLETED", limit=500)
+    )
 
     return SystemTelemetryResponse(
         cpu_percent=psutil.cpu_percent(interval=None),
@@ -562,29 +594,29 @@ def get_task_detail(task_id: str) -> TaskDetailResponse:
     Returns full details for a task from TaskStateStore.
     """
     from core.task_state_store import get_task_state_store
-    from core.task_scheduler import get_task_scheduler
+    from core.orchestrator import get_orchestrator
 
     store = get_task_state_store()
     t = store.get_canonical_task(task_id)
     if not t:
-        scheduler = get_task_scheduler()
-        s_task = scheduler._tasks.get(task_id) if hasattr(scheduler, "_tasks") else None
+        sched = get_orchestrator().get_scheduler()
+        s_task = sched.inspect_task(task_id) if hasattr(sched, "inspect_task") else None
         if not s_task:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found.")
-        duration = round(time.time() - s_task.created_at, 2)
+        duration = round(time.time() - s_task.created_at, 2) if getattr(s_task, "created_at", None) else None
         return TaskDetailResponse(
             task_id=s_task.task_id,
             session_id=s_task.session_id or "default_session",
             conversation_id="",
-            goal=s_task.command or "Executing task",
-            intent=s_task.intent,
+            goal=getattr(s_task, "goal", "") or getattr(s_task, "command", "") or "Executing task",
+            intent="",
             status=s_task.status.value if hasattr(s_task.status, "value") else str(s_task.status),
-            priority=s_task.priority.name if hasattr(s_task.priority, "name") else str(s_task.priority),
-            active_agent=s_task.agent_id,
-            active_tool=s_task.current_action,
-            created_at=s_task.created_at,
-            updated_at=s_task.last_progress_at or s_task.created_at,
-            completed_at=s_task.completed_at,
+            priority=str(getattr(s_task, "priority", "NORMAL")),
+            active_agent=None,
+            active_tool=getattr(s_task, "tool_name", None),
+            created_at=getattr(s_task, "created_at", time.time()),
+            updated_at=getattr(s_task, "completed_at", None) or getattr(s_task, "created_at", time.time()),
+            completed_at=getattr(s_task, "completed_at", None),
             duration_seconds=duration,
             variables={},
             checkpoints=[],
@@ -653,24 +685,23 @@ def cancel_task_endpoint(
     req: Optional[CancelTaskRequest] = None,
 ) -> TaskCancelResponse:
     """
-    Authoritatively cancels a task via TaskScheduler.
+    Authoritatively cancels a task through the canonical Orchestrator.
     """
-    from core.task_scheduler import get_task_scheduler
-    from core.task_state_store import get_task_state_store
+    from core.orchestrator import get_orchestrator
 
     reason = req.reason if req and req.reason else "Cancelled by user via desktop UI"
-    scheduler = get_task_scheduler()
-    cancelled = scheduler.cancel_task(task_id, reason=reason)
-
-    store = get_task_state_store()
-    c_task = store.get_canonical_task(task_id)
-    new_status = c_task.status if c_task else ("CANCELLED" if cancelled else "NOT_FOUND")
+    session_id = getattr(req, "session_id", None) if req else None
+    result = get_orchestrator().cancel_task_detailed(
+        task_id,
+        reason=reason,
+        session_id=session_id,
+    )
 
     return TaskCancelResponse(
         task_id=task_id,
-        success=cancelled,
-        message=f"Task cancellation {'succeeded' if cancelled else 'ignored or already terminal'}.",
-        status=new_status,
+        success=bool(result.get("success", False)),
+        message=result.get("message", "Cancellation processed."),
+        status=result.get("status", "UNKNOWN"),
     )
 
 

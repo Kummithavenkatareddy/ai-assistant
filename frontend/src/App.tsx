@@ -170,7 +170,8 @@ export const App: React.FC = () => {
       msg.type === "VOICE_BARGE_IN_DETECTED" ||
       msg.type === "VOICE_RESPONSE_INTERRUPTED"
     ) {
-      audioPlaybackManager.stopPlayback("INTERRUPTED");
+      const reqId = msg.request_id || msg.data?.request_id || undefined;
+      audioPlaybackManager.stopPlayback("INTERRUPTED", reqId);
       return;
     }
 
@@ -223,7 +224,7 @@ export const App: React.FC = () => {
           return [...snapshotItems, ...prev.filter((p) => !snapshotItems.some((si) => si.event_id === p.event_id))];
         });
       }
-      if (Array.isArray(msg.pending_approvals) && msg.pending_approvals.length > 0) {
+      if (Array.isArray(msg.pending_approvals)) {
         setPendingApprovals(msg.pending_approvals);
       }
       return;
@@ -310,9 +311,13 @@ export const App: React.FC = () => {
       if (userPayload.type === "CONFIRMATION_REQUIRED") {
         const confMeta = userPayload.metadata || {};
         const approvalItem: PendingApproval = {
-          approval_id: confMeta.confirmation_id || msg.event_id || `appr_${Date.now()}`,
+          approval_id: confMeta.approval_id || confMeta.confirmation_id || msg.event_id || `appr_${Date.now()}`,
           confirmation_id: confMeta.confirmation_id,
           task_id: confMeta.goal_id || msg.task_id,
+          parent_task_id: confMeta.parent_task_id || null,
+          step_id: confMeta.step_id || null,
+          plan_id: confMeta.plan_id || null,
+          plan_version: confMeta.plan_version || null,
           tool_name: confMeta.action || msg.tool_name || "system.action",
           operation: confMeta.action?.split(".").pop() || "execute",
           arguments: confMeta.arguments || {},
@@ -329,10 +334,26 @@ export const App: React.FC = () => {
         setTaskRefreshTrigger((prev) => prev + 1);
       }
     } else if (msg.type === "APPROVAL_RESOLVED") {
-      const resolvedId = msg.data?.approval_id || msg.data?.confirmation_id;
+      const resolvedId = msg.data?.approval_id || msg.approval_id || msg.data?.confirmation_id || msg.confirmation_id;
       setPendingApprovals((prev) =>
         prev.filter((p) => p.approval_id !== resolvedId && p.confirmation_id !== resolvedId)
       );
+      setIsResolving(false);
+      checkPendingApprovals();
+      setTaskRefreshTrigger((prev) => prev + 1);
+    } else if (msg.type === "APPROVAL_ERROR") {
+      const failedId = msg.approval_id || msg.data?.approval_id;
+      setIsResolving(false);
+      if (failedId) {
+        setPendingApprovals((prev) =>
+          prev.map((p) =>
+            p.approval_id === failedId
+              ? { ...p, status: "PENDING", resolvingDecision: undefined, reason: msg.message }
+              : p
+          )
+        );
+      }
+      checkPendingApprovals();
       setTaskRefreshTrigger((prev) => prev + 1);
     } else if (
       msg.type.startsWith("TASK_") ||
@@ -487,22 +508,28 @@ export const App: React.FC = () => {
     decision: "APPROVED" | "REJECTED",
     approval: PendingApproval
   ) => {
+    if (approval.status !== "PENDING") return;
     setIsResolving(true);
+    setPendingApprovals((prev) =>
+      prev.map((p) =>
+        p.approval_id === approval.approval_id
+          ? { ...p, status: "SUBMITTED", resolvingDecision: decision }
+          : p
+      )
+    );
 
     sendMessage({
       type: "RESOLVE_APPROVAL",
       decision,
       approval_id: approval.approval_id,
       confirmation_id: approval.confirmation_id,
+      session_id: approval.session_id || undefined,
+      parent_task_id: approval.parent_task_id || undefined,
+      plan_id: approval.plan_id || undefined,
+      plan_version: approval.plan_version || undefined,
       user_id: "desktop_user",
       approved_arguments: approval.arguments,
     });
-
-    // Remove from local pending
-    setPendingApprovals((prev) =>
-      prev.filter((p) => p.approval_id !== approval.approval_id)
-    );
-    setIsResolving(false);
   };
 
   // Derive authentic Voice State
@@ -533,7 +560,7 @@ export const App: React.FC = () => {
   const { tasks: activityTasks, synchronized } = useTaskActivity(status === "CONNECTED");
   const orbPresentation = useMemo(() => selectOrbPresentation({
     tasks: activityTasks, connected: status === "CONNECTED", synchronized,
-    approvalTaskIds: pendingApprovals.map(a => a.task_id),
+    approvalTaskIds: pendingApprovals.filter(a => a.status === "PENDING").map(a => a.task_id),
     // Root tasks represent user-facing requests; child steps remain visible separately.
     foregroundTaskId: [...activityTasks].filter(t => !t.parent_task_id &&
       !["COMPLETED", "FAILED", "CANCELLED", "EXPIRED", "PARTIALLY_COMPLETED"].includes(t.status))

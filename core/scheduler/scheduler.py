@@ -155,6 +155,23 @@ class DeterministicScheduler(IScheduler):
             graph.validate()
 
             graph_id = graph.graph_id
+            # WP0: Never admit work belonging to a cancelled or terminal parent task.
+            try:
+                from core.task_state_store import TaskStateStore
+                store = TaskStateStore.get_instance()
+                parent_ids = {t.parent_task_id for t in graph.get_all_tasks() if getattr(t, "parent_task_id", None)}
+                for pid in parent_ids:
+                    pstate = store.get_canonical_task(pid)
+                    if pstate and pstate.status in ("CANCELLED", "FAILED", "COMPLETED", "EXPIRED", "PARTIALLY_COMPLETED"):
+                        return ScheduleResult(
+                            graph_id=graph_id,
+                            status="REJECTED",
+                            accepted=False,
+                            error=f"Parent task '{pid}' is already {pstate.status}.",
+                        )
+            except Exception as pid_err:
+                logger.debug(f"[DeterministicScheduler] Parent guard check note: {pid_err}")
+
             # Never replace live or completed execution state on resubmission.
             # Task IDs are global keys in this scheduler, including across graphs.
             if graph_id in self._graphs or any(
@@ -254,31 +271,97 @@ class DeterministicScheduler(IScheduler):
             task_id=task.task_id,
         )
 
-    def confirm_task(self, task_id: str) -> bool:
+    def confirm_task(self, task_id: str, approval_id: Optional[str] = None) -> bool:
         """
         Transitions a task waiting for confirmation into READY and admits it for execution.
+        Refuses resumption if the parent task is cancelled or terminal.
         """
         with self._lock:
             task = self._tasks.get(task_id)
             if not task:
                 return False
 
+            if task.cancellation_token and task.cancellation_token.is_cancelled:
+                return False
+
+            if getattr(task, "parent_task_id", None):
+                try:
+                    from core.task_state_store import TaskStateStore
+                    parent = TaskStateStore.get_instance().get_canonical_task(task.parent_task_id)
+                    if parent and parent.status in ("CANCELLED", "FAILED", "COMPLETED", "EXPIRED", "PARTIALLY_COMPLETED"):
+                        return False
+                except Exception:
+                    pass
+
             if task.status == TaskStatus.WAITING_FOR_CONFIRMATION:
                 task.confirmation_state = "CONFIRMED"
+                if approval_id:
+                    task.execution_context["approved_approval_id"] = approval_id
+                task.execution_context.pop("pending_approval_id", None)
                 task.transition_to(TaskStatus.READY, reason="User confirmation received", force=True)
+                self._emit_event(SystemEventType.CONFIRMATION_RECEIVED, task, {
+                    "approval_id": approval_id,
+                    "step_id": getattr(task, "step_id", ""),
+                })
                 graph_id = self._task_to_graph.get(task_id)
                 if graph_id:
+                    self._sync_parent_after_resumption(graph_id, task)
                     self._evaluate_and_dispatch(graph_id)
                 return True
             return False
 
-    def cancel_task(self, task_id: str, reason: str = "Cancelled by user") -> bool:
+    def reject_task(self, task_id: str, reason: str = "Approval rejected by user", error_type: str = "ApprovalRejectedError") -> bool:
         """
-        Requests cancellation of a specific task.
+        Transitions a task waiting for confirmation into REJECTED/TERMINAL, blocks its dependents,
+        and preserves independent sibling steps for accurate parent aggregation.
         """
         with self._lock:
             task = self._tasks.get(task_id)
             if not task:
+                return False
+            if task.status != TaskStatus.WAITING_FOR_CONFIRMATION:
+                return False
+            task.confirmation_state = "REJECTED"
+            if error_type in ("ApprovalExpiredError", "TimeoutError"):
+                task.transition_to(TaskStatus.TIMEOUT, reason=reason, force=True)
+            else:
+                task.transition_to(TaskStatus.REJECTED, reason=reason, force=True)
+            task.error = reason
+            task.error_type = error_type
+            res = ActionResult.execution_failure(
+                action=task.tool_name or task.goal,
+                error=reason,
+                error_type=error_type,
+                task_id=task.task_id,
+                tool_name=task.tool_name,
+            )
+            res["error_code"] = "APPROVAL_EXPIRED" if error_type == "ApprovalExpiredError" else "APPROVAL_REJECTED"
+            task.result = res
+            self._emit_event(SystemEventType.TASK_FAILED, task, {
+                "error": reason,
+                "error_type": error_type,
+                "status": task.status.value,
+            })
+            self._record_task_termination(task, res)
+            graph_id = self._task_to_graph.get(task_id)
+            if graph_id:
+                self._propagate_dependency_failure(graph_id, task_id, "FAILED", reason)
+                self._sync_parent_after_step_change(graph_id)
+                self._evaluate_and_dispatch(graph_id)
+            return True
+
+    def cancel_task(self, task_id: str, reason: str = "Cancelled by user") -> bool:
+        """
+        Requests cancellation of a specific step task, or delegates to cancel_parent_task
+        when given a canonical parent task_id.
+        """
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                info = self.cancel_parent_task(task_id, reason=reason)
+                return bool(info["found"])
+
+            if task.status == TaskStatus.OUTCOME_UNKNOWN:
                 return False
 
             if task.task_id in self._task_cancellations:
@@ -292,7 +375,7 @@ class DeterministicScheduler(IScheduler):
                 TaskStatus.WAITING_FOR_DEPENDENCY,
                 TaskStatus.WAITING_FOR_RESOURCE,
                 TaskStatus.WAITING_FOR_CONFIRMATION,
-            ):
+            ) and task.task_id not in self._in_flight_tasks:
                 task.transition_to(TaskStatus.CANCELLED, reason=reason, force=True)
                 task.error = reason
                 self._record_task_termination(task, ActionResult.execution_failure(
@@ -306,6 +389,85 @@ class DeterministicScheduler(IScheduler):
                     self._propagate_dependency_failure(graph_id, task_id, "CANCELLED", reason)
                     self._evaluate_and_dispatch(graph_id)
             return True
+
+    def cancel_parent_task(self, parent_task_id: str, reason: str = "Cancelled by user") -> Dict[str, Any]:
+        """
+        Cooperatively cancels queued steps and signals active workers belonging to
+        parent_task_id without overwriting COMPLETED or OUTCOME_UNKNOWN steps.
+        """
+        cancelled_queued: List[str] = []
+        in_flight_signalled: List[str] = []
+        already_terminal: List[str] = []
+        uncertain: List[str] = []
+        touched_graphs: Set[str] = set()
+
+        with self._lock:
+            matching = [
+                t for t in self._tasks.values()
+                if t.parent_task_id == parent_task_id or t.task_id == parent_task_id
+            ]
+            for task in matching:
+                tid = task.task_id
+                gid = self._task_to_graph.get(tid)
+                if gid:
+                    touched_graphs.add(gid)
+
+                if task.status == TaskStatus.OUTCOME_UNKNOWN:
+                    uncertain.append(tid)
+                    continue
+                if task.is_terminal:
+                    already_terminal.append(tid)
+                    continue
+
+                if tid in self._task_cancellations:
+                    self._task_cancellations[tid].cancel(reason)
+                elif task.cancellation_token is not None:
+                    task.cancellation_token.cancel(reason)
+
+                if tid in self._in_flight_tasks or task.status in (TaskStatus.EXECUTING, TaskStatus.VERIFYING):
+                    in_flight_signalled.append(tid)
+                elif task.status in (
+                    TaskStatus.RECEIVED,
+                    TaskStatus.CLASSIFIED,
+                    TaskStatus.PLANNING,
+                    TaskStatus.READY,
+                    TaskStatus.WAITING_FOR_DEPENDENCY,
+                    TaskStatus.WAITING_FOR_RESOURCE,
+                    TaskStatus.WAITING_FOR_CONFIRMATION,
+                ):
+                    task.transition_to(TaskStatus.CANCELLED, reason=reason, force=True)
+                    task.error = reason
+                    self._record_task_termination(task, ActionResult.execution_failure(
+                        action=task.tool_name or task.goal,
+                        error=reason,
+                        error_type="CancelledError",
+                        task_id=tid,
+                    ))
+                    cancelled_queued.append(tid)
+                    if gid:
+                        self._propagate_dependency_failure(gid, tid, "CANCELLED", reason)
+
+            for gid in touched_graphs:
+                if not uncertain and not in_flight_signalled and gid in self._graph_cancellations:
+                    self._graph_cancellations[gid].cancel(reason)
+                self._evaluate_and_dispatch(gid)
+
+        return {
+            "found": bool(matching),
+            "cancelled_queued": cancelled_queued,
+            "in_flight_signalled": in_flight_signalled,
+            "already_terminal": already_terminal,
+            "uncertain": uncertain,
+        }
+
+    def has_in_flight_for_parent(self, parent_task_id: str) -> bool:
+        """Returns True if any step for parent_task_id is currently executing in the worker pool."""
+        with self._lock:
+            for tid in self._in_flight_tasks:
+                t = self._tasks.get(tid)
+                if t and (t.parent_task_id == parent_task_id or t.task_id == parent_task_id):
+                    return True
+        return False
 
     def cancel_graph(self, graph_id: str, reason: str = "Cancelled by user") -> bool:
         """
@@ -365,7 +527,7 @@ class DeterministicScheduler(IScheduler):
             ready_tasks = graph.get_ready_tasks()
 
             for task in ready_tasks:
-                if task.task_id in self._in_flight_tasks or task.is_terminal:
+                if task.task_id in self._in_flight_tasks or task.is_terminal or task.status.is_settled:
                     continue
 
                 # 1. Check Confirmation gating
@@ -373,14 +535,19 @@ class DeterministicScheduler(IScheduler):
                     task.permission_level in ("CONFIRMATION_REQUIRED", "DANGEROUS")
                     or task.confirmation_state == "PENDING"
                 ) and task.confirmation_state != "CONFIRMED":
+                    was_waiting = (task.status == TaskStatus.WAITING_FOR_CONFIRMATION)
                     task.transition_to(
                         TaskStatus.WAITING_FOR_CONFIRMATION,
                         reason="Awaiting user confirmation",
                         force=True,
                     )
-                    self._emit_event(SystemEventType.PERMISSION_REQUIRED, task, {
-                        "prompt": f"Confirmation required for '{task.tool_name or task.goal}'"
-                    })
+                    if not was_waiting:
+                        self._ensure_pending_approval_for_step(task)
+                        self._emit_event(SystemEventType.PERMISSION_REQUIRED, task, {
+                            "prompt": f"Confirmation required for '{task.tool_name or task.goal}'",
+                            "approval_id": task.execution_context.get("pending_approval_id"),
+                        })
+                    self._sync_parent_after_step_change(graph_id)
                     continue
 
                 # 2. Check Cancellation
@@ -488,10 +655,13 @@ class DeterministicScheduler(IScheduler):
                 store = TaskStateStore.get_instance()
                 worker_id = threading.current_thread().name
                 step_id = getattr(task, "step_id", "") or task_id
+                dispatch_seq = int(task.execution_context.get("_dispatch_seq", 0)) + 1
+                task.execution_context["_dispatch_seq"] = dispatch_seq
+                dispatch_attempt_id = f"exec_{task_id}_{dispatch_seq}_{uuid.uuid4().hex[:6]}"
                 dispatch_claim = store.claim_dispatch(
                     task_id=task_id,
                     step_id=step_id,
-                    attempt_id=f"exec_{task_id}_1",
+                    attempt_id=dispatch_attempt_id,
                     worker_id=worker_id,
                     lease_duration=max(60.0, (task.timeout or 30.0) * 2),
                 )
@@ -525,7 +695,9 @@ class DeterministicScheduler(IScheduler):
 
             while attempt <= max_retries:
                 attempt += 1
-                attempt_id = f"exec_{task_id}_{attempt}"
+                attempt_seq = int(task.execution_context.get("_attempt_seq", 0)) + 1
+                task.execution_context["_attempt_seq"] = attempt_seq
+                attempt_id = f"exec_{task_id}_{attempt_seq}"
                 task.attempt_id = attempt_id
 
                 if task.cancellation_token and task.cancellation_token.is_cancelled:
@@ -538,13 +710,23 @@ class DeterministicScheduler(IScheduler):
                     )
                     break
 
+                identity_ctx = task.input_context if isinstance(task.input_context, dict) else {}
                 task_ctx = TaskContext(
                     task_id=task_id,
                     session_id=task.session_id,
                     turn_id=task.turn_id,
                     goal=task.goal,
                     parameters=dict(task.tool_arguments),
-                    metadata={"confirmation_state": task.confirmation_state},
+                    metadata={
+                        "confirmation_state": task.confirmation_state,
+                        "parent_task_id": task.parent_task_id or identity_ctx.get("parent_task_id", ""),
+                        "step_id": task.step_id or identity_ctx.get("step_id", ""),
+                        "plan_id": identity_ctx.get("plan_id", ""),
+                        "plan_version": identity_ctx.get("plan_version", ""),
+                        "attempt_id": attempt_id,
+                        "approval_id": task.execution_context.get("approved_approval_id"),
+                        "session_id": task.session_id,
+                    },
                 )
 
                 # Parameter derivation and caller-controlled flag cleansing via ExecutionAgent
@@ -585,44 +767,121 @@ class DeterministicScheduler(IScheduler):
                 })
 
                 t_tool_start = time.monotonic()
-                try:
-                    if task.parent_task_id:
-                        from contracts.agents.execution import StepExecutionRequest
-                        from execution.agents.execution_agent import ExecutorContext
-                        identity = task.input_context
-                        assigned = StepExecutionRequest(
-                            task_id=task_id, step_id=task.step_id, attempt_id=attempt_id,
-                            plan_id=identity["plan_id"], plan_version=identity["plan_version"],
-                            tool_name=task.tool_name, parameters=cleaned_params,
-                            timeout_seconds=max(1.0, task.timeout), cancellation_deadline=time.time() + task.timeout,
-                            session_id=task.session_id, correlation_id=identity["correlation_id"],
-                            metadata={"parent_task_id": task.parent_task_id, "turn_id": task.turn_id},
-                        )
-                        self.execution_agent._registry = self.tool_calling_layer.registry
-                        store.set_step_activity(task.parent_task_id, task.step_id, "executing", task.tool_name)
-                        report = self.execution_agent.execute_step(
-                            assigned, context=ExecutorContext(task_id=task_id, step_id=task.step_id,
-                                attempt_id=attempt_id, plan_id=identity["plan_id"], plan_version=identity["plan_version"]),
-                            calling_layer=self.tool_calling_layer, cancellation_token=task.cancellation_token,
-                            current_task_id=task_id, known_plan_versions={identity["plan_version"]},
-                        )
-                        store.persist_lifecycle_event(task.parent_task_id, "EXECUTION_REPORT", {
-                            **identity, "child_task_id": task_id, "report": report.to_dict(),
-                        })
-                        res = report.to_action_result()
-                    else:
-                        # Compatibility for isolated legacy callers; production plans always have a parent.
-                        res = self.tool_calling_layer.execute_call(req, context=task_ctx)
-                    tool_exec_ms += (time.monotonic() - t_tool_start) * 1000.0
-                except Exception as exc:
-                    tool_exec_ms += (time.monotonic() - t_tool_start) * 1000.0
+                identity = task.input_context if isinstance(task.input_context, dict) else {}
+                missing_fields = []
+                if not (task.parent_task_id and str(task.parent_task_id).strip()):
+                    missing_fields.append("parent_task_id")
+                if not (task.step_id and str(task.step_id).strip()):
+                    missing_fields.append("step_id")
+                if not (task.tool_name and str(task.tool_name).strip()):
+                    missing_fields.append("tool_name")
+                if not (attempt_id and str(attempt_id).strip()):
+                    missing_fields.append("attempt_id")
+                if not str(identity.get("plan_id") or "").strip():
+                    missing_fields.append("plan_id")
+                if not str(identity.get("plan_version") or "").strip():
+                    missing_fields.append("plan_version")
+
+                if missing_fields:
+                    err_msg = (
+                        f"Missing required canonical execution identity for step '{task_id}': "
+                        f"{', '.join(missing_fields)}"
+                    )
+                    logger.warning(f"[DeterministicScheduler] Rejecting unauthenticated/legacy step dispatch: {err_msg}")
                     res = ActionResult.execution_failure(
                         action=task.tool_name or task.goal,
-                        error=str(exc),
-                        error_type=type(exc).__name__,
+                        error=err_msg,
+                        error_type="ValidationError",
                         task_id=task_id,
                     )
-                    if task.parent_task_id:
+                    res["error_code"] = "MISSING_CANONICAL_IDENTITY"
+                    tool_exec_ms += (time.monotonic() - t_tool_start) * 1000.0
+                else:
+                    try:
+                        from contracts.agents.execution import StepExecutionRequest, ExecutionOutcome
+                        from execution.agents.execution_agent import ExecutorContext
+                        parent_state = store.get_canonical_task(task.parent_task_id) if task.parent_task_id else None
+                        latest_plan = store.get_latest_task_plan(task.parent_task_id) if task.parent_task_id else None
+                        identity_ok = True
+                        identity_err = ""
+                        if parent_state is not None:
+                            if parent_state.session_id and task.session_id and parent_state.session_id != task.session_id:
+                                identity_ok = False
+                                identity_err = f"Session mismatch: parent '{parent_state.session_id}' != child '{task.session_id}'"
+                            elif parent_state.status in ("CANCELLED", "FAILED", "COMPLETED", "EXPIRED", "PARTIALLY_COMPLETED"):
+                                identity_ok = False
+                                identity_err = f"Parent task '{task.parent_task_id}' is already {parent_state.status}"
+                        if identity_ok and latest_plan is not None:
+                            if str(identity.get("plan_id")) != str(latest_plan.get("plan_id")) or str(identity.get("plan_version")) != str(latest_plan.get("version")):
+                                identity_ok = False
+                                identity_err = (
+                                    f"Stale or mismatched plan identity ({identity.get('plan_id')} v{identity.get('plan_version')}) "
+                                    f"vs active ({latest_plan.get('plan_id')} v{latest_plan.get('version')})"
+                                )
+                        if not identity_ok:
+                            res = ActionResult.execution_failure(
+                                action=task.tool_name or task.goal,
+                                error=identity_err,
+                                error_type="IdentityConsistencyError",
+                                task_id=task_id,
+                            )
+                            res["error_code"] = "IDENTITY_CONSISTENCY_ERROR"
+                            tool_exec_ms += (time.monotonic() - t_tool_start) * 1000.0
+                        else:
+                            assigned = StepExecutionRequest(
+                                task_id=task_id, step_id=task.step_id, attempt_id=attempt_id,
+                                plan_id=str(identity["plan_id"]), plan_version=str(identity["plan_version"]),
+                                tool_name=task.tool_name, parameters=cleaned_params,
+                                timeout_seconds=max(1.0, task.timeout), cancellation_deadline=time.time() + task.timeout,
+                                session_id=task.session_id, correlation_id=identity.get("correlation_id", task.parent_task_id),
+                                metadata={
+                                    "parent_task_id": task.parent_task_id,
+                                    "step_id": task.step_id,
+                                    "turn_id": task.turn_id,
+                                    "session_id": task.session_id,
+                                    "plan_id": str(identity["plan_id"]),
+                                    "plan_version": str(identity["plan_version"]),
+                                    "attempt_id": attempt_id,
+                                    "approval_id": task.execution_context.get("approved_approval_id"),
+                                },
+                            )
+                            self.execution_agent._registry = self.tool_calling_layer.registry
+                            store.set_step_activity(task.parent_task_id, task.step_id, "executing", task.tool_name)
+                            report = self.execution_agent.execute_step(
+                                assigned, context=ExecutorContext(
+                                    task_id=task_id,
+                                    step_id=task.step_id,
+                                    attempt_id=attempt_id,
+                                    plan_id=str(identity["plan_id"]),
+                                    plan_version=str(identity["plan_version"]),
+                                    session_id=task.session_id,
+                                    correlation_id=identity.get("correlation_id", task.parent_task_id),
+                                    metadata={
+                                        "parent_task_id": task.parent_task_id,
+                                        "step_id": task.step_id,
+                                        "plan_id": str(identity["plan_id"]),
+                                        "plan_version": str(identity["plan_version"]),
+                                        "attempt_id": attempt_id,
+                                        "approval_id": task.execution_context.get("approved_approval_id"),
+                                        "session_id": task.session_id,
+                                    },
+                                ),
+                                calling_layer=self.tool_calling_layer, cancellation_token=task.cancellation_token,
+                                current_task_id=task_id, known_plan_versions={str(identity["plan_version"])},
+                            )
+                            store.persist_lifecycle_event(task.parent_task_id, "EXECUTION_REPORT", {
+                                **identity, "child_task_id": task_id, "report": report.to_dict(),
+                            })
+                            res = report.to_action_result()
+                            tool_exec_ms += (time.monotonic() - t_tool_start) * 1000.0
+                    except Exception as exc:
+                        tool_exec_ms += (time.monotonic() - t_tool_start) * 1000.0
+                        res = ActionResult.execution_failure(
+                            action=task.tool_name or task.goal,
+                            error=str(exc),
+                            error_type=type(exc).__name__,
+                            task_id=task_id,
+                        )
                         # Persistence or execution exception after entering the
                         # assigned boundary cannot establish that nothing happened.
                         res["execution_status"] = ExecutionStatus.OUTCOME_UNKNOWN.value
@@ -637,6 +896,15 @@ class DeterministicScheduler(IScheduler):
                 })
 
                 final_res = res
+
+                # Check for WAITING_FOR_CONFIRMATION: Halt attempt cleanly & never busy-wait or retry!
+                exec_status_str = str(res.get("execution_status") or res.get("status") or "").upper()
+                is_waiting_approval = (
+                    exec_status_str in ("WAITING_FOR_CONFIRMATION", "WAITING_USER")
+                    or str(res.get("error_code") or "").upper() == "CONFIRMATION_REQUIRED"
+                )
+                if is_waiting_approval:
+                    break
 
                 # Check for OUTCOME_UNKNOWN: Never blind-retry!
                 is_unknown = (
@@ -677,6 +945,11 @@ class DeterministicScheduler(IScheduler):
                     "CancelledError",
                     "ToolNotFoundError",
                     "UNKNOWN_CONTACT",
+                    "ConfirmationRequiredError",
+                    "IdentityConsistencyError",
+                    "ApprovalBindingMismatchError",
+                    "ApprovalRejectedError",
+                    "ApprovalExpiredError",
                 }
                 if res.error_type in non_retryable_errors or attempt > max_retries:
                     break
@@ -710,10 +983,14 @@ class DeterministicScheduler(IScheduler):
                 try:
                     from core.task_state_store import TaskStateStore
                     store = TaskStateStore.get_instance()
-                    c_status = (
-                        "COMPLETED" if task.status == TaskStatus.COMPLETED
-                        else ("CANCELLED" if task.status == TaskStatus.CANCELLED else "FAILED")
-                    )
+                    if task.status == TaskStatus.WAITING_FOR_CONFIRMATION:
+                        c_status = "SUSPENDED_WAITING_APPROVAL"
+                    elif task.status == TaskStatus.COMPLETED:
+                        c_status = "COMPLETED"
+                    elif task.status == TaskStatus.CANCELLED:
+                        c_status = "CANCELLED"
+                    else:
+                        c_status = "FAILED"
                     store.finalize_claim(
                         dispatch_claim["claim_id"],
                         status=c_status,
@@ -778,19 +1055,21 @@ class DeterministicScheduler(IScheduler):
                 self._emit_event(SystemEventType.TASK_COMPLETED, task, {"result": verified_res.to_dict()})
                 self._record_task_termination(task, verified_res)
                 self._persist_verified_artifact(task, verified_res)
+                if graph_id:
+                    self._sync_parent_after_step_change(graph_id)
                 return
             else:
                 task.result = verified_res
                 err_msg = "Execution outcome uncertain and could not be verified by read-only probe"
-                task.transition_to(TaskStatus.FAILED, reason=err_msg, force=True)
+                task.transition_to(TaskStatus.OUTCOME_UNKNOWN, reason=err_msg, force=True)
                 task.error = err_msg
                 task.error_type = "OutcomeUnknownError"
                 self._emit_event(SystemEventType.STEP_VERIFICATION_INCONCLUSIVE, task, {"outcome": "INCONCLUSIVE"})
                 self._emit_event(SystemEventType.TASK_RECOVERY_REQUIRED, task, {"reason": "OUTCOME_UNKNOWN_UNVERIFIED"})
-                self._emit_event(SystemEventType.TASK_FAILED, task, {"error": task.error, "error_type": "OutcomeUnknownError"})
                 self._record_task_termination(task, verified_res)
                 if graph_id:
                     self._propagate_dependency_failure(graph_id, task.task_id, "FAILED", task.error)
+                    self._sync_parent_after_step_change(graph_id)
                 return
 
         # 2. Success Gate: Check if verification is required
@@ -857,10 +1136,47 @@ class DeterministicScheduler(IScheduler):
                 task.transition_to(TaskStatus.COMPLETED, force=True)
                 self._emit_event(SystemEventType.TASK_COMPLETED, task, {"result": res.to_dict()})
                 self._record_task_termination(task, res)
+            if graph_id:
+                self._sync_parent_after_step_change(graph_id)
 
-        elif res.status in ("WAITING_FOR_CONFIRMATION", "WAITING_USER"):
-            task.transition_to(TaskStatus.WAITING_FOR_CONFIRMATION, force=True)
-            self._emit_event(SystemEventType.PERMISSION_REQUIRED, task, {"prompt": res.message})
+        elif str(res.get("execution_status") or res.get("status") or "").upper() in ("WAITING_FOR_CONFIRMATION", "WAITING_USER"):
+            meta = dict(res.get("metadata") or {})
+            data = dict(res.get("data") or {}) if isinstance(res.get("data"), dict) else {}
+            approval_id = meta.get("approval_id") or data.get("approval_id")
+            confirmation_id = meta.get("confirmation_id") or data.get("confirmation_id")
+            task.result = res
+            task.confirmation_state = "PENDING"
+            if approval_id:
+                task.execution_context["pending_approval_id"] = approval_id
+            if confirmation_id:
+                task.execution_context["confirmation_id"] = confirmation_id
+            task.transition_to(TaskStatus.WAITING_FOR_CONFIRMATION, reason=res.get("message") or "Awaiting user approval", force=True)
+            self._emit_event(SystemEventType.PERMISSION_REQUIRED, task, {
+                "prompt": res.get("message") or res.get("error") or "Approval required",
+                "approval_id": approval_id,
+                "confirmation_id": confirmation_id,
+                "parent_task_id": task.parent_task_id,
+                "step_id": task.step_id,
+            })
+            if task.parent_task_id:
+                try:
+                    from core.task_state_store import get_task_state_store
+                    store = get_task_state_store()
+                    store.set_step_activity(task.parent_task_id, task.step_id, "waiting_for_approval", task.tool_name)
+                    store.persist_lifecycle_event(task.parent_task_id, "STEP_WAITING_APPROVAL", {
+                        **(task.input_context if isinstance(task.input_context, dict) else {}),
+                        "child_task_id": task.task_id,
+                        "step_id": task.step_id,
+                        "tool_name": task.tool_name,
+                        "approval_id": approval_id,
+                        "confirmation_id": confirmation_id,
+                        "prompt": res.get("message") or res.get("error") or "",
+                    })
+                except Exception as st_err:
+                    logger.debug(f"[Scheduler] Step waiting persistence notice: {st_err}")
+            if graph_id:
+                self._sync_parent_after_step_change(graph_id)
+                self._evaluate_and_dispatch(graph_id)
         elif (
             is_timeout
             or res.error_type in ("ResourceTimeoutError", "TimeoutError", "ExecutionTimeoutError")
@@ -888,6 +1204,8 @@ class DeterministicScheduler(IScheduler):
             self._record_task_termination(task, res)
             if graph_id:
                 self._propagate_dependency_failure(graph_id, task.task_id, "FAILED", res.message)
+        if graph_id and task.status != TaskStatus.WAITING_FOR_CONFIRMATION:
+            self._sync_parent_after_step_change(graph_id)
 
     def _verify_assigned_step(self, task, result):
         if not task.parent_task_id:
@@ -950,7 +1268,7 @@ class DeterministicScheduler(IScheduler):
 
             dependents = graph.get_dependents(failed_task_id)
             for dep in dependents:
-                if not dep.is_terminal:
+                if not dep.is_terminal and dep.status != TaskStatus.OUTCOME_UNKNOWN:
                     block_msg = f"Prerequisite task '{failed_task_id}' {failure_type.lower()}: {reason}"
                     if failure_type == "CANCELLED":
                         dep.transition_to(TaskStatus.CANCELLED, reason=block_msg, force=True)
@@ -1011,6 +1329,203 @@ class DeterministicScheduler(IScheduler):
             if blocked and task.task_id not in g_res.blocked_tasks:
                 g_res.blocked_tasks.append(task.task_id)
 
+    def _ensure_pending_approval_for_step(self, task: Task) -> Optional[str]:
+        """Creates or retrieves a durable ApprovalManager record for a gated step before suspension."""
+        try:
+            from security.approval_manager import get_approval_manager
+            am = get_approval_manager()
+            identity = task.input_context if isinstance(task.input_context, dict) else {}
+            clean_params = {
+                k: v for k, v in (task.tool_arguments or {}).items()
+                if not str(k).startswith("_") and k not in ("capability", "attempt_id")
+            }
+            tool_name = task.tool_name or task.goal or "unknown_tool"
+            eff_op = tool_name.split(".", 1)[1] if "." in tool_name else tool_name
+            eff_res = str(
+                clean_params.get("path")
+                or clean_params.get("file_path")
+                or clean_params.get("source_path")
+                or clean_params.get("target")
+                or clean_params.get("contact")
+                or clean_params.get("contact_name")
+                or tool_name
+            )
+            prompt = f"Approval required to execute '{tool_name}'."
+            risk_lvl = (
+                "DANGEROUS"
+                if str(getattr(task, "permission_level", "")).upper() == "DANGEROUS"
+                else "CONFIRMATION_REQUIRED"
+            )
+            appr_id = am.create_pending_approval(
+                task_id=task.task_id,
+                session_id=task.session_id or "default_session",
+                turn_id=task.turn_id or "turn_0",
+                agent_identity=getattr(task, "assigned_agent", None) or "ExecutionAgent",
+                tool_name=tool_name,
+                operation=eff_op,
+                canonical_resource_id=eff_res,
+                arguments=clean_params,
+                human_preview_text=prompt,
+                risk_level=risk_lvl,
+                parent_task_id=str(task.parent_task_id or identity.get("parent_task_id") or ""),
+                step_id=str(task.step_id or identity.get("step_id") or ""),
+                plan_id=str(identity.get("plan_id") or ""),
+                plan_version=str(identity.get("plan_version") or ""),
+                attempt_id=str(getattr(task, "attempt_id", "") or ""),
+                request_id=str(identity.get("correlation_id") or ""),
+            )
+            task.execution_context["pending_approval_id"] = appr_id
+            task.confirmation_state = "PENDING"
+            if task.parent_task_id:
+                from core.task_state_store import TaskStateStore
+                store = TaskStateStore.get_instance()
+                store.set_step_activity(task.parent_task_id, task.step_id, "waiting_for_approval", tool_name)
+                store.persist_lifecycle_event(task.parent_task_id, "STEP_WAITING_APPROVAL", {
+                    **identity,
+                    "child_task_id": task.task_id,
+                    "step_id": task.step_id,
+                    "tool_name": tool_name,
+                    "approval_id": appr_id,
+                    "prompt": prompt,
+                })
+            return appr_id
+        except Exception as exc:
+            logger.debug(f"[Scheduler] _ensure_pending_approval_for_step notice: {exc}")
+            return None
+
+    def _sync_parent_after_step_change(self, graph_id: str) -> None:
+        """
+        Aggregates multi-step child execution/waiting state cleanly onto canonical parent task:
+        - If waiting steps exist alongside actively running/ready steps -> parent remains RUNNING.
+        - If waiting steps exist and NO other steps can run/complete without user approval -> parent transitions RUNNING -> WAITING_FOR_USER.
+        - Never touches terminal or OUTCOME_UNKNOWN parent states.
+        """
+        with self._lock:
+            graph = self._graphs.get(graph_id)
+            if not graph:
+                return
+            graph_task_ids = self._graph_to_tasks.get(graph_id, set())
+            tasks = [self._tasks[tid] for tid in graph_task_ids if tid in self._tasks]
+            if not tasks:
+                return
+            parent_ids = {t.parent_task_id for t in tasks if getattr(t, "parent_task_id", None)}
+            if not parent_ids:
+                return
+
+            waiting_steps = [t for t in tasks if t.status == TaskStatus.WAITING_FOR_CONFIRMATION]
+            active_steps = [
+                t for t in tasks
+                if (
+                    t.task_id in self._in_flight_tasks
+                    or t.status in (TaskStatus.READY, TaskStatus.EXECUTING, TaskStatus.VERIFYING, TaskStatus.WAITING_FOR_RESOURCE)
+                )
+            ]
+            # Check if any WAITING_FOR_DEPENDENCY step could become ready right now (all its deps COMPLETED)
+            unblocked_waiting_deps = [
+                t for t in tasks
+                if t.status in (TaskStatus.RECEIVED, TaskStatus.CLASSIFIED, TaskStatus.PLANNING, TaskStatus.WAITING_FOR_DEPENDENCY)
+                and all(
+                    self._tasks.get(d) and self._tasks[d].status == TaskStatus.COMPLETED
+                    for d in (t.dependencies or [])
+                )
+            ]
+            can_progress_now = bool(active_steps or unblocked_waiting_deps)
+
+        from core.task_state_store import TaskStateStore
+        from core.events import emit_event
+        store = TaskStateStore.get_instance()
+        for pid in parent_ids:
+            parent = store.get_canonical_task(pid)
+            if not parent or parent.status in ("CANCELLED", "COMPLETED", "FAILED", "EXPIRED", "PARTIALLY_COMPLETED", "OUTCOME_UNKNOWN"):
+                continue
+            waiting_summary = [
+                {
+                    "child_task_id": t.task_id,
+                    "step_id": t.step_id,
+                    "tool_name": t.tool_name,
+                    "approval_id": t.execution_context.get("pending_approval_id"),
+                }
+                for t in waiting_steps
+                if t.parent_task_id == pid
+            ]
+            if waiting_summary and not can_progress_now and parent.status in ("RUNNING", "RECOVERING"):
+                first_wait = waiting_summary[0]
+                ok, _, _ = store.transition_canonical_task(
+                    task_id=pid,
+                    to_state="WAITING_FOR_USER",
+                    from_state=parent.status,
+                    reason=f"Awaiting human approval for step '{first_wait['step_id'] or first_wait['tool_name']}'",
+                    updates={
+                        "waiting_reason": f"Awaiting approval for {first_wait['tool_name'] or 'action'}",
+                        "pending_question": f"Approval required for {first_wait['tool_name'] or 'action'}",
+                        "waiting_since": time.time(),
+                        "resumable": True,
+                        "active_tool": first_wait["tool_name"],
+                        "variables": {
+                            **(parent.variables or {}),
+                            "waiting_approvals": waiting_summary,
+                        },
+                    },
+                )
+                if ok:
+                    store.persist_lifecycle_event(pid, "WAITING_APPROVAL", {
+                        "parent_task_id": pid,
+                        "waiting_approvals": waiting_summary,
+                        "approval_id": first_wait.get("approval_id"),
+                        "step_id": first_wait.get("step_id"),
+                    })
+                    emit_event("WAITING_APPROVAL", {
+                        "task_id": pid,
+                        "parent_task_id": pid,
+                        "step_id": first_wait.get("step_id"),
+                        "approval_id": first_wait.get("approval_id"),
+                        "tool_name": first_wait.get("tool_name"),
+                    })
+            elif waiting_summary and can_progress_now and parent.status == "RUNNING":
+                store.persist_lifecycle_event(pid, "WAITING_APPROVAL", {
+                    "parent_task_id": pid,
+                    "waiting_approvals": waiting_summary,
+                    "approval_id": waiting_summary[0].get("approval_id"),
+                    "step_id": waiting_summary[0].get("step_id"),
+                    "concurrent_steps_running": True,
+                })
+                emit_event("WAITING_APPROVAL", {
+                    "task_id": pid,
+                    "parent_task_id": pid,
+                    "step_id": waiting_summary[0].get("step_id"),
+                    "approval_id": waiting_summary[0].get("approval_id"),
+                    "tool_name": waiting_summary[0].get("tool_name"),
+                    "concurrent_steps_running": True,
+                })
+
+    def _sync_parent_after_resumption(self, graph_id: str, resumed_task: Task) -> None:
+        """Transitions parent back from WAITING_FOR_USER -> RUNNING when a suspended step is approved."""
+        pid = getattr(resumed_task, "parent_task_id", None)
+        if not pid:
+            return
+        try:
+            from core.task_state_store import TaskStateStore
+            store = TaskStateStore.get_instance()
+            parent = store.get_canonical_task(pid)
+            if not parent:
+                return
+            if parent.status == "WAITING_FOR_USER":
+                store.transition_canonical_task(
+                    task_id=pid,
+                    to_state="RUNNING",
+                    from_state="WAITING_FOR_USER",
+                    reason=f"Approval granted; resuming step '{resumed_task.step_id or resumed_task.task_id}'",
+                    updates={
+                        "waiting_reason": None,
+                        "pending_question": None,
+                        "waiting_since": None,
+                        "active_tool": resumed_task.tool_name,
+                    },
+                )
+            store.set_step_activity(pid, resumed_task.step_id, "executing", resumed_task.tool_name)
+        except Exception as exc:
+            logger.debug(f"[Scheduler] _sync_parent_after_resumption notice: {exc}")
+
     def _check_graph_completion(self, graph_id: str) -> None:
         """
         Checks if all tasks in a graph have reached terminal states and finalizes GraphExecutionResult.
@@ -1026,7 +1541,9 @@ class DeterministicScheduler(IScheduler):
 
             tasks = [self._tasks[tid] for tid in graph_task_ids if tid in self._tasks]
             g_res = self._graph_results[graph_id]
-            all_terminal = len(tasks) > 0 and all(t.is_terminal for t in tasks)
+            all_terminal = len(tasks) > 0 and all(
+                (t.is_terminal or t.status == TaskStatus.OUTCOME_UNKNOWN) for t in tasks
+            )
             all_recorded = all(t.task_id in g_res.task_results for t in tasks)
 
             if all_terminal and all_recorded:

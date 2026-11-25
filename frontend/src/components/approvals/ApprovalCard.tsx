@@ -33,6 +33,11 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
   const isDelete = approval.operation.includes("delete") || approval.tool_name.includes("delete");
   const isMove = approval.operation.includes("move") || approval.tool_name.includes("move");
   const isOverwrite = Boolean(approval.arguments?.overwrite || approval.is_overwrite);
+  const isSubmitted = approval.status === "SUBMITTED";
+  const isExpired = approval.status === "EXPIRED";
+  const isRejected = approval.status === "REJECTED" || approval.status === "REVOKED";
+  const isApproved = approval.status === "APPROVED" || approval.status === "CLAIMED" || approval.status === "CONSUMED";
+  const buttonsDisabled = Boolean(isResolving || approval.status !== "PENDING");
 
   // Fetch diff if approval is a file modification
   useEffect(() => {
@@ -194,26 +199,61 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
         </div>
       )}
 
-      {/* Security Notice */}
-      <div className="text-[10px] text-sam-text-muted mb-3 flex items-center gap-1 font-mono">
-        <ShieldAlert className="w-3 h-3 text-sam-text-muted shrink-0" />
-        <span>Cryptographically bound execution capability expires in 60 seconds.</span>
+      {/* Bound Target Context */}
+      {(approval.parent_task_id || approval.step_id || approval.canonical_resource_id) && (
+        <div className="mb-2 flex flex-wrap gap-2 text-[10px] font-mono text-sam-text-muted">
+          {approval.parent_task_id && (
+            <span>Task: {approval.parent_task_id.slice(0, 14)}</span>
+          )}
+          {approval.step_id && (
+            <span>Step: {approval.step_id}</span>
+          )}
+          {approval.plan_version && (
+            <span>Plan v{approval.plan_version}</span>
+          )}
+          {approval.canonical_resource_id && (
+            <span className="truncate max-w-xs">Resource: {approval.canonical_resource_id}</span>
+          )}
+        </div>
+      )}
+
+      {/* Security Notice / Lifecycle Status */}
+      <div className="text-[10px] text-sam-text-muted mb-3 flex items-center justify-between gap-2 font-mono">
+        <div className="flex items-center gap-1">
+          <ShieldAlert className="w-3 h-3 text-sam-text-muted shrink-0" />
+          <span>
+            {isSubmitted
+              ? `Submitting ${approval.resolvingDecision?.toLowerCase() || "decision"}...`
+              : isApproved
+              ? "Approved — resuming execution."
+              : isRejected
+              ? approval.reason || `Approval ${approval.status.toLowerCase()}.`
+              : isExpired
+              ? "Approval expired before resolution."
+              : "Bound to step payload and expires automatically if unresolved."}
+          </span>
+        </div>
+        {approval.expires_at_utc && approval.status === "PENDING" && (
+          <span className="text-sam-text-muted shrink-0">
+            Expires: {new Date(approval.expires_at_utc).toLocaleTimeString()}
+          </span>
+        )}
       </div>
 
       {/* Decision Buttons */}
       <div className="flex items-center justify-end gap-2 pt-2 border-t border-graphite-700">
         <button
           onClick={() => onResolve("REJECTED", approval)}
-          disabled={isResolving}
+          disabled={buttonsDisabled}
           className="px-3 py-1 rounded text-xs font-mono font-medium text-sam-text-secondary bg-graphite-850 hover:bg-graphite-800 hover:text-white border border-graphite-700 transition-colors flex items-center gap-1.5 disabled:opacity-50"
         >
           <XCircle className="w-3 h-3 text-rose-400" />
-          <span>Deny & Abort</span>
+          <span>{isSubmitted && approval.resolvingDecision === "REJECTED" ? "Denying..." : "Deny & Abort"}</span>
         </button>
 
         <button
           onClick={() => onResolve("APPROVED", approval)}
-          disabled={isResolving}
+          disabled={buttonsDisabled}
           className={`px-3 py-1 rounded text-xs font-mono font-medium text-white transition-colors flex items-center gap-1.5 disabled:opacity-50 ${
             isDangerous || isDelete
               ? "bg-rose-700 hover:bg-rose-600"
@@ -221,7 +261,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
           }`}
         >
           <CheckCircle2 className="w-3 h-3" />
-          <span>Authorize & Proceed</span>
+          <span>{isSubmitted && approval.resolvingDecision === "APPROVED" ? "Authorizing..." : "Authorize & Proceed"}</span>
         </button>
       </div>
     </div>

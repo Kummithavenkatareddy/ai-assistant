@@ -10,7 +10,7 @@
  * - Communicates playback lifecycle back to WebSocket / backend.
  */
 
-import { unpackAudioOutputChunk, AudioEncoding } from "./audioProtocol";
+import { unpackAudioOutputChunk, hashStringToUint32, AudioEncoding } from "./audioProtocol";
 import { webSocketService } from "../websocketService";
 
 export type PlaybackState =
@@ -49,6 +49,8 @@ export class AudioPlaybackManager {
 
   private state: PlaybackState = "IDLE";
   private activeRequestId: string | null = null;
+  private cancelledRequestHashes: Set<number> = new Set();
+  private seenStreamHashes: Set<number> = new Set();
 
   private chunkQueue: QueuedChunk[] = [];
   private isProcessingQueue: boolean = false;
@@ -163,6 +165,10 @@ export class AudioPlaybackManager {
     }
 
     this.activeRequestId = requestId;
+    if (requestId) {
+      this.cancelledRequestHashes.delete(hashStringToUint32(requestId));
+    }
+    this.seenStreamHashes.clear();
     this.chunkQueue = [];
     this.activeSourceNodes = [];
     this.nextPlayTime = 0;
@@ -180,6 +186,15 @@ export class AudioPlaybackManager {
     }
 
     const { header, pcm } = packet;
+    if (!this.activeRequestId) {
+      return;
+    }
+    if (header.requestIdHash && this.cancelledRequestHashes.has(header.requestIdHash)) {
+      return;
+    }
+    if (header.requestIdHash) {
+      this.seenStreamHashes.add(header.requestIdHash);
+    }
 
     this.chunkQueue.push({
       chunkIndex: header.chunkIndex,
@@ -388,8 +403,18 @@ export class AudioPlaybackManager {
   /**
    * Immediately halts active playback and flushes queue (used on user barge-in).
    */
-  public stopPlayback(reason: "INTERRUPTED" | "ERROR" | "IDLE" = "INTERRUPTED"): void {
+  public stopPlayback(reason: "INTERRUPTED" | "ERROR" | "IDLE" = "INTERRUPTED", requestId?: string): void {
     const reqId = this.activeRequestId;
+    const cancelledId = requestId || reqId;
+    if (cancelledId) {
+      this.cancelledRequestHashes.add(hashStringToUint32(cancelledId));
+    }
+    if (!requestId || requestId === reqId) {
+      for (const h of this.seenStreamHashes) {
+        this.cancelledRequestHashes.add(h);
+      }
+      this.seenStreamHashes.clear();
+    }
 
     // Stop active audio sources immediately
     for (const source of this.activeSourceNodes) {

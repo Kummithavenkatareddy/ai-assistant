@@ -16,7 +16,7 @@ from enum import Enum
 from typing import Any, Dict, Optional, Union
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from core.interaction.types import InteractionDecision, InteractionType
+from contracts.decision_routing import InteractionDecision, InteractionType
 
 
 class IntentType(str, Enum):

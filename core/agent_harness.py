@@ -48,9 +48,10 @@ import json
 import threading
 from enum import Enum
 from dataclasses import dataclass, field
-from typing import Optional, Dict, Any, List, Set, Union, Callable
+from typing import Optional, Dict, Any, List, Set, Union, Callable, TYPE_CHECKING
 
 from logs.logger import logger
+from core.cancellation.token import CancellationToken
 from contracts.task_state import (
     CanonicalTaskState,
     TaskStateEnum,
@@ -74,7 +75,9 @@ from core.deadline_manager import (
 from core.task_state_store import TaskStateStore, get_task_state_store
 from core.context_assembler import ContextAssembler
 from core.prompt_builder import PromptBuilder
-from memory.layered_memory_manager import MemoryContextBundle
+
+if TYPE_CHECKING:
+    from memory.layered_memory_manager import MemoryContextBundle
 from contracts.action_schema import (
     StructuredAction,
     ActionRiskLevel,
@@ -164,25 +167,6 @@ class WaitCondition:
                 pass
             time.sleep(self.poll_interval)
         return False
-
-
-class CancellationToken:
-    """Allows collaborative, safe cancellation of long-running execution loops."""
-    def __init__(self) -> None:
-        self._cancelled = threading.Event()
-        self._reason: str = ""
-
-    def cancel(self, reason: str = "User requested cancellation") -> None:
-        self._reason = reason
-        self._cancelled.set()
-
-    @property
-    def is_cancelled(self) -> bool:
-        return self._cancelled.is_set()
-
-    @property
-    def reason(self) -> str:
-        return self._reason
 
 
 @dataclass

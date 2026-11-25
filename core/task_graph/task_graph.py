@@ -136,7 +136,7 @@ class TaskGraph:
         """
         ready: List[Task] = []
         for task_id, task in self._tasks.items():
-            if task.status.is_terminal or task.status.is_active:
+            if task.status.is_terminal or task.status.is_settled or task.status.is_active:
                 continue
 
             prereq_ids = self._dependencies.get(task_id, set())

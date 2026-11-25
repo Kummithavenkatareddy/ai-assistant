@@ -296,11 +296,15 @@ class ActionExecutor:
                 )
 
         # 2. Handle Confirmation
-        from core.executive_agent import get_executive_agent
         from core.confirmation_manager import get_confirmation_manager
-        agent = get_executive_agent()
-        active_goal = agent._get_active_goal()
-        goal_id = parameters.get("goal_id") or (active_goal.goal_id if active_goal else "system")
+        from core.task_state_store import TaskStateStore
+        goal_id = parameters.get("goal_id")
+        if not goal_id:
+            try:
+                active_tasks = TaskStateStore.get_instance().get_nonterminal_canonical_tasks()
+                goal_id = active_tasks[0].task_id if active_tasks else "system"
+            except Exception:
+                goal_id = "system"
         conf_mgr = get_confirmation_manager()
 
         already_confirmed = (

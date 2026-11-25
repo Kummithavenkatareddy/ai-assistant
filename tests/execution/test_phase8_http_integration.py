@@ -14,7 +14,7 @@ def test_concurrent_http_chat_avoids_task_pipeline(tmp_path, monkeypatch):
     store = TaskStateStore(str(tmp_path / 'http.db'))
     monkeypatch.setattr(TaskStateStore, '_instance', store)
     legacy_scheduler = MagicMock()
-    monkeypatch.setattr('core.unified_input_pipeline.get_task_scheduler', lambda: legacy_scheduler)
+    monkeypatch.setattr('core.task_scheduler.get_task_scheduler', lambda: legacy_scheduler)
     pipeline = UnifiedInputPipeline()
     monkeypatch.setattr('server.router.get_unified_pipeline', lambda: pipeline)
     gateway = MagicMock(return_value={'text': 'Synthetic memory explanation.'})
