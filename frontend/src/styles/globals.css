@@ -34,3 +34,17 @@ code, pre {
   background-color: #527EAD33;
   color: #E5EAF0;
 }
+/* One native-size canvas, with restrained Graphite Dark framing. */
+.sam-operational-orb { text-align: center; width: min(100%, 420px); padding: 20px; }
+.sam-orb-stage { width: 160px; height: 160px; margin: 0 auto 20px; display: grid; place-items: center; border: 1px solid #273344; border-radius: 50%; background: #10151c; box-shadow: 0 0 40px #527baa18; }
+.sam-orb-status h2 { font-size: 20px; color: #eef0f4; }
+.sam-orb-status p, .sam-orb-background { color: #a1a9b6; font-size: 12px; margin-top: 8px; }
+.sam-orb-agent { text-transform: uppercase; letter-spacing: .1em; }
+[data-severity="approval"] .sam-orb-stage { border: 2px solid #c6a15b; }
+[data-severity="approval"] h2 { color: #e6c383; }
+[data-severity="warning"] .sam-orb-stage { border: 2px dashed #bca672; }
+[data-severity="warning"] h2 { color: #dfcd9f; }
+[data-severity="error"] .sam-orb-stage { border: 2px solid #b56b73; }
+[data-severity="error"] h2 { color: #e5a5ad; }
+.sam-orb-approval { margin-top: 12px; padding: 8px 16px; border: 1px solid #c6a15b; border-radius: 6px; color: #e6c383; }
+.sam-orb-approval:focus-visible, .sam-orb-background summary:focus-visible { outline: 2px solid #84aada; outline-offset: 4px; }

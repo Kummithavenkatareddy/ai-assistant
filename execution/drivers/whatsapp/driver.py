@@ -1540,6 +1540,7 @@ class WhatsAppAutomation:
         ):
             already_in_correct_chat = True
             selected_identity = self._last_resolved_identity
+            sel_phone = getattr(selected_identity, "phone_number", None) or getattr(selected_identity, "phone", None)
             logger.info(
                 f"[WHATSAPP][NAVIGATION]\n"
                 f"current_chat='{current_chat}'\n"

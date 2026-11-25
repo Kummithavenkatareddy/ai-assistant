@@ -81,9 +81,15 @@ class WebSocketConnectionManager:
             pass
 
         # Send initial handshake state
+        from core.task_state_store import get_task_state_store
+        from server.task_presentation import task_summary
+        store = get_task_state_store()
+        task_snapshots = [task_summary(t, store.get_latest_task_plan(t.task_id) if t.status == "RUNNING" else None).model_dump() for t in
+                          store.list_canonical_tasks(limit=10000)]
         initial_state = {
             "type": "INITIAL_STATE",
             "state": get_system_state(),
+            "tasks": task_snapshots,
             "mic_status": mic_status,
             "timestamp": time.time(),
             "time_str": time.strftime("%H:%M:%S"),
@@ -194,6 +200,13 @@ class WebSocketConnectionManager:
         }
 
         # Normalize high-value UI events
+        if task_id:
+            from core.task_state_store import get_task_state_store
+            from server.task_presentation import task_summary
+            task = get_task_state_store().get_canonical_task(str(task_id))
+            if task:
+                message["task_snapshot"] = task_summary(task, get_task_state_store().get_latest_task_plan(task.task_id) if task.status == "RUNNING" else None).model_dump()
+
         if event_type == "AUDIO_LEVEL":
             lvl_source = payload.get("source") or data_inner.get("source") or "MIC"
             lvl = payload.get("level") if "level" in payload else data_inner.get("level", 0.0)

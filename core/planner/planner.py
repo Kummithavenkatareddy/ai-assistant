@@ -12,7 +12,7 @@ import json
 import logging
 import re
 import uuid
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, TYPE_CHECKING
 
 from core.planner.interfaces import IPlanner
 from core.planner.schemas import PlannedTask, PlannerOutput
@@ -21,6 +21,10 @@ from core.session.context import SessionContext, TurnContext
 from execution.tools.registry import ToolRegistry
 from models.resource_manager.interfaces import IModelResourceManager
 from models.resource_manager.requests import ModelRequest, ModelRole, ModelPriority
+from contracts.agents.planning import PlanProposalContract
+if TYPE_CHECKING:
+    from execution.agents.planner_agent import PydanticAIPlannerAgent, PlannerContext
+from providers.llm.pydantic_ai_adapter import SamGatewayModel
 
 logger = logging.getLogger("SAM.V2.Planner")
 
@@ -59,18 +63,30 @@ CRITICAL RULES:
 class Planner(IPlanner):
     """
     Intelligent decomposition engine.
-    Uses ModelResourceManager to request heavy model inference and produces validated plans.
+    Uses PydanticAIPlannerAgent as the primary typed agent engine, delegating model requests
+    through SamGatewayModel to SAM's ModelResourceManager / Gateway.
     """
 
     def __init__(
         self,
-        model_manager: IModelResourceManager,
+        model_manager: Optional[IModelResourceManager] = None,
         tool_registry: Optional[ToolRegistry] = None,
         validator: Optional[PlanValidator] = None,
+        planner_agent: Optional[PydanticAIPlannerAgent] = None,
     ):
         self.model_manager = model_manager
         self.tool_registry = tool_registry
         self.validator = validator or PlanValidator(tool_registry=tool_registry)
+
+        if planner_agent is not None:
+            self.planner_agent = planner_agent
+        else:
+            from execution.agents.planner_agent import PydanticAIPlannerAgent
+            gateway_model = SamGatewayModel(model_manager=model_manager)
+            self.planner_agent = PydanticAIPlannerAgent(
+                model=gateway_model,
+                tool_registry=tool_registry,
+            )
 
     def plan(
         self,
@@ -80,48 +96,39 @@ class Planner(IPlanner):
         reasoning_context: Optional[Dict[str, Any]] = None,
     ) -> PlannerOutput:
         """
-        Decomposes the goal into a structured PlannerOutput via ModelResourceManager.
+        Decomposes the goal into a structured PlannerOutput via PydanticAIPlannerAgent.
+        Enforces DAG validation and falls back to deterministic heuristic decomposition if offline.
         """
-        # Step 1: Build prompt with tool knowledge and minimal context
-        available_tools_desc = self._get_tool_descriptions()
-        context_summary = session_context.build_reasoning_context(
-            current_turn=turn,
-            max_recent_turns=3,
-        )
+        from execution.agents.planner_agent import PlannerContext
 
-        user_prompt = (
-            f"User Goal: {goal}\n\n"
-            f"Available Tools:\n{available_tools_desc}\n\n"
-            f"Session Context:\n{json.dumps(context_summary, indent=2)}\n\n"
-            f"Produce the JSON plan:"
-        )
+        deterministic = self._try_heuristic_plan(goal, session_context.session_id, turn.turn_id)
+        if deterministic is not None:
+            self.validator.validate(deterministic)
+            return deterministic
 
-        # Step 2: Request model inference through ModelResourceManager (HEAVY_LOCAL tier)
-        request = ModelRequest(
-            session_id=session_context.session_id,
-            model_role=ModelRole.HEAVY_LOCAL,
-            priority=ModelPriority.USER_ACTION,
-            prompt=user_prompt,
-            system_prompt=PLANNER_SYSTEM_PROMPT,
-            timeout=30.0,
-            metadata={"turn_id": turn.turn_id, "goal": goal},
-        )
-
-        model_result = self.model_manager.execute_request(request)
-
-        if not model_result.success:
-            logger.warning(f"Planner model inference failed: {model_result.error}")
-            raise PlanValidationError(f"Planner model execution failed: {model_result.error}")
-
-        # Step 3: Parse structured plan from output
-        plan = self._parse_model_output(
-            raw_output=model_result.output,
+        context = PlannerContext(
+            task_id=f"task_{turn.turn_id}",
+            goal=goal,
             session_id=session_context.session_id,
             turn_id=turn.turn_id,
-            goal=goal,
+            constraints=reasoning_context,
         )
 
-        return plan
+        try:
+            plan_proposal: PlanProposalContract = self.planner_agent.plan_sync(context)
+            planner_output = plan_proposal.to_planner_output()
+            # Validate output via authoritative PlanValidator
+            self.validator.validate(planner_output)
+            return planner_output
+        except Exception as exc:
+            logger.warning(
+                f"[Planner] PydanticAI plan generation failed: {exc}. Attempting heuristic plan fallback."
+            )
+            heuristic = self._try_heuristic_plan(goal, session_context.session_id, turn.turn_id)
+            if heuristic is not None:
+                logger.info("[Planner] Successfully fell back to deterministic heuristic plan.")
+                return heuristic
+            raise PlanValidationError(f"Planning failed: {exc}") from exc
 
     def replan(
         self,
@@ -134,35 +141,23 @@ class Planner(IPlanner):
         """
         Produces a recovery plan when a task fails due to a recoverable error.
         """
-        replan_prompt = (
-            f"A previous task '{failed_task_id}' failed with error:\n{error}\n\n"
-            f"Goal: {turn.user_input}\n"
-            f"Please generate an alternative execution plan to achieve the goal, or return empty tasks if unrecoverable."
-        )
+        from execution.agents.planner_agent import PlannerContext
 
-        request = ModelRequest(
+        recovery_goal = f"Recover from failure in task '{failed_task_id}': {error}. User goal: {turn.user_input}"
+        context = PlannerContext(
+            task_id=f"replan_{turn.turn_id}_{failed_task_id}",
+            goal=recovery_goal,
             session_id=session_context.session_id,
-            model_role=ModelRole.HEAVY_LOCAL,
-            priority=ModelPriority.USER_ACTION,
-            prompt=replan_prompt,
-            system_prompt=PLANNER_SYSTEM_PROMPT,
-            timeout=30.0,
-            metadata={"turn_id": turn.turn_id, "replan_for": failed_task_id},
+            turn_id=turn.turn_id,
+            constraints={"failed_task_id": failed_task_id, "error": error, **(reasoning_context or {})},
         )
-
-        model_result = self.model_manager.execute_request(request)
-        if not model_result.success:
-            return None
 
         try:
-            return self._parse_model_output(
-                raw_output=model_result.output,
-                session_id=session_context.session_id,
-                turn_id=turn.turn_id,
-                goal=turn.user_input,
-            )
+            plan_proposal: PlanProposalContract = self.planner_agent.plan_sync(context)
+            return plan_proposal.to_planner_output()
         except Exception as e:
-            logger.warning(f"Replanning parse failed: {e}")
+            logger.warning(f"[Planner] Replanning failed: {e}")
+            return None
             return None
 
     def _get_tool_descriptions(self) -> str:
@@ -233,6 +228,9 @@ class Planner(IPlanner):
     def _try_heuristic_plan(self, goal: str, session_id: str, turn_id: str) -> Optional[PlannerOutput]:
         """Decomposes compound sentences (e.g. 'X and Y', 'X and then Y') into subtasks if model is offline/non-JSON."""
         from core.coordinator.router import FAST_ACTION_PATTERNS
+        patterns = [*FAST_ACTION_PATTERNS,
+                    (r"^(?:open|launch|start)\s+([\w .-]+)$", "desktop.open_app",
+                     lambda match: {"app_name": match.group(1).strip()})]
         splitters = [
             (" and then ", True),
             (" then ", True),
@@ -253,11 +251,18 @@ class Planner(IPlanner):
                     break
 
         if not parts:
+            for pattern, tool_name, args_factory in patterns:
+                match = re.fullmatch(pattern, goal.strip(), re.IGNORECASE)
+                if match:
+                    arguments = args_factory(match) if callable(args_factory) else dict(args_factory)
+                    return PlannerOutput(plan_id=f"plan_{uuid.uuid4().hex[:8]}", session_id=session_id,
+                        turn_id=turn_id, goal=goal, tasks=[PlannedTask(task_id="step_1", goal=goal,
+                                                                    tool_name=tool_name, tool_args=arguments)])
             return None
 
         def _match_pattern(text: str):
             clean = text.strip()
-            for pattern, tool_name, args_factory in FAST_ACTION_PATTERNS:
+            for pattern, tool_name, args_factory in patterns:
                 m = re.match(pattern, clean, re.IGNORECASE)
                 if m:
                     if callable(args_factory):

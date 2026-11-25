@@ -71,7 +71,10 @@ def _scan_for_forbidden_flags(data: Any, max_depth: int = 5) -> Optional[str]:
     Protects against caller-supplied authorization bypasses while ensuring
     legitimate business data (e.g. text containing 'confirmed') is not rejected.
     """
-    if max_depth <= 0 or data is None:
+    if max_depth <= 0 and isinstance(data, (dict, list, tuple)) and data:
+        from security.approval_manager import SecurityViolationError
+        raise SecurityViolationError("Caller metadata exceeds security validation depth")
+    if data is None:
         return None
     if isinstance(data, dict):
         for k, v in data.items():
@@ -141,13 +144,19 @@ class ToolCallingLayer:
 
     def execute(
         self,
-        request_or_action: Union[ToolCallRequest, StructuredAction],
+        request_or_action: Any,
         context: Optional[TaskContext] = None,
         active_observation_id: Optional[str] = None,
     ) -> ActionResult:
         """
-        Unified entry point supporting both ToolCallRequest and StructuredAction.
+        Unified entry point supporting StepExecutionRequest, ToolCallRequest, and StructuredAction.
         """
+        if hasattr(request_or_action, "to_tool_call_request"):
+            return self.execute_call(
+                request=request_or_action.to_tool_call_request(),
+                context=context,
+                active_observation_id=active_observation_id,
+            )
         if isinstance(request_or_action, StructuredAction):
             return self.execute_action(
                 action=request_or_action,
@@ -207,6 +216,9 @@ class ToolCallingLayer:
             res.idempotency_key = request.idempotency_key
         if request.request_id and not res.get("request_id"):
             res.request_id = request.request_id
+        attempt_id = getattr(request, "attempt_id", None) or (request.metadata.get("attempt_id") if hasattr(request, "metadata") and isinstance(request.metadata, dict) else None)
+        if attempt_id and not res.get("attempt_id"):
+            res["attempt_id"] = attempt_id
 
         # Cache on success
         if res.success:
@@ -400,6 +412,30 @@ class ToolCallingLayer:
             res.error_code = "TOOL_NOT_FOUND"
             return res
 
+        # Step 3.5: Verifier Read-Only Isolation Enforcement
+        caller_identity = (
+            getattr(action, "requested_by", None)
+            or (action.metadata.get("requested_by") if hasattr(action, "metadata") and isinstance(action.metadata, dict) else None)
+            or (context.metadata.get("requested_by") if context and hasattr(context, "metadata") and isinstance(context.metadata, dict) else None)
+            or getattr(context, "agent_id", None)
+        )
+        if caller_identity and str(caller_identity).strip().lower() == "verifieragent":
+            if tool.permission_level != PermissionLevel.READ_ONLY:
+                err_msg = (
+                    f"Verifier isolation violation: VerifierAgent is strictly read-only and is forbidden "
+                    f"from invoking state-mutating tool '{tool.name}' (permission_level={tool.permission_level.value})."
+                )
+                logger.error("[ToolCallingLayer] %s", err_msg)
+                res = ActionResult.execution_failure(
+                    action=action.canonical_name,
+                    error=err_msg,
+                    error_type="PermissionDeniedError",
+                    task_id=action.task_id,
+                    tool_name=tool.name,
+                )
+                res.error_code = "VERIFIER_MUTATION_FORBIDDEN"
+                return res
+
         # Check Cancellation Token
         token = cancellation_token
         if token and token.is_cancelled:
@@ -441,6 +477,8 @@ class ToolCallingLayer:
                     is_confirmed = True
             except Exception:
                 pass
+            if not is_confirmed and context is not None and getattr(context, "capability", None) is not None:
+                is_confirmed = True
             if not is_confirmed:
                 perm_res = {
                     "allowed": False,
@@ -544,7 +582,10 @@ class ToolCallingLayer:
             ):
                 # 7. Execute Registered Tool (LLM never directly invokes Python/system functionality)
                 cap = None
-                attempt_id = None
+                attempt_id = (
+                    getattr(action, "attempt_id", None)
+                    or (context.metadata.get("attempt_id") if context and hasattr(context, "metadata") and isinstance(context.metadata, dict) else None)
+                )
                 approval_id = None
                 store = None
                 proc_id = None
@@ -735,6 +776,8 @@ class ToolCallingLayer:
             final_result.task_id = action.task_id
         if not final_result.get("tool_name"):
             final_result.tool_name = tool.name
+        if attempt_id:
+            final_result["attempt_id"] = attempt_id
         final_result["action_id"] = action.action_id
         final_result["canonical_action"] = action.canonical_name
 
@@ -814,6 +857,9 @@ class ToolCallingLayer:
                     is_confirmed = False
         except Exception:
             pass
+
+        if not is_confirmed and context is not None and getattr(context, "capability", None) is not None:
+            is_confirmed = True
 
         # 1. Authoritative check via PermissionManager
         try:

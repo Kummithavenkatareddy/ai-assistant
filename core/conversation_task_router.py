@@ -397,6 +397,26 @@ class ConversationTaskRouter:
             self._log_route(req_id, decision, resolver="canonical_layer1", candidate_count=0, latency_ms=dur_ms)
             return decision
 
+        intent_dec = (metadata or {}).get("intent_decision")
+        intent_type = (metadata or {}).get("intent_type")
+        if isinstance(intent_dec, dict):
+            intent_type = intent_type or intent_dec.get("intent_type")
+
+        if intent_type == "TASK_MODIFICATION":
+            target_tid = intent_dec.get("target_task_id") if isinstance(intent_dec, dict) else None
+            decision = ConversationRoutingDecision(
+                decision=RoutingClassification.MODIFY_TASK.value,
+                classification=RoutingClassification.MODIFY_TASK.value,
+                task_id=target_tid,
+                confidence=float(intent_dec.get("confidence", 0.95) if isinstance(intent_dec, dict) else 0.95),
+                reason="Authoritative Main Agent classification: TASK_MODIFICATION",
+                slot_updates=intent_dec.get("modification_details", {}) if isinstance(intent_dec, dict) else {},
+                metadata=metadata or {},
+            )
+            dur_ms = (time.time() - t_start) * 1000
+            self._log_route(req_id, decision, resolver="main_agent", candidate_count=1 if target_tid else 0, latency_ms=dur_ms)
+            return decision
+
         # ------------------------------------------------------------------
         # Build Task Candidate Set (Section 3)
         # ------------------------------------------------------------------

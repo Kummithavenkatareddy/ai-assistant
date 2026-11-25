@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { CanonicalTaskItem, TaskStatus } from "../../types/tasks";
 import { fetchTasks, cancelTask } from "../../services/api";
 import {
@@ -39,22 +39,25 @@ export const TaskList: React.FC<TaskListProps> = ({
   const [tasks, setTasks] = useState<CanonicalTaskItem[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const requestVersion = useRef(0);
 
   const loadTasks = useCallback(async () => {
+    const version = ++requestVersion.current;
     setLoading(true);
     try {
       const statusParam = filter === "ALL" ? undefined : filter;
       const res = await fetchTasks(statusParam, activeSessionId, 50);
-      setTasks(res.tasks);
+      if (version === requestVersion.current) setTasks(res.tasks);
     } catch (err) {
       console.warn("Failed to load tasks:", err);
     } finally {
-      setLoading(false);
+      if (version === requestVersion.current) setLoading(false);
     }
   }, [filter, activeSessionId]);
 
   useEffect(() => {
     loadTasks();
+    return () => { requestVersion.current += 1; };
   }, [loadTasks, refreshTrigger]);
 
   const handleCancel = async (e: React.MouseEvent, taskId: string) => {

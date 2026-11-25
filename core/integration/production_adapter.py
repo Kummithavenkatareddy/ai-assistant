@@ -57,7 +57,7 @@ class V2ProductionAdapter:
 
         if runtime is not None:
             self.runtime = runtime
-        else:
+        elif is_shadow:
             # Compose canonical real V2 components
             reg = tool_registry or create_default_tool_registry()
             tcl = ToolCallingLayer(registry=reg, is_shadow_mode=is_shadow)
@@ -68,10 +68,12 @@ class V2ProductionAdapter:
                 model_manager=mm,
                 max_workers=max_workers,
             )
+        else:
+            self.runtime = None
 
         logger.info(
             f"[V2ProductionAdapter] Initialized. mode={get_runtime_mode().value} "
-            f"shadow_default={self._is_shadow_default} tools_registered={len(self.runtime.tool_registry.list_tools())}"
+            f"shadow_default={self._is_shadow_default} canonical_admission={self.runtime is None}"
         )
 
     def submit_text(
@@ -98,6 +100,13 @@ class V2ProductionAdapter:
             IntegrationTurnResult with full task outcomes, telemetry, and response text.
         """
         clean_text = text.strip() if text else ""
+        if not (is_shadow if is_shadow is not None else self._is_shadow_default):
+            from core.unified_input_pipeline import get_unified_pipeline
+            meta = dict(metadata or {})
+            meta["session_id"] = session_id or meta.get("session_id", "default_session")
+            request_id = get_unified_pipeline().submit("TEXT", clean_text, meta)
+            return IntegrationTurnResult(session_id=meta["session_id"], turn_id=request_id,
+                                         status="SUBMITTED", response_text="Request submitted")
         if not clean_text:
             sid = session_id or self.runtime.session_manager.active_session_id
             return IntegrationTurnResult(
@@ -168,6 +177,9 @@ class V2ProductionAdapter:
         """
         Cooperatively cancels an ongoing turn, active graph, or individual task.
         """
+        from core.orchestrator import get_orchestrator
+        if self.runtime is None:
+            return bool(target and get_orchestrator().cancel_task(target))
         if target and target.startswith("graph_"):
             return self.runtime.cancel_graph(target, session_id=session_id)
         elif target and target.startswith("task_"):
@@ -182,6 +194,8 @@ class V2ProductionAdapter:
 
     def get_status(self) -> Dict[str, Any]:
         """Returns structured diagnostic status of the V2 production adapter."""
+        if self.runtime is None:
+            return {"runtime_mode": get_runtime_mode().value, "canonical_admission": True}
         with self._lock:
             active_sid = self.runtime.session_manager.active_session_id
             session = self.runtime.session_manager.get_session(active_sid) if active_sid else None
@@ -198,7 +212,8 @@ class V2ProductionAdapter:
 
     def shutdown(self) -> None:
         """Cleanly releases scheduler resources and worker threads."""
-        self.runtime.shutdown()
+        if self.runtime is not None:
+            self.runtime.shutdown()
 
 
 # Global Singleton Container

@@ -1,0 +1,125 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SamConfigurationSchema",
+  "description": "Validation schema and UI metadata for Sam runtime configuration.",
+  "type": "object",
+  "required": ["voice", "llm", "wake_words"],
+  "properties": {
+    "voice": {
+      "type": "object",
+      "title": "Voice Pipeline Settings",
+      "required": ["provider"],
+      "properties": {
+        "provider": {
+          "type": "string",
+          "title": "Voice Provider",
+          "enum": ["LOCAL", "SARVAM"],
+          "default": "LOCAL",
+          "description": "Speech input/output provider: 'LOCAL' (Faster-Whisper STT + Kokoro TTS) or 'SARVAM' (Sarvam AI STT + TTS)."
+        },
+        "pipeline": {
+          "type": "string",
+          "enum": ["LOCAL", "CLOUD"],
+          "default": "LOCAL"
+        }
+      }
+    },
+    "llm": {
+      "type": "object",
+      "title": "LLM Reasoning Settings",
+      "required": ["provider"],
+      "properties": {
+        "provider": {
+          "type": "string",
+          "title": "LLM Provider",
+          "enum": ["OPENROUTER", "GEMINI", "LOCAL"],
+          "default": "LOCAL",
+          "description": "Primary LLM provider: 'OPENROUTER', 'GEMINI', or 'LOCAL'."
+        },
+        "model": {
+          "type": "string",
+          "title": "Active Model",
+          "default": "Qwen3-1.7B-int4-ov",
+          "description": "Selected model ID for active LLM provider."
+        },
+        "fallback_order": {
+          "type": "array",
+          "title": "Fallback Order",
+          "items": {
+            "type": "string",
+            "enum": ["OPENROUTER", "GEMINI", "LOCAL"]
+          },
+          "default": ["OPENROUTER", "GEMINI"],
+          "description": "Ordered list of providers to attempt if primary fails."
+        }
+      }
+    },
+    "wake_words": {
+      "type": "object",
+      "title": "Wake-Word & Conversational Boundaries",
+      "required": ["phrase", "wake_threshold"],
+      "properties": {
+        "phrase": {
+          "type": "string",
+          "title": "Wake Phrase",
+          "default": "hey sam",
+          "description": "Canonical wake phrase to activate listening."
+        },
+        "wake_threshold": {
+          "type": "number",
+          "title": "Wake Sensitivity Threshold",
+          "minimum": 0.1,
+          "maximum": 1.0,
+          "default": 0.5,
+          "description": "Activation confidence threshold for OpenWakeWord hey_sam.onnx."
+        },
+        "wake_response_text": {
+          "type": "string",
+          "title": "Spoken Acknowledgment",
+          "default": "Yes?",
+          "description": "Spoken phrase played upon wake word detection."
+        },
+        "wake_response_enabled": {
+          "type": "boolean",
+          "title": "Enable Wake Acknowledgment",
+          "default": true,
+          "description": "Play spoken response phrase when wake word is detected."
+        },
+        "conversation_mode_timeout": {
+          "type": "number",
+          "title": "Conversation Inactivity Timeout (seconds)",
+          "minimum": 1.0,
+          "maximum": 120.0,
+          "default": 10.0,
+          "description": "Duration of silence before returning from WAITING_FOR_USER to IDLE."
+        },
+        "listen_timeout_after_wake": {
+          "type": "number",
+          "title": "Listen Timeout (seconds)",
+          "minimum": 1.0,
+          "maximum": 30.0,
+          "default": 8.0,
+          "description": "Maximum seconds to wait for initial user speech after wake."
+        }
+      }
+    },
+    "tts": {
+      "type": "object",
+      "title": "Text-to-Speech Settings",
+      "properties": {
+        "voice": {
+          "type": "string",
+          "title": "TTS Voice",
+          "default": "af_heart"
+        },
+        "speed": {
+          "type": "number",
+          "title": "Playback Speed",
+          "minimum": 0.5,
+          "maximum": 2.0,
+          "default": 1.0
+        }
+      }
+    }
+  }
+}

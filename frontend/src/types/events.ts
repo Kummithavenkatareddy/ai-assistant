@@ -54,6 +54,8 @@ export interface UserEventPayload {
 }
 
 export interface WebSocketEventMessage {
+  tasks?: import("./tasks").CanonicalTaskItem[];
+  task_snapshot?: import("./tasks").CanonicalTaskItem;
   type: string;
   event_id?: string;
   client_message_id?: string;

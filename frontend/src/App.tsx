@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect } from "react";
+import React, { useState, useCallback, useEffect, useMemo } from "react";
 import { Header } from "./components/common/Header";
 import { MessageList } from "./components/conversation/MessageList";
 import { PromptInput } from "./components/conversation/PromptInput";
@@ -10,8 +10,10 @@ import { TaskDetailModal } from "./components/tasks/TaskDetailModal";
 import { AgentsView } from "./components/agents/AgentsView";
 import { FilesView } from "./components/files/FilesView";
 import { SettingsView } from "./components/settings/SettingsView";
-import { VoiceOrb, VoiceState } from "./components/voice/VoiceOrb";
-import { VoiceStateLabel } from "./components/voice/VoiceStateLabel";
+import type { VoiceState } from "./components/voice/VoiceOrb";
+import { OperationalOrb } from "./components/voice/OperationalOrb";
+import { selectOrbPresentation } from "./state/orbPresentation";
+import { useTaskActivity } from "./hooks/useTaskActivity";
 import { ParticleBackground } from "./components/visual/ParticleBackground";
 import { useWebSocket } from "./hooks/useWebSocket";
 import { UserEventPayload, WebSocketEventMessage } from "./types/events";
@@ -50,8 +52,6 @@ export const App: React.FC = () => {
   const [taskRefreshTrigger, setTaskRefreshTrigger] = useState<number>(0);
 
   // Audio Telemetry levels (Direct hardware/analyser driven)
-  const [micLevel, setMicLevel] = useState<number>(0.0);
-  const [ttsLevel, setTtsLevel] = useState<number>(0.0);
   const [voiceSessionState, setVoiceSessionState] = useState<string>("IDLE");
 
   // Frontend Microphone & Audio State (Client-Owned)
@@ -60,7 +60,7 @@ export const App: React.FC = () => {
   const [playbackState, setPlaybackState] = useState<PlaybackState>("IDLE");
   const [isMicListening, setIsMicListening] = useState<boolean>(false);
   const [isMicToggling, setIsMicToggling] = useState<boolean>(false);
-  const [micDeviceName, setMicDeviceName] = useState<string>("Microphone (Client Owned)");
+  const [, setMicDeviceName] = useState<string>("Microphone (Client Owned)");
 
   // Collapsible Conversation Panel & Drawer Tab State
   const [isChatOpen, setIsChatOpen] = useState<boolean>(false);
@@ -97,17 +97,9 @@ export const App: React.FC = () => {
       setIsMicListening(st === "LISTENING" && !audioInputManager.isListeningMuted());
     });
 
-    const unsubMicTelemetry = audioInputManager.subscribeTelemetry((tel) => {
-      setMicLevel(tel.normalizedLevel);
-    });
-
     // 2. Playback state & telemetry
     const unsubPlaybackState = audioPlaybackManager.subscribeState((st) => {
       setPlaybackState(st);
-    });
-
-    const unsubPlaybackTelemetry = audioPlaybackManager.subscribeTelemetry((tel) => {
-      setTtsLevel(tel.normalizedLevel);
     });
 
     // 3. WebSocket Binary Audio Egress Handler (SAM2 chunks from Kokoro)
@@ -124,9 +116,7 @@ export const App: React.FC = () => {
 
     return () => {
       unsubMicState();
-      unsubMicTelemetry();
       unsubPlaybackState();
-      unsubPlaybackTelemetry();
       unsubWsBinary();
     };
   }, []);
@@ -147,22 +137,7 @@ export const App: React.FC = () => {
 
   const handleWebSocketMessage = useCallback((msg: WebSocketEventMessage) => {
     // 1. Audio telemetry events from backend
-    if (msg.type === "AUDIO_LEVEL") {
-      const source = msg.source || msg.data?.source || "MIC";
-      const lvl =
-        typeof msg.level === "number"
-          ? msg.level
-          : typeof msg.data?.level === "number"
-          ? msg.data.level
-          : 0.0;
-
-      if (source === "MIC") {
-        setMicLevel(lvl);
-      } else if (source === "TTS") {
-        setTtsLevel(lvl);
-      }
-      return;
-    }
+    if (msg.type === "AUDIO_LEVEL") return;
 
     if (msg.type === "SESSION_STATE_CHANGED") {
       const st = msg.state || msg.data?.state || "IDLE";
@@ -206,8 +181,10 @@ export const App: React.FC = () => {
     }
 
     if (msg.type === "INITIAL_STATE") {
+      // Reconcile backend state after every connection, including reconnects.
+      setTaskRefreshTrigger((prev) => prev + 1);
+      checkPendingApprovals();
       if (msg.mic_status) {
-        setIsMicListening(Boolean(msg.mic_status.listening));
         if (msg.mic_status.device_name) {
           setMicDeviceName(msg.mic_status.device_name);
         }
@@ -217,7 +194,6 @@ export const App: React.FC = () => {
 
     if (msg.type === "INITIAL_SNAPSHOT") {
       if (msg.mic_status) {
-        setIsMicListening(Boolean(msg.mic_status.listening));
         if (msg.mic_status.device_name) {
           setMicDeviceName(msg.mic_status.device_name);
         }
@@ -254,7 +230,6 @@ export const App: React.FC = () => {
     }
 
     if (msg.type === "MIC_STATUS_CHANGED") {
-      setIsMicListening(Boolean(msg.listening));
       setIsMicToggling(false);
       if (msg.device_name) {
         setMicDeviceName(msg.device_name);
@@ -555,6 +530,18 @@ export const App: React.FC = () => {
     return "IDLE";
   };
 
+  const { tasks: activityTasks, synchronized } = useTaskActivity(status === "CONNECTED");
+  const orbPresentation = useMemo(() => selectOrbPresentation({
+    tasks: activityTasks, connected: status === "CONNECTED", synchronized,
+    approvalTaskIds: pendingApprovals.map(a => a.task_id),
+    // Root tasks represent user-facing requests; child steps remain visible separately.
+    foregroundTaskId: [...activityTasks].filter(t => !t.parent_task_id &&
+      !["COMPLETED", "FAILED", "CANCELLED", "EXPIRED", "PARTIALLY_COMPLETED"].includes(t.status))
+      .sort((a, b) => b.created_at - a.created_at || a.task_id.localeCompare(b.task_id))[0]?.task_id,
+    listening: micLifecycle === "LISTENING" && isMicListening,
+    speaking: playbackState === "PLAYING", systemState, voiceState: voiceSessionState,
+  }), [activityTasks, synchronized, status, pendingApprovals, micLifecycle, isMicListening, playbackState, systemState, voiceSessionState]);
+
   const conversationCount = events.filter((e) =>
     ["USER_MESSAGE", "SAM_RESPONSE"].includes(e.type)
   ).length;
@@ -601,26 +588,10 @@ export const App: React.FC = () => {
                 </div>
               )}
 
-              {/* Central Dominant 3D Glass Voice Orb */}
-              <div className="flex-1 flex flex-col items-center justify-center relative w-full my-auto">
-                <div className="w-full max-w-[480px] h-[48vh] min-h-[280px] max-h-[480px] flex items-center justify-center relative">
-                  <VoiceOrb
-                    state={deriveVoiceState()}
-                    micLevel={micLevel}
-                    ttsLevel={ttsLevel}
-                    size={380}
-                  />
-                </div>
-
+              {/* Backend-authoritative operational activity */}
+              <div className="flex-1 flex flex-col items-center justify-center relative w-full my-auto overflow-y-auto">
+                <OperationalOrb presentation={orbPresentation} onApproval={() => setActiveTab("TASKS")} />
                 <div className="mt-4 flex flex-col items-center space-y-1 z-10">
-                  <VoiceStateLabel
-                    state={deriveVoiceState()}
-                    activeTaskTitle={
-                      events.find((e) => e.type === "TASK_STARTED" || e.type === "EXECUTING")?.content
-                    }
-                    isMicActive={isMicListening && status === "CONNECTED"}
-                    deviceLabel={micDeviceName}
-                  />
                   <p className="text-[11px] font-mono text-sam-text-muted text-center max-w-md">
                     {status !== "CONNECTED"
                       ? "Connecting to SAM backend services..."

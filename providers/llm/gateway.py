@@ -44,10 +44,10 @@ def reset_provider_cooldowns() -> None:
 
 def _sanitize_error_msg(msg: str) -> str:
     """Removes sensitive tokens or API keys from error messages."""
-    for key_env in ("OPENROUTER_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"):
+    for key_env in ("OPENROUTER_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY"):
         val = os.getenv(key_env, "").strip("'\" \t\r\n")
-        if val and len(val) > 6:
-            msg = msg.replace(val, f"{val[:3]}...{val[-3:]}")
+        if val:
+            msg = msg.replace(val, "[REDACTED]")
     return msg
 
 def classify_provider_error(exc: Exception) -> Tuple[str, int]:

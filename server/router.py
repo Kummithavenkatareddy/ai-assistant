@@ -10,7 +10,7 @@ import psutil
 import hashlib
 import mimetypes
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from logs.logger import logger
 from core.events import get_system_state, audio_frames_received, vad_active
@@ -63,13 +63,14 @@ _server_start_time = time.time()
 
 
 @router.get("/health", response_model=HealthResponse)
-def get_health() -> HealthResponse:
+def get_health(request: Request) -> HealthResponse:
     """
     Public loopback healthcheck endpoint polled by Tauri on application startup.
     """
     uptime = time.time() - _server_start_time
     return HealthResponse(
         status="ok",
+        execution_ready=getattr(request.app.state, "execution_ready", False),
         system_state=get_system_state(),
         uptime_seconds=round(uptime, 2),
         version="2.0.0",
@@ -551,29 +552,8 @@ def list_tasks(
     from core.task_state_store import get_task_state_store
     store = get_task_state_store()
     c_tasks = store.list_canonical_tasks(status=status, session_id=session_id, limit=limit)
-    items = []
-    for t in c_tasks:
-        duration = None
-        if t.completed_at and t.created_at:
-            duration = round(t.completed_at - t.created_at, 2)
-        elif t.created_at:
-            duration = round(time.time() - t.created_at, 2)
-
-        items.append(
-            TaskSummaryItem(
-                task_id=t.task_id,
-                session_id=t.session_id or "default_session",
-                goal=t.goal or t.intent or "Agent Task",
-                status=t.status,
-                active_agent=t.active_agent,
-                active_tool=t.active_tool,
-                created_at=t.created_at,
-                updated_at=t.updated_at,
-                completed_at=t.completed_at,
-                duration_seconds=duration,
-            )
-        )
-    return TaskListResponse(tasks=items, total=len(items))
+    from server.task_presentation import task_summary
+    return TaskListResponse(tasks=[task_summary(t, store.get_latest_task_plan(t.task_id) if t.status == "RUNNING" else None) for t in c_tasks], total=len(c_tasks))
 
 
 @router.get("/api/tasks/{task_id}", response_model=TaskDetailResponse, dependencies=[Depends(verify_token)])

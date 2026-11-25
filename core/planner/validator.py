@@ -9,9 +9,10 @@ converting into an executable TaskGraph.
 from __future__ import annotations
 
 import logging
-from typing import Dict, List, Optional, Set, Any
+from typing import Dict, List, Optional, Set, Any, Union
 
 from core.planner.schemas import PlannedTask, PlannerOutput
+from contracts.agents.planning import PlanProposalContract
 from core.task_graph.task import Task
 from core.task_graph.task_graph import TaskGraph
 from core.task_graph.states import TaskPriority, TaskStatus
@@ -33,21 +34,37 @@ class PlanValidationError(Exception):
 class PlanValidator:
     """
     Validates Planner proposals and transforms them into authoritative TaskGraph instances.
+    Enforces Phase 3 deterministic DAG validation, tool parameter schemas, and complexity bounds.
     """
+
+    MAX_PLAN_TASKS = 50
 
     def __init__(self, tool_registry: Optional[ToolRegistry] = None):
         self.tool_registry = tool_registry
 
-    def validate(self, plan: PlannerOutput) -> TaskGraph:
+    def validate(self, plan: Union[PlannerOutput, PlanProposalContract]) -> TaskGraph:
         """
-        Validates the PlannerOutput and returns an immutable TaskGraph on success.
+        Validates the PlannerOutput or PlanProposalContract and returns an immutable TaskGraph on success.
         Raises PlanValidationError on any failure.
         """
+        if isinstance(plan, PlanProposalContract):
+            # Enforce contract DAG invariants
+            valid, dag_errors = plan.validate_dag()
+            if not valid:
+                raise PlanValidationError(f"DAG invariant violation in PlanProposalContract: {'; '.join(dag_errors)}")
+            # Adapt to canonical PlannerOutput for TaskGraph transformation
+            plan = plan.to_planner_output()
+
         if not isinstance(plan, PlannerOutput):
-            raise PlanValidationError(f"Expected PlannerOutput, got {type(plan).__name__}")
+            raise PlanValidationError(f"Expected PlannerOutput or PlanProposalContract, got {type(plan).__name__}")
 
         if not plan.tasks:
             raise PlanValidationError("PlannerOutput must contain at least one task")
+
+        if len(plan.tasks) > self.MAX_PLAN_TASKS:
+            raise PlanValidationError(
+                f"Plan exceeds maximum allowed task complexity ({len(plan.tasks)} > {self.MAX_PLAN_TASKS})"
+            )
 
         task_ids: Set[str] = set()
 
@@ -69,26 +86,44 @@ class PlanValidator:
             if not isinstance(task.tool_args, dict):
                 raise PlanValidationError(f"Task '{task.task_id}' tool_args must be a dict, got {type(task.tool_args)}")
 
-            if task.timeout <= 0:
-                raise PlanValidationError(f"Task '{task.task_id}' timeout must be positive, got {task.timeout}")
+            if task.timeout <= 0 or task.timeout > 600.0:
+                raise PlanValidationError(
+                    f"Task '{task.task_id}' timeout must be between 1.0s and 600.0s, got {task.timeout}"
+                )
 
             if not isinstance(task.retry_policy, dict):
                 raise PlanValidationError(f"Task '{task.task_id}' retry_policy must be a dict")
             if task.retry_policy.get("max_retries", 0) < 0:
                 raise PlanValidationError(f"Task '{task.task_id}' max_retries cannot be negative")
 
-            # Validate tool registration
+            # Validate tool registration and required parameters
             if task.tool_name:
                 if self.tool_registry is not None:
-                    is_registered = False
-                    if hasattr(self.tool_registry, "contains"):
-                        is_registered = self.tool_registry.contains(task.tool_name)
-                    elif hasattr(self.tool_registry, "has_tool"):
-                        is_registered = self.tool_registry.has_tool(task.tool_name)
-                    elif hasattr(self.tool_registry, "get"):
-                        is_registered = self.tool_registry.get(task.tool_name) is not None
-                    if not is_registered:
-                        raise PlanValidationError(f"Task '{task.task_id}' references unknown tool: '{task.tool_name}'")
+                    tool_obj = None
+                    if hasattr(self.tool_registry, "get"):
+                        tool_obj = self.tool_registry.get(task.tool_name)
+                    elif hasattr(self.tool_registry, "has_tool") and self.tool_registry.has_tool(task.tool_name):
+                        tool_obj = getattr(self.tool_registry, "get_tool", lambda _: None)(task.tool_name)
+
+                    if tool_obj is None:
+                        is_registered = False
+                        if hasattr(self.tool_registry, "contains"):
+                            is_registered = self.tool_registry.contains(task.tool_name)
+                        elif hasattr(self.tool_registry, "has_tool"):
+                            is_registered = self.tool_registry.has_tool(task.tool_name)
+                        if not is_registered:
+                            raise PlanValidationError(f"Task '{task.task_id}' references unknown tool: '{task.tool_name}'")
+
+                    # Check schema required parameters if available
+                    if tool_obj and hasattr(tool_obj, "input_schema") and tool_obj.input_schema:
+                        schema = tool_obj.input_schema
+                        params = getattr(schema, "parameters", {})
+                        if isinstance(params, dict):
+                            for p_name, p_def in params.items():
+                                if getattr(p_def, "required", False) and p_name not in task.tool_args:
+                                    raise PlanValidationError(
+                                        f"Task '{task.task_id}' missing required parameter '{p_name}' for tool '{task.tool_name}'"
+                                    )
 
         # Step 2: Dependency References Validation
         for task in plan.tasks:

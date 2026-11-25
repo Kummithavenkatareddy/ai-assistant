@@ -24,7 +24,8 @@ class UnifiedInputPipeline:
     """
 
     def __init__(self):
-        self._scheduler = get_task_scheduler()
+        # Compatibility attribute only; production admission belongs to Orchestrator.
+        self._scheduler = None
         self._active_requests: Dict[str, str] = {}
         self._completed_requests: Dict[str, str] = {}
         self._request_guard_lock = threading.Lock()
@@ -99,60 +100,144 @@ class UnifiedInputPipeline:
         except Exception:
             pass
 
-        # Phase 2C: Authoritative Canonical Interaction Routing Boundary
-        from core.interaction import get_layer1_intent_router
+        # Phase 4: Authoritative Canonical Main Agent Intent and Routing Boundary
+        from execution.agents.main_agent import get_main_agent, MainAgentContext
+        from contracts.agents.intent import IntentDecisionContract, IntentType
         from core.interaction.types import InteractionType, InteractionDecision
         from core.session.manager import get_session_manager
 
         session_id = meta_dict.get("session_id", "default_session")
         conversation_id = meta_dict.get("conversation_id", "default_conversation")
+        turn_id = meta_dict.get("turn_id") or req_id
 
-        inter_dec = meta_dict.get("interaction_decision")
-        if isinstance(inter_dec, dict):
+        sess = get_session_manager().get_session(session_id)
+        recent_turns_list = []
+        if sess and getattr(sess, "turns", None):
+            for t in sess.turns[-3:]:
+                recent_turns_list.append({"role": "user", "text": t.user_input})
+                if t.response_text:
+                    recent_turns_list.append({"role": "assistant", "text": t.response_text})
+
+        active_tasks_list = []
+        try:
+            from core.task_state_store import get_task_state_store
+            active_objs = get_task_state_store().get_active_tasks(session_id=session_id)
+            for at in active_objs:
+                active_tasks_list.append({
+                    "task_id": at.task_id,
+                    "action": getattr(at, "action", "") or getattr(at, "goal", ""),
+                    "status": getattr(at, "status", "ACTIVE"),
+                })
+        except Exception:
+            pass
+
+        main_ctx = MainAgentContext(
+            user_text=clean_text,
+            session_id=session_id,
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            source=norm_source,
+            recent_turns=recent_turns_list,
+            active_tasks=active_tasks_list,
+            metadata=meta_dict,
+        )
+
+        emit_event("MAIN_AGENT_REQUEST_RECEIVED", {
+            "request_id": req_id,
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "source": norm_source,
+            "text": clean_text,
+        })
+        emit_event("MAIN_AGENT_CLASSIFICATION_STARTED", {
+            "request_id": req_id,
+            "session_id": session_id,
+            "turn_id": turn_id,
+        })
+
+        intent_contract = meta_dict.get("intent_decision")
+        if isinstance(intent_contract, dict):
             try:
-                inter_dec = InteractionDecision(
-                    interaction_type=InteractionType(inter_dec.get("interaction_type", "CHAT")),
-                    confidence=float(inter_dec.get("confidence", 1.0)),
-                    normalized_text=inter_dec.get("normalized_text", clean_text),
-                    original_text=inter_dec.get("original_text", clean_text),
-                    reason=inter_dec.get("reason", "pre_classified"),
-                    session_id=inter_dec.get("session_id", session_id),
-                    turn_id=inter_dec.get("turn_id", req_id),
-                    active_task_id=inter_dec.get("active_task_id"),
-                    metadata=inter_dec.get("metadata", {}),
-                )
+                intent_contract = IntentDecisionContract.from_dict(intent_contract)
             except Exception:
-                inter_dec = None
+                intent_contract = None
 
-        if not inter_dec or not isinstance(inter_dec, InteractionDecision):
-            sess = get_session_manager().get_session(session_id)
-            router = get_layer1_intent_router()
-            inter_dec = router.classify(
-                text=clean_text,
-                session_context=sess,
-                session_id=session_id,
-                turn_id=meta_dict.get("turn_id") or req_id,
-                metadata=meta_dict,
-            )
+        if not intent_contract or not isinstance(intent_contract, IntentDecisionContract):
+            main_agent = get_main_agent()
+            intent_contract = main_agent.classify_sync(main_ctx)
 
+        inter_dec = intent_contract.to_interaction_decision()
+
+        meta_dict["intent_decision"] = intent_contract.to_dict()
+        meta_dict["intent_type"] = intent_contract.intent_type.value
         meta_dict["interaction_decision"] = inter_dec.to_dict()
         meta_dict["interaction_type"] = inter_dec.interaction_type.value
         if metadata is not None:
+            metadata["intent_decision"] = intent_contract.to_dict()
+            metadata["intent_type"] = intent_contract.intent_type.value
             metadata["interaction_decision"] = inter_dec.to_dict()
             metadata["interaction_type"] = inter_dec.interaction_type.value
+
+        emit_event("MAIN_AGENT_INTENT_CLASSIFIED", {
+            "request_id": req_id,
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "intent_type": intent_contract.intent_type.value,
+            "confidence": intent_contract.confidence,
+            "reason": intent_contract.classification_reason,
+            "target_task_id": intent_contract.target_task_id,
+        })
 
         emit_event("INTERACTION_ROUTED", {
             "request_id": req_id,
             "session_id": session_id,
-            "turn_id": meta_dict.get("turn_id") or req_id,
+            "turn_id": turn_id,
             "interaction_type": inter_dec.interaction_type.value,
             "confidence": inter_dec.confidence,
-            "route": inter_dec.interaction_type.value,
+            "route": intent_contract.intent_type.value,
         })
         logger.info(
-            f"[UnifiedInputPipeline] Canonical Routing: {inter_dec.interaction_type.value} "
-            f"(confidence={inter_dec.confidence:.2f}, reason='{inter_dec.reason}')"
+            f"[UnifiedInputPipeline] MainAgent Routing: {intent_contract.intent_type.value} "
+            f"(confidence={intent_contract.confidence:.2f}, reason='{intent_contract.classification_reason}')"
         )
+
+        if intent_contract.intent_type in (IntentType.TASK_CONTROL, IntentType.TASK_MODIFICATION):
+            from core.orchestrator import get_orchestrator
+            orchestrator = get_orchestrator()
+            target = intent_contract.target_task_id or intent_contract.active_task_id
+            success = False
+            if intent_contract.intent_type == IntentType.TASK_CONTROL:
+                try:
+                    from services.voice.speak import interrupt_speech
+                    interrupt_speech()
+                except Exception:
+                    pass
+                if sess:
+                    sess.invalidate_generation(reason="User cancellation")
+                if target:
+                    success = orchestrator.cancel_task(target, reason="User cancellation")
+            elif target:
+                success = orchestrator.modify_task(target, intent_contract.modification_details)
+            emit_event("INPUT_ACCEPTED", {"request_id": req_id, "task_id": target,
+                       "status": "CONTROL_APPLIED" if success else "CONTROL_PENDING_OR_REJECTED"})
+            self._complete_request(req_id, clean_text)
+            return req_id
+
+        if intent_contract.intent_type == IntentType.ACTIONABLE_TASK:
+            from core.orchestrator import get_orchestrator
+            from contracts.agents.orchestration import OrchestrationRequest
+            parent_id = "task_" + uuid.uuid5(uuid.NAMESPACE_URL, f"{session_id}:{req_id}").hex
+            result = get_orchestrator().submit_task(OrchestrationRequest(
+                task_id=parent_id, goal=intent_contract.normalized_user_request or clean_text,
+                session_id=session_id, conversation_id=conversation_id,
+                metadata={"correlation_id": req_id, "request_id": req_id, "source": norm_source,
+                          "turn_id": turn_id},
+            ))
+            emit_event("INPUT_ACCEPTED", {"request_id": req_id, "correlation_id": req_id,
+                       "task_id": parent_id, "source": norm_source,
+                       "status": getattr(result, "status", getattr(result, "outcome", "FAILED"))})
+            self._complete_request(req_id, clean_text)
+            return req_id
 
         # ------------------------------------------------------------------
         # Branch 1: IGNORE (cheap discard)
@@ -176,6 +261,13 @@ class UnifiedInputPipeline:
         # ------------------------------------------------------------------
         if inter_dec.interaction_type == InteractionType.TASK_CONTROL:
             logger.info(f"[UnifiedInputPipeline] Executing TASK_CONTROL: '{clean_text}'")
+            emit_event("MAIN_AGENT_TASK_CONTROL_ROUTED", {
+                "request_id": req_id,
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "target_task_id": intent_contract.target_task_id or inter_dec.active_task_id,
+                "command": clean_text,
+            })
             emit_event("TASK_CONTROL_REQUESTED", {
                 "request_id": req_id,
                 "session_id": session_id,
@@ -249,6 +341,12 @@ class UnifiedInputPipeline:
         # ------------------------------------------------------------------
         if inter_dec.interaction_type == InteractionType.CHAT:
             logger.info(f"[UnifiedInputPipeline] Routing CHAT to Conversational Fast-Path: '{clean_text}'")
+            emit_event("MAIN_AGENT_CHAT_ROUTED", {
+                "request_id": req_id,
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "prompt": clean_text,
+            })
             emit_event("CHAT_REASONING_STARTED", {
                 "request_id": req_id,
                 "session_id": session_id,
@@ -457,8 +555,69 @@ class UnifiedInputPipeline:
             return req_id
 
         # ------------------------------------------------------------------
-        # Branch 4: TASK & CLARIFICATION (Existing Task Intelligence Pipeline)
+        # Branch 3.8: CLARIFICATION_REQUIRED (Main Agent Clarification Fast-Path)
         # ------------------------------------------------------------------
+        if intent_contract.intent_type == IntentType.CLARIFICATION_REQUIRED:
+            q_text = intent_contract.user_facing_clarification or "Could you please clarify what you would like me to do?"
+            logger.info(f"[UnifiedInputPipeline] Main Agent clarification needed: '{q_text}'")
+            emit_event("MAIN_AGENT_CLARIFICATION_REQUIRED", {
+                "request_id": req_id,
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "clarification": q_text,
+                "reason": intent_contract.classification_reason,
+            })
+            try:
+                from services.voice.speak import speak
+                speak(q_text)
+            except Exception:
+                pass
+            try:
+                from core.user_event_stream import emit_user_event
+                emit_user_event("SAM_RESPONSE", q_text)
+            except Exception:
+                pass
+            acceptance_dur_ms = (time.time() - t0) * 1000
+            emit_event("INPUT_ACCEPTED", {
+                "request_id": req_id,
+                "task_id": f"clarify_{req_id}",
+                "source": norm_source,
+                "text": clean_text,
+                "status": "CLARIFICATION_REQUIRED",
+                "latency_ms": acceptance_dur_ms,
+            })
+            if turn_id:
+                try:
+                    get_session_manager().complete_turn(
+                        turn_id=turn_id,
+                        response_text=q_text,
+                        response_status="CLARIFICATION_REQUIRED",
+                        session_id=session_id,
+                    )
+                except Exception:
+                    pass
+            self._complete_request(req_id, clean_text)
+            return req_id
+
+        # ------------------------------------------------------------------
+        # Branch 4: TASK & TASK_MODIFICATION (Authoritative Task Execution Route)
+        # ------------------------------------------------------------------
+        if intent_contract.intent_type == IntentType.TASK_MODIFICATION:
+            emit_event("MAIN_AGENT_TASK_MODIFICATION_ROUTED", {
+                "request_id": req_id,
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "target_task_id": intent_contract.target_task_id,
+                "command": clean_text,
+            })
+        else:
+            emit_event("MAIN_AGENT_TASK_ROUTED", {
+                "request_id": req_id,
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "command": clean_text,
+            })
+
         emit_event("TASK_REQUESTED", {
             "request_id": req_id,
             "session_id": session_id,

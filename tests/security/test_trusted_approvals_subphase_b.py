@@ -918,7 +918,13 @@ def test_22_desktop_websocket_resolution_flow(subphase_b_env):
                 "user_id": "ws_operator",
             }))
 
-            resolved_msg = json.loads(ws.receive_text())
+            resolved_msg = None
+            for _ in range(10):
+                msg = json.loads(ws.receive_text())
+                if msg.get("type") == "APPROVAL_RESOLVED":
+                    resolved_msg = msg
+                    break
+            assert resolved_msg is not None, "Did not receive APPROVAL_RESOLVED message on websocket"
             assert resolved_msg["type"] == "APPROVAL_RESOLVED"
             assert resolved_msg["outcome"] == "CONFIRMED"
             assert resolved_msg["approval_id"] == appr_id

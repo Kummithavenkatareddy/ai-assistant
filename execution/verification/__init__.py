@@ -38,6 +38,7 @@ from execution.verification.browser import (
     urllib_clean,
 )
 from execution.verification.browser_manager import BrowserVerificationManager
+from execution.verification.filesystem import FilesystemVerifier
 from execution.verification.registry import (
     VerificationRegistry,
     get_verification_registry,
@@ -67,6 +68,8 @@ __all__ = [
     "BrowserVerifier",
     "BrowserVerificationManager",
     "urllib_clean",
+    # Filesystem
+    "FilesystemVerifier",
     # Registry
     "VerificationRegistry",
     "get_verification_registry",

@@ -1,5 +1,6 @@
 import threading
 import time
+import sys
 
 from logs.logger import logger
 from services.config_manager import ConfigManager
@@ -387,7 +388,8 @@ class AssistantManager:
             )
             logger.info("[STARTUP] READY")
         except Exception as e:
-            logger.error(f"Failed to start supervisor loop: {e}")
+            logger.exception("Failed to complete assistant startup")
+            raise RuntimeError("Assistant startup failed") from e
 
     def stop(self) -> None:
         """Deactivates session when frontend disconnects."""

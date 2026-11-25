@@ -19,6 +19,7 @@ from execution.verification.desktop import DesktopVerifier
 from execution.verification.spotify import SpotifyVerifier
 from execution.verification.whatsapp import WhatsAppVerifier
 from execution.verification.browser import BrowserVerifier
+from execution.verification.filesystem import FilesystemVerifier
 
 
 class VerificationRegistry:
@@ -48,6 +49,14 @@ class VerificationRegistry:
         whatsapp_verifier = WhatsAppVerifier()
         browser_verifier = BrowserVerifier()
         desktop_verifier = DesktopVerifier()
+        filesystem_verifier = FilesystemVerifier()
+
+        # Filesystem mappings
+        for key in (
+            "file", "filesystem", "file.create", "file.write", "file.delete", "file.move",
+            "file.read", "dir", "directory", "folder", "folder.create", "dir.create"
+        ):
+            self._verifiers[key] = filesystem_verifier
 
         # Spotify mappings
         for key in ("spotify", "spotify.play", "spotify.open", "spotify.search", "spotify.pause"):

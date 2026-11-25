@@ -261,6 +261,10 @@ class TaskGraphPlanner(IPlanner):
         if re.match(r'^(?:send|message|text)\s+(?:message\s+)?(?:to\s+)?([A-Za-z0-9_\s]+?)[:\s]+(?:saying\s+|that\s+)?[\'"]?(.*?)[\'"]?$', clean, re.IGNORECASE):
             return True
 
+        # Generic open app pattern
+        if re.match(r'^(?:open|launch|start)\s+[A-Za-z0-9_\-\.\s]+$', clean, re.IGNORECASE):
+            return True
+
         return False
 
     def build_fast_deterministic_graph(
@@ -672,6 +676,23 @@ class TaskGraphPlanner(IPlanner):
                 inputs={"target": "chrome"},
                 dependencies=[],
                 required_resources=["DESKTOP_INPUT", "BROWSER"],
+                session_id=session_id,
+                priority=20,
+            ))
+
+        # 5. GENERIC OPEN / LAUNCH APP
+        elif re.match(r'^(?:open|launch|start)\s+([a-zA-Z0-9_\-\.\s]+)$', clean, re.IGNORECASE):
+            m_app = re.match(r'^(?:open|launch|start)\s+([a-zA-Z0-9_\-\.\s]+)$', clean, re.IGNORECASE)
+            app_target = m_app.group(1).strip() if m_app else "application"
+            tasks.append(TaskNode(
+                task_id=f"desktop_open_{uuid.uuid4().hex[:6]}",
+                goal_id=gid,
+                workflow_type=WorkflowType.DESKTOP,
+                operation="open_app",
+                description=f"Open {app_target}",
+                inputs={"target": app_target, "app_name": app_target},
+                dependencies=[],
+                required_resources=["DESKTOP_INPUT"],
                 session_id=session_id,
                 priority=20,
             ))

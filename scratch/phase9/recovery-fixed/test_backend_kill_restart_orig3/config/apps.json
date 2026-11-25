@@ -1,0 +1,49 @@
+{
+  "apps": {
+    "chrome": {
+      "display_name": "Google Chrome",
+      "exe": "chrome.exe",
+      "args": ["--remote-debugging-port=9222"]
+    },
+    "vscode": {
+      "display_name": "VS Code",
+      "exe": "Code.exe"
+    },
+    "calculator": {
+      "display_name": "Calculator",
+      "exe": "calc.exe"
+    },
+    "notepad": {
+      "display_name": "Notepad",
+      "exe": "notepad.exe"
+    },
+    "spotify": {
+      "display_name": "Spotify",
+      "exe": "Spotify.exe"
+    },
+    "file_explorer": {
+      "display_name": "File Explorer",
+      "exe": "explorer.exe"
+    },
+    "paint": {
+      "display_name": "Paint",
+      "exe": "mspaint.exe"
+    },
+    "word": {
+      "display_name": "Microsoft Word",
+      "exe": "WINWORD.EXE"
+    },
+    "excel": {
+      "display_name": "Microsoft Excel",
+      "exe": "EXCEL.EXE"
+    },
+    "powerpoint": {
+      "display_name": "PowerPoint",
+      "exe": "POWERPNT.EXE"
+    },
+    "whatsapp": {
+      "display_name": "WhatsApp",
+      "exe": "WhatsApp.exe"
+    }
+  }
+}

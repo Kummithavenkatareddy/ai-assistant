@@ -25,6 +25,7 @@ class Task:
     parent_task_id: Optional[str] = None
     session_id: str = "default_session"
     turn_id: str = "default_turn"
+    step_id: str = ""
     goal: str = ""
     task_type: str = "ACTION"  # ACTION | CHAT | COMPLEX
     priority: TaskPriority = TaskPriority.USER_COMMAND
@@ -130,6 +131,18 @@ class Task:
         elif new_status.is_terminal and self.completed_at is None:
             self.completed_at = now
 
+        # Synchronize canonical task state store
+        try:
+            from core.task_state_store import TaskStateStore
+            from contracts.task_state import GRAPH_TO_CANONICAL_STATUS_MAP
+            can_state = GRAPH_TO_CANONICAL_STATUS_MAP.get(new_status.value)
+            if can_state:
+                TaskStateStore.get_instance().transition_canonical_task(
+                    self.task_id, target_state=can_state, reason=reason
+                )
+        except Exception:
+            pass
+
     def __lt__(self, other: "Task") -> bool:
         """Ordering for priority queues: lower priority value executes first, then created_at."""
         if not isinstance(other, Task):
@@ -143,6 +156,9 @@ class Task:
         return {
             "task_id": self.task_id,
             "parent_task_id": self.parent_task_id,
+            "step_id": self.step_id,
+            "input_context": dict(self.input_context),
+            "retry_policy": dict(self.retry_policy),
             "session_id": self.session_id,
             "turn_id": self.turn_id,
             "goal": self.goal,

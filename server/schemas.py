@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 class HealthResponse(BaseModel):
     status: str = "ok"
+    execution_ready: bool = False
     system_state: str = "IDLE"
     uptime_seconds: float = 0.0
     version: str = "2.0.0"
@@ -158,6 +159,15 @@ class TaskSummaryItem(BaseModel):
     updated_at: float
     completed_at: Optional[float] = None
     duration_seconds: Optional[float] = None
+    task_version: int = 0
+    context_version: int = 0
+    parent_task_id: Optional[str] = None
+    correlation_id: Optional[str] = None
+    activity_phase: Optional[str] = None
+    activity_summary: Optional[str] = None
+    verification_state: str = "unknown"
+    step_index: Optional[int] = None
+    step_count: Optional[int] = None
 
 
 class TaskListResponse(BaseModel):

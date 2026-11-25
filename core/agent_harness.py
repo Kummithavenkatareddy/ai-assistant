@@ -351,6 +351,33 @@ class AgentHarness:
         self.tool_calling_layer = tool_calling_layer
         self.resource_manager = resource_manager or ResourceManager.get_instance()
 
+    def execute_assigned_step(self, request, context, calling_layer, cancellation_token=None):
+        """One assigned execution cycle; parent state and resource leases stay with the control plane.
+
+        The scheduler has already selected this step. There is no replanning,
+        implicit retry, provider call, or blanket resource release in this mode.
+        Independent verification follows through the typed verifier contract.
+        """
+        from contracts.agents.execution import StepExecutionRequest
+        from execution.tools.calling_layer import validate_caller_security
+        if not isinstance(request, StepExecutionRequest) or request.task_id != context.task_id:
+            raise ValueError("Assigned step/context identity mismatch")
+        validate_caller_security(request.parameters, request.metadata, context.metadata)
+        if cancellation_token is not None:
+            cancellation_token.throw_if_cancelled()
+        if request.cancellation_deadline and time.time() >= request.cancellation_deadline:
+            raise TimeoutError("Assigned execution deadline expired")
+        call = request.to_tool_call_request()
+        call.cancellation_token = cancellation_token
+        parent = request.metadata.get("parent_task_id")
+        if parent:
+            self.task_store.persist_lifecycle_event(parent, "STEP_INVOKING", {
+                "child_task_id": request.task_id, "step_id": request.step_id,
+                "attempt_id": request.attempt_id, "plan_id": request.plan_id,
+                "plan_version": request.plan_version,
+            })
+        return calling_layer.execute_call(call, context=context)
+
     def run_loop(
         self,
         task_id: str,

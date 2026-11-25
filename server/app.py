@@ -18,7 +18,12 @@ from server.ws import ws_manager
 async def lifespan(app: FastAPI):
     """Lifecycle manager for the FastAPI desktop server."""
     loop = asyncio.get_running_loop()
+    app.state.execution_ready = False
     ws_manager.set_loop(loop)
+
+    # Recovery queries tables owned by TaskStateStore, including on a fresh install.
+    from core.task_state_store import get_task_state_store
+    get_task_state_store()
 
     # Execute deterministic startup crash recovery sweep across trusted approval & attempt state
     try:
@@ -27,11 +32,21 @@ async def lifespan(app: FastAPI):
         sweep_stats = am.startup_crash_recovery_sweep()
         logger.info(f"[FASTAPI] Startup crash recovery sweep completed: {sweep_stats}")
     except Exception as exc:
-        logger.warning(f"[FASTAPI] Startup crash recovery sweep failed: {exc}")
+        logger.error("Trusted recovery failed; execution startup refused")
+        raise RuntimeError("Trusted recovery failed") from exc
+
+    from core.orchestrator import get_orchestrator
+    orchestrator = get_orchestrator()
+    await asyncio.to_thread(orchestrator.recover_durable_queue)
+    app.state.execution_ready = True
 
     logger.info("[FASTAPI] SAM Desktop Backend Server started successfully.")
-    yield
-    logger.info("[FASTAPI] SAM Desktop Backend Server shutting down.")
+    try:
+        yield
+    finally:
+        app.state.execution_ready = False
+        orchestrator.get_scheduler().shutdown(wait=False)
+        logger.info("[FASTAPI] SAM Desktop Backend Server shutting down; active work remains durable.")
 
 
 def create_app() -> FastAPI:

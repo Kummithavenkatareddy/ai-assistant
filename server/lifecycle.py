@@ -19,13 +19,17 @@ def start_server_in_thread(
     host: str = "127.0.0.1",
     port: int = 8765,
     token: Optional[str] = None,
-    log_level: str = "warning"
+    log_level: str = "warning",
+    startup_timeout: float = 60.0,
 ) -> uvicorn.Server:
     """
     Spawns the FastAPI application on an internal background thread.
     Allows concurrent execution alongside SAM core services.
     """
     global _server_instance, _server_thread
+
+    if _server_thread and _server_thread.is_alive():
+        raise RuntimeError("Desktop API server is already running or still shutting down")
 
     if token:
         set_session_token(token)
@@ -41,24 +45,48 @@ def start_server_in_thread(
     server = uvicorn.Server(config)
     _server_instance = server
 
+    exited = threading.Event()
+    failures = []
+
     def _run():
         logger.info(f"[SERVER_LIFECYCLE] Starting desktop API server on http://{host}:{port}")
-        server.run()
-        logger.info("[SERVER_LIFECYCLE] Desktop API server thread exited.")
+        try:
+            server.run()
+        except BaseException as exc:
+            # Uvicorn can raise SystemExit on bind errors in its worker thread.
+            failures.append(exc)
+            logger.exception("[SERVER_LIFECYCLE] Desktop API server failed")
+        finally:
+            server.should_exit = True
+            exited.set()
+            logger.info("[SERVER_LIFECYCLE] Desktop API server thread exited.")
 
     thread = threading.Thread(target=_run, name="FastAPIServerThread", daemon=True)
     thread.start()
     _server_thread = thread
 
-    # Brief settle wait
-    time.sleep(0.3)
-    return server
+    deadline = time.monotonic() + startup_timeout
+    while time.monotonic() < deadline:
+        if exited.is_set() or server.should_exit:
+            stop_server()
+            raise RuntimeError("Desktop API startup failed; inspect the preceding lifespan/bind error") from (failures[0] if failures else None)
+        # Uvicorn sets started only after successful lifespan and socket binding.
+        if server.started:
+            return server
+        exited.wait(min(0.05, max(0.0, deadline - time.monotonic())))
+    stop_server()
+    raise TimeoutError(f"Desktop API did not become ready within {startup_timeout:g}s")
 
 
 def stop_server() -> None:
     """Signals the background Uvicorn server to stop."""
-    global _server_instance
-    if _server_instance and _server_instance.started:
+    global _server_instance, _server_thread
+    if _server_instance:
         logger.info("[SERVER_LIFECYCLE] Signaling server shutdown.")
         _server_instance.should_exit = True
+    if _server_thread and _server_thread is not threading.current_thread():
+        _server_thread.join(timeout=5.0)
+    if not _server_thread or not _server_thread.is_alive():
+        _server_instance = None
+        _server_thread = None
 

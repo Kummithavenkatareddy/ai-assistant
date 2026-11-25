@@ -11,9 +11,20 @@ export type TaskStatus =
   | "COMPLETED"
   | "FAILED"
   | "CANCELLED"
-  | "EXPIRED";
+  | "EXPIRED"
+  | "PARTIALLY_COMPLETED"
+  | "OUTCOME_UNKNOWN";
 
 export interface CanonicalTaskItem {
+  task_version?: number;
+  context_version?: number;
+  parent_task_id?: string | null;
+  correlation_id?: string;
+  activity_phase?: "searching" | "connecting" | "coordinating" | "classifying" | "responding" | "verifying" | null;
+  activity_summary?: string | null;
+  verification_state?: "unknown" | "verifying" | "verified";
+  step_index?: number | null;
+  step_count?: number | null;
   task_id: string;
   session_id: string;
   goal: string;

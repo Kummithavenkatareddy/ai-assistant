@@ -86,29 +86,32 @@ def main() -> None:
     # 2. Start desktop integration API server (FastAPI REST + WebSocket)
     # SAM runs as a headless backend service powering the Tauri 2 desktop application.
     server_instance = None
-    if "--no-server" not in sys.argv:
-        from server.lifecycle import start_server_in_thread, stop_server
-        port = 8765
-        host = "127.0.0.1"
-        token = os.getenv("SAM_AUTH_TOKEN")
-        for i, arg in enumerate(sys.argv):
-            if arg == "--port" and i + 1 < len(sys.argv):
-                try:
-                    port = int(sys.argv[i + 1])
-                except ValueError:
-                    pass
-            elif arg == "--host" and i + 1 < len(sys.argv):
-                host = sys.argv[i + 1]
-            elif arg == "--token" and i + 1 < len(sys.argv):
-                token = sys.argv[i + 1]
-
-        logger.info(f"[MAIN] Starting Tauri backend desktop API server on http://{host}:{port}")
-        server_instance = start_server_in_thread(host=host, port=port, token=token)
-
-    # 3. Start core services immediately on application launch
-    assistant.start()
-
+    exit_code = 0
+    core_start_attempted = False
     try:
+        if "--no-server" not in sys.argv:
+            from server.lifecycle import start_server_in_thread, stop_server
+            port = 8765
+            host = "127.0.0.1"
+            token = os.getenv("SAM_AUTH_TOKEN")
+            for i, arg in enumerate(sys.argv):
+                if arg == "--port" and i + 1 < len(sys.argv):
+                    try:
+                        port = int(sys.argv[i + 1])
+                    except ValueError:
+                        pass
+                elif arg == "--host" and i + 1 < len(sys.argv):
+                    host = sys.argv[i + 1]
+                elif arg == "--token" and i + 1 < len(sys.argv):
+                    token = sys.argv[i + 1]
+
+            logger.info(f"[MAIN] Starting Tauri backend desktop API server on http://{host}:{port}")
+            server_instance = start_server_in_thread(host=host, port=port, token=token)
+
+        # 3. Start core services immediately on application launch
+        core_start_attempted = True
+        assistant.start()
+
         logger.info("[MAIN] ENTERING_RUNTIME_LOOP (HEADLESS_TAURI_BACKEND)")
         logger.info(
             "[STARTUP] FULLY_READY\n"
@@ -121,12 +124,15 @@ def main() -> None:
         logger.info("[Main] SAM backend service active (Tauri desktop integration). Press Ctrl+C to terminate.")
 
         while not shutdown_event.is_set():
+            if server_instance is not None and server_instance.should_exit:
+                raise RuntimeError("Desktop API stopped while the assistant was running")
             shutdown_event.wait(timeout=1.0)
     except KeyboardInterrupt:
         logger.info("[MAIN] SHUTDOWN_REQUESTED reason=\"keyboard_interrupt\" via Ctrl+C.")
         shutdown_event.set()
     except Exception as e:
-        logger.error(f"[MAIN] Fatal error in main application loop: {e}", exc_info=True)
+        exit_code = 1
+        logger.error(f"[MAIN] Startup/runtime failed: {e}", exc_info=True)
         shutdown_event.set()
     finally:
         logger.info("[MAIN] RUNTIME_LOOP_EXIT reason=\"shutdown_event_set\"")
@@ -137,42 +143,43 @@ def main() -> None:
                 stop_server()
             except Exception:
                 pass
-        logger.info("[SAM_SHUTDOWN] STEP=1_STOP_ACCEPTING_COMMANDS")
-        logger.info("[SAM_SHUTDOWN] STEP=2_STOP_WAKE_DETECTION")
-        logger.info("[SAM_SHUTDOWN] STEP=3_STOP_MICROPHONE")
-        try:
-            from pipelines.voice.speech_input_runtime import get_speech_input_runtime
-            get_speech_input_runtime().shutdown()
-        except Exception:
-            pass
+        if core_start_attempted:
+            logger.info("[SAM_SHUTDOWN] STEP=1_STOP_ACCEPTING_COMMANDS")
+            logger.info("[SAM_SHUTDOWN] STEP=2_STOP_WAKE_DETECTION")
+            logger.info("[SAM_SHUTDOWN] STEP=3_STOP_MICROPHONE")
+            try:
+                from pipelines.voice.speech_input_runtime import get_speech_input_runtime
+                get_speech_input_runtime().shutdown()
+            except Exception:
+                pass
 
-        logger.info("[SAM_SHUTDOWN] STEP=4_FINISH_STOP_TTS")
-        try:
-            from pipelines.voice.tts_runtime import get_tts_runtime
-            get_tts_runtime().shutdown()
-        except Exception:
-            pass
+            logger.info("[SAM_SHUTDOWN] STEP=4_FINISH_STOP_TTS")
+            try:
+                from pipelines.voice.tts_runtime import get_tts_runtime
+                get_tts_runtime().shutdown()
+            except Exception:
+                pass
 
-        logger.info("[SAM_SHUTDOWN] STEP=5_DRAIN_CLOSE_SPEAKER")
-        try:
-            from services.audio.audio_runtime import get_audio_runtime
-            get_audio_runtime().shutdown()
-        except Exception:
-            pass
+            logger.info("[SAM_SHUTDOWN] STEP=5_DRAIN_CLOSE_SPEAKER")
+            try:
+                from services.audio.audio_runtime import get_audio_runtime
+                get_audio_runtime().shutdown()
+            except Exception:
+                pass
 
-        logger.info("[SAM_SHUTDOWN] STEP=6_STOP_WORKER_THREADS")
-        logger.info("[SAM_SHUTDOWN] STEP=7_STOP_ASSISTANT_SERVICES")
-        try:
-            assistant.stop()
-        except Exception as stop_err:
-            logger.warning(f"[Main] Error stopping assistant services: {stop_err}")
+            logger.info("[SAM_SHUTDOWN] STEP=6_STOP_WORKER_THREADS")
+            logger.info("[SAM_SHUTDOWN] STEP=7_STOP_ASSISTANT_SERVICES")
+            try:
+                assistant.stop()
+            except Exception as stop_err:
+                logger.warning(f"[Main] Error stopping assistant services: {stop_err}")
 
         logger.info("[SAM_SHUTDOWN] STEP=8_CLOSE_APPLICATION")
         logger.info("[MAIN] SAM_SHUTDOWN_COMPLETE")
-        logger.info("[PROCESS] EXIT_CODE=0")
-        logger.info("[MAIN] RETURNING reason=\"clean_shutdown\"")
+        logger.info(f"[PROCESS] EXIT_CODE={exit_code}")
+        logger.info("[MAIN] RETURNING reason=%s", "failure" if exit_code else "clean_shutdown")
         logger.info("[MAIN] MAIN_FUNCTION_EXIT")
-        sys.exit(0)
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

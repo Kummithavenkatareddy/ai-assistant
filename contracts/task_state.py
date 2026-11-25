@@ -34,6 +34,8 @@ class TaskStateEnum(str, Enum):
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
     EXPIRED = "EXPIRED"
+    PARTIALLY_COMPLETED = "PARTIALLY_COMPLETED"
+    OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
 
 
 class FailureClassification(str, Enum):
@@ -53,6 +55,7 @@ TERMINAL_TASK_STATES: frozenset[str] = frozenset({
     TaskStateEnum.FAILED.value,
     TaskStateEnum.CANCELLED.value,
     TaskStateEnum.EXPIRED.value,
+    TaskStateEnum.PARTIALLY_COMPLETED.value,
 })
 
 # Permitted state transitions in the lifecycle
@@ -140,6 +143,128 @@ VALID_TASK_TRANSITIONS: Dict[str, Set[str]] = {
     TaskStateEnum.FAILED.value: set(),
     TaskStateEnum.CANCELLED.value: set(),
     TaskStateEnum.EXPIRED.value: set(),
+}
+
+
+VALID_TASK_TRANSITIONS["PARTIALLY_COMPLETED"] = set()
+VALID_TASK_TRANSITIONS["OUTCOME_UNKNOWN"] = {"VERIFYING", "WAITING_FOR_USER"}
+for _state in ("RUNNING", "VERIFYING", "RECOVERING"):
+    VALID_TASK_TRANSITIONS[_state].update({"PARTIALLY_COMPLETED", "OUTCOME_UNKNOWN", "WAITING_FOR_USER"})
+
+
+def is_valid_task_transition(
+    from_state: Union[str, TaskStateEnum],
+    to_state: Union[str, TaskStateEnum]
+) -> bool:
+    """
+    Evaluates whether a lifecycle transition between two canonical task states is permitted.
+    Terminal states have zero valid forward transitions.
+    """
+    norm_from = from_state.value if isinstance(from_state, TaskStateEnum) else str(from_state).upper().strip()
+    norm_to = to_state.value if isinstance(to_state, TaskStateEnum) else str(to_state).upper().strip()
+
+    if norm_from in TERMINAL_TASK_STATES:
+        return False
+    if norm_from == norm_to:
+        return True
+    allowed = VALID_TASK_TRANSITIONS.get(norm_from, set())
+    return norm_to in allowed
+
+
+# Mapping between Canonical TaskStateEnum and TaskGraph TaskStatus
+CANONICAL_TO_GRAPH_STATUS_MAP: Dict[str, str] = {
+    TaskStateEnum.CREATED.value: "RECEIVED",
+    TaskStateEnum.QUEUED.value: "READY",
+    TaskStateEnum.PLANNING.value: "PLANNING",
+    TaskStateEnum.RUNNING.value: "EXECUTING",
+    TaskStateEnum.WAITING_FOR_USER.value: "WAITING_FOR_CONFIRMATION",
+    TaskStateEnum.WAITING_FOR_RESOURCE.value: "WAITING_FOR_RESOURCE",
+    TaskStateEnum.PAUSED.value: "READY",
+    TaskStateEnum.RECOVERING.value: "EXECUTING",
+    TaskStateEnum.VERIFYING.value: "VERIFYING",
+    TaskStateEnum.COMPLETED.value: "COMPLETED",
+    TaskStateEnum.FAILED.value: "FAILED",
+    TaskStateEnum.CANCELLED.value: "CANCELLED",
+    TaskStateEnum.EXPIRED.value: "TIMEOUT",
+}
+
+GRAPH_TO_CANONICAL_STATUS_MAP: Dict[str, str] = {
+    "RECEIVED": TaskStateEnum.CREATED.value,
+    "CLASSIFIED": TaskStateEnum.CREATED.value,
+    "PLANNING": TaskStateEnum.PLANNING.value,
+    "READY": TaskStateEnum.QUEUED.value,
+    "WAITING_FOR_DEPENDENCY": TaskStateEnum.QUEUED.value,
+    "WAITING_FOR_RESOURCE": TaskStateEnum.WAITING_FOR_RESOURCE.value,
+    "WAITING_FOR_CONFIRMATION": TaskStateEnum.WAITING_FOR_USER.value,
+    "EXECUTING": TaskStateEnum.RUNNING.value,
+    "VERIFYING": TaskStateEnum.VERIFYING.value,
+    "COMPLETED": TaskStateEnum.COMPLETED.value,
+    "FAILED": TaskStateEnum.FAILED.value,
+    "CANCELLED": TaskStateEnum.CANCELLED.value,
+    "SKIPPED": TaskStateEnum.COMPLETED.value,
+    "AMBIGUOUS": TaskStateEnum.WAITING_FOR_USER.value,
+    "TIMEOUT": TaskStateEnum.FAILED.value,
+    "REJECTED": TaskStateEnum.CANCELLED.value,
+}
+
+# Mapping between Canonical TaskStateEnum and execution_attempts status
+CANONICAL_TO_ATTEMPT_STATUS_MAP: Dict[str, str] = {
+    TaskStateEnum.RUNNING.value: "INVOKING",
+    TaskStateEnum.RECOVERING.value: "PREPARING",
+    TaskStateEnum.VERIFYING.value: "INVOKING",
+    TaskStateEnum.COMPLETED.value: "COMPLETED",
+    TaskStateEnum.FAILED.value: "FAILED",
+    TaskStateEnum.CANCELLED.value: "FAILED",
+    TaskStateEnum.EXPIRED.value: "TIMEOUT",
+}
+
+# Mapping between Canonical TaskStateEnum and trusted_approvals status
+CANONICAL_TO_APPROVAL_STATUS_MAP: Dict[str, str] = {
+    TaskStateEnum.WAITING_FOR_USER.value: "PENDING",
+    TaskStateEnum.RUNNING.value: "CLAIMED",
+    TaskStateEnum.COMPLETED.value: "CONSUMED",
+    TaskStateEnum.CANCELLED.value: "REVOKED",
+    TaskStateEnum.FAILED.value: "CONSUMED",
+    TaskStateEnum.EXPIRED.value: "EXPIRED",
+}
+
+# Authoritative State Ownership Matrix: defines which component has authority to initiate state updates
+STATE_OWNERSHIP_MATRIX: Dict[str, Dict[str, Any]] = {
+    "MainAgent": {
+        "allowed_operations": ["classify_intent"],
+        "can_mutate_canonical_state": False,
+        "description": "Classifies incoming text/voice into IntentDecision; does not own or mutate task state.",
+    },
+    "PlannerAgent": {
+        "allowed_operations": ["propose_plan", "replan"],
+        "can_mutate_canonical_state": False,
+        "description": "Generates declarative PlanProposalContract; cannot mutate task state or execute tools.",
+    },
+    "ExecutorAgent": {
+        "allowed_operations": ["prepare_parameters", "report_execution"],
+        "can_mutate_canonical_state": False,
+        "description": "Derives tool arguments and reports StepExecutionReport; does not decide task terminal state.",
+    },
+    "VerifierAgent": {
+        "allowed_operations": ["inspect_evidence", "report_verification"],
+        "can_mutate_canonical_state": False,
+        "description": "Performs read-only post-condition verification and reports VerificationReport.",
+    },
+    "AuthoritativeOrchestrator": {
+        "allowed_operations": ["submit_task", "accept_plan", "assign_step", "coordinate_approval", "finalize_task"],
+        "can_mutate_canonical_state": True,
+        "description": "Deterministic control plane coordinating turn lifecycle and directing TaskStateStore transitions.",
+    },
+    "TaskStateStore": {
+        "allowed_operations": ["persist", "transition_canonical_task", "atomic_conditional_update"],
+        "can_mutate_canonical_state": True,
+        "description": "Authoritative database persistence layer enforcing optimistic concurrency, leases, and invariants.",
+    },
+    "ApprovalManager": {
+        "allowed_operations": ["request_approval", "grant_approval", "issue_capability", "consume_approval"],
+        "can_mutate_canonical_state": False,
+        "description": "Cryptographically secured ledger authorizing sensitive actions; manages capability tokens.",
+    },
 }
 
 
@@ -407,3 +532,18 @@ class CanonicalTaskState:
             updated_at=float(d.get("updated_at", time.time())),
             completed_at=d.get("completed_at"),
         )
+
+
+__all__ = [
+    "TaskStateEnum",
+    "FailureClassification",
+    "TERMINAL_TASK_STATES",
+    "VALID_TASK_TRANSITIONS",
+    "is_valid_task_transition",
+    "CANONICAL_TO_GRAPH_STATUS_MAP",
+    "GRAPH_TO_CANONICAL_STATUS_MAP",
+    "CANONICAL_TO_ATTEMPT_STATUS_MAP",
+    "CANONICAL_TO_APPROVAL_STATUS_MAP",
+    "STATE_OWNERSHIP_MATRIX",
+    "CanonicalTaskState",
+]

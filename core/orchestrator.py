@@ -213,66 +213,506 @@ def is_valid_contact_name(text: str) -> bool:
     return True
 
 
+def _contract_to_task_graph(contract: Any) -> Any:
+    """Converts a TaskGraphContract into an executable TaskGraph for DeterministicScheduler."""
+    from core.task_graph.task_graph import TaskGraph
+    from core.task_graph.task import Task
+
+    if isinstance(contract, TaskGraph):
+        return contract
+
+    graph_id = getattr(contract, "graph_id", None) or f"graph_{uuid.uuid4().hex[:8]}"
+    session_id = getattr(contract, "session_id", "default_session")
+    tg = TaskGraph(graph_id=graph_id, session_id=session_id)
+
+    tasks_list = getattr(contract, "tasks", [])
+    if isinstance(tasks_list, dict):
+        tasks_list = list(tasks_list.values())
+
+    # Add all task nodes
+    for node in tasks_list:
+        tid = getattr(node, "task_id", str(uuid.uuid4().hex[:8]))
+        goal_desc = getattr(node, "description", None) or getattr(node, "goal", "") or getattr(node, "operation", "")
+        tool_name = getattr(node, "operation", None) or getattr(node, "tool_name", "")
+        inputs = getattr(node, "inputs", None) or getattr(node, "tool_arguments", {})
+        resources = getattr(node, "required_resources", [])
+        priority = getattr(node, "priority", 30)
+
+        t = Task(
+            task_id=tid,
+            session_id=getattr(node, "session_id", session_id),
+            goal=goal_desc,
+            tool_name=tool_name,
+            tool_arguments=dict(inputs) if isinstance(inputs, dict) else {},
+            required_resources=list(resources) if isinstance(resources, (list, set)) else [],
+            priority=priority if hasattr(priority, "value") else 30,
+        )
+        tg.add_task(t)
+
+    # Add dependencies
+    for node in tasks_list:
+        tid = getattr(node, "task_id", None)
+        deps = getattr(node, "dependencies", [])
+        for dep in deps:
+            dep_id = getattr(dep, "task_id", None) or str(dep)
+            if tg.contains_task(dep_id) and tg.contains_task(tid):
+                try:
+                    tg.add_dependency(dependent_id=tid, prerequisite_id=dep_id)
+                except Exception:
+                    pass
+
+    return tg
+
+
 class Orchestrator:
     """
     Central Authoritative Orchestrator.
     Single decision point for all normalized user inputs and task ownership.
     """
 
-    def __init__(self, scheduler=None, harness=None, pending_manager=None, task_store=None) -> None:
+    def __init__(
+        self,
+        scheduler=None,
+        harness=None,
+        pending_manager=None,
+        task_store=None,
+        planner_agent=None,
+        execution_agent=None,
+        verifier_agent=None,
+    ) -> None:
         self._scheduler = scheduler
         self._harness = harness
         self._pending_manager = pending_manager
         self._task_store = task_store
+        self._planner_agent = planner_agent
+        self._execution_agent = execution_agent
+        self._verifier_agent = verifier_agent
         self._retryable_task: Optional[Dict[str, Any]] = None
         self._retry_lock = threading.Lock()
+        self._recovery_lock = threading.RLock()
 
-    def plan_task_graph(
-        self,
-        command: str,
-        session_id: str = "default_session",
-        request_id: Optional[str] = None,
-    ) -> Any:
-        """
-        Creates, validates, and returns an authoritative TaskGraphContract.
-        Uses fast deterministic construction for single known commands, or
-        the LLM TaskGraphPlanner for complex / multi-intent requests.
-        """
-        from contracts.task_graph import TaskGraphContract
-        from core.task_graph.validator import TaskGraphValidator
-        from core.planner.task_graph_planner import get_task_graph_planner
+    def get_scheduler(self):
+        """Returns authoritative DeterministicScheduler."""
+        if self._scheduler is None:
+            from core.scheduler.scheduler import DeterministicScheduler
+            self._scheduler = DeterministicScheduler()
+        return self._scheduler
 
-        req_id = request_id or f"req_{uuid.uuid4().hex[:8]}"
-        clean_text = command.strip()
+    def get_task_store(self):
+        """Returns authoritative TaskStateStore."""
+        if self._task_store is None:
+            from core.task_state_store import get_task_state_store
+            self._task_store = get_task_state_store()
+        return self._task_store
 
-        planner = get_task_graph_planner()
+    def get_planner_agent(self):
+        if self._planner_agent is None:
+            from execution.agents.planner_agent import get_planner_agent
+            self._planner_agent = get_planner_agent()
+        return self._planner_agent
 
-        fast_res = fast_classify_intent(clean_text)
-        intent = fast_res.get("intent_type", "")
-        is_multiline = "\n" in clean_text
-        lines = [l.strip() for l in clean_text.splitlines() if l.strip()]
+    def get_execution_agent(self):
+        if self._execution_agent is None:
+            from execution.agents.execution_agent import ExecutionAgent
+            self._execution_agent = ExecutionAgent()
+        return self._execution_agent
 
-        is_deterministic = (
-            planner.is_fast_deterministic(clean_text)
-            or intent in (
-                "open_app", "spotify_play", "spotify_compound_play", "spotify_search",
-                "spotify_next", "spotify_prev", "spotify_pause", "spotify_resume",
-                "system_action", "browser_open", "whatsapp_send", "whatsapp_search"
-            )
-        )
+    def get_verifier_agent(self):
+        if self._verifier_agent is None:
+            from execution.agents.verifier_agent import get_verifier_agent
+            self._verifier_agent = get_verifier_agent()
+        return self._verifier_agent
 
-        if not is_multiline and len(lines) <= 1 and is_deterministic:
-            logger.info(f"[Orchestrator] Direct TaskGraph path selected for deterministic command: '{clean_text}'")
-            graph = planner.create_direct_graph(clean_text, session_id=session_id)
+    def submit_task(self, request, session_id="default_session", conversation_id="default_conversation",
+                    wait_for_completion=False, timeout=None):
+        """Durable idempotent admission; the scheduler callback owns parent aggregation."""
+        from contracts.agents.orchestration import OrchestrationRequest, OrchestrationResponse, FinalTaskResult, FinalTaskOutcome
+        from contracts.task_state import CanonicalTaskState
+        if isinstance(request, str):
+            req = OrchestrationRequest(goal=request, session_id=session_id, conversation_id=conversation_id)
+        elif isinstance(request, dict):
+            req = OrchestrationRequest.from_dict(request)
         else:
-            logger.info(f"[Orchestrator] LLM TaskGraphPlanner path selected for: '{clean_text[:60]}...'")
-            graph = planner.plan(clean_text, session_id=session_id)
+            req = OrchestrationRequest.model_validate(request)
+        store = self.get_task_store()
+        state = CanonicalTaskState(task_id=req.task_id, goal=req.goal, session_id=req.session_id,
+                                   conversation_id=req.conversation_id, status="QUEUED", variables=req.parameters)
+        if not store.create_canonical_task_once(state):
+            existing = store.get_canonical_task(req.task_id)
+            if not existing or existing.goal != req.goal or existing.session_id != req.session_id:
+                raise ValueError("Request identity conflicts with existing task")
+            return OrchestrationResponse(task_id=req.task_id, status=existing.status, accepted=True,
+                                         message="Previously admitted request")
+        store.persist_lifecycle_event(req.task_id, "REQUEST_ACCEPTED", req.model_dump(mode="json"))
+        return self._plan_and_schedule(req, wait_for_completion, timeout)
 
-        # Strict validation
-        TaskGraphValidator.validate(graph)
-        emit_event("PLAN_CREATED", {"goal_id": graph.goal_id, "tasks_count": len(graph.tasks), "request_id": req_id})
-        emit_event("PLAN_VALIDATED", {"goal_id": graph.goal_id, "tasks_count": len(graph.tasks), "request_id": req_id})
-        return graph
+    def _plan_and_schedule(self, req, wait_for_completion=False, timeout=None):
+        from contracts.agents.orchestration import OrchestrationResponse, FinalTaskResult, FinalTaskOutcome
+        from core.task_graph.task_graph import TaskGraph
+        from dataclasses import replace
+        store = self.get_task_store()
+        current = store.get_canonical_task(req.task_id)
+        if current.status != "PLANNING":
+            if not store.transition_canonical_task(req.task_id, "PLANNING", from_state=current.status,
+                                                   reason="Canonical planning")[0]:
+                return OrchestrationResponse(task_id=req.task_id, status=current.status, accepted=False,
+                                             message="Task cannot enter planning")
+        try:
+            original = _contract_to_task_graph(self.plan_task_graph(req.goal, session_id=req.session_id,
+                                                                   request_id=req.task_id))
+            original.validate()
+            if not original.get_all_tasks():
+                raise ValueError("Empty execution plan")
+            previous = store.get_latest_task_plan(req.task_id)
+            version = previous["version"] + 1 if previous else 1
+            plan_id = f"plan_{req.task_id}_v{version}"
+            graph = TaskGraph(graph_id=plan_id, session_id=req.session_id)
+            ids = {task.task_id: f"{req.task_id}:v{version}:{task.task_id}" for task in original.get_all_tasks()}
+            for task in original.get_all_tasks():
+                identity = {"parent_task_id": req.task_id, "plan_id": plan_id, "plan_version": str(version),
+                            "step_id": task.step_id or task.task_id,
+                            "correlation_id": req.metadata.get("correlation_id", req.task_id),
+                            "conversation_id": req.conversation_id}
+                child = replace(task, task_id=ids[task.task_id], parent_task_id=req.task_id,
+                                step_id=identity["step_id"], session_id=req.session_id,
+                                dependencies=[ids[d] for d in task.dependencies], dependents=[],
+                                input_context={**task.input_context, **identity})
+                graph.add_task(child)
+            for task in original.get_all_tasks():
+                for dependency in task.dependencies:
+                    graph.add_dependency(ids[task.task_id], ids[dependency])
+            graph.validate()
+            if not store.save_task_plan(plan_id, req.task_id, version, graph.to_dict()):
+                raise RuntimeError("Plan persistence failed")
+            if not store.transition_canonical_task(req.task_id, "RUNNING", from_state="PLANNING",
+                                                   reason="Validated plan scheduled")[0]:
+                return OrchestrationResponse(task_id=req.task_id, accepted=False, status=store.get_canonical_task(req.task_id).status,
+                                             message="Task changed during planning")
+            return self._schedule_parent(req, graph, wait_for_completion, timeout)
+        except Exception as exc:
+            logger.exception("Canonical planning/admission failed for %s", req.task_id)
+            store.transition_canonical_task(req.task_id, "FAILED", reason=f"Planning/admission failed: {type(exc).__name__}")
+            store.persist_lifecycle_event(req.task_id, "ADMISSION_FAILED", {"error_type": type(exc).__name__})
+            return FinalTaskResult(task_id=req.task_id, session_id=req.session_id, conversation_id=req.conversation_id,
+                                   goal=req.goal, outcome=FinalTaskOutcome.FAILED, summary=str(exc))
+
+    def _schedule_parent(self, req, graph, wait_for_completion=False, timeout=None):
+        from contracts.agents.orchestration import OrchestrationResponse
+        scheduler = self.get_scheduler()
+        done = threading.Event()
+        result = []
+        def finish(graph_result):
+            try:
+                result.append(self._finalize_parent(req, graph, graph_result))
+            finally:
+                done.set()
+        admission = scheduler.submit_graph(graph, request_id=req.metadata.get("request_id"), on_complete=finish)
+        if not admission.accepted:
+            raise RuntimeError(admission.error or "Scheduler rejected plan")
+        if wait_for_completion and done.wait(timeout or 60.0):
+            return result[0]
+        current = self.get_task_store().get_canonical_task(req.task_id)
+        return OrchestrationResponse(task_id=req.task_id, status=current.status, accepted=True,
+                                     plan_id=graph.graph_id, message="Durable task admitted")
+
+    def _finalize_parent(self, req, graph, graph_result):
+        from contracts.agents.orchestration import FinalTaskResult, FinalTaskOutcome
+        store = self.get_task_store()
+        results = graph_result.task_results
+        expected = {task.task_id for task in graph.get_all_tasks()}
+        if set(results) != expected:
+            raise ValueError("Parent aggregation missing or unexpected step result")
+        unknown = any("OUTCOME_UNKNOWN" in str(r.get("execution_status")) for r in results.values())
+        verified = [tid for tid, r in results.items() if r.success and r.verified]
+        failed = [tid for tid, r in results.items()
+                  if not r.success or r.get("verification_status") == "FAILED"]
+        if unknown:
+            outcome = FinalTaskOutcome.OUTCOME_UNKNOWN
+        elif graph_result.cancelled_tasks:
+            outcome = FinalTaskOutcome.CANCELLED
+        elif len(verified) == len(expected):
+            outcome = FinalTaskOutcome.COMPLETED
+        elif failed:
+            outcome = FinalTaskOutcome.PARTIALLY_COMPLETED if verified else FinalTaskOutcome.FAILED
+        else:
+            outcome = FinalTaskOutcome.WAITING_FOR_USER
+        final = FinalTaskResult(task_id=req.task_id, session_id=req.session_id, conversation_id=req.conversation_id,
+                               goal=req.goal, outcome=outcome, summary=f"Task outcome: {outcome.value}",
+                               completed_steps=verified, failed_steps=failed)
+        current = store.get_canonical_task(req.task_id)
+        if current.status == "RUNNING":
+            store.transition_canonical_task(req.task_id, "VERIFYING", from_state="RUNNING", reason="Aggregating verified steps")
+        success, _, updated = store.transition_canonical_task(req.task_id, final.canonical_task_state.value,
+            from_state="VERIFYING", reason=final.summary, updates={"recovery_state": {"final_result": final.to_dict()}})
+        if success:
+            payload = {**final.to_dict(), "correlation_id": req.metadata.get("correlation_id", req.task_id),
+                       "plan_id": graph.graph_id, "task_version": updated.task_version}
+            sequence = store.persist_lifecycle_event(req.task_id, "PARENT_FINALIZED", payload)
+            emit_event("ORCHESTRATOR_TASK_FINALIZED", {**payload, "sequence": sequence})
+        return final
+
+    def recover_durable_queue(self):
+        # Startup and explicit reconciliation may race in the same process.
+        # Serialize reconstruction before consulting the scheduler registry.
+        with self._recovery_lock:
+            return self._recover_durable_queue()
+
+    def _recover_durable_queue(self):
+        """Reconstruct safe work from original plans and durable execution evidence."""
+        from contracts.agents.orchestration import OrchestrationRequest
+        from contracts.agents.execution import StepExecutionReport
+        from contracts.action_result import ActionResult
+        from core.task_graph.task import Task
+        from core.task_graph.task_graph import TaskGraph
+        from core.task_graph.states import TaskStatus
+        from pydantic import ValidationError
+        store = self.get_task_store()
+        scheduler = self.get_scheduler()
+        recovered = []
+        for parent in store.get_nonterminal_canonical_tasks():
+            tid = parent.task_id
+            if parent.parent_task_id:
+                continue
+            # Parked work is deliberately not executable, even if its legacy
+            # request fields cannot satisfy the current admission contract.
+            if parent.status in ("WAITING_FOR_USER", "OUTCOME_UNKNOWN", "PAUSED"):
+                continue
+            events = store.get_task_events(tid, limit=100000)
+            admission = next((event["payload"] for event in events if event["event_type"] == "REQUEST_ACCEPTED"), None)
+            try:
+                # A legacy row alone is not durable authorization to resume a
+                # request. Never fabricate a goal or reconstruct an admission.
+                if admission is None:
+                    raise ValueError("Missing durable admission")
+                req = OrchestrationRequest.from_dict(admission)
+                if not req.goal.strip() or req.task_id != tid or req.session_id != parent.session_id:
+                    raise ValueError("Invalid durable admission identity or goal")
+            except (ValidationError, ValueError, TypeError):
+                # Preserve possible external effects as uncertain. Unstarted
+                # legacy requests wait for review without being executed.
+                target = ("OUTCOME_UNKNOWN" if parent.status in ("RUNNING", "VERIFYING", "RECOVERING")
+                          else "PAUSED" if parent.status == "WAITING_FOR_RESOURCE" else "WAITING_FOR_USER")
+                ok, _, _ = store.transition_canonical_task(
+                    tid, target, from_state=parent.status,
+                    reason="Recovery blocked: missing or invalid durable admission",
+                    updates={"waiting_reason": "Recovery requires review of the original request",
+                             "pending_question": "This saved task cannot be safely resumed. Please review it or submit a new request.",
+                             "resumable": False})
+                if not ok:
+                    raise RuntimeError(f"Could not safely park invalid recovery record {tid}")
+                store.persist_lifecycle_event(tid, "RECOVERY_BLOCKED", {
+                    "reason_code": "INVALID_DURABLE_ADMISSION", "status": target})
+                logger.warning("[RECOVERY] Parked task %s: missing or invalid durable admission", tid)
+                recovered.append({"task_id": tid, "action": "REVIEW_REQUIRED"})
+                continue
+            plan = store.get_latest_task_plan(tid)
+            if plan and scheduler.inspect_graph(plan["plan_id"]) is not None:
+                continue
+            try:
+                if not plan:
+                    if parent.status not in ("CREATED", "QUEUED", "PLANNING"):
+                        raise ValueError("Active parent has no durable plan")
+                    if parent.status == "CREATED":
+                        store.transition_canonical_task(tid, "QUEUED", from_state="CREATED", reason="Recovery admission")
+                    self._plan_and_schedule(req)
+                    if store.get_canonical_task(tid).status == "FAILED":
+                        raise RuntimeError("Recovered planning or admission failed")
+                    action = "PLANNING_RESUMED"
+                else:
+                    data = plan["plan_data"]
+                    if not isinstance(data.get("tasks"), list) or not data["tasks"]:
+                        raise ValueError("Invalid persisted plan")
+                    reports = {event["payload"]["child_task_id"]: event["payload"]["report"]
+                               for event in events if event["event_type"] == "EXECUTION_REPORT"
+                               and event["payload"].get("plan_id") == plan["plan_id"]}
+                    invoking = {event["payload"]["child_task_id"] for event in events
+                                if event["event_type"] == "STEP_INVOKING" and event["payload"].get("plan_id") == plan["plan_id"]}
+                    attempts = store.get_task_execution_attempts(tid)
+                    for step in data["tasks"]:
+                        attempts.extend(store.get_task_execution_attempts(step["task_id"]))
+                    unknown = bool(invoking - reports.keys()) or any(
+                        attempt["status"] in ("INVOKING", "OUTCOME_UNKNOWN") for attempt in attempts)
+                    unknown = unknown or any(report["outcome"] == "OUTCOME_UNKNOWN" for report in reports.values())
+                    if unknown:
+                        store.transition_canonical_task(tid, "OUTCOME_UNKNOWN", reason="Recovery preserved uncertain invocation")
+                        action = "PRESERVED_OUTCOME_UNKNOWN"
+                    else:
+                        graph = TaskGraph(graph_id=plan["plan_id"], session_id=parent.session_id)
+                        for step in data["tasks"]:
+                            if step.get("parent_task_id") != tid:
+                                raise ValueError("Persisted child/parent binding mismatch")
+                            child = Task(task_id=step["task_id"], parent_task_id=tid,
+                                step_id=step["step_id"], session_id=parent.session_id, goal=step["goal"],
+                                tool_name=step["tool_name"], tool_arguments=step["tool_arguments"],
+                                input_context=step["input_context"], required_resources=step["required_resources"],
+                                timeout=step["timeout"], retry_policy={"max_retries": 0})
+                            if child.task_id in reports:
+                                report = StepExecutionReport.from_dict(reports[child.task_id])
+                                if report.task_id != child.task_id or report.step_id != child.step_id:
+                                    raise ValueError("Persisted execution report identity mismatch")
+                                child.attempt_id = report.attempt_id
+                                result = report.to_action_result()
+                                if report.is_success:
+                                    result = scheduler._verify_assigned_step(child, result)
+                                child.result = result
+                                child.transition_to(TaskStatus.COMPLETED if result.verified else TaskStatus.FAILED, force=True)
+                            graph.add_task(child)
+                        for step in data["tasks"]:
+                            for dependency in step["dependencies"]:
+                                graph.add_dependency(step["task_id"], dependency)
+                        graph.validate()
+                        if parent.status == "QUEUED":
+                            store.transition_canonical_task(tid, "PLANNING", from_state="QUEUED", reason="Recover validated plan")
+                        current = store.get_canonical_task(tid)
+                        if current.status in ("PLANNING", "VERIFYING", "RECOVERING"):
+                            store.transition_canonical_task(tid, "RUNNING", from_state=current.status, reason="Recover original plan")
+                        self._schedule_parent(req, graph)
+                        action = "PLAN_RESUMED"
+                store.persist_lifecycle_event(tid, "RECOVERY_APPLIED", {"action": action})
+                recovered.append({"task_id": tid, "action": action})
+            except Exception as exc:
+                store.persist_lifecycle_event(tid, "RECOVERY_FAILED", {"error_type": type(exc).__name__})
+                raise RuntimeError(f"Recovery failed for {tid}") from exc
+        return {"recovered_count": len(recovered), "tasks": recovered}
+
+    def cancel_task(self, task_id: str, reason: str = "Cancelled by user") -> bool:
+        """
+        Authoritatively cancels a task across TaskStateStore, DeterministicScheduler,
+        and subordinate components.
+        """
+        from contracts.task_state import TaskStateEnum
+
+        store = self.get_task_store()
+        sched = self.get_scheduler()
+
+        # 1. Propagate cancellation to scheduler
+        if sched:
+            try:
+                sched.cancel_task(task_id, reason=reason)
+            except Exception as e:
+                logger.debug(f"[Orchestrator] Scheduler cancel note for {task_id}: {e}")
+
+        # Cooperative cancellation cannot erase an in-flight or uncertain effect.
+        attempts = store.get_task_execution_attempts(task_id)
+        if any(a.get("status") in ("INVOKING", "OUTCOME_UNKNOWN") for a in attempts):
+            emit_event("TASK_CANCELLATION_REQUESTED", {
+                "task_id": task_id, "reason": reason,
+                "status": "AWAITING_RECONCILIATION",
+            })
+            return False
+
+        # 2. Cancel pending interaction if any
+        pim = self._get_pending_manager()
+        if pim:
+            try:
+                pim.cancel(task_id)
+            except Exception:
+                pass
+
+        # 3. Finalize any active dispatch claims
+        try:
+            active_claims = store.get_active_claims()
+            for c in active_claims:
+                if c["task_id"] == task_id:
+                    store.finalize_claim(c["claim_id"], status="CANCELLED")
+        except Exception:
+            pass
+
+        # 4. Authoritative state transition in TaskStateStore
+        success = False
+        try:
+            res = store.transition_canonical_task(
+                task_id, target_state=TaskStateEnum.CANCELLED.value, reason=reason
+            )
+            success = bool(res[0] if isinstance(res, tuple) else res)
+        except Exception as e:
+            logger.debug(f"[Orchestrator] State store cancel note for {task_id}: {e}")
+
+        if success:
+            emit_event("TASK_CANCELLED", {"task_id": task_id, "reason": reason})
+        return success
+
+    def modify_task(
+        self,
+        task_id: str,
+        variable_updates: Dict[str, Any],
+        reason: str = "User task modification",
+    ) -> bool:
+        """
+        Applies task modifications, invalidates subsequent milestones, and triggers versioned replanning.
+        """
+        store = self.get_task_store()
+        modified = store.modify_canonical_task(
+            task_id=task_id,
+            variable_updates=variable_updates,
+            invalidate_milestones=True,
+            reason=reason,
+        )
+        if modified:
+            self.replan_task(task_id=task_id, reason=f"Modification: {reason}")
+        return bool(modified)
+
+    def replan_task(
+        self,
+        task_id: str,
+        reason: str,
+        failed_step_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Produces a new validated plan version for a task, preserving completed steps and verified artifacts.
+        """
+        from core.system_events.event_types import SystemEventType
+
+        store = self.get_task_store()
+        task = store.get_canonical_task(task_id)
+        if not task:
+            return None
+
+        current_plan_info = store.get_latest_task_plan(task_id)
+        current_version = current_plan_info["version"] if current_plan_info else 1
+        new_version = current_version + 1
+
+        emit_event(SystemEventType.ORCHESTRATOR_REPLAN_REQUESTED, {
+            "task_id": task_id,
+            "current_version": current_version,
+            "new_version": new_version,
+            "reason": reason,
+        })
+
+        # Mark previous plan as SUPERSEDED
+        if current_plan_info:
+            store.update_task_plan_status(current_plan_info["plan_id"], "SUPERSEDED")
+
+        # Plan new graph
+        new_graph = self.plan_task_graph(
+            task.goal, session_id=task.session_id, request_id=f"replan_{task_id}_{new_version}"
+        )
+        new_plan_id = f"plan_{task_id}_v{new_version}"
+        plan_data = new_graph.to_dict() if hasattr(new_graph, "to_dict") else {}
+        store.save_task_plan(
+            plan_id=new_plan_id,
+            task_id=task_id,
+            version=new_version,
+            plan_data=plan_data,
+            status="VALIDATED",
+        )
+        return {
+            "plan_id": new_plan_id,
+            "version": new_version,
+            "task_id": task_id,
+            "status": "VALIDATED",
+        }
+
+    def plan_task_graph(self, command, session_id="default_session", request_id=None):
+        from core.planner.planner import Planner
+        from core.planner.validator import PlanValidator
+        from core.session.context import SessionContext, TurnContext
+        registry = self.get_scheduler().tool_calling_layer.registry
+        validator = PlanValidator(tool_registry=registry)
+        planner = Planner(tool_registry=registry, validator=validator, planner_agent=self._planner_agent)
+        proposal = planner.plan(SessionContext(session_id=session_id),
+                                TurnContext(turn_id=request_id or uuid.uuid4().hex, session_id=session_id), command)
+        return validator.validate(proposal)
 
     def execute_task_graph(
         self,

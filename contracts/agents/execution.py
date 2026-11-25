@@ -1,0 +1,261 @@
+"""
+Executor Agent Execution Contracts and Outcome Invariants for Sam V2 Multi-Agent Architecture.
+contracts/agents/execution.py
+
+Defines:
+1. StepExecutionRequest: bounded execution input dispatched to the Executor Agent.
+2. StepExecutionReport: structured outcome report with explicit distinction between
+   SUCCEEDED, FAILED, and OUTCOME_UNKNOWN.
+3. Bidirectional compatibility with execution.tools.request.ToolCallRequest and contracts.action_result.ActionResult.
+4. Security Invariant: Execution parameters derived by the Executor must still pass through
+   AgentHarness -> ToolCallingLayer -> ApprovalManager before invoking OS tools.
+"""
+
+from __future__ import annotations
+
+import time
+import uuid
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any, Dict, List, Optional
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from contracts.action_result import ActionResult, ExecutionStatus
+from contracts.task_state import FailureClassification
+from execution.tools.request import ToolCallRequest
+
+
+class ExecutionOutcome(str, Enum):
+    """
+    Explicit execution outcome states.
+    CRITICAL: OUTCOME_UNKNOWN must NEVER be collapsed into FAILED or SUCCEEDED.
+    """
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class StepExecutionRequest(BaseModel):
+    """
+    Bounded step execution specification assigned to the Executor Agent.
+    """
+    task_id: str = Field(..., description="Canonical task identifier")
+    step_id: str = Field(..., description="Target step identifier within the plan")
+    attempt_id: str = Field(default_factory=lambda: f"exec_{uuid.uuid4().hex[:8]}", description="Execution attempt ID")
+    plan_id: str = Field(default="plan_default", description="Associated plan identifier")
+    plan_version: str = Field(default="1.0.0", description="Associated plan version")
+    tool_name: str = Field(..., description="Authoritative tool identifier to invoke")
+    parameters: Dict[str, Any] = Field(default_factory=dict, description="Derived tool arguments")
+    prerequisite_outputs: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Outputs from prior dependent steps for parameter resolution"
+    )
+    context_boundaries: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Scoped execution context (e.g. timeout, active tab, working directory)"
+    )
+    required_permission: Optional[str] = Field(default=None, description="Required permission level")
+    required_resources: List[str] = Field(default_factory=list, description="Required resource identifiers")
+    observation_ref: Optional[str] = Field(default=None, description="Relevant observation reference")
+    timeout_seconds: float = Field(default=30.0, ge=1.0, description="Execution timeout in seconds")
+    cancellation_deadline: Optional[float] = Field(default=None, description="Absolute epoch timestamp deadline")
+    session_id: str = Field(default="default_session", description="Session identifier")
+    correlation_id: str = Field(default_factory=lambda: f"corr_{uuid.uuid4().hex[:10]}", description="Tracing ID")
+    metadata: Dict[str, Any] = Field(default_factory=dict, description="Execution metadata")
+
+    model_config = {
+        "extra": "forbid",
+        "frozen": False,
+        "populate_by_name": True,
+    }
+
+    @field_validator("parameters")
+    @classmethod
+    def reject_untrusted_caller_flags(cls, v: Dict[str, Any]) -> Dict[str, Any]:
+        """SECURITY INVARIANT: Reject any caller-supplied approval or confirmation bypass flags."""
+        forbidden_flags = {"bypass_approval", "confirmed", "_confirmed", "approved", "is_confirmed"}
+        for k in v.keys():
+            if k in forbidden_flags:
+                raise ValueError(
+                    f"Security violation: Caller supplied forbidden parameter '{k}'. "
+                    "Approvals must be issued solely by ApprovalManager."
+                )
+        return v
+
+    def to_tool_call_request(self) -> ToolCallRequest:
+        """Adapts StepExecutionRequest to the canonical ToolCallRequest for ToolCallingLayer."""
+        idem_key = self.metadata.get("idempotency_key") or f"idem_{self.task_id}_{self.step_id}_{self.attempt_id}"
+        return ToolCallRequest(
+            call_id=f"call_{self.step_id}_{self.attempt_id}",
+            tool_name=self.tool_name,
+            arguments=dict(self.parameters),
+            task_id=self.task_id,
+            session_id=self.session_id,
+            turn_id=self.metadata.get("turn_id"),
+            idempotency_key=idem_key,
+            timeout=self.timeout_seconds,
+            requested_by="ExecutorAgent",
+            correlation_id=self.correlation_id,
+            metadata={
+                "step_id": self.step_id,
+                "attempt_id": self.attempt_id,
+                "plan_id": self.plan_id,
+                "plan_version": self.plan_version,
+                "required_resources": self.required_resources,
+                "observation_ref": self.observation_ref,
+                **self.metadata,
+            },
+        )
+
+
+class StepExecutionReport(BaseModel):
+    """
+    Authoritative report produced after an execution attempt.
+    """
+    task_id: str = Field(..., description="Canonical task identifier")
+    step_id: str = Field(..., description="Step identifier")
+    attempt_id: str = Field(..., description="Attempt identifier")
+    tool_name: str = Field(..., description="Invoked tool identifier")
+    outcome: ExecutionOutcome = Field(..., description="Explicit outcome (SUCCEEDED, FAILED, OUTCOME_UNKNOWN)")
+    result_data: Optional[Dict[str, Any]] = Field(default=None, description="Sanitized result payload")
+    error_message: Optional[str] = Field(default=None, description="Diagnostic error message if failed")
+    error_code: Optional[str] = Field(default=None, description="Standardized error code")
+    error_classification: Optional[FailureClassification] = Field(
+        default=None,
+        description="Taxonomy classification of failure (TRANSIENT, RECOVERABLE, etc.)"
+    )
+    started_at_utc: str = Field(default_factory=_utc_now_iso, description="UTC ISO start time")
+    completed_at_utc: str = Field(default_factory=_utc_now_iso, description="UTC ISO completion time")
+    duration_seconds: float = Field(default=0.0, ge=0.0, description="Duration in seconds")
+    evidence_references: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="References to observation logs, screenshots, or execution hashes"
+    )
+    metadata: Dict[str, Any] = Field(default_factory=dict, description="Report metadata")
+
+    model_config = {
+        "extra": "forbid",
+        "frozen": False,
+        "populate_by_name": True,
+    }
+
+    @property
+    def is_success(self) -> bool:
+        return self.outcome == ExecutionOutcome.SUCCEEDED
+
+    @property
+    def is_failure(self) -> bool:
+        return self.outcome == ExecutionOutcome.FAILED
+
+    @property
+    def is_outcome_unknown(self) -> bool:
+        return self.outcome == ExecutionOutcome.OUTCOME_UNKNOWN
+
+    def to_dict(self) -> Dict[str, Any]:
+        return self.model_dump(mode="json", exclude_none=False)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> StepExecutionReport:
+        return cls.model_validate(data)
+
+    def to_action_result(self) -> ActionResult:
+        """Adapts StepExecutionReport to the legacy ActionResult dictionary format."""
+        if self.outcome == ExecutionOutcome.SUCCEEDED:
+            status = ExecutionStatus.SUCCESS
+            success = True
+        elif self.outcome == ExecutionOutcome.OUTCOME_UNKNOWN:
+            status = ExecutionStatus.OUTCOME_UNKNOWN
+            success = False
+        else:
+            status = ExecutionStatus.FAILURE
+            success = False
+
+        res = ActionResult(
+            success=success,
+            action=self.tool_name,
+            data=self.result_data or {},
+            error=self.error_message,
+            execution_status=status,
+            error_code=self.error_code,
+            duration_ms=self.duration_seconds * 1000.0,
+            metadata={
+                "task_id": self.task_id,
+                "step_id": self.step_id,
+                "attempt_id": self.attempt_id,
+                "error_classification": self.error_classification.value if self.error_classification else None,
+                "evidence_references": self.evidence_references,
+                **self.metadata,
+            },
+        )
+        return res
+
+    @classmethod
+    def from_action_result(
+        cls,
+        action_result: ActionResult,
+        task_id: str,
+        step_id: str,
+        attempt_id: str,
+        duration_seconds: float = 0.0,
+    ) -> StepExecutionReport:
+        """Adapts an ActionResult to StepExecutionReport, preserving OUTCOME_UNKNOWN."""
+        raw_status = action_result.get("execution_status")
+        # Support both property and method forms of ActionResult
+        is_unknown_prop = getattr(action_result, "is_outcome_unknown", False)
+        is_unknown = (
+            raw_status == ExecutionStatus.OUTCOME_UNKNOWN
+            or (is_unknown_prop() if callable(is_unknown_prop) else bool(is_unknown_prop))
+        )
+
+        is_succ_prop = getattr(action_result, "is_success", False)
+        is_succ = is_succ_prop() if callable(is_succ_prop) else bool(is_succ_prop)
+
+        if is_unknown:
+            outcome = ExecutionOutcome.OUTCOME_UNKNOWN
+        elif is_succ:
+            outcome = ExecutionOutcome.SUCCEEDED
+        else:
+            outcome = ExecutionOutcome.FAILED
+
+        err_class = None
+        raw_err_class = action_result.get("metadata", {}).get("error_classification")
+        if raw_err_class:
+            try:
+                err_class = FailureClassification(raw_err_class)
+            except ValueError:
+                pass
+
+        act_type = getattr(action_result, "action_type", None)
+        resolved_tool_name = act_type() if callable(act_type) else (act_type or action_result.get("action") or action_result.get("tool_name") or "")
+
+        err_msg_prop = getattr(action_result, "error_message", None)
+        resolved_err_msg = err_msg_prop() if callable(err_msg_prop) else (err_msg_prop or action_result.get("error"))
+
+        err_cd_prop = getattr(action_result, "error_code", None)
+        resolved_err_cd = err_cd_prop() if callable(err_cd_prop) else (err_cd_prop or action_result.get("error_code"))
+
+        return cls(
+            task_id=task_id,
+            step_id=step_id,
+            attempt_id=attempt_id,
+            tool_name=str(resolved_tool_name),
+            outcome=outcome,
+            result_data=dict(action_result.get("data", {})) if action_result.get("data") else None,
+            error_message=str(resolved_err_msg) if resolved_err_msg else None,
+            error_code=str(resolved_err_cd) if resolved_err_cd else None,
+            error_classification=err_class,
+            duration_seconds=max(0.0, float(duration_seconds or (action_result.get("duration_ms", 0.0) / 1000.0))),
+            evidence_references=list(action_result.get("metadata", {}).get("evidence_references", [])),
+            metadata=dict(action_result.get("metadata", {})),
+        )
+
+
+__all__ = [
+    "ExecutionOutcome",
+    "StepExecutionRequest",
+    "StepExecutionReport",
+]

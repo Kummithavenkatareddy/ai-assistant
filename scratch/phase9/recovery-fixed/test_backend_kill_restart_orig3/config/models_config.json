@@ -1,0 +1,83 @@
+{
+  "providers": {
+    "LOCAL": {
+      "name": "Local AI Server (External)",
+      "default_model": "local_1_model",
+      "available_models": [
+        "local_1_model",
+        "Qwen3-1.7B-int4-ov"
+      ],
+      "description": "External HTTP inference server (OpenAI-compatible protocol)"
+    },
+    "LOCAL_1": {
+      "name": "Local 1 Server (External HTTP)",
+      "default_model": "local_1_model",
+      "available_models": [
+        "local_1_model",
+        "Qwen3-1.7B-int4-ov"
+      ],
+      "description": "External HTTP endpoint (e.g. vLLM / local server at :8000)"
+    },
+    "LOCAL_2": {
+      "name": "Local 2 Server (External HTTP)",
+      "default_model": "local_2_model",
+      "available_models": [
+        "local_2_model",
+        "llama-3.2-3b"
+      ],
+      "description": "External HTTP endpoint (e.g. Ollama / LM Studio at :11434)"
+    },
+    "OPENAI": {
+      "name": "OpenAI Cloud API",
+      "default_model": "gpt-4o-mini",
+      "available_models": [
+        "gpt-4o-mini",
+        "gpt-4o"
+      ],
+      "description": "OpenAI API endpoint"
+    },
+    "OPENROUTER": {
+      "name": "OpenRouter Cloud Gateway",
+      "default_model": "openrouter/free",
+      "available_models": [
+        "openrouter/free"
+      ],
+      "description": "OpenRouter API endpoint with dynamic free models router"
+    },
+    "GEMINI": {
+      "name": "Google Gemini Cloud API",
+      "default_model": "gemini-2.5-flash",
+      "available_models": [
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-2.0-pro-exp",
+        "gemini-2.5-flash-native-audio-latest"
+      ],
+      "description": "Google Gemini API with multimodal and flash reasoning"
+    },
+    "SARVAM": {
+      "name": "Sarvam AI Voice Services",
+      "stt_model": "saaras:v1",
+      "tts_model": "bulbul:v1",
+      "available_models": [
+        "saaras:v1"
+      ],
+      "description": "Sarvam AI Indian language speech recognition and synthesis"
+    }
+  },
+  "fast_local": {
+    "provider": "local",
+    "endpoint": "http://127.0.0.1:8000/v1",
+    "model": "Qwen3-1.7B-int4-ov",
+    "max_new_tokens": 512
+  },
+  "heavy_local": {
+    "provider": "local",
+    "endpoint": "http://127.0.0.1:8000/v1",
+    "model": "Qwen2.5-VL-7B-int4",
+    "max_new_tokens": 1024
+  },
+  "active_model": "Qwen2.5-VL-7B-int4",
+  "endpoint": "http://127.0.0.1:8000/v1",
+  "fallback_enabled": true
+}

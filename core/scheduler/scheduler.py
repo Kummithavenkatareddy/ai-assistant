@@ -32,6 +32,9 @@ from core.scheduler.models import (
 from execution.tools.request import ToolCallRequest
 from execution.tools.calling_layer import ToolCallingLayer
 from execution.tools.builtins import create_default_tool_registry
+from contracts.schemas import PermissionLevel
+from execution.agents.execution_agent import ExecutionAgent
+from execution.agents.verifier_agent import VerifierAgent
 from logs.logger import logger
 
 
@@ -79,6 +82,8 @@ class DeterministicScheduler(IScheduler):
     ) -> None:
         self.tool_calling_layer = tool_calling_layer or ToolCallingLayer(create_default_tool_registry())
         self.resource_manager = resource_manager or ResourceManager.get_instance()
+        self.execution_agent = ExecutionAgent()
+        self.verifier_agent = VerifierAgent()
         self.max_workers = max_workers
         self.event_sink = event_sink
 
@@ -104,6 +109,7 @@ class DeterministicScheduler(IScheduler):
             f"worker_{i}": WorkerStatus(worker_id=f"worker_{i}") for i in range(self.max_workers)
         }
         self._shutdown = False
+        self._completion_callbacks: Dict[str, Callable] = {}
 
     # -----------------------------------------------------------------------
     # Public Scheduling API (IScheduler Implementation)
@@ -126,6 +132,7 @@ class DeterministicScheduler(IScheduler):
         graph: TaskGraph,
         cancellation_token: Optional[CancellationToken] = None,
         request_id: Optional[str] = None,
+        on_complete: Optional[Callable] = None,
     ) -> ScheduleResult:
         """
         Submits a TaskGraph (DAG) for concurrent, dependency-aware execution.
@@ -133,17 +140,33 @@ class DeterministicScheduler(IScheduler):
         with self._lock:
             if self._shutdown:
                 return ScheduleResult(
-                    graph_id=graph.graph_id,
+                    graph_id=getattr(graph, "graph_id", "unknown"),
                     status="REJECTED",
                     accepted=False,
                     error="Scheduler is shut down.",
                 )
 
+            # Adapt TaskGraphContract if necessary
+            if not hasattr(graph, "validate"):
+                from core.orchestrator import _contract_to_task_graph
+                graph = _contract_to_task_graph(graph)
+
             # Validate graph integrity (checks cycles and non-existent dependencies)
             graph.validate()
 
             graph_id = graph.graph_id
+            # Never replace live or completed execution state on resubmission.
+            # Task IDs are global keys in this scheduler, including across graphs.
+            if graph_id in self._graphs or any(
+                task.task_id in self._tasks for task in graph.get_all_tasks()
+            ):
+                return ScheduleResult(
+                    graph_id=graph_id, status="REJECTED", accepted=False,
+                    error="Graph or task ID has already been submitted.",
+                )
             self._graphs[graph_id] = graph
+            if on_complete is not None:
+                self._completion_callbacks[graph_id] = on_complete
             self._graph_to_tasks[graph_id] = set()
             self._graph_events[graph_id] = threading.Event()
 
@@ -175,6 +198,9 @@ class DeterministicScheduler(IScheduler):
                 self._emit_event(SystemEventType.TASK_CREATED, task, {"graph_id": graph_id})
 
             # Evaluate and dispatch initially ready tasks
+            for task in graph.get_all_tasks():
+                if task.is_terminal and task.result is not None:
+                    self._record_task_termination(task, task.result)
             self._evaluate_and_dispatch(graph_id)
 
             return ScheduleResult(
@@ -194,7 +220,9 @@ class DeterministicScheduler(IScheduler):
         Synchronously executes a full TaskGraph and blocks until all tasks reach terminal states.
         Returns the finalized GraphExecutionResult.
         """
-        self.submit_graph(graph, cancellation_token=cancellation_token)
+        submission = self.submit_graph(graph, cancellation_token=cancellation_token)
+        if not submission.accepted:
+            raise ValueError(submission.error or "Graph submission rejected")
         event = self._graph_events[graph.graph_id]
 
         completed = event.wait(timeout=timeout)
@@ -390,6 +418,8 @@ class DeterministicScheduler(IScheduler):
         start_mono = time.monotonic()
         resource_wait_ms = 0.0
         tool_exec_ms = 0.0
+        timeout_timer: Optional[threading.Timer] = None
+        dispatch_claim: Optional[Dict[str, Any]] = None
 
         try:
             # 1. Resource Acquisition
@@ -451,6 +481,42 @@ class DeterministicScheduler(IScheduler):
                 timeout_timer.daemon = True
                 timeout_timer.start()
 
+            # Phase 7: Atomic dispatch claim with fencing and duplicate prevention
+            dispatch_claim: Optional[Dict[str, Any]] = None
+            try:
+                from core.task_state_store import TaskStateStore
+                store = TaskStateStore.get_instance()
+                worker_id = threading.current_thread().name
+                step_id = getattr(task, "step_id", "") or task_id
+                dispatch_claim = store.claim_dispatch(
+                    task_id=task_id,
+                    step_id=step_id,
+                    attempt_id=f"exec_{task_id}_1",
+                    worker_id=worker_id,
+                    lease_duration=max(60.0, (task.timeout or 30.0) * 2),
+                )
+                if dispatch_claim is None:
+                    logger.warning(f"[DeterministicScheduler] Step {task_id}:{step_id} already claimed by an active worker. Skipping duplicate dispatch.")
+                    self._emit_event(SystemEventType.ORCHESTRATOR_DISPATCH_FENCED, task, {
+                        "task_id": task_id,
+                        "step_id": step_id,
+                        "reason": "DUPLICATE_CLAIM_REJECTED",
+                    })
+                    self._handle_task_outcome(task, ActionResult.execution_failure(
+                        action=task.tool_name or task.goal,
+                        error="Dispatch ownership could not be acquired",
+                        error_type="DispatchClaimRejected", task_id=task_id,
+                    ), graph_id)
+                    return
+                self._emit_event(SystemEventType.ORCHESTRATOR_DISPATCH_CLAIMED, task, {
+                    "claim_id": dispatch_claim["claim_id"],
+                    "worker_id": worker_id,
+                    "generation": dispatch_claim["generation"],
+                })
+            except Exception as ce:
+                # No durable ownership means no authority to dispatch a tool.
+                raise RuntimeError("Durable dispatch claim failed") from ce
+
             # 3. Tool Calling Layer Invocation with Retries
             max_retries = task.retry_policy.get("max_retries", 0)
             backoff_s = task.retry_policy.get("backoff_s", 0.5)
@@ -459,6 +525,9 @@ class DeterministicScheduler(IScheduler):
 
             while attempt <= max_retries:
                 attempt += 1
+                attempt_id = f"exec_{task_id}_{attempt}"
+                task.attempt_id = attempt_id
+
                 if task.cancellation_token and task.cancellation_token.is_cancelled:
                     is_to = timed_out_flag.is_set() or "timed out" in (task.cancellation_token.cancellation_reason or "").lower()
                     final_res = ActionResult.execution_failure(
@@ -469,19 +538,46 @@ class DeterministicScheduler(IScheduler):
                     )
                     break
 
+                task_ctx = TaskContext(
+                    task_id=task_id,
+                    session_id=task.session_id,
+                    turn_id=task.turn_id,
+                    goal=task.goal,
+                    parameters=dict(task.tool_arguments),
+                    metadata={"confirmation_state": task.confirmation_state},
+                )
+
+                # Parameter derivation and caller-controlled flag cleansing via ExecutionAgent
+                cleaned_params = self.execution_agent.prepare_execution(
+                    task, context=task_ctx, cancellation_token=task.cancellation_token
+                )
+
                 req = ToolCallRequest(
                     call_id=f"call_{task_id}_{attempt}",
                     task_id=task_id,
                     session_id=task.session_id,
                     turn_id=task.turn_id,
                     tool_name=task.tool_name or task.goal,
-                    arguments=dict(task.tool_arguments),
+                    arguments=cleaned_params,
                     idempotency_key=task.idempotency_key,
                     timeout=task.timeout,
                     cancellation_token=task.cancellation_token,
                     correlation_id=task.task_id,
+                    metadata={"attempt_id": attempt_id},
                 )
 
+                self._emit_event(SystemEventType.STEP_EXECUTION_REQUESTED, task, {
+                    "call_id": req.call_id,
+                    "tool": req.tool_name,
+                    "attempt": attempt,
+                    "attempt_id": attempt_id,
+                })
+                self._emit_event(SystemEventType.STEP_EXECUTION_STARTED, task, {
+                    "call_id": req.call_id,
+                    "tool": req.tool_name,
+                    "attempt": attempt,
+                    "attempt_id": attempt_id,
+                })
                 self._emit_event(SystemEventType.TOOL_CALL, task, {
                     "call_id": req.call_id,
                     "tool": req.tool_name,
@@ -490,15 +586,33 @@ class DeterministicScheduler(IScheduler):
 
                 t_tool_start = time.monotonic()
                 try:
-                    task_ctx = TaskContext(
-                        task_id=task_id,
-                        session_id=task.session_id,
-                        turn_id=task.turn_id,
-                        goal=task.goal,
-                        parameters=dict(task.tool_arguments),
-                        metadata={"confirmed": (task.confirmation_state == "CONFIRMED")},
-                    )
-                    res = self.tool_calling_layer.execute_call(req, context=task_ctx)
+                    if task.parent_task_id:
+                        from contracts.agents.execution import StepExecutionRequest
+                        from execution.agents.execution_agent import ExecutorContext
+                        identity = task.input_context
+                        assigned = StepExecutionRequest(
+                            task_id=task_id, step_id=task.step_id, attempt_id=attempt_id,
+                            plan_id=identity["plan_id"], plan_version=identity["plan_version"],
+                            tool_name=task.tool_name, parameters=cleaned_params,
+                            timeout_seconds=max(1.0, task.timeout), cancellation_deadline=time.time() + task.timeout,
+                            session_id=task.session_id, correlation_id=identity["correlation_id"],
+                            metadata={"parent_task_id": task.parent_task_id, "turn_id": task.turn_id},
+                        )
+                        self.execution_agent._registry = self.tool_calling_layer.registry
+                        store.set_step_activity(task.parent_task_id, task.step_id, "executing", task.tool_name)
+                        report = self.execution_agent.execute_step(
+                            assigned, context=ExecutorContext(task_id=task_id, step_id=task.step_id,
+                                attempt_id=attempt_id, plan_id=identity["plan_id"], plan_version=identity["plan_version"]),
+                            calling_layer=self.tool_calling_layer, cancellation_token=task.cancellation_token,
+                            current_task_id=task_id, known_plan_versions={identity["plan_version"]},
+                        )
+                        store.persist_lifecycle_event(task.parent_task_id, "EXECUTION_REPORT", {
+                            **identity, "child_task_id": task_id, "report": report.to_dict(),
+                        })
+                        res = report.to_action_result()
+                    else:
+                        # Compatibility for isolated legacy callers; production plans always have a parent.
+                        res = self.tool_calling_layer.execute_call(req, context=task_ctx)
                     tool_exec_ms += (time.monotonic() - t_tool_start) * 1000.0
                 except Exception as exc:
                     tool_exec_ms += (time.monotonic() - t_tool_start) * 1000.0
@@ -508,6 +622,13 @@ class DeterministicScheduler(IScheduler):
                         error_type=type(exc).__name__,
                         task_id=task_id,
                     )
+                    if task.parent_task_id:
+                        # Persistence or execution exception after entering the
+                        # assigned boundary cannot establish that nothing happened.
+                        res["execution_status"] = ExecutionStatus.OUTCOME_UNKNOWN.value
+
+                # Augment result via ExecutionAgent
+                res = self.execution_agent.evaluate_result(task, res, task_ctx)
 
                 self._emit_event(SystemEventType.TOOL_RESULT, task, {
                     "call_id": req.call_id,
@@ -516,12 +637,42 @@ class DeterministicScheduler(IScheduler):
                 })
 
                 final_res = res
-                if res.success:
+
+                # Check for OUTCOME_UNKNOWN: Never blind-retry!
+                is_unknown = (
+                    getattr(res, "is_outcome_unknown", False)
+                    or getattr(res, "execution_status", "") == ExecutionStatus.OUTCOME_UNKNOWN.value
+                    or "OUTCOME_UNKNOWN" in str(getattr(res, "execution_status", ""))
+                )
+                if is_unknown:
+                    self._emit_event(SystemEventType.STEP_OUTCOME_UNKNOWN, task, {
+                        "call_id": req.call_id,
+                        "tool": req.tool_name,
+                        "attempt": attempt,
+                        "attempt_id": attempt_id,
+                    })
                     break
+
+                if res.success:
+                    self._emit_event(SystemEventType.STEP_EXECUTION_COMPLETED, task, {
+                        "call_id": req.call_id,
+                        "tool": req.tool_name,
+                        "attempt_id": attempt_id,
+                    })
+                    break
+
+                self._emit_event(SystemEventType.STEP_EXECUTION_FAILED, task, {
+                    "call_id": req.call_id,
+                    "error": res.error,
+                    "error_type": res.error_type,
+                    "attempt": attempt,
+                    "attempt_id": attempt_id,
+                })
 
                 # Determine if error is retryable
                 non_retryable_errors = {
                     "SecurityPermissionDenied",
+                    "SecurityViolationError",
                     "InvalidArgumentsError",
                     "CancelledError",
                     "ToolNotFoundError",
@@ -554,6 +705,23 @@ class DeterministicScheduler(IScheduler):
             if timeout_timer is not None:
                 timeout_timer.cancel()
 
+            # Phase 7: Finalize dispatch claim upon worker completion
+            if dispatch_claim:
+                try:
+                    from core.task_state_store import TaskStateStore
+                    store = TaskStateStore.get_instance()
+                    c_status = (
+                        "COMPLETED" if task.status == TaskStatus.COMPLETED
+                        else ("CANCELLED" if task.status == TaskStatus.CANCELLED else "FAILED")
+                    )
+                    store.finalize_claim(
+                        dispatch_claim["claim_id"],
+                        status=c_status,
+                        generation=dispatch_claim["generation"],
+                    )
+                except Exception as fce:
+                    logger.debug(f"[DeterministicScheduler] Finalize claim error: {fce}")
+
             # 5. Always Release Resources
             if resource_grant:
                 try:
@@ -580,18 +748,116 @@ class DeterministicScheduler(IScheduler):
         is_timeout: bool = False,
     ) -> None:
         """
-        Updates task lifecycle state based on ActionResult and notifies dependencies.
+        Updates task lifecycle state based on ActionResult, enforces authoritative verification gate,
+        and notifies dependencies.
         """
         task.result = res
 
-        # Handle Verification
-        if res.verified and res.verification_status == VerificationStatus.VERIFIED.value:
-            self._emit_event(SystemEventType.VERIFICATION, task, {"status": "VERIFIED"})
+        # 1. OUTCOME_UNKNOWN handling: Never blind-retry; attempt read-only verification before routing to recovery
+        is_unknown = (
+            getattr(res, "is_outcome_unknown", False)
+            or getattr(res, "execution_status", "") == ExecutionStatus.OUTCOME_UNKNOWN.value
+            or "OUTCOME_UNKNOWN" in str(getattr(res, "execution_status", ""))
+        )
+        if is_unknown:
+            self._emit_event(SystemEventType.STEP_OUTCOME_UNKNOWN, task, {
+                "task_id": task.task_id,
+                "tool": task.tool_name,
+            })
+            # Attempt read-only verification before considering recovery
+            self._emit_event(SystemEventType.STEP_VERIFICATION_STARTED, task, {
+                "reason": "verifying_outcome_unknown",
+                "attempt_id": getattr(task, "attempt_id", ""),
+            })
+            verified_res = self._verify_assigned_step(task, res)
+            if verified_res.verified and verified_res.verification_status == VerificationStatus.VERIFIED.value:
+                task.result = verified_res
+                task.transition_to(TaskStatus.COMPLETED, force=True)
+                self._emit_event(SystemEventType.STEP_VERIFICATION_COMPLETED, task, {"status": "VERIFIED"})
+                self._emit_event(SystemEventType.VERIFICATION, task, {"status": "VERIFIED"})
+                self._emit_event(SystemEventType.TASK_COMPLETED, task, {"result": verified_res.to_dict()})
+                self._record_task_termination(task, verified_res)
+                self._persist_verified_artifact(task, verified_res)
+                return
+            else:
+                task.result = verified_res
+                err_msg = "Execution outcome uncertain and could not be verified by read-only probe"
+                task.transition_to(TaskStatus.FAILED, reason=err_msg, force=True)
+                task.error = err_msg
+                task.error_type = "OutcomeUnknownError"
+                self._emit_event(SystemEventType.STEP_VERIFICATION_INCONCLUSIVE, task, {"outcome": "INCONCLUSIVE"})
+                self._emit_event(SystemEventType.TASK_RECOVERY_REQUIRED, task, {"reason": "OUTCOME_UNKNOWN_UNVERIFIED"})
+                self._emit_event(SystemEventType.TASK_FAILED, task, {"error": task.error, "error_type": "OutcomeUnknownError"})
+                self._record_task_termination(task, verified_res)
+                if graph_id:
+                    self._propagate_dependency_failure(graph_id, task.task_id, "FAILED", task.error)
+                return
 
+        # 2. Success Gate: Check if verification is required
         if res.success:
-            task.transition_to(TaskStatus.COMPLETED, force=True)
-            self._emit_event(SystemEventType.TASK_COMPLETED, task, {"result": res.to_dict()})
-            self._record_task_termination(task, res)
+            tool_name = task.tool_name or task.goal or ""
+            is_read_only = False
+            try:
+                tool_instance, _, _, _, _ = self.tool_calling_layer.resolve_tool_and_operation(tool_name)
+                if tool_instance and hasattr(tool_instance, "permission_level"):
+                    is_read_only = (tool_instance.permission_level == PermissionLevel.READ_ONLY)
+            except Exception:
+                is_read_only = False
+
+            explicit_verification = (
+                getattr(task, "requires_verification", False)
+                or (hasattr(task, "metadata") and isinstance(task.metadata, dict) and task.metadata.get("requires_verification", False))
+                or bool(hasattr(task, "metadata") and isinstance(task.metadata, dict) and task.metadata.get("expected_postconditions"))
+            )
+
+            needs_verification = bool(task.parent_task_id) or explicit_verification or (not is_read_only)
+
+            if needs_verification:
+                # Transition to VERIFYING before COMPLETED
+                task.transition_to(TaskStatus.VERIFYING, force=True)
+                self._emit_event(SystemEventType.STEP_VERIFICATION_STARTED, task, {
+                    "tool": tool_name,
+                    "attempt_id": getattr(task, "attempt_id", ""),
+                })
+                self._emit_event(SystemEventType.VERIFICATION, task, {"status": "STARTED"})
+
+                verified_res = self._verify_assigned_step(task, res)
+                task.result = verified_res
+
+                if verified_res.verified and verified_res.verification_status == VerificationStatus.VERIFIED.value:
+                    task.transition_to(TaskStatus.COMPLETED, force=True)
+                    self._emit_event(SystemEventType.STEP_VERIFICATION_COMPLETED, task, {"status": "VERIFIED"})
+                    self._emit_event(SystemEventType.VERIFICATION, task, {"status": "VERIFIED"})
+                    self._emit_event(SystemEventType.TASK_COMPLETED, task, {"result": verified_res.to_dict()})
+                    self._record_task_termination(task, verified_res)
+                    self._persist_verified_artifact(task, verified_res)
+                elif verified_res.verification_status == VerificationStatus.FAILED.value:
+                    err_msg = f"Verification failed: {verified_res.error or 'Post-condition not satisfied'}"
+                    task.transition_to(TaskStatus.FAILED, reason=err_msg, force=True)
+                    task.error = err_msg
+                    task.error_type = "VerificationFailedError"
+                    self._emit_event(SystemEventType.STEP_VERIFICATION_FAILED, task, {"error": task.error})
+                    self._emit_event(SystemEventType.TASK_FAILED, task, {"error": task.error, "error_type": task.error_type})
+                    self._record_task_termination(task, verified_res)
+                    if graph_id:
+                        self._propagate_dependency_failure(graph_id, task.task_id, "FAILED", task.error)
+                else:
+                    # Inconclusive outcome
+                    err_msg = f"Verification inconclusive: {verified_res.error or 'Evidence inconclusive'}"
+                    task.transition_to(TaskStatus.FAILED, reason=err_msg, force=True)
+                    task.error = err_msg
+                    task.error_type = "InconclusiveVerificationError"
+                    self._emit_event(SystemEventType.STEP_VERIFICATION_INCONCLUSIVE, task, {"error": task.error})
+                    self._emit_event(SystemEventType.TASK_FAILED, task, {"error": task.error, "error_type": task.error_type})
+                    self._record_task_termination(task, verified_res)
+                    if graph_id:
+                        self._propagate_dependency_failure(graph_id, task.task_id, "FAILED", task.error)
+            else:
+                # Read-only operation without explicit verification requirement
+                task.transition_to(TaskStatus.COMPLETED, force=True)
+                self._emit_event(SystemEventType.TASK_COMPLETED, task, {"result": res.to_dict()})
+                self._record_task_termination(task, res)
+
         elif res.status in ("WAITING_FOR_CONFIRMATION", "WAITING_USER"):
             task.transition_to(TaskStatus.WAITING_FOR_CONFIRMATION, force=True)
             self._emit_event(SystemEventType.PERMISSION_REQUIRED, task, {"prompt": res.message})
@@ -617,10 +883,55 @@ class DeterministicScheduler(IScheduler):
             task.transition_to(TaskStatus.FAILED, reason=res.message, force=True)
             task.error = res.message
             task.error_type = res.error_type
+            self._emit_event(SystemEventType.STEP_EXECUTION_FAILED, task, {"error": res.message, "error_type": res.error_type})
             self._emit_event(SystemEventType.TASK_FAILED, task, {"error": res.message, "error_type": res.error_type})
             self._record_task_termination(task, res)
             if graph_id:
                 self._propagate_dependency_failure(graph_id, task.task_id, "FAILED", res.message)
+
+    def _verify_assigned_step(self, task, result):
+        if not task.parent_task_id:
+            return self.verifier_agent.verify_task(task, result)
+        from contracts.agents.execution import StepExecutionReport
+        from contracts.agents.verification import VerificationRequest
+        from core.task_state_store import get_task_state_store
+        identity = task.input_context
+        report = StepExecutionReport.from_action_result(result, task.task_id, task.step_id, task.attempt_id)
+        request = VerificationRequest(
+            task_id=task.task_id, step_id=task.step_id, attempt_id=task.attempt_id,
+            plan_id=identity["plan_id"], plan_version=identity["plan_version"],
+            tool_name=task.tool_name, execution_report=report, original_objective=task.goal,
+            domain=task.tool_name.split(".")[0],
+            metadata={"parameters": task.tool_arguments, "parent_task_id": task.parent_task_id},
+        )
+        get_task_state_store().set_step_activity(task.parent_task_id, task.step_id, "verifying", task.tool_name)
+        verification = self.verifier_agent.verify(request, cancellation_token=task.cancellation_token)
+        task.verification = verification.to_dict()
+        get_task_state_store().persist_lifecycle_event(task.parent_task_id, "VERIFICATION_REPORT", {
+            **identity, "child_task_id": task.task_id, "report": verification.to_dict(),
+        })
+        return verification.to_action_result(result)
+
+    def _persist_verified_artifact(self, task: Task, res: ActionResult) -> None:
+        """Persists verified artifacts to TaskStateStore if available."""
+        try:
+            from core.task_state_store import TaskStateStore
+            store = TaskStateStore.get_instance()
+            if store:
+                artifact_content = res.get("verified_artifact") or res.get("artifact") or res.get("data")
+                if artifact_content is not None:
+                    store.record_task_artifact(
+                        task_id=task.task_id,
+                        artifact_type=task.tool_name or "execution_artifact",
+                        content=artifact_content,
+                        metadata={
+                            "verified": True,
+                            "attempt_id": getattr(task, "attempt_id", ""),
+                            "timestamp": time.time(),
+                        },
+                    )
+        except Exception as exc:
+            logger.debug(f"[Scheduler] Artifact persistence notice: {exc}")
 
     def _propagate_dependency_failure(
         self,
@@ -643,15 +954,20 @@ class DeterministicScheduler(IScheduler):
                     block_msg = f"Prerequisite task '{failed_task_id}' {failure_type.lower()}: {reason}"
                     if failure_type == "CANCELLED":
                         dep.transition_to(TaskStatus.CANCELLED, reason=block_msg, force=True)
+                        dep.error = block_msg
+                        dep.error_type = "CancelledError"
                     else:
                         dep.transition_to(TaskStatus.FAILED, reason=block_msg, force=True)
+                        dep.error = block_msg
+                        dep.error_type = "DependencyFailedError"
                     
                     dep_res = ActionResult.execution_failure(
                         action=dep.tool_name or dep.goal,
                         error=block_msg,
-                        error_type="DependencyFailedError",
+                        error_type="DependencyFailedError" if failure_type != "CANCELLED" else "CancelledError",
                         task_id=dep.task_id,
                     )
+                    dep.result = dep_res
                     self._record_task_termination(dep, dep_res, blocked=True)
                     # Recurse downstream
                     self._propagate_dependency_failure(graph_id, dep.task_id, failure_type, reason)
@@ -671,6 +987,15 @@ class DeterministicScheduler(IScheduler):
                 return
 
             g_res = self._graph_results[graph_id]
+            if task.task_id in g_res.task_results:
+                return
+            if task.parent_task_id:
+                from core.task_state_store import get_task_state_store
+                get_task_state_store().set_step_activity(task.parent_task_id, task.step_id, None)
+                get_task_state_store().persist_lifecycle_event(task.parent_task_id, "STEP_RESULT", {
+                    **task.input_context, "task_id": task.task_id,
+                    "attempt_id": getattr(task, "attempt_id", ""), "result": res.to_dict(),
+                })
             g_res.task_results[task.task_id] = res
 
             if task.status == TaskStatus.COMPLETED:
@@ -728,6 +1053,9 @@ class DeterministicScheduler(IScheduler):
                     }
 
                     # Signal completion event
+                    callback = self._completion_callbacks.pop(graph_id, None)
+                    if callback is not None:
+                        callback(g_res)
                     event = self._graph_events.get(graph_id)
                     if event and not event.is_set():
                         event.set()

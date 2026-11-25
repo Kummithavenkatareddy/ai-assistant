@@ -337,6 +337,42 @@ class TaskStateStore:
                     CREATE INDEX IF NOT EXISTS idx_aal_sequence
                         ON approval_audit_log(sequence_number);
 
+                    CREATE TABLE IF NOT EXISTS task_plans (
+                        plan_id        TEXT PRIMARY KEY,
+                        task_id        TEXT NOT NULL,
+                        version        INTEGER NOT NULL DEFAULT 1,
+                        status         TEXT NOT NULL DEFAULT 'VALIDATED',
+                        plan_data      TEXT NOT NULL DEFAULT '{}',
+                        created_at     REAL NOT NULL,
+                        updated_at     REAL NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_tp_task
+                        ON task_plans(task_id);
+
+                    CREATE INDEX IF NOT EXISTS idx_tp_status
+                        ON task_plans(status);
+
+                    CREATE TABLE IF NOT EXISTS task_dispatch_claims (
+                        claim_id             TEXT PRIMARY KEY,
+                        task_id              TEXT NOT NULL,
+                        step_id              TEXT NOT NULL DEFAULT '',
+                        attempt_id           TEXT NOT NULL,
+                        worker_id            TEXT NOT NULL,
+                        claim_timestamp      REAL NOT NULL,
+                        lease_expiry         REAL NOT NULL,
+                        generation           INTEGER NOT NULL DEFAULT 1,
+                        status               TEXT NOT NULL DEFAULT 'CLAIMED',
+                        created_at           REAL NOT NULL,
+                        updated_at           REAL NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_tdc_task_step
+                        ON task_dispatch_claims(task_id, step_id);
+
+                    CREATE INDEX IF NOT EXISTS idx_tdc_status
+                        ON task_dispatch_claims(status);
+
                 """)
                 # Safe column migration for existing databases
                 try:
@@ -489,6 +525,15 @@ class TaskStateStore:
                     return row["execution_owner"] if row else None
             except Exception:
                 return None
+
+    def persist_lifecycle_event(self, task_id: str, event_type: str, payload: Dict[str, Any]) -> int:
+        """Strict durable event append; execution must stop if persistence fails."""
+        with self._conn() as conn:
+            cursor = conn.execute(
+                "INSERT INTO task_events (task_id, execution_id, event_type, timestamp, payload) "
+                "VALUES (?, '', ?, ?, ?)", (task_id, event_type, time.time(), json.dumps(payload)),
+            )
+            return cursor.lastrowid
 
     def record_task_event(
         self,
@@ -645,6 +690,19 @@ class TaskStateStore:
     # Canonical Task State Persistence, State Machine & Atomic Transitions
     # ----------------------------------------------------------------------
 
+    def create_canonical_task_once(self, state: CanonicalTaskState) -> bool:
+        """Admission only: never overwrite an existing task or its history."""
+        with self._conn() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO canonical_tasks "
+                "(task_id, session_id, conversation_id, parent_task_id, goal, status, current_state, "
+                "priority, variables, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (state.task_id, state.session_id, state.conversation_id, state.parent_task_id,
+                 state.goal, state.status, state.status, state.priority, json.dumps(state.variables),
+                 time.time(), time.time()),
+            )
+            return cur.rowcount == 1
+
     def save_canonical_task(self, state: CanonicalTaskState) -> bool:
         """
         Durably persists or updates a CanonicalTaskState in SQLite.
@@ -744,6 +802,35 @@ class TaskStateStore:
             except Exception as e:
                 logger.error(f"[TaskStateStore] Failed to save canonical task {state.task_id}: {e}")
                 return False
+
+    def set_step_activity(self, task_id: str, step_id: str, phase: Optional[str], tool: str = "") -> None:
+        """Persist concurrent operational steps without changing task lifecycle."""
+        with self._db_lock:
+            with self._conn() as conn:
+                row = conn.execute("SELECT variables, status FROM canonical_tasks WHERE task_id = ?", (task_id,)).fetchone()
+                if not row or row["status"] != "RUNNING":
+                    return
+                variables = json.loads(row["variables"] or "{}")
+                if not isinstance(variables, dict):
+                    variables = {}
+                activities = variables.setdefault("operational_steps", {})
+                if not isinstance(activities, dict):
+                    activities = variables["operational_steps"] = {}
+                if phase is None:
+                    activities.pop(step_id, None)
+                else:
+                    activities[step_id] = {"phase": phase, "tool": tool}
+                conn.execute("UPDATE canonical_tasks SET variables = ?, context_version = context_version + 1, updated_at = ? WHERE task_id = ?",
+                             (json.dumps(variables), time.time(), task_id))
+        self._publish_task_activity(task_id)
+
+    @staticmethod
+    def _publish_task_activity(task_id: str) -> None:
+        try:
+            from core.event_bus import get_event_bus
+            get_event_bus().publish("CANONICAL_TASK_UPDATED", {"task_id": task_id})
+        except Exception:
+            logger.debug("Task activity notification unavailable", exc_info=True)
 
     def get_canonical_task(self, task_id: str) -> Optional[CanonicalTaskState]:
         """Loads authoritative CanonicalTaskState from SQLite."""
@@ -896,7 +983,10 @@ class TaskStateStore:
                         f"[TaskStateStore] Atomically transitioned canonical task {task_id}: "
                         f"{current_status} -> {norm_to} (reason: {reason})"
                     )
-                    return True, norm_to, updated_state
+                # Publish only after the transaction commits, so subscribers read authoritative state.
+                if norm_to not in TERMINAL_TASK_STATES and norm_to != "OUTCOME_UNKNOWN":
+                    self._publish_task_activity(task_id)
+                return True, norm_to, updated_state
 
             except Exception as e:
                 logger.error(f"[TaskStateStore] Atomic transition failed for canonical task {task_id}: {e}", exc_info=True)
@@ -2092,6 +2182,366 @@ class TaskStateStore:
                     return result
             except Exception as e:
                 logger.error(f"[TaskStateStore] Failed to get events for task {task_id}: {e}")
+                return []
+
+    # -----------------------------------------------------------------------
+    # Phase 7: Durable Plans, Dispatch Claims & Restart Recovery Queries
+    # -----------------------------------------------------------------------
+
+    def save_task_plan(
+        self,
+        plan_id: str,
+        task_id: str,
+        version: int,
+        plan_data: Union[Dict[str, Any], str],
+        status: str = "VALIDATED",
+    ) -> bool:
+        """Durably persists or updates a validated task plan."""
+        with self._db_lock:
+            try:
+                now = time.time()
+                p_str = json.dumps(plan_data) if isinstance(plan_data, dict) else str(plan_data)
+                with self._conn() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO task_plans (plan_id, task_id, version, status, plan_data, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(plan_id) DO UPDATE SET
+                            version = excluded.version,
+                            status = excluded.status,
+                            plan_data = excluded.plan_data,
+                            updated_at = excluded.updated_at
+                        """,
+                        (plan_id, task_id, version, status, p_str, now, now),
+                    )
+                return True
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to save plan {plan_id} for task {task_id}: {e}")
+                return False
+
+    def get_task_plan(self, task_id: str, version: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """Retrieves a persisted plan for a task (specific version or latest)."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    if version is not None:
+                        cur = conn.execute(
+                            "SELECT plan_id, task_id, version, status, plan_data, created_at, updated_at "
+                            "FROM task_plans WHERE task_id = ? AND version = ? LIMIT 1",
+                            (task_id, version),
+                        )
+                    else:
+                        cur = conn.execute(
+                            "SELECT plan_id, task_id, version, status, plan_data, created_at, updated_at "
+                            "FROM task_plans WHERE task_id = ? ORDER BY version DESC, updated_at DESC LIMIT 1",
+                            (task_id,),
+                        )
+                    row = cur.fetchone()
+                    if not row:
+                        return None
+                    p_raw = row["plan_data"]
+                    try:
+                        p_dict = json.loads(p_raw) if isinstance(p_raw, str) else (p_raw or {})
+                    except Exception:
+                        p_dict = {"raw": p_raw}
+                    return {
+                        "plan_id": row["plan_id"],
+                        "task_id": row["task_id"],
+                        "version": row["version"],
+                        "status": row["status"],
+                        "plan_data": p_dict,
+                        "created_at": row["created_at"],
+                        "updated_at": row["updated_at"],
+                    }
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to get plan for task {task_id}: {e}")
+                return None
+
+    def get_latest_task_plan(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """Convenience method returning the most recent plan version for a task."""
+        return self.get_task_plan(task_id, version=None)
+
+    def update_task_plan_status(self, plan_id: str, status: str) -> bool:
+        """Updates the status of a persisted plan (e.g., ACTIVE, COMPLETED, SUPERSEDED)."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute(
+                        "UPDATE task_plans SET status = ?, updated_at = ? WHERE plan_id = ?",
+                        (status, time.time(), plan_id),
+                    )
+                    return cur.rowcount > 0
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to update status for plan {plan_id}: {e}")
+                return False
+
+    def claim_dispatch(
+        self,
+        task_id: str,
+        step_id: str,
+        attempt_id: str,
+        worker_id: str,
+        lease_duration: float = 60.0,
+        generation: int = 1,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Atomically claims execution dispatch for a (task_id, step_id).
+        Enforces:
+        - Mutual exclusion: only one active worker holds an unexpired lease.
+        - Fencing: stale expired leases are timed out and generation monotonically incremented.
+        - Idempotency: duplicate claim attempts return None without corrupting state.
+        """
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    # Serialize read/claim across store instances and processes.
+                    conn.execute("BEGIN IMMEDIATE")
+                    now = time.time()
+                    # A lease is a worker-liveness signal, not evidence that an
+                    # external action did not happen. Preserve uncertain work.
+                    uncertain = conn.execute(
+                        "SELECT 1 FROM execution_attempts WHERE task_id = ? "
+                        "AND status IN ('INVOKING', 'OUTCOME_UNKNOWN') LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    completed = conn.execute(
+                        "SELECT 1 FROM task_dispatch_claims WHERE task_id = ? "
+                        "AND step_id = ? AND status = 'COMPLETED' LIMIT 1",
+                        (task_id, step_id),
+                    ).fetchone()
+                    if uncertain or completed:
+                        return None
+                    cur = conn.execute(
+                        """
+                        SELECT claim_id, attempt_id, worker_id, lease_expiry, generation, status
+                        FROM task_dispatch_claims
+                        WHERE task_id = ? AND step_id = ? AND status IN ('CLAIMED', 'EXECUTING', 'VERIFYING')
+                        """,
+                        (task_id, step_id),
+                    )
+                    active_rows = cur.fetchall()
+                    max_gen = 0
+                    for r in active_rows:
+                        if r["generation"] > max_gen:
+                            max_gen = r["generation"]
+                        if r["lease_expiry"] > now:
+                            # Active unexpired lease held by another worker/scheduler
+                            logger.info(
+                                f"[TaskStateStore] Step {task_id}:{step_id} already actively claimed by "
+                                f"worker={r['worker_id']} (expires in {r['lease_expiry'] - now:.1f}s)"
+                            )
+                            return None
+                        else:
+                            # Lease expired: fence this claim
+                            conn.execute(
+                                "UPDATE task_dispatch_claims SET status = 'TIMEOUT', updated_at = ? WHERE claim_id = ?",
+                                (now, r["claim_id"]),
+                            )
+
+                    cur_max = conn.execute(
+                        "SELECT MAX(generation) as mg FROM task_dispatch_claims WHERE task_id = ? AND step_id = ?",
+                        (task_id, step_id),
+                    )
+                    row_max = cur_max.fetchone()
+                    if row_max and row_max["mg"] is not None and row_max["mg"] > max_gen:
+                        max_gen = row_max["mg"]
+
+                    new_gen = max(generation, max_gen + 1)
+                    claim_id = f"claim_{uuid.uuid4().hex[:12]}"
+                    expiry = now + lease_duration
+
+                    conn.execute(
+                        """
+                        INSERT INTO task_dispatch_claims (
+                            claim_id, task_id, step_id, attempt_id, worker_id,
+                            claim_timestamp, lease_expiry, generation, status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CLAIMED', ?, ?)
+                        """,
+                        (claim_id, task_id, step_id, attempt_id, worker_id, now, expiry, new_gen, now, now),
+                    )
+                    return {
+                        "claim_id": claim_id,
+                        "task_id": task_id,
+                        "step_id": step_id,
+                        "attempt_id": attempt_id,
+                        "worker_id": worker_id,
+                        "claim_timestamp": now,
+                        "lease_expiry": expiry,
+                        "generation": new_gen,
+                        "status": "CLAIMED",
+                    }
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Error claiming dispatch for {task_id}:{step_id}: {e}")
+                return None
+
+    def heartbeat_claim(self, claim_id: str, additional_lease: float = 60.0) -> bool:
+        """Extends the lease duration of an active claim."""
+        with self._db_lock:
+            try:
+                now = time.time()
+                with self._conn() as conn:
+                    cur = conn.execute(
+                        """
+                        UPDATE task_dispatch_claims
+                        SET lease_expiry = ? + ?, updated_at = ?
+                        WHERE claim_id = ? AND status IN ('CLAIMED', 'EXECUTING', 'VERIFYING')
+                        """,
+                        (now, additional_lease, now, claim_id),
+                    )
+                    return cur.rowcount > 0
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Heartbeat failed for claim {claim_id}: {e}")
+                return False
+
+    def finalize_claim(
+        self,
+        claim_id: str,
+        status: str = "COMPLETED",
+        generation: Optional[int] = None,
+    ) -> bool:
+        """
+        Finalizes a dispatch claim upon step termination.
+        Enforces generation fencing: rejects update if caller's generation is stale or claim already timed out.
+        """
+        with self._db_lock:
+            try:
+                now = time.time()
+                with self._conn() as conn:
+                    if generation is not None:
+                        cur = conn.execute(
+                            """
+                            UPDATE task_dispatch_claims
+                            SET status = ?, updated_at = ?
+                            WHERE claim_id = ? AND generation = ? AND status IN ('CLAIMED', 'EXECUTING', 'VERIFYING')
+                            """,
+                            (status, now, claim_id, generation),
+                        )
+                    else:
+                        cur = conn.execute(
+                            """
+                            UPDATE task_dispatch_claims
+                            SET status = ?, updated_at = ?
+                            WHERE claim_id = ? AND status IN ('CLAIMED', 'EXECUTING', 'VERIFYING')
+                            """,
+                            (status, now, claim_id),
+                        )
+                    return cur.rowcount > 0
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Finalize failed for claim {claim_id}: {e}")
+                return False
+
+    def get_active_claims(self) -> List[Dict[str, Any]]:
+        """Returns all currently active dispatch claims."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute(
+                        """
+                        SELECT claim_id, task_id, step_id, attempt_id, worker_id,
+                               claim_timestamp, lease_expiry, generation, status
+                        FROM task_dispatch_claims
+                        WHERE status IN ('CLAIMED', 'EXECUTING', 'VERIFYING')
+                        ORDER BY claim_timestamp ASC
+                        """
+                    )
+                    return [dict(r) for r in cur.fetchall()]
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to list active claims: {e}")
+                return []
+
+    def get_nonterminal_canonical_tasks(self) -> List[CanonicalTaskState]:
+        """
+        Returns all nonterminal canonical tasks for durable restart reconstruction.
+        Excludes terminal states (COMPLETED, FAILED, CANCELLED, EXPIRED).
+        """
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    placeholders = ",".join("?" for _ in TERMINAL_TASK_STATES)
+                    query = f"""
+                        SELECT *
+                        FROM canonical_tasks
+                        WHERE status NOT IN ({placeholders})
+                        ORDER BY created_at ASC
+                    """
+                    cur = conn.execute(query, tuple(TERMINAL_TASK_STATES))
+                    rows = cur.fetchall()
+                    result = []
+                    for row in rows:
+                        try:
+                            # Reconstruct CanonicalTaskState
+                            def safe_json(val, default):
+                                if not val:
+                                    return default
+                                if isinstance(val, (dict, list)):
+                                    return val
+                                try:
+                                    return json.loads(val)
+                                except Exception:
+                                    return default
+
+                            task = CanonicalTaskState(
+                                task_id=row["task_id"],
+                                session_id=row["session_id"],
+                                conversation_id=row["conversation_id"],
+                                parent_task_id=row["parent_task_id"],
+                                goal=row["goal"],
+                                intent=row["intent"],
+                                status=row["status"],
+                                priority=row["priority"],
+                                current_milestone=row["current_milestone"],
+                                current_state=row["current_state"],
+                                variables=safe_json(row["variables"], {}),
+                                constraints=safe_json(row["constraints"], []),
+                                required_resources=safe_json(row["required_resources"], []),
+                                active_agent=row["active_agent"],
+                                active_tool=row["active_tool"],
+                                pending_question=row["pending_question"],
+                                pending_user_input=row["pending_user_input"],
+                                pending_input_schema=safe_json(row["pending_input_schema"], {}),
+                                waiting_reason=row["waiting_reason"],
+                                waiting_since=row["waiting_since"],
+                                resumable=bool(row["resumable"]),
+                                checkpoints=safe_json(row["checkpoints"], []),
+                                verified_artifacts=safe_json(row["verified_artifacts"], []),
+                                recovery_state=safe_json(row["recovery_state"], {}),
+                                retry_count=row["retry_count"],
+                                task_deadline=row["task_deadline"],
+                                context_version=row["context_version"],
+                                task_version=row["task_version"],
+                                created_at=row["created_at"],
+                                updated_at=row["updated_at"],
+                                completed_at=row["completed_at"],
+                            )
+                            result.append(task)
+                        except Exception as row_err:
+                            logger.error(f"[TaskStateStore] Failed parsing canonical task row {row['task_id']}: {row_err}")
+                    return result
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to query nonterminal tasks: {e}")
+                return []
+
+    def get_task_execution_attempts(self, task_id: str) -> List[Dict[str, Any]]:
+        """Returns all recorded execution attempts for a task in chronological order."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute(
+                        """
+                        SELECT attempt_id, task_id, lease_id, approval_id, tool_name, operation,
+                               canonical_resource_id, canonical_arg_digest, status, process_instance_id,
+                               capability_id, capability_token_hash, capability_expires_at_utc,
+                               invoked_at_utc, completed_at_utc, error_type, error_message,
+                               reconciliation_status, reconciled_at_utc
+                        FROM execution_attempts
+                        WHERE task_id = ?
+                        ORDER BY invoked_at_utc ASC, attempt_id ASC
+                        """,
+                        (task_id,),
+                    )
+                    return [dict(r) for r in cur.fetchall()]
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to get execution attempts for task {task_id}: {e}")
                 return []
 
 
