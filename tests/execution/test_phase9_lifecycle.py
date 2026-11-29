@@ -5,15 +5,15 @@ import pytest
 from contracts.action_result import ActionResult
 from contracts.schemas import PermissionLevel
 from contracts.schemas import ToolSchema, ToolParameter
-from contracts.tool import BaseTool
+from execution.tools.base import BaseTool
 from contracts.agents.verification import VerificationReport
 from execution.tools.registry import ToolRegistry
-from core.orchestrator import Orchestrator
-from core.scheduler.scheduler import DeterministicScheduler
-from core.task_state_store import TaskStateStore
-from core.task_graph.task import Task
-from core.task_graph.task_graph import TaskGraph
-from core.unified_input_pipeline import UnifiedInputPipeline
+from orchestration.orchestrator import Orchestrator
+from orchestration.scheduling.scheduler import DeterministicScheduler
+from persistence.task_state_store import TaskStateStore
+from orchestration.task_graph.task import Task
+from orchestration.task_graph.task_graph import TaskGraph
+from interaction.input_pipeline import UnifiedInputPipeline
 
 
 class SyntheticTool(BaseTool):
@@ -36,7 +36,7 @@ def lifecycle(tmp_path, monkeypatch):
     layer.resolve_tool_and_operation.return_value = (MagicMock(permission_level=PermissionLevel.SAFE_WRITE), None, None, None, None)
     scheduler = DeterministicScheduler(tool_calling_layer=layer)
     orchestrator = Orchestrator(scheduler=scheduler, task_store=store)
-    monkeypatch.setattr('core.orchestrator.get_orchestrator', lambda: orchestrator)
+    monkeypatch.setattr('orchestration.orchestrator.get_orchestrator', lambda: orchestrator)
     yield store, scheduler, orchestrator, layer
     scheduler.shutdown()
 

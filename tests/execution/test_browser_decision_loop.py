@@ -31,7 +31,7 @@ from capabilities.browser.decision_engine import (
 )
 from capabilities.browser.task_manager import BrowserTaskManager
 from capabilities.browser.automation_session import BrowserAutomationSession, get_session_registry
-from execution.verification.browser import BrowserVerifier
+from capabilities.browser.verification import BrowserVerifier
 
 
 # =========================================================================
@@ -67,9 +67,12 @@ class MockBrowserSubstrate:
 # Tests A - D: One-step, Two-step, Multi-step, and Context Change
 # =========================================================================
 
+from capabilities.browser.observation_provider import TestBrowserObservationProvider
+
+
 def test_a_one_step_decision():
     """A. Verify a single decision cycle executes correctly."""
-    tm = BrowserTaskManager()
+    tm = BrowserTaskManager(observation_provider=TestBrowserObservationProvider("<html></html>", url="https://test.local", title="Test"))
     ctx = tm.create_task(
         goal="Open the travel search page",
         milestones=["OPEN_PAGE"],
@@ -297,7 +300,7 @@ def test_i_failed_verification_when_dom_not_updated():
 
 def test_j_recovery_after_unexpected_navigation():
     """J. Mid-cycle unexpected URL change rejects action and triggers re-observe."""
-    tm = BrowserTaskManager()
+    tm = BrowserTaskManager(observation_provider=TestBrowserObservationProvider("<html></html>", url="https://test.local/search", title="Search"))
     ctx = tm.create_task(goal="Search buses", milestones=["SET_ORIGIN"])
 
     # Initial page is search form
@@ -310,7 +313,7 @@ def test_j_recovery_after_unexpected_navigation():
         (page_login, "https://test.local/login", "Login"),     # Mid-cycle check triggers unexpected navigation
         (page_login, "https://test.local/login", "Login"),     # Re-observe
     ]
-    def fake_get_page(engine=None):
+    def fake_get_page(*args, **kwargs):
         if call_seq:
             return call_seq.pop(0)
         return page_login, "https://test.local/login", "Login"
@@ -327,7 +330,7 @@ def test_j_recovery_after_unexpected_navigation():
 
 def test_k_waiting_for_user_gate():
     """K. High-risk or payment/auth gates transition to WAITING_FOR_USER."""
-    tm = BrowserTaskManager()
+    tm = BrowserTaskManager(observation_provider=TestBrowserObservationProvider("<html></html>", url="https://pay.test/checkout", title="Payment"))
     ctx = tm.create_task(goal="Complete booking", milestones=["PAYMENT"])
 
     payment_page = '<html><body><h1>Payment Gateway</h1><input id="card" name="Card" /></body></html>'
@@ -339,7 +342,7 @@ def test_k_waiting_for_user_gate():
 
 def test_l_resume_after_user_action_verifies_state():
     """L. Resuming from WAITING_FOR_USER verifies actual DOM rather than trusting user 'Done'."""
-    tm = BrowserTaskManager()
+    tm = BrowserTaskManager(observation_provider=TestBrowserObservationProvider("<html></html>", url="https://pay.test/checkout", title="Payment"))
     ctx = tm.create_task(goal="Complete booking", milestones=["PAYMENT"])
     ctx.status = BrowserTaskStateEnum.WAITING_FOR_USER
     ctx.current_milestone = "PAYMENT"

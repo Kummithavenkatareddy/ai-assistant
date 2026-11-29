@@ -1,36 +1,31 @@
 """
-Base Tool Contract for Sam V2.
-Consolidated into contracts/ during Phase E2.
-Preserves 100% backward compatibility with tools.contracts.tool.
+Runtime-Neutral Tool Interface Contract for Sam V2.
+contracts/tool.py
+
+Defines the pure structural contract (`ToolContract` / `BaseToolContract`)
+for executable tools without depending on security, capability signing, or
+runtime enforcement modules. Concrete runtime enforcement lives in
+`execution.tools.base.BaseTool`.
 """
 
 from __future__ import annotations
+
 from abc import ABC, abstractmethod
-from typing import Dict, Any, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional
 
-from contracts.action_result import ActionResult, ExecutionStatus, VerificationStatus
-from contracts.schemas import ToolSchema, PermissionLevel, IdempotencyMode, RetryPolicy
-
-if TYPE_CHECKING:
-    from core.cancellation.token import CancellationToken
-    from core.session.context import TaskContext
+from contracts.action_result import ActionResult, VerificationStatus
+from contracts.protocols import CancellationTokenProtocol, TaskContextProtocol
+from contracts.schemas import IdempotencyMode, PermissionLevel, RetryPolicy, ToolSchema
 
 
-class BaseTool(ABC):
+class ToolContract(ABC):
     """
-    Canonical interface for all executable tools in Sam V2.
-    
-    Exposes complete metadata for deterministic scheduling, static permission evaluation,
-    resource lock reservation, verification, and cooperative cancellation.
-    Enforces the authoritative template method pattern for capability-gated execution.
-    """
+    Runtime-neutral contract interface for all executable tools in Sam V2.
 
-    def __init_subclass__(cls, **kwargs):
-        super().__init_subclass__(**kwargs)
-        # Relocate direct execute overrides to _do_execute so template method gate cannot be bypassed
-        if "execute" in cls.__dict__ and "_do_execute" not in cls.__dict__:
-            cls._do_execute = cls.__dict__["execute"]
-            delattr(cls, "execute")
+    Exposes schema, permission metadata, resource lock declarations, timeout,
+    retry, idempotency, verification, and cancellation attributes alongside
+    the abstract `execute` and optional `verify` contract methods.
+    """
 
     def __init__(
         self,
@@ -84,151 +79,38 @@ class BaseTool(ABC):
         """Subclasses can override to evaluate dynamic risk based on input parameters."""
         return getattr(self, "permission_level", PermissionLevel.SAFE_WRITE)
 
+    @abstractmethod
     def execute(
         self,
         params: Dict[str, Any],
-        context: Optional[Any] = None,
-        cancellation_token: Optional[Any] = None,
+        context: Optional[TaskContextProtocol] = None,
+        cancellation_token: Optional[CancellationTokenProtocol] = None,
         capability: Optional[Any] = None,
         attempt_id: Optional[str] = None,
         operation: Optional[str] = None,
         canonical_resource_id: Optional[str] = None,
         **kwargs: Any,
     ) -> ActionResult:
-        """
-        Authoritative template method enforcing capability validation for sensitive tools.
-        Delegates execution to _do_execute().
-        """
-        # 1. Reject untrusted caller-supplied confirmation flags (fail closed)
-        if "confirmed" in params or "_confirmed" in params:
-            from security.approval_manager import SecurityViolationError
-            raise SecurityViolationError(
-                f"Security violation: Untrusted caller confirmation flag supplied to tool '{self.name}'."
-            )
-
-        # 2. Check if sensitive
-        import inspect
-        sig = inspect.signature(self._do_execute)
-        subclass_handles_capability = "capability" in sig.parameters
-
-        if self.is_sensitive(params):
-            if capability is None:
-                if context is not None:
-                    if hasattr(context, "capability"):
-                        capability = context.capability
-                    elif isinstance(context, dict):
-                        capability = context.get("capability") or context.get("_capability")
-                if capability is None and isinstance(params, dict):
-                    capability = params.get("_capability") or params.get("capability")
-
-            if capability is None:
-                from security.capability import MissingExecutionCapabilityError
-                raise MissingExecutionCapabilityError(
-                    f"Operation '{self.name}' requires trusted authorization capability. Direct invocation or caller bypass rejected."
-                )
-
-            signer = getattr(self, "signer", None)
-            if signer is None:
-                from security.capability import get_capability_signer
-                signer = get_capability_signer()
-
-            from security.approval_manager import canonicalize_arguments, compute_payload_sha256
-
-            clean_params = {k: v for k, v in params.items() if k not in ("_capability", "capability", "attempt_id")}
-            canonical_args = canonicalize_arguments(clean_params)
-            arg_digest = compute_payload_sha256(canonical_args)
-
-            default_sub_op = None
-            if subclass_handles_capability:
-                op_param = sig.parameters.get("operation")
-                if op_param is not None and op_param.default is not inspect.Parameter.empty:
-                    default_sub_op = op_param.default
-
-            eff_attempt_id = attempt_id or capability.attempt_id
-            eff_operation = (
-                operation
-                or params.get("operation")
-                or default_sub_op
-                or (self.name.split(".", 1)[1] if "." in self.name else self.name)
-            )
-            eff_resource_id = canonical_resource_id or capability.canonical_resource_id
-
-            signer.verify_capability(
-                capability=capability,
-                attempt_id=eff_attempt_id,
-                tool_name=self.name,
-                operation=eff_operation,
-                canonical_resource_id=eff_resource_id,
-                canonical_arg_digest=arg_digest,
-                consume=(not subclass_handles_capability),
-                reserve=subclass_handles_capability,
-            )
-
-        # 3. Safe or verified execution
-        call_kwargs = {}
-        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        candidate_kwargs = {"context": context, "cancellation_token": cancellation_token}
-        if capability is not None or subclass_handles_capability:
-            candidate_kwargs["capability"] = capability
-        if attempt_id is not None:
-            candidate_kwargs["attempt_id"] = attempt_id
-        if operation is not None:
-            candidate_kwargs["operation"] = operation
-        if canonical_resource_id is not None:
-            candidate_kwargs["canonical_resource_id"] = canonical_resource_id
-        candidate_kwargs.update(kwargs)
-
-        for k, v in candidate_kwargs.items():
-            if has_varkw or k in sig.parameters:
-                call_kwargs[k] = v
-        try:
-            return self._do_execute(params, **call_kwargs)
-        finally:
-            if self.is_sensitive(params) and capability is not None:
-                signer = getattr(self, "signer", None)
-                if signer is None:
-                    from security.capability import get_capability_signer
-                    signer = get_capability_signer()
-                if hasattr(signer, "consume_capability"):
-                    signer.consume_capability(capability.capability_id)
-                else:
-                    with signer._lock:
-                        signer._consumed_capability_ids.add(capability.capability_id)
-
-
-
-    def _do_execute(
-        self,
-        params: Dict[str, Any],
-        context: Optional[Any] = None,
-        cancellation_token: Optional[Any] = None,
-    ) -> ActionResult:
-        """
-        Execute the tool action given validated input parameters.
-        Must check cancellation_token periodically during long-running tasks.
-        Must return a structured ActionResult.
-        """
-        raise NotImplementedError(f"Tool {self.name} must implement _do_execute()")
-
+        """Execute or enforce-and-execute the tool contract and return ActionResult."""
+        raise NotImplementedError(f"Tool {self.name} must implement execute()")
 
     def verify(
         self,
         params: Dict[str, Any],
         result: ActionResult,
-        context: Optional[Any] = None,
+        context: Optional[TaskContextProtocol] = None,
     ) -> ActionResult:
         """
-        Optional verification probe to confirm external state modification occurred.
-        Default implementation returns verification unavailable without failing execution.
+        Optional verification hook to confirm external state modification occurred.
+        Default implementation fails closed without claiming empirical verification;
+        subclasses declaring empirical verification must override verify() and perform
+        independent read-only checks.
         """
-        if not self.has_verification:
-            result.verification_status = VerificationStatus.UNAVAILABLE
-            return result
-        
-        # Override in tools supporting active verification
-        result.verification_status = VerificationStatus.VERIFIED
-        result.verified = True
+        result.verification_status = VerificationStatus.UNAVAILABLE
+        result.verified = False
         return result
 
 
-__all__ = ["BaseTool"]
+BaseToolContract = ToolContract
+
+__all__ = ["ToolContract", "BaseToolContract"]

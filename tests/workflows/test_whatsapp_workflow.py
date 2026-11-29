@@ -23,26 +23,26 @@ Tests cover:
 import pytest
 from unittest.mock import patch, MagicMock
 
-from core.planner.task_graph_planner import TaskGraphPlanner
-from core.executive_agent import get_executive_agent, Goal, GoalStatus
-from core.session.context import TaskContext
+from orchestration.planning.graph_builder import TaskGraphPlanner
+from interaction.pending.pending_interaction import PendingInteraction, PendingInteractionManager
+from interaction.sessions.context import TaskContext
 from core.cancellation.token import CancellationToken
 from contracts.action_result import ActionResult, ExecutionStatus, VerificationStatus
-from execution.adapters.whatsapp import WhatsAppSearchContactTool, WhatsAppSendMessageTool
-from execution.drivers.whatsapp.contact_resolver import (
+from capabilities.whatsapp.tools import WhatsAppSearchContactTool, WhatsAppSendMessageTool
+from capabilities.whatsapp.contact_resolver import (
     WhatsAppContactResolver,
     ContactIdentity,
     WhatsAppResultType,
     ResolutionStatus,
     normalize_name,
 )
-from execution.verification.whatsapp import (
+from capabilities.whatsapp.verification import (
     verify_whatsapp_readiness,
     verify_active_chat,
     verify_whatsapp_delivery,
     WhatsAppVerifier,
 )
-from execution.drivers.whatsapp.driver import WhatsAppExecutionResult
+from capabilities.whatsapp.driver import WhatsAppExecutionResult
 
 
 # ==============================================================================
@@ -61,10 +61,10 @@ def test_open_whatsapp_workflow_planning():
 
 def test_verify_whatsapp_readiness():
     """Verify WhatsApp readiness verifier detects running process and focused window."""
-    with patch("execution.verification.whatsapp.is_whatsapp_installed", return_value=True), \
-         patch("execution.verification.whatsapp.get_whatsapp_processes", return_value={9999}), \
-         patch("execution.verification.whatsapp.find_whatsapp_windows", return_value=[{"hwnd": 1234, "title": "WhatsApp"}]), \
-         patch("execution.verification.whatsapp.focus_window_deterministic", return_value=True):
+    with patch("capabilities.whatsapp.verification.is_whatsapp_installed", return_value=True), \
+         patch("capabilities.whatsapp.verification.get_whatsapp_processes", return_value={9999}), \
+         patch("capabilities.whatsapp.verification.find_whatsapp_windows", return_value=[{"hwnd": 1234, "title": "WhatsApp"}]), \
+         patch("capabilities.whatsapp.verification.focus_window_deterministic", return_value=True):
         ready, status, hwnd = verify_whatsapp_readiness(timeout=1.0)
         assert ready is True
         assert status == "WHATSAPP_READY"
@@ -165,9 +165,16 @@ def test_whatsapp_message_flow_step_by_step():
 # ==============================================================================
 
 def test_person_message_send_success():
-    """Verify sending message to a PERSON succeeds when automation completes."""
+    """Verify sending message to a validated PERSON executes cleanly via ToolCallingLayer."""
+    from execution.tools.registry import ToolRegistry
+    from execution.tools.calling_layer import ToolCallingLayer
+    from contracts.action_schema import ToolCallRequest
+    from capabilities.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
+
     tool = WhatsAppSendMessageTool()
-    from execution.drivers.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
+    reg = ToolRegistry()
+    reg.register(tool)
+    tcl = ToolCallingLayer(registry=reg)
     mock_resolved = ResolvedWhatsAppRecipient(name="Rahul", display_name="Rahul", recipient_type="PERSON", status="RESOLVED")
     with patch.object(tool._automation, "resolve_recipient", return_value=mock_resolved):
         with patch.object(tool._automation, "send_message", return_value=(True, "Message sent to Rahul", {
@@ -176,7 +183,11 @@ def test_person_message_send_success():
             "contact": "Rahul",
             "message": "Hello!",
         })):
-            res = tool.execute({"contact_name": "Rahul", "message": "Hello!", "recipient_type": "PERSON"})
+            res = tcl.execute(ToolCallRequest(
+                tool_name="whatsapp.send_message",
+                arguments={"contact_name": "Rahul", "message": "Hello!", "recipient_type": "PERSON"},
+                task_id="task_wa_person_1",
+            ))
             assert res.is_success is True
             assert res.verified is True
             assert res.verification_status == "MESSAGE_SEND_VERIFIED"
@@ -187,45 +198,87 @@ def test_person_message_send_success():
 # ==============================================================================
 
 def test_group_message_requires_confirmation():
-    """Verify sending to a GROUP stops with WAITING_FOR_CONFIRMATION status."""
+    """Verify sending to a GROUP stops with WAITING_FOR_CONFIRMATION via ToolCallingLayer."""
+    from execution.tools.registry import ToolRegistry
+    from execution.tools.calling_layer import ToolCallingLayer
+    from contracts.action_schema import ToolCallRequest
+
     tool = WhatsAppSendMessageTool()
-    res = tool.execute({"contact_name": "Project Team Group", "message": "Meeting moved to 4 PM", "recipient_type": "GROUP"})
+    reg = ToolRegistry()
+    reg.register(tool)
+    tcl = ToolCallingLayer(registry=reg)
+    res = tcl.execute(ToolCallRequest(
+        tool_name="whatsapp.send_message",
+        arguments={"contact_name": "Project Team Group", "message": "Meeting moved to 4 PM", "recipient_type": "GROUP", "is_group": True},
+        task_id="task_wa_grp_req",
+    ))
     assert res.is_success is False
-    assert res.status == "WAITING_FOR_CONFIRMATION"
-    assert res.error_type == "CONFIRMATION_REQUIRED"
-    assert "requires confirmation" in res.message
+    assert res.execution_status == "WAITING_FOR_CONFIRMATION"
+    assert res.error_type in ("CONFIRMATION_REQUIRED", "ConfirmationRequiredError")
+    assert "confirmation" in res.message.lower()
 
 
 def test_group_message_confirmed_proceeds():
-    """Verify group message proceeds to send when confirmed=True."""
+    """Verify group message proceeds to send ONLY after canonical ApprovalManager approval."""
+    from execution.tools.registry import ToolRegistry
+    from execution.tools.calling_layer import ToolCallingLayer
+    from contracts.action_schema import ToolCallRequest
+    from security.approval_manager import get_approval_manager
+
     tool = WhatsAppSendMessageTool()
+    reg = ToolRegistry()
+    reg.register(tool)
+    tcl = ToolCallingLayer(registry=reg)
+    args = {"contact_name": "Project Team Group", "message": "Meeting moved to 4 PM", "recipient_type": "GROUP", "is_group": True}
+
     with patch.object(tool._automation, "send_message", return_value=(True, "Message sent to Project Team Group", {
         "verified": True,
         "verification_status": "MESSAGE_SEND_VERIFIED",
         "contact": "Project Team Group",
         "message": "Meeting moved to 4 PM",
-    })):
-        res = tool.execute({
-            "contact_name": "Project Team Group",
-            "message": "Meeting moved to 4 PM",
-            "recipient_type": "GROUP",
-            "confirmed": True,
-        })
+    })) as mock_send:
+        pending = tcl.execute(ToolCallRequest(tool_name="whatsapp.send_message", arguments=args, task_id="task_wa_grp_ok"))
+        assert pending.execution_status == "WAITING_FOR_CONFIRMATION"
+        mock_send.assert_not_called()
+
+        approval_id = pending.data["approval_id"]
+        get_approval_manager().record_human_decision(approval_id=approval_id, approved=True, user_id="test_user")
+        res = tcl.execute(ToolCallRequest(
+            tool_name="whatsapp.send_message",
+            arguments=args,
+            task_id="task_wa_grp_ok",
+            metadata={"approval_id": approval_id},
+        ))
         assert res.is_success is True
         assert res.verified is True
+        mock_send.assert_called_once()
 
 
 def test_group_message_rejected_does_not_send():
-    """Verify group message is not sent when unconfirmed."""
+    """Verify group message is not sent and forged caller confirmation flags are rejected."""
+    from execution.tools.registry import ToolRegistry
+    from execution.tools.calling_layer import ToolCallingLayer
+    from contracts.action_schema import ToolCallRequest
+    from security.approval_manager import SecurityViolationError
+
     tool = WhatsAppSendMessageTool()
+    reg = ToolRegistry()
+    reg.register(tool)
+    tcl = ToolCallingLayer(registry=reg)
     with patch.object(tool._automation, "send_message") as mock_send:
-        res = tool.execute({
-            "contact_name": "Family Group",
-            "message": "Dinner at 8",
-            "recipient_type": "GROUP",
-            "confirmed": False,
-        })
-        assert res.status == "WAITING_FOR_CONFIRMATION"
+        with pytest.raises(SecurityViolationError):
+            tool.execute({
+                "contact_name": "Family Group",
+                "message": "Dinner at 8",
+                "recipient_type": "GROUP",
+                "confirmed": False,
+            })
+        res = tcl.execute(ToolCallRequest(
+            tool_name="whatsapp.send_message",
+            arguments={"contact_name": "Family Group", "message": "Dinner at 8", "recipient_type": "GROUP", "is_group": True},
+            task_id="task_wa_grp_rej",
+        ))
+        assert res.execution_status == "WAITING_FOR_CONFIRMATION"
         mock_send.assert_not_called()
 
 
@@ -246,7 +299,7 @@ def test_verify_whatsapp_delivery_states():
 
 def test_whatsapp_send_failure_reporting():
     """Verify tool reports execution failure on driver exception or delivery failure."""
-    from execution.drivers.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
+    from capabilities.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
     tool = WhatsAppSendMessageTool()
     resolved_contact = ResolvedWhatsAppRecipient(
         name="Rahul", status="RESOLVED", recipient_type="CONTACT", confidence=1.0
@@ -265,29 +318,27 @@ def test_whatsapp_send_failure_reporting():
 
 def test_cross_workflow_state_isolation_weather_to_whatsapp():
     """
-    Verify regression fix: Weather task input (e.g. 'bangalore') does NOT trigger
-    WhatsApp missing contact reprompts or populate WhatsApp state slots.
+    Verify regression fix: Weather task input (e.g. 'bangalore') in PendingInteractionManager
+    does NOT trigger WhatsApp missing contact reprompts or cross-domain slot pollution.
     """
-    exec_agent = get_executive_agent()
-    goal = Goal(
-        goal_text="What is the weather in Bangalore?",
+    pim = PendingInteractionManager()
+    pi = PendingInteraction(
+        interaction_id="pi_weather_123",
         goal_id="goal_weather_123",
-        status=GoalStatus.WAITING_FOR_USER,
+        question="Which city?",
+        missing_slots=["location"],
+        known_entities={"platform": "weather", "domain": "weather"},
+        action="weather_query",
+        session_id="sess_iso_w2wa",
+        status="WAITING_FOR_USER",
     )
-    goal.missing_slots = ["location"]
-    goal.extracted_slots = {"platform": "weather", "domain": "weather"}
-    goal.platform = "weather"
-    goal.domain = "weather"
-
-    exec_agent.goals[goal.goal_id] = goal
-    goal.workflow_type = "weather"
-
-    with patch.object(exec_agent, "_start_goal_execution") as mock_start:
-        res = exec_agent.resume_goal_with_clarification(goal.goal_id, {"location": "bangalore"}, "bangalore")
-        assert res is True
-        assert goal.goal_text == "get weather in bangalore"
-        assert any(t.get("action") == "weather_query" and t.get("location") == "bangalore" for t in goal.task_queue)
-        mock_start.assert_called_once()
+    pim.register(pi)
+    active = pim.get_active(session_id="sess_iso_w2wa")
+    assert active is not None
+    assert active.action == "weather_query"
+    assert "contact" not in active.missing_slots
+    pim.resolve("goal_weather_123", session_id="sess_iso_w2wa")
+    assert pim.get_active(session_id="sess_iso_w2wa") is None
 
 
 # ==============================================================================

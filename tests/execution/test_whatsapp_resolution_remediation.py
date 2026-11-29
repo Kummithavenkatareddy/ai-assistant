@@ -8,8 +8,8 @@ Verifies:
 
 from unittest.mock import MagicMock, patch
 import pytest
-from execution.adapters.whatsapp import WhatsAppSendMessageTool
-from execution.drivers.whatsapp.driver import WhatsAppAutomation, ResolvedWhatsAppRecipient
+from capabilities.whatsapp.tools import WhatsAppSendMessageTool
+from capabilities.whatsapp.driver import WhatsAppAutomation, ResolvedWhatsAppRecipient
 
 
 def test_whatsapp_pre_resolved_identity_avoids_redundant_search():

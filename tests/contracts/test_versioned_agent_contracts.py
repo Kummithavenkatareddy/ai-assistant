@@ -58,8 +58,8 @@ from contracts.agents.orchestration import (
 )
 from contracts.action_result import ActionResult, ExecutionStatus, VerificationStatus
 from contracts.task_state import TaskStateEnum, FailureClassification
-from core.interaction.types import InteractionDecision, InteractionType
-from core.planner.schemas import PlannerOutput, PlannedTask
+from contracts.decision_routing import InteractionDecision, InteractionType
+from contracts.planner import PlannerOutput, PlannedTask
 from contracts.task_graph import TaskGraphContract
 
 

@@ -29,7 +29,7 @@ Case 10 — Remastered & Feature suffix handling
 import pytest
 from unittest.mock import patch, MagicMock
 
-from execution.drivers.spotify.matcher import (
+from capabilities.spotify.matcher import (
     SpotifySearchResult,
     SpotifyResultType,
     parse_query_intent,
@@ -41,7 +41,7 @@ from execution.drivers.spotify.matcher import (
     match_playback_metadata,
     SPOTIFY_TRACK_NOT_FOUND,
 )
-from execution.verification.spotify import verify_spotify_playback
+from capabilities.spotify.verification import verify_spotify_playback
 
 
 # ==============================================================================
@@ -72,7 +72,7 @@ def test_case_1_exact_title():
     assert details["result"] == "PASS"
 
     # End-to-end verifier
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Love"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Love"):
         ok, v_status, track = verify_spotify_playback(selected_candidate=selected, timeout=0.1)
         assert ok is True
         assert v_status == "VERIFIED"
@@ -97,7 +97,7 @@ def test_case_2_metadata_suffix():
     assert details["result"] == "PASS"
     assert details["title_similarity"] >= 0.95
 
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Love (Official Audio)"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Love (Official Audio)"):
         ok, v_status, track = verify_spotify_playback(selected_candidate=selected, timeout=0.1)
         assert ok is True
         assert v_status == "VERIFIED"
@@ -126,7 +126,7 @@ def test_case_3_artist_variation():
     assert is_match_rev is True
     assert details_rev["artist_match"] is True
 
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Eminem - Love"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Eminem - Love"):
         ok, v_status, track = verify_spotify_playback(selected_candidate=selected, timeout=0.1)
         assert ok is True
         assert v_status == "VERIFIED"
@@ -157,7 +157,7 @@ def test_case_4_wrong_artist():
     assert reason2 == "ARTIST_MISMATCH"
     assert details2["artist_match"] is False
 
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Different Artist - Love"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Different Artist - Love"):
         ok, v_status, track = verify_spotify_playback(selected_candidate=selected, timeout=0.1)
         assert ok is False
         assert v_status == "VERIFICATION_FAILED"
@@ -228,7 +228,7 @@ def test_case_6_user_query_vs_actual_metadata():
     assert reason == "VERIFIED"
     assert details["result"] == "PASS"
 
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Sid Sriram - Bagundhi Po"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Sid Sriram - Bagundhi Po"):
         ok, v_status, track = verify_spotify_playback(selected_candidate=selected, timeout=0.1)
         assert ok is True
         assert v_status == "VERIFIED"
@@ -256,7 +256,7 @@ def test_case_7_capitalization_and_punctuation():
     is_match2, _, _ = match_playback_metadata(selected, "rex orange county — BEST FRIEND")
     assert is_match2 is True
 
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Rex Orange County - Best Friend"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Rex Orange County - Best Friend"):
         ok, v_status, track = verify_spotify_playback(selected_candidate=selected, timeout=0.1)
         assert ok is True
         assert v_status == "VERIFIED"
@@ -278,7 +278,7 @@ def test_case_8_wrong_track():
     assert is_match is False
     assert details["result"] == "FAIL"
 
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Artist B - Song B"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Artist B - Song B"):
         ok, v_status, track = verify_spotify_playback(selected_candidate=selected, timeout=0.1)
         assert ok is False
         assert v_status == "VERIFICATION_FAILED"

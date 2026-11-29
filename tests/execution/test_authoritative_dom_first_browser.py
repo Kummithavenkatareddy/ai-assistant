@@ -35,7 +35,7 @@ from contracts.browser import (
     PageInteractionMode,
 )
 from core.canonical_task import normalize_task
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 from capabilities.browser.automation_session import (
     BrowserAutomationSession,
     BrowserAutomationSessionRegistry,
@@ -46,7 +46,7 @@ from capabilities.browser.semantic_resolver import SemanticResolver, ResolutionR
 from capabilities.browser.validator import BrowserActionValidator, ValidationResult
 from capabilities.browser.task_manager import BrowserTaskManager
 from capabilities.browser.generic_engine import GenericBrowserEngine
-from execution.drivers.browser.dom_analyzer import DOMAnalyzer
+from capabilities.browser.drivers.dom_analyzer import DOMAnalyzer
 
 
 TRAVEL_SEARCH_HTML = """
@@ -163,7 +163,7 @@ def test_controller_guards_against_nonetype_pages():
     Verifies BrowserController._get_active_page() never crashes with
     'NoneType' object has no attribute 'pages' when context is None.
     """
-    from execution.drivers.browser.controller import BrowserController
+    from capabilities.browser.drivers.controller import BrowserController
     ctrl = BrowserController()
     ctrl._started = True
     ctrl._context = None  # Simulated failure where context is None
@@ -456,7 +456,7 @@ def test_dom_first_regression_vision_not_invoked_for_html(clean_registry):
     # Mock Vision / VLM layer to verify zero calls
     vision_spy = MagicMock()
     with patch("core.vision_manager.VisionManager", vision_spy):
-        with patch("execution.drivers.desktop.router.ExecutionCoordinator.execute_action") as desktop_spy:
+        with patch("capabilities.desktop.router.ExecutionCoordinator.execute_action") as desktop_spy:
             # 1. Type into source field
             res_type1 = engine.type("src_input", "Nellore")
             assert res_type1.success is True

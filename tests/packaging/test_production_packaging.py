@@ -15,14 +15,14 @@ import tempfile
 import pytest
 from pathlib import Path
 
-from core.task_state_store import (
+from persistence.task_state_store import (
     TaskStateStore,
     get_canonical_database_path,
 )
 from contracts.task_state import CanonicalTaskState
 from logs.logger import get_canonical_log_dir
 from security.filesystem_policy import ScopedFileSystemPolicy
-from execution.adapters.safe_writer import SafeFileWriter
+from capabilities.filesystem.safe_writer import SafeFileWriter
 from services.config_manager import ConfigManager
 
 

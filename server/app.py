@@ -16,36 +16,32 @@ from server.ws import ws_manager
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Lifecycle manager for the FastAPI desktop server."""
+    """Lifecycle manager for the FastAPI desktop server.
+
+    Delegates all singleton construction and ordered startup to the canonical
+    ``bootstrap.lifecycle`` module so that the composition root is not
+    duplicated inside the server factory.
+    """
+    from bootstrap.lifecycle import startup, shutdown as bootstrap_shutdown  # noqa: PLC0415
+
     loop = asyncio.get_running_loop()
     app.state.execution_ready = False
     ws_manager.set_loop(loop)
 
-    # Recovery queries tables owned by TaskStateStore, including on a fresh install.
-    from core.task_state_store import get_task_state_store
-    get_task_state_store()
-
-    # Execute deterministic startup crash recovery sweep across trusted approval & attempt state
-    try:
-        from security.approval_manager import get_approval_manager
-        am = get_approval_manager()
-        sweep_stats = am.startup_crash_recovery_sweep()
-        logger.info(f"[FASTAPI] Startup crash recovery sweep completed: {sweep_stats}")
-    except Exception as exc:
-        logger.error("Trusted recovery failed; execution startup refused")
-        raise RuntimeError("Trusted recovery failed") from exc
-
-    from core.orchestrator import get_orchestrator
-    orchestrator = get_orchestrator()
-    await asyncio.to_thread(orchestrator.recover_durable_queue)
+    # Ordered startup: Config → Persistence → Security sweep (fail-closed)
+    # → Durable queue recovery → Ready.
+    runtime = await startup(adopt_existing=True)
     app.state.execution_ready = True
+    app.state.runtime = runtime
+    ws_manager.set_loop(loop)
 
     logger.info("[FASTAPI] SAM Desktop Backend Server started successfully.")
     try:
         yield
     finally:
         app.state.execution_ready = False
-        orchestrator.get_scheduler().shutdown(wait=False)
+        ws_manager.clear_subscriptions()
+        bootstrap_shutdown(runtime)
         logger.info("[FASTAPI] SAM Desktop Backend Server shutting down; active work remains durable.")
 
 
@@ -83,10 +79,11 @@ def create_app() -> FastAPI:
     @app.websocket("/ws")
     async def websocket_endpoint(
         websocket: WebSocket,
-        token: Optional[str] = Query(None)
+        token: Optional[str] = Query(None),
+        session_id: Optional[str] = Query(None),
     ):
         try:
-            connected = await ws_manager.connect(websocket, token=token)
+            connected = await ws_manager.connect(websocket, token=token, session_id=session_id)
             if not connected:
                 return
 

@@ -11,7 +11,7 @@ Verifies:
 
 import pytest
 from contracts.agents.intent import IntentDecisionContract, IntentType
-from execution.agents.main_agent import MainAgent, MainAgentContext
+from agents.main_agent import MainAgent, MainAgentContext
 from pydantic_ai.models.test import TestModel
 
 

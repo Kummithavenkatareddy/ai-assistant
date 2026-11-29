@@ -25,9 +25,9 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from core.interaction.types import InteractionType
-from core.interaction.laya_classifier import LayaIntentClassifier
-from core.confirmation_manager import get_confirmation_manager
+from contracts.decision_routing import InteractionType
+from interaction.routing.laya_classifier import LayaIntentClassifier
+from interaction.pending.confirmation_manager import get_confirmation_manager
 
 
 def run_laya_smoke_test():

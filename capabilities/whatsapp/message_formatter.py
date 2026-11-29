@@ -76,12 +76,13 @@ class MessageFormatter:
         return cleaned
 
     @classmethod
-    def parse_and_format(cls, text: str) -> Optional[Dict[str, Any]]:
+    def parse_and_format(cls, text: str, parser_fn=None) -> Optional[Dict[str, Any]]:
         """
         Parses intent and formats contact and message deterministically.
         """
-        from orchestration.fast_path.whatsapp_parser import parse_whatsapp_intent
-        parsed = parse_whatsapp_intent(text)
+        if not callable(parser_fn):
+            return None
+        parsed = parser_fn(text)
         if not parsed:
             return None
 

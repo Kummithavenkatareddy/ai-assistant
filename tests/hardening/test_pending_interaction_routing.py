@@ -36,7 +36,7 @@ def _make_pending(
     known_entities=None,
     session_id="default_session",
 ):
-    from core.pending_interaction import PendingInteraction
+    from interaction.pending.pending_interaction import PendingInteraction
     return PendingInteraction(
         goal_id=goal_id,
         task_id=f"task_{goal_id[:8]}",
@@ -57,8 +57,8 @@ def _make_pending(
 
 class TestNumericOrdinalRouting:
     def test_ordinal_2_resolves_second_candidate(self):
-        from core.pending_interaction import PendingInteractionManager
-        from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+        from interaction.pending.pending_interaction import PendingInteractionManager
+        from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
         PendingInteractionManager._instance = None
         pi = _make_pending(goal_id="goal_ord", candidates=["Suhas Naik", "Suha Sharma"])
         resolver = get_task_ownership_resolver()
@@ -70,8 +70,8 @@ class TestNumericOrdinalRouting:
         PendingInteractionManager._instance = None
 
     def test_ordinal_1_resolves_first_candidate(self):
-        from core.pending_interaction import PendingInteractionManager
-        from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+        from interaction.pending.pending_interaction import PendingInteractionManager
+        from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
         PendingInteractionManager._instance = None
         pi = _make_pending(goal_id="goal_ord1", candidates=["Alice", "Bob"])
         resolver = get_task_ownership_resolver()
@@ -82,8 +82,8 @@ class TestNumericOrdinalRouting:
         PendingInteractionManager._instance = None
 
     def test_ordinal_word_second_resolves_second_candidate(self):
-        from core.pending_interaction import PendingInteractionManager
-        from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+        from interaction.pending.pending_interaction import PendingInteractionManager
+        from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
         PendingInteractionManager._instance = None
         pi = _make_pending(goal_id="goal_word_ord", candidates=["Alice", "Bob"])
         resolver = get_task_ownership_resolver()
@@ -96,8 +96,8 @@ class TestNumericOrdinalRouting:
 
 class TestContactNameRouting:
     def test_exact_name_match(self):
-        from core.pending_interaction import PendingInteractionManager
-        from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+        from interaction.pending.pending_interaction import PendingInteractionManager
+        from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
         PendingInteractionManager._instance = None
         pi = _make_pending(goal_id="goal_name", candidates=["Suhas Naik", "Suha Sharma"])
         resolver = get_task_ownership_resolver()
@@ -108,8 +108,8 @@ class TestContactNameRouting:
         PendingInteractionManager._instance = None
 
     def test_partial_name_match(self):
-        from core.pending_interaction import PendingInteractionManager
-        from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+        from interaction.pending.pending_interaction import PendingInteractionManager
+        from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
         PendingInteractionManager._instance = None
         pi = _make_pending(goal_id="goal_partial", candidates=["Suhas Naik", "Suha Sharma"])
         resolver = get_task_ownership_resolver()
@@ -122,8 +122,8 @@ class TestContactNameRouting:
 
 class TestOrdinalOutOfBounds:
     def test_out_of_bounds_ordinal_no_match(self):
-        from core.pending_interaction import PendingInteractionManager
-        from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+        from interaction.pending.pending_interaction import PendingInteractionManager
+        from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
         PendingInteractionManager._instance = None
         pi = _make_pending(goal_id="goal_oob", candidates=["Alice", "Bob"])
         resolver = get_task_ownership_resolver()
@@ -135,8 +135,8 @@ class TestOrdinalOutOfBounds:
 
 class TestExplicitCancel:
     def test_cancel_clears_pending_interaction(self):
-        from core.pending_interaction import PendingInteractionManager
-        from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+        from interaction.pending.pending_interaction import PendingInteractionManager
+        from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
         PendingInteractionManager._instance = None
         pi = _make_pending(goal_id="goal_cancel")
         resolver = get_task_ownership_resolver()
@@ -145,8 +145,8 @@ class TestExplicitCancel:
         PendingInteractionManager._instance = None
 
     def test_never_mind_clears_pending_interaction(self):
-        from core.pending_interaction import PendingInteractionManager
-        from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+        from interaction.pending.pending_interaction import PendingInteractionManager
+        from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
         PendingInteractionManager._instance = None
         pi = _make_pending(goal_id="goal_nevermind")
         resolver = get_task_ownership_resolver()
@@ -157,7 +157,7 @@ class TestExplicitCancel:
 
 class TestPendingInteractionExpiry:
     def test_expired_interaction_not_returned(self):
-        from core.pending_interaction import get_pending_interaction_manager, PendingInteractionManager
+        from interaction.pending.pending_interaction import get_pending_interaction_manager, PendingInteractionManager
         PendingInteractionManager._instance = None
         pim = get_pending_interaction_manager()
         pi = _make_pending(goal_id="goal_expired")
@@ -168,7 +168,7 @@ class TestPendingInteractionExpiry:
         PendingInteractionManager._instance = None
 
     def test_non_expired_interaction_is_returned(self):
-        from core.pending_interaction import get_pending_interaction_manager, PendingInteractionManager
+        from interaction.pending.pending_interaction import get_pending_interaction_manager, PendingInteractionManager
         PendingInteractionManager._instance = None
         pim = get_pending_interaction_manager()
         pi = _make_pending(goal_id="goal_valid")
@@ -182,7 +182,7 @@ class TestPendingInteractionExpiry:
 
 class TestSingleActivePendingInteraction:
     def test_second_registration_replaces_first(self):
-        from core.pending_interaction import get_pending_interaction_manager, PendingInteractionManager
+        from interaction.pending.pending_interaction import get_pending_interaction_manager, PendingInteractionManager
         PendingInteractionManager._instance = None
         pim = get_pending_interaction_manager()
         pi1 = _make_pending(goal_id="goal_first")
@@ -198,8 +198,8 @@ class TestSingleActivePendingInteraction:
 
 class TestAffirmativeConfirmation:
     def test_yes_resolves_confirmation(self):
-        from core.pending_interaction import PendingInteraction, PendingInteractionManager, QUESTION_TYPE_CONFIRMATION
-        from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+        from interaction.pending.pending_interaction import PendingInteraction, PendingInteractionManager, QUESTION_TYPE_CONFIRMATION
+        from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
         PendingInteractionManager._instance = None
         pi = PendingInteraction(
             goal_id="goal_confirm",
@@ -224,8 +224,8 @@ class TestAffirmativeConfirmation:
         PendingInteractionManager._instance = None
 
     def test_no_cancels_confirmation(self):
-        from core.pending_interaction import PendingInteraction, PendingInteractionManager, QUESTION_TYPE_CONFIRMATION
-        from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+        from interaction.pending.pending_interaction import PendingInteraction, PendingInteractionManager, QUESTION_TYPE_CONFIRMATION
+        from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
         PendingInteractionManager._instance = None
         pi = PendingInteraction(
             goal_id="goal_confirm_no",
@@ -251,12 +251,12 @@ class TestAffirmativeConfirmation:
 
 class TestNewCommandSupersedesPending:
     def test_open_spotify_routes_as_new_task(self):
-        from core.pending_interaction import PendingInteractionManager
-        from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+        from interaction.pending.pending_interaction import PendingInteractionManager
+        from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
         PendingInteractionManager._instance = None
         pi = _make_pending(goal_id="goal_wa", candidates=["Alice", "Bob"])
         resolver = get_task_ownership_resolver()
-        with patch("core.orchestrator.get_orchestrator") as mock_get_orch:
+        with patch("orchestration.orchestrator.get_orchestrator") as mock_get_orch:
             mock_orch = MagicMock()
             mock_orch.is_new_command.return_value = (True, "FAST_ROUTER_OPEN_APP", {"intent_type": "open_app"})
             mock_get_orch.return_value = mock_orch
@@ -265,100 +265,10 @@ class TestNewCommandSupersedesPending:
         PendingInteractionManager._instance = None
 
 
-class TestTailCallbackSuccess:
-    def test_tail_callback_completes_goal_on_success(self):
-        from core.goal import Goal, GoalStatus
-        from core.executive_agent import ExecutiveAgent
-        agent = ExecutiveAgent.__new__(ExecutiveAgent)
-        agent._lock = threading.RLock()
-        agent.goals = {}
-        agent._active_goal_threads = {}
-        goal = Goal(
-            goal_text="send WhatsApp message to Alice",
-            plan=[{"action": "whatsapp_send", "contact": "Alice", "message": "hi"}],
-            goal_id=f"goal_{uuid.uuid4().hex[:8]}",
-            status="RUNNING",
-        )
-        result_container = {}
-        done_evt = threading.Event()
-        def _worker():
-            time.sleep(0.02)
-            result_container["res"] = {
-                "success": True, "status": "COMPLETED", "verified": True,
-                "verification_status": "MESSAGE_SEND_VERIFIED", "summary": {"success": True},
-            }
-            done_evt.set()
-        wt = threading.Thread(target=_worker, daemon=True)
-        wt.start()
-        done_evt.wait(timeout=2.0)
-
-        mock_speech = MagicMock()
-        def _speak_and_set(msg, event=None, **kw):
-            if event is not None:
-                event.set()
-        mock_speech.speak = _speak_and_set
-
-        mock_conv_mgr = MagicMock()
-        mock_conv_mgr.generate_execution_response.return_value = "Message sent to Alice."
-        mock_event_bus = MagicMock()
-
-        with patch("services.assistant_manager.assistant") as mock_ast, \
-             patch("core.conversation_manager.get_conversation_manager", return_value=mock_conv_mgr), \
-             patch("core.event_bus.get_event_bus", return_value=mock_event_bus):
-            mock_ast.speech = mock_speech
-            agent._run_tail_callback(
-                goal=goal, worker_thread=wt, result_container=result_container,
-                acquired_locks=[], tracking_task_str="whatsapp_send",
-                action_name="whatsapp_send", params={"contact": "Alice", "message": "hi"},
-            )
-        assert goal.status in (GoalStatus.COMPLETED, GoalStatus.SUCCEEDED, "COMPLETED", "SUCCEEDED")
-
-
-class TestTailCallbackFailure:
-    def test_tail_callback_fails_goal_on_exception(self):
-        from core.goal import Goal, GoalStatus
-        from core.executive_agent import ExecutiveAgent
-        agent = ExecutiveAgent.__new__(ExecutiveAgent)
-        agent._lock = threading.RLock()
-        agent.goals = {}
-        agent._active_goal_threads = {}
-        goal = Goal(
-            goal_text="send WhatsApp message to Bob",
-            plan=[{"action": "whatsapp_send", "contact": "Bob", "message": "test"}],
-            goal_id=f"goal_{uuid.uuid4().hex[:8]}",
-            status="RUNNING",
-        )
-        result_container = {"exc": RuntimeError("UIA connection lost")}
-        wt = threading.Thread(target=lambda: None, daemon=True)
-        wt.start()
-        wt.join(timeout=1.0)
-
-        mock_speech = MagicMock()
-        def _speak_and_set(msg, event=None, **kw):
-            if event is not None:
-                event.set()
-        mock_speech.speak = _speak_and_set
-
-        mock_conv_mgr = MagicMock()
-        mock_conv_mgr.generate_execution_response.return_value = "Failed to send WhatsApp message."
-        mock_event_bus = MagicMock()
-
-        with patch("services.assistant_manager.assistant") as mock_ast, \
-             patch("core.conversation_manager.get_conversation_manager", return_value=mock_conv_mgr), \
-             patch("core.event_bus.get_event_bus", return_value=mock_event_bus):
-            mock_ast.speech = mock_speech
-            agent._run_tail_callback(
-                goal=goal, worker_thread=wt, result_container=result_container,
-                acquired_locks=[], tracking_task_str="whatsapp_send",
-                action_name="whatsapp_send", params={"contact": "Bob", "message": "test"},
-            )
-        assert goal.status in (GoalStatus.FAILED, "FAILED")
-
-
 class TestNoFastPathForNonAmbiguous:
     def test_numeric_does_not_resolve_as_contact_for_missing_param(self):
-        from core.pending_interaction import PendingInteraction, PendingInteractionManager, QUESTION_TYPE_MISSING_PARAMETER
-        from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
+        from interaction.pending.pending_interaction import PendingInteraction, PendingInteractionManager, QUESTION_TYPE_MISSING_PARAMETER
+        from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
         PendingInteractionManager._instance = None
         pi = PendingInteraction(
             goal_id="goal_missing_param", task_id="task_missing",
@@ -374,60 +284,3 @@ class TestNoFastPathForNonAmbiguous:
         if result.decision == OwnershipDecision.CONTINUE_TASK:
             assert result.slot_type != "CONTACT_SELECTION"
         PendingInteractionManager._instance = None
-
-
-class TestResumeGoalWithContactSelection:
-    def test_resume_with_selected_contact_restarts_goal(self):
-        from core.goal import Goal
-        from core.executive_agent import ExecutiveAgent
-        from core.pending_interaction import PendingInteractionManager, get_pending_interaction_manager
-
-        PendingInteractionManager._instance = None
-        goal_id = f"goal_{uuid.uuid4().hex[:8]}"
-        goal = Goal(
-            goal_text="send message to Suha on whatsapp saying hello",
-            plan=[{"action": "whatsapp_send", "contact": "Suha", "message": "hello"}],
-            goal_id=goal_id, status="WAITING_FOR_CONTACT_SELECTION",
-        )
-        goal.waiting_for = "CONTACT_SELECTION"
-        goal.waiting_candidates = ["Suhas Naik", "Suha Sharma"]
-        goal.task_queue = [{"action": "whatsapp_send", "contact": "Suha", "message": "hello"}]
-
-        pim = get_pending_interaction_manager()
-        pi = _make_pending(
-            goal_id=goal_id,
-            candidates=["Suhas Naik", "Suha Sharma"],
-            known_entities={"contact": "Suha", "message": "hello"},
-        )
-        pim.register(pi)
-
-        agent = ExecutiveAgent.__new__(ExecutiveAgent)
-        agent._lock = threading.RLock()
-        agent.goals = {goal_id: goal}
-        agent._active_goal_threads = {}
-        agent._planner_cache = {}
-        agent._task_resource_locks = {}
-        agent._current_running_goal_id = None
-
-        started_goals = []
-        def _mock_start(g):
-            started_goals.append(g)
-
-        with patch.object(agent, "_start_goal_execution", side_effect=_mock_start):
-            result = agent.resume_goal_with_clarification(
-                goal_id=goal_id,
-                filled_slots={"selected_contact": "Suhas Naik", "contact": "Suhas Naik"},
-                follow_up_text="Suhas Naik",
-            )
-
-        assert result is True
-        assert len(started_goals) == 1
-        restarted = started_goals[0]
-        assert restarted.task_queue
-        first_task = restarted.task_queue[0]
-        assert isinstance(first_task, dict)
-        assert first_task.get("contact") == "Suhas Naik"
-        assert first_task.get("message") == "hello"
-        PendingInteractionManager._instance = None
-
-

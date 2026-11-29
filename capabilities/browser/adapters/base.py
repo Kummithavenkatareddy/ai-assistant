@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from typing import Optional, List, Dict, Any
-from core.models import ActionResult
+from contracts.action_result import ActionResult
 
 
 class BaseWebsiteAdapter(ABC):

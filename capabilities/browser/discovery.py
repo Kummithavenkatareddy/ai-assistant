@@ -22,7 +22,7 @@ from typing import Optional, List, Dict, Any, Tuple
 
 from logs.logger import logger
 from contracts.browser import BrowserObservation, BrowserTaskResult
-from execution.drivers.browser.dom_analyzer import DOMAnalyzer, get_dom_analyzer
+from capabilities.browser.drivers.dom_analyzer import DOMAnalyzer, get_dom_analyzer
 
 
 class VerificationStatusEnum(str, Enum):

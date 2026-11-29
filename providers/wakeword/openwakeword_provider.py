@@ -225,7 +225,7 @@ class OpenWakeWordDetector(WakeDetector):
                         "confirmed_count": self._confirmed_count,
                         "cooldown_active": cooldown_active,
                     }
-                    from core.event_bus import get_event_bus
+                    from events.bus import get_event_bus
                     get_event_bus().publish("WAKE_FRAME_DIAGNOSTIC", diag_data)
                 except Exception:
                     pass

@@ -29,10 +29,10 @@ Tests:
 import pytest
 from unittest.mock import MagicMock, patch
 
-from core.session.context import SessionContext, TurnContext
-from core.session.manager import get_session_manager, reset_session_manager
-from core.interaction.types import InteractionType, InteractionDecision
-from core.interaction.router import (
+from interaction.sessions.context import SessionContext, TurnContext
+from interaction.sessions.manager import get_session_manager, reset_session_manager
+from contracts.decision_routing import InteractionType, InteractionDecision
+from interaction.routing.layer1_router import (
     Layer1IntentRouter,
     get_layer1_intent_router,
     reset_layer1_intent_router,
@@ -242,12 +242,12 @@ class TestPhase2ALayer1IntentRouter:
         assert data["metadata"] == {"source": "VOICE"}
 
     def test_20_no_task_execution_on_chat(self):
-        """17. CHAT classification must NOT instantiate or invoke TaskScheduler/AgentHarness."""
+        """17. CHAT classification must NOT instantiate or invoke DeterministicScheduler/AgentHarness."""
         router = get_layer1_intent_router()
         
-        # Patch TaskScheduler and AgentHarness to verify zero invocation
-        with patch("core.task_scheduler.TaskScheduler") as mock_scheduler:
-            with patch("core.agent_harness.AgentHarness") as mock_harness:
+        # Patch DeterministicScheduler and AgentHarness to verify zero invocation
+        with patch("orchestration.scheduling.scheduler.DeterministicScheduler") as mock_scheduler:
+            with patch("execution.harness.AgentHarness") as mock_harness:
                 decision = router.classify("What is a deadlock?")
                 assert decision.interaction_type == InteractionType.CHAT
                 mock_scheduler.assert_not_called()
@@ -269,7 +269,7 @@ class TestPhase2ALayer1IntentRouter:
     def test_22_observability_event_emitted(self):
         """Observability: structured VOICE_INTERACTION_CLASSIFIED event is emitted."""
         router = get_layer1_intent_router()
-        with patch("core.interaction.router.emit_event") as mock_emit:
+        with patch("interaction.routing.layer1_router.emit_event") as mock_emit:
             decision = router.classify("What is a deadlock?", session_id="sess_obs_1", turn_id="turn_obs_1")
             mock_emit.assert_called_once()
             call_args = mock_emit.call_args

@@ -23,9 +23,9 @@ import json
 import pytest
 from unittest.mock import patch, MagicMock
 
-from core.conversation_manager import ConversationManager, get_conversation_manager
+from interaction.conversation.manager import ConversationManager, get_conversation_manager
 from core.prompt_builder import PromptBuilder
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 from contracts.task_state import CanonicalTaskState, TaskStateEnum
 from memory.layered_memory_manager import get_layered_memory_manager
 

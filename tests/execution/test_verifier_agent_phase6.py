@@ -32,22 +32,22 @@ from contracts.agents.execution import (
     ExecutionOutcome,
 )
 from contracts.schemas import ToolSchema, ToolParameter, PermissionLevel
-from contracts.tool import BaseTool
+from execution.tools.base import BaseTool
 from contracts.task_state import FailureClassification
-from core.session.context import TaskContext
+from interaction.sessions.context import TaskContext
 from core.system_events.event_types import SystemEventType
-from core.event_bus import get_event_bus
-from execution.agents.verifier_agent import (
+from events.bus import get_event_bus
+from agents.verifier_agent import (
     VerifierAgent,
     LLMVerificationAssessment,
     get_verifier_agent,
 )
 from execution.verification.registry import VerificationRegistry
-from execution.verification.filesystem import FilesystemVerifier
+from capabilities.filesystem.verification import FilesystemVerifier
 from execution.verification.base import BaseVerifier
 from execution.tools.calling_layer import ToolCallingLayer
 from execution.tools.registry import ToolRegistry
-from execution.tools.request import ToolCallRequest
+from contracts.action_schema import ToolCallRequest
 
 
 # ==============================================================================

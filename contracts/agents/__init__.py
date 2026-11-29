@@ -2,8 +2,8 @@
 Agent Interfaces, Contracts, and Protocol Envelopes for Sam V2 Multi-Agent Architecture.
 contracts/agents/__init__.py
 
-Preserves 100% backward compatibility with legacy ABC interfaces (ICoordinator, IPlanner,
-IExecutionAgent, IVerifier) while exposing strongly-typed, versioned contract models for:
+Exposes canonical ABC interfaces (IPlanner, IExecutionAgent, IVerifier) and strongly-typed,
+versioned contract models for:
 - Shared Message Envelope (base.py)
 - Main Agent Intent (intent.py)
 - Planner Proposals & DAG validation (planning.py)
@@ -12,7 +12,6 @@ IExecutionAgent, IVerifier) while exposing strongly-typed, versioned contract mo
 - Orchestrator Messages & Final Task Result (orchestration.py)
 """
 
-from contracts.agents.coordinator import ICoordinator
 from contracts.agents.planner import IPlanner
 from contracts.agents.executor import IExecutionAgent
 from contracts.agents.verifier import IVerifier
@@ -65,8 +64,7 @@ from contracts.agents.orchestration import (
 )
 
 __all__ = [
-    # Legacy ABC Interfaces (preserved for 100% backward compatibility)
-    "ICoordinator",
+    # Canonical ABC Interfaces
     "IPlanner",
     "IExecutionAgent",
     "IVerifier",

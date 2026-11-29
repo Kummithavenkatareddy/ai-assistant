@@ -18,18 +18,18 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from core.session.manager import get_session_manager, reset_session_manager
-from core.session.context import SessionContext, TurnContext
-from core.interaction.types import InteractionType, InteractionDecision
-from core.interaction.router import get_layer1_intent_router, reset_layer1_intent_router
-from core.context.manager import get_context_manager, reset_context_manager
+from interaction.sessions.manager import get_session_manager, reset_session_manager
+from interaction.sessions.context import SessionContext, TurnContext
+from contracts.decision_routing import InteractionType, InteractionDecision
+from interaction.routing.layer1_router import get_layer1_intent_router, reset_layer1_intent_router
+from interaction.context.manager import get_context_manager, reset_context_manager
 from core.cancellation.token import CancellationToken
-from core.unified_input_pipeline import UnifiedInputPipeline
-from services.voice.conversation_session import ConversationSession, ConversationSessionState
-from services.voice.local_conversation_runtime import LocalConversationRuntime, get_local_conversation_runtime
-from services.voice.voice_session_manager import TurnManager
+from interaction.input_pipeline import UnifiedInputPipeline
+from interaction.voice.session import ConversationSession, ConversationSessionState
+from interaction.voice.local_conversation_runtime import LocalConversationRuntime, get_local_conversation_runtime
+from interaction.voice.turn_manager import TurnManager
 from services.tts_service import get_tts_service
-from services.voice.speak import interrupt_speech
+from interaction.voice.speak import interrupt_speech
 
 
 def print_header(title: str):

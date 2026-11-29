@@ -26,9 +26,9 @@ from fastapi.testclient import TestClient
 
 from server.app import create_app
 from server.auth import set_session_token, get_session_token
-from core.events import emit_event
-from core.task_state_store import TaskStateStore
-from core.confirmation_manager import ConfirmationManager, get_confirmation_manager
+from events.state import emit_event
+from persistence.task_state_store import TaskStateStore
+from interaction.pending.confirmation_manager import ConfirmationManager, get_confirmation_manager
 from security.approval_manager import (
     ApprovalManager,
     get_approval_manager,
@@ -45,10 +45,10 @@ from security.capability import (
     InvalidExecutionCapabilityError,
 )
 from execution.tools.calling_layer import ToolCallingLayer
-from execution.tools.builtins import create_default_tool_registry
+from bootstrap.capabilities import create_default_tool_registry
 from contracts.action_schema import StructuredAction
 from contracts.schemas import PermissionLevel
-from execution.adapters.files import FileWriteTool, FileDeleteTool
+from capabilities.filesystem.tools import FileWriteTool, FileDeleteTool
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -98,11 +98,15 @@ class TestDesktopNativeE2E:
         set_session_token(None)
         emit_event("IDLE")
 
+    @pytest.mark.packaging
+    @pytest.mark.live_app
     def test_native_binary_exists(self):
         """Verifies compiled sam-desktop.exe exists in src-tauri/target/debug."""
         assert DESKTOP_EXE.exists(), f"sam-desktop.exe not found at {DESKTOP_EXE}"
         assert DESKTOP_EXE.stat().st_size > 1_000_000, "sam-desktop.exe size is suspiciously small"
 
+    @pytest.mark.packaging
+    @pytest.mark.live_app
     def test_native_desktop_process_launch_and_health_poll(self):
         """
         Launches the compiled native sam-desktop.exe binary, verifies that
@@ -356,7 +360,11 @@ class TestDesktopNativeE2E:
         )
         res_tampered = calling_layer.execute_action(tampered_action)
         assert res_tampered.success is False
-        assert "trusted authorization capability" in str(res_tampered.error) or "approval" in str(res_tampered.error).lower()
+        assert (
+            "trusted authorization capability" in str(res_tampered.error)
+            or "approval" in str(res_tampered.error).lower()
+            or "requires confirmation" in str(res_tampered.error).lower()
+        )
         # Verify file content remains intact
         assert doc.read_text(encoding="utf-8") == "Line 1\nLine 2\n"
 

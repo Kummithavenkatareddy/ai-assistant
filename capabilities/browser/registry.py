@@ -11,10 +11,10 @@ from abc import ABC, abstractmethod
 from typing import List, Dict, Optional, Type
 from logs.logger import logger
 
-from core.models import ActionResult
+from contracts.action_result import ActionResult
 from capabilities.browser.intent import BrowserIntent
 from capabilities.browser.session import BrowserSession
-from execution.drivers.browser.controller import BrowserVerificationResult
+from capabilities.browser.result import BrowserVerificationResult
 
 
 class BrowserCapability(ABC):

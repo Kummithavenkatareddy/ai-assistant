@@ -67,6 +67,17 @@ class MemoryService:
                 cls._instance = cls()
             return cls._instance
 
+    @classmethod
+    def reset_instance(cls, target_db_path: Optional[str] = None) -> None:
+        """Resets MemoryService singleton cleanly (optionally scoped to target_db_path)."""
+        with cls._lock:
+            if cls._instance is not None and target_db_path is not None:
+                import os as _os
+                cur_path = getattr(getattr(cls._instance, "store", None), "db_path", None)
+                if cur_path and _os.path.abspath(str(cur_path)) != _os.path.abspath(str(target_db_path)):
+                    return
+            cls._instance = None
+
     def remember(
         self,
         text: str,

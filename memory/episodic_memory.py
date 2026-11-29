@@ -1,12 +1,71 @@
+import contextlib
+import contextvars
 import json
 import os
 import re
 import time
 import threading
 from datetime import datetime, timedelta
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Iterator
 from urllib.parse import urlparse
 from logs.logger import logger
+
+
+_ACTIVE_PROJECT_RESOLVER = None
+_ACTIVE_PROJECT_LOCK = threading.Lock()
+_SCOPED_ACTIVE_PROJECT_RESOLVER: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "sam_scoped_active_project_resolver",
+    default=None,
+)
+
+
+def register_active_project_resolver(fn) -> None:
+    """Registers an optional callback returning the active project name without importing services/."""
+    global _ACTIVE_PROJECT_RESOLVER
+    with _ACTIVE_PROJECT_LOCK:
+        _ACTIVE_PROJECT_RESOLVER = fn
+
+
+@contextlib.contextmanager
+def active_project_resolver_scope(fn) -> Iterator[None]:
+    """Bind a runtime-scoped active-project resolver via ContextVar."""
+    token = _SCOPED_ACTIVE_PROJECT_RESOLVER.set(fn)
+    try:
+        yield
+    finally:
+        _SCOPED_ACTIVE_PROJECT_RESOLVER.reset(token)
+
+
+def _resolve_active_project() -> str:
+    resolver = _SCOPED_ACTIVE_PROJECT_RESOLVER.get()
+    if resolver is None:
+        with _ACTIVE_PROJECT_LOCK:
+            resolver = _ACTIVE_PROJECT_RESOLVER
+    if callable(resolver):
+        try:
+            val = resolver()
+            if val:
+                return str(val)
+        except Exception:
+            pass
+    return "global"
+
+
+def _strip_code_fences(raw_text: str) -> str:
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2:
+            if lines[-1].strip().startswith("```"):
+                return "\n".join(lines[1:-1]).strip()
+            return "\n".join(lines[1:]).strip()
+    return text
+
+
+def _summarize_with_gateway(prompt: str) -> str:
+    from providers.llm.gateway import generate_chat
+    res = generate_chat(prompt=prompt, temperature=0.2)
+    return str(res.get("text") or "") if isinstance(res, dict) else str(res or "")
 
 
 def _sanitize_text(text: str) -> str:
@@ -245,14 +304,8 @@ class EpisodicMemoryManager:
         for msg in episode.conversations[-10:]:
             conv_str += f"{msg['role'].capitalize()}: {msg['content']}\n"
             
-        active_project = "global"
-        try:
-            from services.assistant_manager import assistant
-            if assistant and getattr(assistant, "project_tracker", None):
-                active_project = assistant.project_tracker.active_project_name
-        except Exception:
-            pass
-            
+        active_project = _resolve_active_project()
+
         prompt = f"""You are the Episodic Memory Manager for sam, a desktop AI assistant.
 Analyze the following user activities from a recent episode of interaction to determine if it's a meaningful experience to store, and summarize it:
 
@@ -291,8 +344,7 @@ Respond ONLY with a valid JSON object in the following format:
 }}
 """
         try:
-            from services.proactive_suggestion_engine import ask_ai_general
-            raw_res = ask_ai_general(prompt)
+            raw_res = _summarize_with_gateway(prompt)
             res = safe_parse_json_dict(raw_res)
             
             if not res:
@@ -344,14 +396,8 @@ Respond ONLY with a valid JSON object in the following format:
         for msg in conversation_history[-10:]:
             conv_str += f"{msg['role'].capitalize()}: {msg['content']}\n"
             
-        active_project = "global"
-        try:
-            from services.assistant_manager import assistant
-            if assistant and getattr(assistant, "project_tracker", None):
-                active_project = assistant.project_tracker.active_project_name
-        except Exception:
-            pass
-            
+        active_project = _resolve_active_project()
+
         prompt = f"""You are the Episodic Memory Manager for sam.
 The user explicitly asked to remember something. Analyze the user text and conversation context to extract the precise fact/memory:
 
@@ -377,8 +423,7 @@ Respond ONLY with a valid JSON object in the following format:
 }}
 """
         try:
-            from services.proactive_suggestion_engine import ask_ai_general
-            raw_res = ask_ai_general(prompt)
+            raw_res = _summarize_with_gateway(prompt)
             res = safe_parse_json_dict(raw_res) or {}
             
             summary = res.get("summary", "")
@@ -538,9 +583,8 @@ June 24 Summary
 Only return the formatted markdown text and nothing else. Do not include markdown code block syntax or extra text.
 """
         try:
-            from services.proactive_suggestion_engine import ask_ai_general, _clean_json_text
-            raw_res = ask_ai_general(prompt)
-            summary_text = _clean_json_text(raw_res).strip()
+            raw_res = _summarize_with_gateway(prompt)
+            summary_text = _strip_code_fences(raw_res)
             
             if summary_text:
                 timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -595,3 +639,14 @@ def get_episodic_memory_manager() -> EpisodicMemoryManager:
             if _manager is None:
                 _manager = EpisodicMemoryManager()
     return _manager
+
+
+def reset_episodic_memory_manager(target_db_path: Optional[str] = None) -> None:
+    """Resets the shared EpisodicMemoryManager singleton cleanly (optionally scoped to target_db_path)."""
+    global _manager
+    with _manager_lock:
+        if _manager is not None and target_db_path is not None:
+            cur_path = getattr(getattr(_manager, "_db", None), "path", None)
+            if cur_path and os.path.abspath(str(cur_path)) != os.path.abspath(str(target_db_path)):
+                return
+        _manager = None

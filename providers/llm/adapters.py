@@ -115,6 +115,14 @@ class OpenAICompatibleAdapter(LLMProviderAdapter):
         self.api_key = api_key
         self.extra_headers = extra_headers or {}
         self.default_timeout = timeout
+        self._session = requests.Session()
+
+    def close(self) -> None:
+        """Closes underlying pooled HTTP session."""
+        try:
+            self._session.close()
+        except Exception:
+            pass
 
     def _get_headers(self) -> Dict[str, str]:
         headers = {
@@ -144,7 +152,7 @@ class OpenAICompatibleAdapter(LLMProviderAdapter):
         last_error = ""
         for url in probe_urls:
             try:
-                resp = requests.get(url, headers=headers, timeout=timeout)
+                resp = self._session.get(url, headers=headers, timeout=timeout)
                 if resp.status_code == 200:
                     return ProviderStatus.AVAILABLE, f"Reachable at {self.endpoint}"
                 elif resp.status_code in (401, 403):
@@ -198,7 +206,7 @@ class OpenAICompatibleAdapter(LLMProviderAdapter):
             logger.info(
                 f"[OpenAICompatibleAdapter] Requesting {self.provider_name.upper()} ({target_model}) at {url}"
             )
-            resp = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
+            resp = self._session.post(url, headers=headers, json=payload, timeout=req_timeout)
             latency_ms = (time.time() - t_start) * 1000.0
 
             if resp.status_code != 200:
@@ -344,7 +352,7 @@ class OpenAICompatibleAdapter(LLMProviderAdapter):
         }
 
         try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
+            resp = self._session.post(url, headers=headers, json=payload, timeout=req_timeout)
             latency_ms = (time.time() - t_start) * 1000.0
             if resp.status_code == 200:
                 data = resp.json()

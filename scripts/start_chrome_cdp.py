@@ -17,7 +17,7 @@ import json
 # Add project root to sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from execution.drivers.browser.chrome_cdp_manager import (
+from capabilities.browser.drivers.chrome_cdp_manager import (
     _find_chrome_exe,
     _discover_active_profile,
     _is_chrome_running,
@@ -60,7 +60,7 @@ def start_chrome_cdp(restart: bool = False, port: int = 9222) -> bool:
     profile_dir = _discover_active_profile() or "Default"
     print(f"[BROWSER_CDP] Launching Chrome with CDP on port {port} (profile={profile_dir})...")
 
-    from execution.drivers.browser.chrome_cdp_manager import _get_user_data_dir
+    from capabilities.browser.drivers.chrome_cdp_manager import _get_user_data_dir
     user_data_dir = os.getenv("CHROME_USER_DATA_DIR") or os.path.join(_get_user_data_dir(), "SAM_Profile")
     os.makedirs(user_data_dir, exist_ok=True)
 

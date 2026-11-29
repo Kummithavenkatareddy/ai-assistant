@@ -330,7 +330,7 @@ def generate_chat(
                 f"[AI_GATEWAY] PROVIDER_FAILURE provider={p_name.upper()} status={http_status} error={err_type}"
             )
             if p_name in ("local_conversation", "qwen3_conversation"):
-                from core.events import emit_event
+                from events.state import emit_event
                 next_p = fallback_queue[i + 1] if i + 1 < len(fallback_queue) else "NONE"
                 emit_event("LOCAL_CONVERSATION_FALLBACK", {
                     "from_provider": p_name,

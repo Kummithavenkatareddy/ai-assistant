@@ -4,8 +4,8 @@ Unit tests for execution/tools/registry.py and execution/drivers/desktop/.
 
 from unittest.mock import MagicMock, patch
 from execution.tools.registry import ToolRegistry
-from execution.drivers.desktop.app_actions import open_app, close_app, list_apps
-from execution.drivers.desktop.terminal_actions import execute_command, evaluate_risk, RiskLevel
+from capabilities.desktop.app_actions import open_app, close_app, list_apps
+from capabilities.terminal.driver import execute_command, evaluate_risk, RiskLevel
 from contracts.action_result import ActionResult
 
 
@@ -19,8 +19,8 @@ def test_tool_registry_registration_and_lookup():
 def test_desktop_app_actions_mocked():
     """Verify open_app execution with mocked subprocess."""
     with patch("subprocess.Popen") as mock_popen, \
-         patch("execution.drivers.desktop.app_actions.verify_launch", return_value=(True, 9999)), \
-         patch("execution.drivers.desktop.app_actions.verify_active_app", return_value=True):
+         patch("capabilities.desktop.app_actions.verify_launch", return_value=(True, 9999)), \
+         patch("capabilities.desktop.app_actions.verify_active_app", return_value=True):
         mock_popen.return_value = MagicMock(pid=9999)
         res = open_app("notepad")
         assert res.success is True

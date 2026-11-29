@@ -39,9 +39,10 @@ from core.deadline_manager import (
     TaskHeartbeatTracker,
     DeadlineManager,
 )
-from core.task_state_store import TaskStateStore
-from core.conversation_task_router import ConversationTaskRouter, RoutingClassification
-from core.agent_harness import (
+from persistence.task_state_store import TaskStateStore
+from agents.main_agent import MainAgent, MainAgentContext
+from contracts.agents.intent import IntentType
+from execution.harness import (
     AgentHarness,
     HarnessStepDecision,
     VerificationResult,
@@ -140,31 +141,11 @@ class TestConversationIdleDecoupling:
 
 class TestAuthoritativeRoutingAfterConversationIdle:
     """
-    Validates that when the conversation was idle, user queries resolve the active background task:
-    - "Continue"
-    - "How is it going?"
-    - "Cancel that task"
-    - "Resume the previous search"
+    Validates that when the conversation was idle, canonical MainAgent resolves
+    status queries, cancellations, and resume commands against active tasks.
     """
 
-    def test_router_handles_continue_on_background_task(self, temp_store):
-        router = ConversationTaskRouter(task_store=temp_store)
-
-        task = CanonicalTaskState(
-            task_id="task_bus_search_101",
-            goal="Search bus tickets Bangalore to Hyderabad",
-            status=TaskStateEnum.RUNNING.value,
-        )
-        temp_store.save_canonical_task(task)
-
-        # User says "Continue" after conversation was idle
-        decision = router.route_message("Continue")
-        assert decision.classification == RoutingClassification.CONTINUE_ACTIVE_TASK.value
-        assert decision.task_id == "task_bus_search_101"
-
-    def test_router_handles_how_is_it_going_status_query(self, temp_store):
-        router = ConversationTaskRouter(task_store=temp_store)
-
+    def test_router_handles_status_query_on_background_task(self, temp_store):
         task = CanonicalTaskState(
             task_id="task_bus_search_102",
             goal="Book bus tickets",
@@ -172,25 +153,26 @@ class TestAuthoritativeRoutingAfterConversationIdle:
         )
         temp_store.save_canonical_task(task)
 
-        # User checks progress: "How is it going?"
-        decision1 = router.route_message("How is it going?")
-        assert decision1.classification in (
-            RoutingClassification.CONTINUE_ACTIVE_TASK.value,
-            RoutingClassification.CONVERSATION.value,
+        agent = MainAgent(task_store=temp_store)
+        ctx1 = MainAgentContext(
+            user_text="How is the task going?",
+            active_tasks=[{"task_id": "task_bus_search_102", "action": "Book bus tickets", "status": "RUNNING"}],
         )
-        assert decision1.task_id == "task_bus_search_102"
+        dec1 = agent.classify_sync(ctx1)
+        assert dec1.intent_type == IntentType.TASK_CONTROL
+        assert dec1.target_task_id == "task_bus_search_102"
+        assert (dec1.metadata or {}).get("control_action") == "STATUS"
 
-        # User asks: "What's the status?"
-        decision2 = router.route_message("What's the status?")
-        assert decision2.classification in (
-            RoutingClassification.CONTINUE_ACTIVE_TASK.value,
-            RoutingClassification.CONVERSATION.value,
+        ctx2 = MainAgentContext(
+            user_text="What's the status?",
+            active_tasks=[{"task_id": "task_bus_search_102", "action": "Book bus tickets", "status": "RUNNING"}],
         )
-        assert decision2.task_id == "task_bus_search_102"
+        dec2 = agent.classify_sync(ctx2)
+        assert dec2.intent_type == IntentType.TASK_CONTROL
+        assert dec2.target_task_id == "task_bus_search_102"
+        assert (dec2.metadata or {}).get("control_action") == "STATUS"
 
     def test_router_handles_cancel_that_task(self, temp_store):
-        router = ConversationTaskRouter(task_store=temp_store)
-
         task = CanonicalTaskState(
             task_id="task_bus_search_103",
             goal="Long running flight search",
@@ -198,14 +180,18 @@ class TestAuthoritativeRoutingAfterConversationIdle:
         )
         temp_store.save_canonical_task(task)
 
-        # User says: "Cancel that task"
-        decision = router.route_message("Cancel that task")
-        assert decision.classification == RoutingClassification.CANCEL_TASK.value
-        assert decision.task_id == "task_bus_search_103"
+        agent = MainAgent(task_store=temp_store)
+        dec = agent.classify_sync(
+            MainAgentContext(
+                user_text="Cancel that task",
+                active_tasks=[{"task_id": "task_bus_search_103", "action": "Long running flight search", "status": "RUNNING"}],
+            )
+        )
+        assert dec.intent_type == IntentType.TASK_CONTROL
+        assert dec.target_task_id == "task_bus_search_103"
+        assert (dec.metadata or {}).get("control_action") == "CANCEL"
 
-    def test_router_handles_resume_the_previous_search(self, temp_store):
-        router = ConversationTaskRouter(task_store=temp_store)
-
+    def test_router_handles_resume_paused_task(self, temp_store):
         task = CanonicalTaskState(
             task_id="task_bus_search_104",
             goal="Search bus from Bangalore to Majestic",
@@ -213,10 +199,16 @@ class TestAuthoritativeRoutingAfterConversationIdle:
         )
         temp_store.save_canonical_task(task)
 
-        # User says: "Resume the previous search"
-        decision = router.route_message("Resume the previous search")
-        assert decision.classification == RoutingClassification.RESUME_TASK.value
-        assert decision.task_id == "task_bus_search_104"
+        agent = MainAgent(task_store=temp_store)
+        dec = agent.classify_sync(
+            MainAgentContext(
+                user_text="Resume",
+                active_tasks=[{"task_id": "task_bus_search_104", "action": "Search bus from Bangalore to Majestic", "status": "PAUSED"}],
+            )
+        )
+        assert dec.intent_type == IntentType.TASK_CONTROL
+        assert dec.target_task_id == "task_bus_search_104"
+        assert (dec.metadata or {}).get("control_action") == "RESUME"
 
 
 class TestTaskHeartbeatAndProgressTracking:

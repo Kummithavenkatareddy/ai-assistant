@@ -17,11 +17,11 @@ from unittest.mock import MagicMock, patch
 
 from contracts.agents.planning import PlanProposalContract, StepPlanContract
 from core.cancellation.token import CancellationToken, CancellationError
-from core.planner.planner import Planner
-from core.planner.schemas import PlannerOutput
-from core.planner.validator import PlanValidator
-from core.session.context import SessionContext, TurnContext
-from execution.agents.planner_agent import PydanticAIPlannerAgent, PlannerContext
+from orchestration.planning.planner import Planner
+from contracts.planner import PlannerOutput
+from orchestration.planning.validator import PlanValidator
+from interaction.sessions.context import SessionContext, TurnContext
+from agents.planner_agent import PydanticAIPlannerAgent, PlannerContext
 from execution.tools.registry import ToolRegistry
 from pydantic_ai.models.test import TestModel
 from providers.llm.pydantic_ai_adapter import SamGatewayModel, sanitize_planner_error

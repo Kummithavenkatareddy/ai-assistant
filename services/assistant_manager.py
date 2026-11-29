@@ -6,10 +6,8 @@ from logs.logger import logger
 from services.config_manager import ConfigManager
 from services.wake_word_service import WakeWordService
 from services.speech_service import SpeechService
-from services.action_executor import ActionExecutor
-from core.llm_router import route_intent as analyze_intent
 from memory.memory_manager import get_memory
-from core.events import emit_event
+from events.state import emit_event
 from core.lifecycle_manager import LifecycleManager
 from services.wakeword.supervisor import WakeWordSupervisor
 from core.request_context import request_scope
@@ -22,11 +20,7 @@ class AssistantManager:
         self.config = ConfigManager(config_dir="config")
         self.wake_word = WakeWordService()
         self.speech = SpeechService()
-        self.executor = ActionExecutor(self.speech, wake_word_service=self.wake_word)
         self.lifecycle = LifecycleManager()
-        
-        self.last_intent = None
-        self.last_raw_text = ""
         
         # Wake word thread attributes
         self.supervisor = None
@@ -50,6 +44,13 @@ class AssistantManager:
 
         from services.project_tracker import ProjectTracker
         self.project_tracker = ProjectTracker()
+        try:
+            from memory.episodic_memory import register_active_project_resolver
+            register_active_project_resolver(
+                lambda: self.project_tracker.active_project_name if self.project_tracker else "global"
+            )
+        except Exception:
+            pass
 
         # Multi-dimensional telemetry states
         self.audio_state = "WAKE_MONITORING"
@@ -59,7 +60,7 @@ class AssistantManager:
         self.consumer_thread = None
 
         # Event Bus subscription for WebSocket event compatibility
-        from core.event_bus import get_event_bus
+        from events.bus import get_event_bus
         get_event_bus().subscribe("*", self._on_event_bus_event)
 
 
@@ -288,7 +289,7 @@ class AssistantManager:
             self.wake_word.start(audio_device=resolved_mic)
             logger.info("[STARTUP] WAKE_READY")
 
-            from pipelines.voice.pipeline import create_voice_pipeline
+            from interaction.voice.pipeline import create_voice_pipeline
             self.voice_pipeline = create_voice_pipeline("LOCAL")
             self.voice_pipeline.start()
         elif pipeline_type == "CLOUD":
@@ -298,7 +299,7 @@ class AssistantManager:
                 f"[VOICE] PIPELINE=CLOUD\n"
                 f"[VOICE] PROVIDER={voice_prov}"
             )
-            from pipelines.voice.pipeline import create_voice_pipeline, CloudVoicePipelineError
+            from interaction.voice.pipeline import create_voice_pipeline, CloudVoicePipelineError
             self.voice_pipeline = create_voice_pipeline(voice_prov)
             self.voice_pipeline.start()
 
@@ -319,7 +320,7 @@ class AssistantManager:
         # Initialize AudioInputRuntime (single physical mic owner) and ConversationSession
         try:
             from services.audio.audio_input_runtime import get_audio_input_runtime
-            from services.voice.conversation_session import get_conversation_session
+            from interaction.voice.session import get_conversation_session
             self.audio_runtime = get_audio_input_runtime()
             self.audio_runtime.start()
 
@@ -460,8 +461,8 @@ class AssistantManager:
             logger.info("[AssistantManager] Voice supervisor loop exited.")
             return
 
-        from core.unified_input_pipeline import get_unified_pipeline
-        from services.voice.speak import interrupt_speech
+        from interaction.input_pipeline import get_unified_pipeline
+        from interaction.voice.speak import interrupt_speech
 
         def stop_condition():
             return not self._running
@@ -502,7 +503,7 @@ class AssistantManager:
 
                     has_active_conv_session = False
                     try:
-                        from services.voice.conversation_session import get_conversation_session
+                        from interaction.voice.session import get_conversation_session
                         cs = get_conversation_session()
                         if cs and getattr(cs, "_is_active", False):
                             has_active_conv_session = True
@@ -533,7 +534,7 @@ class AssistantManager:
                         logger.info(f"[VOICE] CLOUD_TURN_ENDED duration_ms={capture_dur_ms:.0f} text=\"{command_text or ''}\"")
                     elif voice_mode == "streaming":
                         logger.info("[VOICE] Executing active turn via Streaming VoiceSessionManager")
-                        from services.voice.voice_session_manager import get_voice_session_manager
+                        from interaction.voice.turn_manager import get_voice_session_manager
                         vsm = get_voice_session_manager()
                         vsm.confirm_wake("hey sam")
                         command_text = vsm.capture_turn(timeout=8.0, phrase_time_limit=10.0, min_silence_ms=600)
@@ -616,8 +617,8 @@ class AssistantManager:
                             continue
 
                         # 2. Check for pending confirmation awaiting user response via canonical store/Orchestrator
-                        from core.confirmation_manager import get_confirmation_manager
-                        from core.task_state_store import TaskStateStore
+                        from interaction.pending.confirmation_manager import get_confirmation_manager
+                        from persistence.task_state_store import TaskStateStore
 
                         conf_mgr = get_confirmation_manager()
                         store = TaskStateStore.get_instance()
@@ -630,12 +631,12 @@ class AssistantManager:
                             if outcome:
                                 logger.info(f"[Consumer] Event {event.input_id} ({event.source}) resolved pending confirmation as {outcome} for task_id={target_goal_id}.")
                                 if outcome == "REJECTED" and target_goal_id:
-                                    from core.orchestrator import get_orchestrator
+                                    from orchestration.orchestrator import get_orchestrator
                                     get_orchestrator().cancel_task(target_goal_id, reason="User rejected confirmation")
                                 continue
 
                         # 2.5 Transcript Quality Gate & Foreground execution protection
-                        from pipelines.voice.quality_gate import TranscriptQualityGate
+                        from interaction.voice.quality_gate import TranscriptQualityGate
                         conf_val = str(event.confidence).upper() if event.confidence else "HIGH"
                         is_valid, qg_reason = TranscriptQualityGate.evaluate(event.text, confidence=conf_val)
                         if not is_valid:
@@ -655,7 +656,7 @@ class AssistantManager:
                             continue
 
                         # 3. Standard canonical command pipeline execution
-                        from core.unified_input_pipeline import get_unified_pipeline
+                        from interaction.input_pipeline import get_unified_pipeline
                         get_unified_pipeline().submit(source=event.source, text=event.text, metadata={"request_id": req_id})
 
                 except Exception as exc:
@@ -673,7 +674,7 @@ class AssistantManager:
             if self.conversation_mode:
                 self.last_interaction_time = time.time()
                 self.prompted_anything_else = False
-            from core.unified_input_pipeline import get_unified_pipeline
+            from interaction.input_pipeline import get_unified_pipeline
             get_unified_pipeline().submit(source="VOICE", text=command_text)
 
     def listen_and_process(self) -> None:
@@ -682,7 +683,7 @@ class AssistantManager:
 
     def process_text(self, text: str) -> None:
         """Enqueues user text command via UnifiedInputPipeline."""
-        from core.unified_input_pipeline import get_unified_pipeline
+        from interaction.input_pipeline import get_unified_pipeline
         get_unified_pipeline().submit(source="TEXT", text=text)
 
     def process_voice(self) -> None:
@@ -713,14 +714,11 @@ class AssistantManager:
                 
             # Print timing report
             try:
-                from core.llm_router import last_llm_sec, last_llm_sec_lock
-                with last_llm_sec_lock:
-                    llm_sec_val = last_llm_sec
-                self._print_timing_report(llm_sec=llm_sec_val)
+                self._print_timing_report(llm_sec=0.0)
             except Exception:
                 pass
                 
-            from core.task_state_store import TaskStateStore
+            from persistence.task_state_store import TaskStateStore
             active_canonical = TaskStateStore.get_instance().get_nonterminal_canonical_tasks()
             is_goal_active = any(
                 str(getattr(ct, "status", "")).upper() in ("PLANNING", "RUNNING", "VERIFYING")
@@ -752,7 +750,7 @@ class AssistantManager:
             self.stop_conversation_mode(reason="explicit_exit")
             return
 
-        from core.unified_input_pipeline import get_unified_pipeline
+        from interaction.input_pipeline import get_unified_pipeline
         get_unified_pipeline().submit(source="TEXT", text=text)
 
     def speak_text(self, text: str) -> None:
@@ -769,38 +767,6 @@ class AssistantManager:
         else:
             emit_event("PASSIVE_MODE")
 
-    def execute_last_intent(self) -> None:
-        """Executes the last resolved intent again."""
-        if not self.lifecycle.is_active:
-            return
-        if not self.last_intent:
-            logger.warning("[AssistantManager] No last intent to execute.")
-            completed_event = threading.Event()
-            self.speech.speak("No command has been processed yet.", completed_event)
-            completed_event.wait()
-            emit_event("IDLE")
-            return
-
-        logger.info(f"[AssistantManager] Re-executing last intent: {self.last_intent}")
-        
-        # Determine the action name for state updates
-        action = ""
-        if isinstance(self.last_intent, dict):
-            if self.last_intent["type"] == "OPEN_APP":
-                action = f"open_{self.last_intent['app']}"
-            elif self.last_intent["type"] == "SYSTEM_ACTION":
-                action = self.last_intent["action"]
-        else:
-            action = self.last_intent.action
-
-        emit_event("EXECUTING", {"action": action})
-        self.executor.execute(self.last_intent, self.last_raw_text)
-        
-        completed_event = threading.Event()
-        self.speech.speak("", completed_event)
-        completed_event.wait()
-        emit_event("IDLE")
-
     def _print_timing_report(self, llm_sec: float) -> None:
         """Collects and logs a complete pipeline timing report."""
         metrics = self.speech.get_last_metrics()
@@ -808,8 +774,8 @@ class AssistantManager:
         listening_sec = metrics.get("speech_capture_sec", 0.0)
         whisper_sec = metrics.get("whisper_sec", 0.0)
         
-        from services.audio.speech_worker import get_speech_worker
-        tts_sec = getattr(get_speech_worker(), "last_tts_duration_sec", 0.0)
+        from services.tts_service import get_tts_service
+        tts_sec = getattr(get_tts_service(), "last_tts_duration_sec", 0.0)
         
         total_sec = (wake_ms / 1000.0) + listening_sec + whisper_sec + llm_sec + tts_sec
         
@@ -853,7 +819,7 @@ class AssistantManager:
         logger.info(f"[Proactive] Heard voice response: '{user_response}'")
         
         if not user_response:
-            from core.events import get_system_state
+            from events.state import get_system_state
             if get_system_state() == "PROACTIVE_SUGGESTION":
                 logger.info("[Proactive] No voice response heard. Staying in proactive suggestion state.")
             return
@@ -864,7 +830,7 @@ class AssistantManager:
         """
         Parses the voice response for suggestions.
         """
-        from core.events import get_system_state
+        from events.state import get_system_state
         if get_system_state() != "PROACTIVE_SUGGESTION":
             return
             
@@ -883,7 +849,7 @@ class AssistantManager:
         """
         Handles user accepting the suggestion.
         """
-        from core.events import get_system_state
+        from events.state import get_system_state
         if get_system_state() != "PROACTIVE_SUGGESTION":
             return
             
@@ -919,7 +885,7 @@ class AssistantManager:
         """
         Handles user dismissing the suggestion.
         """
-        from core.events import get_system_state
+        from events.state import get_system_state
         if get_system_state() != "PROACTIVE_SUGGESTION":
             return
             
@@ -1009,5 +975,22 @@ def get_assistant_manager() -> AssistantManager:
                 _assistant_instance = AssistantManager()
     return _assistant_instance
 
-# Canonical singleton instance for import
-assistant = get_assistant_manager()
+
+def reset_assistant_manager() -> None:
+    """Resets the singleton AssistantManager (for test isolation & clean shutdown)."""
+    global _assistant_instance
+    with _assistant_lock:
+        if _assistant_instance is not None:
+            try:
+                _assistant_instance.stop()
+            except Exception:
+                pass
+        _assistant_instance = None
+    globals().pop("assistant", None)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolves compatibility ``assistant`` singleton without import-time side effects."""
+    if name == "assistant":
+        return get_assistant_manager()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

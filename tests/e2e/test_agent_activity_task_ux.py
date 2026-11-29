@@ -13,9 +13,9 @@ from fastapi.testclient import TestClient
 
 from server.app import create_app
 from server.auth import set_session_token
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 from contracts.task_state import CanonicalTaskState, TaskStateEnum
-from core.event_bus import get_event_bus
+from events.bus import get_event_bus
 
 
 @pytest.fixture

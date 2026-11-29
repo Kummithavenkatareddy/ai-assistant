@@ -12,7 +12,7 @@ from difflib import SequenceMatcher
 from typing import Optional, List, Dict, Tuple, Any
 
 from logs.logger import logger
-from execution.drivers.whatsapp.contact_resolver import (
+from capabilities.whatsapp.contact_resolver import (
     normalize_name,
     normalize_phone,
     _damerau_levenshtein_distance,
@@ -29,6 +29,14 @@ class IndexedContact:
     normalized_phone: Optional[str] = None
     phone_verified: bool = False
     source: str = "local_cache"
+
+
+_CONTACTS_DB_LOADER = None
+
+
+def register_contacts_db_loader(loader) -> None:
+    global _CONTACTS_DB_LOADER
+    _CONTACTS_DB_LOADER = loader
 
 
 class ContactIndex:
@@ -111,8 +119,9 @@ class ContactIndex:
     def refresh_from_db(self) -> None:
         """Refreshes the in-memory index from SQLite ContactDB."""
         try:
-            from execution.drivers.whatsapp.contacts_db import get_db
-            db = get_db()
+            if _CONTACTS_DB_LOADER is None:
+                return
+            db = _CONTACTS_DB_LOADER()
             db_contacts = db.all()
             for c in db_contacts:
                 self.add(c.name, c.phone, c.aliases, phone_verified=c.phone_verified, source=c.source)

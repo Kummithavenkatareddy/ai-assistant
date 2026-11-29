@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 from server.app import create_app
 from server.ws import ws_manager
 from server.auth import set_session_token
-from core.event_bus import get_event_bus
+from events.bus import get_event_bus
 
 
 @pytest.fixture

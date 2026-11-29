@@ -14,7 +14,7 @@ def test_fresh_database_api_becomes_ready(tmp_path, legacy_rows):
     script = '''
 import win32api, win32gui, grpc, greenlet
 from server.lifecycle import start_server_in_thread, stop_server
-from core.task_state_store import get_task_state_store
+from persistence.task_state_store import get_task_state_store
 from contracts.task_state import CanonicalTaskState
 import os
 if os.environ.get("SAM_TEST_LEGACY_ROWS") == "1":

@@ -24,8 +24,8 @@ import numpy as np
 
 from services.audio.audio_input_runtime import get_audio_input_runtime
 from services.audio.audio_runtime import get_audio_runtime
-from pipelines.voice.tts_runtime import get_tts_runtime
-from services.voice.conversation_session import ConversationSession, ConversationSessionState
+from interaction.voice.tts import get_tts_runtime
+from interaction.voice.session import ConversationSession, ConversationSessionState
 from services.wakeword.engine import SamWakeWordEngine
 
 

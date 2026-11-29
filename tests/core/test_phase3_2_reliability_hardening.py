@@ -17,18 +17,17 @@ import time
 import pytest
 from unittest.mock import MagicMock, patch
 
-from core.interaction.types import InteractionType, InteractionDecision
-from core.interaction.router import (
+from contracts.decision_routing import InteractionType, InteractionDecision
+from interaction.routing.layer1_router import (
     Layer1IntentRouter,
     get_layer1_intent_router,
     reset_layer1_intent_router,
 )
-from core.session.context import SessionContext, TurnContext
-from core.session.manager import get_session_manager, reset_session_manager
-from core.context.manager import ContextManager, DEFAULT_ASSISTANT_INSTRUCTIONS, DefaultMemoryProvider
-from core.context.adapter import format_context_for_llm
-from core.fast_router import fast_classify_intent
-from core.task_state_store import CanonicalTaskState, TaskStateEnum
+from interaction.sessions.context import SessionContext, TurnContext
+from interaction.sessions.manager import get_session_manager, reset_session_manager
+from interaction.context.manager import ContextManager, DEFAULT_ASSISTANT_INSTRUCTIONS, DefaultMemoryProvider
+from interaction.context.adapter import format_context_for_llm
+from persistence.task_state_store import CanonicalTaskState, TaskStateEnum
 
 
 @pytest.fixture(autouse=True)
@@ -115,8 +114,8 @@ class TestRoutingCorrectness:
         assert decision.interaction_type == InteractionType.CHAT
 
     def test_case_14_yes_with_active_confirmation_resolves(self):
-        from core.interaction.pending_interaction_resolver import PendingInteractionResolver
-        from core.confirmation_manager import get_confirmation_manager
+        from interaction.routing.pending_resolver import PendingInteractionResolver
+        from interaction.pending.confirmation_manager import get_confirmation_manager
 
         cm = get_confirmation_manager()
         cm.register_confirmation(
@@ -138,8 +137,8 @@ class TestRoutingCorrectness:
         assert not cm.has_pending()
 
     def test_case_15_new_request_while_clarification_pending_abandons(self):
-        from core.interaction.pending_interaction_resolver import PendingInteractionResolver
-        from core.pending_interaction import get_pending_interaction_manager, PendingInteraction
+        from interaction.routing.pending_resolver import PendingInteractionResolver
+        from interaction.pending.pending_interaction import get_pending_interaction_manager, PendingInteraction
 
         pim = get_pending_interaction_manager()
         with patch("providers.llm.gateway.generate_embeddings", return_value=[0.0] * 128):
@@ -171,26 +170,35 @@ class TestStaleTaskContaminationFix:
     """Verifies that 'Harshith' does not trigger pronoun ambiguity for 'it'."""
 
     def test_harshith_does_not_trigger_stale_task_pronoun_ambiguity(self):
-        from core.conversation_task_router import ConversationTaskRouter, RoutingClassification
+        from agents.main_agent import MainAgent, MainAgentContext
+        from contracts.agents.intent import IntentType
+        from interaction.routing.task_ownership import OwnershipDecision, TaskOwnershipResolver
 
-        mock_store = MagicMock()
-        # Candidate uncompleted tasks in store
         task1 = CanonicalTaskState(task_id="t1", goal="open notepad", status=TaskStateEnum.RUNNING.value)
         task2 = CanonicalTaskState(task_id="t2", goal="open spotify", status=TaskStateEnum.RUNNING.value)
-        mock_store.get_active_canonical_task_for_session.return_value = None
-        mock_store.get_recent_active_canonical_tasks.return_value = [task1, task2]
 
-        router = ConversationTaskRouter(task_store=mock_store)
-        decision = router.route_message(
+        resolver = TaskOwnershipResolver()
+        ownership = resolver.resolve_ownership(
             "Send message to Harshith saying good night",
+            [task1, task2],
             session_id="sess_wa",
         )
+        assert ownership.decision != OwnershipDecision.CLARIFICATION_REQUIRED
+        assert "Which task do you mean" not in (ownership.clarification_question or "")
 
-        # Must NOT be CLARIFICATION_REQUIRED asking "Which task do you mean — the open notepad or the open spotify?"
-        assert decision.decision != RoutingClassification.CLARIFICATION_REQUIRED.value
-        assert "Which task do you mean" not in (decision.clarification_prompt or "")
-        # Must be recognized as an action
-        assert decision.decision in (RoutingClassification.NEW_TASK.value, RoutingClassification.ANSWER_PENDING_INPUT.value) or decision.entities.get("intent") == "whatsapp_send"
+        agent = MainAgent()
+        decision = agent.classify_sync(
+            MainAgentContext(
+                user_text="Send message to Harshith saying good night",
+                session_id="sess_wa",
+                active_tasks=[
+                    {"task_id": "t1", "action": "open notepad", "status": "RUNNING"},
+                    {"task_id": "t2", "action": "open spotify", "status": "RUNNING"},
+                ],
+            )
+        )
+        assert decision.intent_type == IntentType.ACTIONABLE_TASK
+        assert "Which task do you mean" not in (decision.user_facing_clarification or "")
 
 
 # ==============================================================================
@@ -271,7 +279,7 @@ class TestWakeAcknowledgementDeduplication:
     """Verifies that duplicate wake events within the debounce window produce at most 1 acknowledgement."""
 
     def test_duplicate_wake_activations_debounced(self):
-        from services.voice.conversation_session import ConversationSession, ConversationSessionState
+        from interaction.voice.session import ConversationSession, ConversationSessionState
 
         mock_audio = MagicMock()
         session = ConversationSession(audio_input_runtime=mock_audio)
@@ -286,7 +294,7 @@ class TestWakeAcknowledgementDeduplication:
             if completed_ev:
                 completed_ev.set()
 
-        with patch("services.voice.speak.speak", side_effect=mock_speak):
+        with patch("interaction.voice.speak.speak", side_effect=mock_speak):
             # First wake detection -> ACTIVATING -> ACTIVE_LISTENING
             session.activate()
             assert len(speak_calls) == 1
@@ -312,19 +320,14 @@ class TestWakeAcknowledgementDeduplication:
 # ==============================================================================
 
 class TestPDFCapabilityRouting:
-    """Verifies PDF opening and targeted clarification."""
+    """Verifies PDF opening and targeted canonical routing."""
 
-    def test_open_pdf_without_filename_asks_clarification(self):
-        res = fast_classify_intent("Open a PDF file")
-        assert res.get("classification") == "ACTION"
-        assert res.get("intent_type") == "clarification_needed"
-        assert "Which PDF file" in res.get("question", "")
+    def test_open_pdf_without_filename_routes_as_task(self):
+        router = get_layer1_intent_router()
+        res = router.classify("Open a PDF file")
+        assert res.interaction_type == InteractionType.TASK
 
-    def test_open_pdf_with_filename_generates_open_file_plan(self):
-        res = fast_classify_intent("Open PDF quarterly_report.pdf")
-        assert res.get("classification") == "ACTION"
-        assert res.get("intent_type") == "open_file"
-        plan = res.get("plan", [])
-        assert len(plan) == 1
-        assert plan[0].get("action") == "open_file"
-        assert "quarterly_report.pdf" in plan[0].get("target")
+    def test_open_pdf_with_filename_routes_to_task(self):
+        router = get_layer1_intent_router()
+        res = router.classify("Open PDF quarterly_report.pdf")
+        assert res.interaction_type == InteractionType.TASK

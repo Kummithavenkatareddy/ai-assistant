@@ -181,8 +181,8 @@ export const App: React.FC = () => {
       return;
     }
 
-    if (msg.type === "INITIAL_STATE") {
-      // Reconcile backend state after every connection, including reconnects.
+    if (msg.type === "INITIAL_STATE" || msg.type === "SYNC_REQUIRED") {
+      // Reconcile backend state after connection, reconnect, or event-bus overflow.
       setTaskRefreshTrigger((prev) => prev + 1);
       checkPendingApprovals();
       if (msg.mic_status) {

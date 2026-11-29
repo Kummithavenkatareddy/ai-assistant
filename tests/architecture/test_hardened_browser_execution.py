@@ -40,9 +40,9 @@ from capabilities.browser.decision_engine import (
     DecisionProvider,
 )
 from capabilities.browser.validator import BrowserActionValidator, ValidationResult
-from execution.verification.browser import BrowserVerifier
+from capabilities.browser.verification import BrowserVerifier
 from capabilities.browser.automation_session import get_session_registry
-from core.task_state_store import get_task_state_store
+from persistence.task_state_store import get_task_state_store
 
 
 # =========================================================================
@@ -370,9 +370,9 @@ def test_existing_chrome_without_cdp_fails_explicitly_no_silent_second_launch(cl
     clean_tm.observation_provider = RealBrowserObservationProvider()
     ctx = clean_tm.create_task(goal="Check train schedules", variables={"url": "https://irctc.co.in"})
 
-    with patch("execution.drivers.browser.chrome_cdp_manager._probe_cdp", return_value=None), \
-         patch("execution.drivers.browser.chrome_cdp_manager._is_chrome_running", return_value=True), \
-         patch("execution.drivers.browser.chrome_cdp_manager._launch_chrome_with_cdp") as mock_launch:
+    with patch("capabilities.browser.drivers.chrome_cdp_manager._probe_cdp", return_value=None), \
+         patch("capabilities.browser.drivers.chrome_cdp_manager._is_chrome_running", return_value=True), \
+         patch("capabilities.browser.drivers.chrome_cdp_manager._launch_chrome_with_cdp") as mock_launch:
 
         res = clean_tm.execute_task_loop(ctx, max_steps=1)
 
@@ -424,8 +424,8 @@ def test_existing_chrome_with_cdp_attaches_to_authoritative_session(clean_tm):
         page_identity="travel",
     )
 
-    with patch("execution.drivers.browser.chrome_cdp_manager._probe_cdp", return_value=[{"type": "page", "url": "https://travel.example.com"}]), \
-         patch("execution.drivers.browser.controller.BrowserController.get", return_value=mock_controller), \
+    with patch("capabilities.browser.drivers.chrome_cdp_manager._probe_cdp", return_value=[{"type": "page", "url": "https://travel.example.com"}]), \
+         patch("capabilities.browser.drivers.controller.BrowserController.get", return_value=mock_controller), \
          patch.object(clean_tm, "observe", return_value=mock_obs):
 
         res = clean_tm.execute_task_loop(ctx, max_steps=1)

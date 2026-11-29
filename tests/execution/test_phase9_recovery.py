@@ -11,16 +11,15 @@ CHILD = r'''
 import win32api, win32gui, grpc
 import sys, time, runpy, json
 from pathlib import Path
-from core.task_state_store import TaskStateStore
-from core.scheduler.scheduler import DeterministicScheduler
-from core.orchestrator import Orchestrator
-import core.orchestrator as orchestration
-from core.unified_input_pipeline import UnifiedInputPipeline
+from persistence.task_state_store import TaskStateStore
+from orchestration.scheduling.scheduler import DeterministicScheduler
+from orchestration.orchestrator import Orchestrator, set_orchestrator
+from interaction.input_pipeline import UnifiedInputPipeline
 from execution.tools.registry import ToolRegistry
 from execution.tools.calling_layer import ToolCallingLayer
 from execution.verification.registry import VerificationRegistry
-from execution.verification.filesystem import FilesystemVerifier
-from execution.agents.verifier_agent import VerifierAgent
+from capabilities.filesystem.verification import FilesystemVerifier
+from agents.verifier_agent import VerifierAgent
 from server.app import create_app
 from fastapi.testclient import TestClient
 root, mode, stop_at = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
@@ -41,7 +40,7 @@ verifiers = VerificationRegistry()
 verifiers.register_verifier('desktop.open_app', FilesystemVerifier())
 scheduler.verifier_agent = VerifierAgent(registry=verifiers)
 orch = Orchestrator(scheduler=scheduler, task_store=store)
-orchestration._orchestrator_instance = orch
+set_orchestrator(orch)
 def stop():
     (root / 'ready').write_text('ready')
     while True: time.sleep(.1)

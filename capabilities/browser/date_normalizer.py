@@ -253,3 +253,104 @@ def parse_datetime_details(
         "ambiguous": ambiguous,
         "timezone": "local"
     }
+
+
+_DATE_MONTH_MAP: Dict[str, int] = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+
+def parse_and_normalize_date(date_text: str, default_year: Optional[int] = None) -> Optional[str]:
+    """Deterministically normalizes an explicit user date into ISO format (YYYY-MM-DD)."""
+    if not date_text:
+        return None
+    import datetime as _dt
+    s = str(date_text).strip().lower()
+    s = re.sub(r"[,;.]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+
+    now = _dt.date.today()
+    cur_year = default_year or now.year
+
+    if s == "today":
+        return now.isoformat()
+    if s == "tomorrow":
+        return (now + _dt.timedelta(days=1)).isoformat()
+    if s in ("day after tomorrow", "overmorrow"):
+        return (now + _dt.timedelta(days=2)).isoformat()
+
+    m_iso = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$", s)
+    if m_iso:
+        y, m, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        try:
+            return _dt.date(y, m, d).isoformat()
+        except ValueError:
+            return None
+
+    m_dmy = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$", s)
+    if m_dmy:
+        d, m, y = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
+        if y < 100:
+            y += 2000
+        try:
+            return _dt.date(y, m, d).isoformat()
+        except ValueError:
+            return None
+
+    m_day_month = re.match(r"^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)(?:\s+(\d{4}))?$", s)
+    if m_day_month:
+        d = int(m_day_month.group(1))
+        month_str = m_day_month.group(2)
+        y = int(m_day_month.group(3)) if m_day_month.group(3) else cur_year
+        m = _DATE_MONTH_MAP.get(month_str) or _DATE_MONTH_MAP.get(month_str[:3])
+        if m:
+            try:
+                return _dt.date(y, m, d).isoformat()
+            except ValueError:
+                return None
+
+    m_month_day = re.match(r"^([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s+(\d{4}))?$", s)
+    if m_month_day:
+        month_str = m_month_day.group(1)
+        d = int(m_month_day.group(2))
+        y = int(m_month_day.group(3)) if m_month_day.group(3) else cur_year
+        m = _DATE_MONTH_MAP.get(month_str) or _DATE_MONTH_MAP.get(month_str[:3])
+        if m:
+            try:
+                return _dt.date(y, m, d).isoformat()
+            except ValueError:
+                return None
+
+    return None
+
+
+def extract_and_normalize_date_from_text(text: str) -> Optional[str]:
+    """Extracts an explicit date expression from natural-language task text and normalizes it to YYYY-MM-DD."""
+    if not text:
+        return None
+    month_names = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
+    patterns = [
+        rf"\b(\d{{1,2}}(?:st|nd|rd|th)?\s+{month_names}(?:[,\s]+\d{{4}})?)\b",
+        rf"\b({month_names}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:[,\s]+\d{{4}})?)\b",
+        r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b",
+        r"\b(\d{4}[/-]\d{1,2}[/-]\d{1,2})\b",
+        r"\b(tomorrow|today|day after tomorrow)\b",
+    ]
+    for pat in patterns:
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            norm = parse_and_normalize_date(m.group(1).strip())
+            if norm:
+                return norm
+    return None

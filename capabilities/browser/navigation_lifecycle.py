@@ -45,7 +45,7 @@ from capabilities.browser.automation_session import (
     BrowserAutomationSession,
     get_session_registry,
 )
-from execution.drivers.browser.dom_analyzer import DOMAnalyzer, get_dom_analyzer
+from capabilities.browser.drivers.dom_analyzer import DOMAnalyzer, get_dom_analyzer
 from capabilities.browser.url_normalizer import normalize_url
 
 

@@ -11,6 +11,7 @@ conservatively redacted/bounded.
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, FrozenSet
 
@@ -135,9 +136,44 @@ def redact_structured_data(data: Any, max_depth: int = 8) -> Any:
     return data
 
 
+_SENSITIVE_KEY_ENV_VARS = (
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "XAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "DEEPSEEK_API_KEY",
+)
+
+_SENSITIVE_PROMPT_PATTERNS = (
+    re.compile(r"(?i)(bearer\s+)[a-zA-Z0-9_\-\.]{16,}"),
+    re.compile(r"(?i)(api[_-]?key\s*[:=]\s*['\"]?)[a-zA-Z0-9_\-]{16,}(['\"]?)"),
+    re.compile(r"(?i)(password\s*[:=]\s*['\"]?)[^'\"\s]{6,}(['\"]?)"),
+    re.compile(r"(?i)(secret\s*[:=]\s*['\"]?)[^'\"\s]{6,}(['\"]?)"),
+    re.compile(r"\b(?:\d{4}[ -]?){3}\d{4}\b"),
+    re.compile(r"sk-[a-zA-Z0-9_\-]{20,}"),
+    re.compile(r"AIza[0-9A-Za-z-_]{35}"),
+)
+
+
+def sanitize_prompt(text: str) -> str:
+    """Removes sensitive keys, passwords, and tokens from prompt text before logging or storing."""
+    if not text:
+        return ""
+    sanitized = text
+    for env_var in _SENSITIVE_KEY_ENV_VARS:
+        val = os.getenv(env_var, "").strip("'\" \t\r\n")
+        if val and len(val) >= 6:
+            sanitized = sanitized.replace(val, f"{val[:3]}...{val[-3:]}")
+    for pattern in _SENSITIVE_PROMPT_PATTERNS:
+        sanitized = pattern.sub("[REDACTED_CREDENTIAL]", sanitized)
+    return sanitized
+
+
 __all__ = [
     "SENSITIVE_FIELD_NAMES",
     "is_sensitive_field_name",
     "redact_secret_text",
     "redact_structured_data",
+    "sanitize_prompt",
 ]

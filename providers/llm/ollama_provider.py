@@ -2,6 +2,7 @@ import os
 import base64
 import io
 import requests
+import threading
 from typing import Optional, Dict, Any, List
 from logs.logger import logger
 from providers.llm.base import BaseProvider
@@ -11,6 +12,19 @@ class OllamaProvider(BaseProvider):
         self.base_url = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
         self.default_chat_models = ["llama3", "llama3:8b", "qwen3:8b"]
         self.default_vision_models = ["qwen2.5-vl:7b", "llava:latest", "llava"]
+        self._session = requests.Session()
+        self._session_lock = threading.Lock()
+
+    def close(self) -> None:
+        """Closes pooled HTTP session cleanly."""
+        with self._session_lock:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+
+    def _post(self, url: str, json: Dict[str, Any], timeout: Any):
+        return self._session.post(url, json=json, timeout=timeout)
 
     def chat(
         self,
@@ -49,7 +63,7 @@ class OllamaProvider(BaseProvider):
             }
             try:
                 logger.info(f"[OllamaProvider] Querying {model_name}...")
-                response = requests.post(url, json=payload, timeout=kwargs.get("timeout", 15))
+                response = self._post(url, json=payload, timeout=kwargs.get("timeout", 15))
                 response.raise_for_status()
                 data = response.json()
                 content = data["message"]["content"]
@@ -118,7 +132,7 @@ class OllamaProvider(BaseProvider):
             }
             try:
                 logger.info(f"[OllamaProvider] Querying Ollama Vision {model_name}...")
-                response = requests.post(url, json=payload, timeout=kwargs.get("timeout", 45))
+                response = self._post(url, json=payload, timeout=kwargs.get("timeout", 45))
                 response.raise_for_status()
                 data = response.json()
                 content = data["message"]["content"]

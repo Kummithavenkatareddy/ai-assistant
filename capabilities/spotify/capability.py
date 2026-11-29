@@ -10,7 +10,7 @@ Defines the declarative capability contract for Spotify:
 
 from __future__ import annotations
 
-from core.capability_registry import (
+from contracts.capability import (
     ApplicationCapability,
     ApplicationRegistrationType,
     CapabilityActionSpec,

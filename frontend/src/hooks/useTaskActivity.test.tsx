@@ -33,5 +33,8 @@ it("restores canonical state from mocked WebSocket reconnect and rejects late HT
     expect(container.textContent).toBe("OUTCOME_UNKNOWN");
     await act(async () => receive({ type: "CANONICAL_TASK_UPDATED", task_snapshot: task("RUNNING", 3), timestamp: 6 } as WebSocketEventMessage));
     expect(container.textContent).toBe("OUTCOME_UNKNOWN");
+    await act(async () => receive({ type: "SYNC_REQUIRED", timestamp: 7 } as WebSocketEventMessage));
+    await act(async () => pending.splice(0).forEach(resolve => resolve({ tasks: [task("COMPLETED", 8)] })));
+    expect(container.textContent).toBe("COMPLETED");
   } finally { await act(async () => root.unmount()); }
 });

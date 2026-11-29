@@ -18,16 +18,16 @@ import sys
 import unittest
 from unittest.mock import MagicMock, patch, PropertyMock
 
-from core.interaction.types import InteractionType, InteractionDecision
+from contracts.decision_routing import InteractionType, InteractionDecision
 from core.cancellation.token import CancellationToken
-from core.session.manager import get_session_manager, reset_session_manager
-from core.session.context import SessionContext
-from core.context import get_context_manager, reset_context_manager
-from core.context.types import ContextPackage
-from core.unified_input_pipeline import UnifiedInputPipeline
+from interaction.sessions.manager import get_session_manager, reset_session_manager
+from interaction.sessions.context import SessionContext
+from interaction.context import get_context_manager, reset_context_manager
+from interaction.context.types import ContextPackage
+from interaction.input_pipeline import UnifiedInputPipeline
 from providers.llm.gateway import RoutingPolicy, generate_chat, reset_provider_cooldowns
 from providers.llm.local_conversation_provider import LocalConversationProvider
-from services.voice.local_conversation_runtime import (
+from interaction.voice.local_conversation_runtime import (
     LocalConversationRuntime,
     get_local_conversation_runtime,
     clean_thinking_tags,
@@ -114,7 +114,7 @@ class TestPhase2DLocalConversationModel(unittest.TestCase):
 
         with patch("providers.llm.gateway.generate_chat") as mock_gen_chat:
             mock_gen_chat.return_value = {"text": "An event loop manages asynchronous tasks."}
-            with patch("services.voice.speak.speak"):
+            with patch("interaction.voice.speak.speak"):
                 pipeline.submit(
                     source="VOICE",
                     text="What is an event loop?",
@@ -124,16 +124,16 @@ class TestPhase2DLocalConversationModel(unittest.TestCase):
                 call_kwargs = mock_gen_chat.call_args[1]
                 self.assertEqual(call_kwargs.get("policy"), RoutingPolicy.CONVERSATIONAL)
 
-    def test_06_chat_isolation_task_scheduler_not_called(self):
-        """6. CHAT fast-path strictly bypasses TaskScheduler."""
+    def test_06_chat_isolation_deterministic_scheduler_not_called(self):
+        """6. CHAT fast-path strictly bypasses DeterministicScheduler."""
         pipeline = UnifiedInputPipeline()
         sm = get_session_manager()
         sess = sm.create_session("sess_chat_sched_iso")
         turn = sess.create_turn("Why is Redis fast?")
 
-        with patch("core.task_scheduler.get_task_scheduler") as mock_sched:
+        with patch("orchestration.scheduling.scheduler.DeterministicScheduler.submit_graph") as mock_sched:
             with patch("providers.llm.gateway.generate_chat", return_value={"text": "Redis is fast because it runs in memory."}):
-                with patch("services.voice.speak.speak"):
+                with patch("interaction.voice.speak.speak"):
                     pipeline.submit(
                         source="VOICE",
                         text="Why is Redis fast?",
@@ -148,9 +148,9 @@ class TestPhase2DLocalConversationModel(unittest.TestCase):
         sess = sm.create_session("sess_chat_harness_iso")
         turn = sess.create_turn("Explain recursion.")
 
-        with patch("core.agent_harness.AgentHarness") as mock_harness:
+        with patch("execution.harness.AgentHarness") as mock_harness:
             with patch("providers.llm.gateway.generate_chat", return_value={"text": "Recursion is when a function calls itself."}):
-                with patch("services.voice.speak.speak"):
+                with patch("interaction.voice.speak.speak"):
                     pipeline.submit(
                         source="VOICE",
                         text="Explain recursion.",
@@ -165,9 +165,9 @@ class TestPhase2DLocalConversationModel(unittest.TestCase):
         sess = sm.create_session("sess_chat_tools_iso")
         turn = sess.create_turn("Tell me a fun fact.")
 
-        with patch("services.action_executor.ActionExecutor") as mock_tool:
+        with patch("execution.tools.calling_layer.ToolCallingLayer") as mock_tool:
             with patch("providers.llm.gateway.generate_chat", return_value={"text": "Honey never spoils."}):
-                with patch("services.voice.speak.speak"):
+                with patch("interaction.voice.speak.speak"):
                     pipeline.submit(
                         source="VOICE",
                         text="Tell me a fun fact.",
@@ -187,7 +187,7 @@ class TestPhase2DLocalConversationModel(unittest.TestCase):
 
         t1 = sess.create_turn("What is Python?")
         with patch("providers.llm.gateway.generate_chat", return_value={"text": "Python is a language."}):
-            with patch("services.voice.speak.speak"):
+            with patch("interaction.voice.speak.speak"):
                 pipeline.submit(
                     source="VOICE",
                     text="What is Python?",
@@ -196,7 +196,7 @@ class TestPhase2DLocalConversationModel(unittest.TestCase):
 
         t2 = sess.create_turn("Is it interpreted?")
         with patch("providers.llm.gateway.generate_chat", return_value={"text": "Yes, primarily byte-compiled and interpreted."}):
-            with patch("services.voice.speak.speak"):
+            with patch("interaction.voice.speak.speak"):
                 pipeline.submit(
                     source="VOICE",
                     text="Is it interpreted?",
@@ -353,7 +353,7 @@ class TestPhase2DLocalConversationModel(unittest.TestCase):
         with patch("providers.llm.gateway.get_provider") as mock_gp:
             mock_gp.side_effect = lambda n: mock_local if n == "local_conversation" else mock_gemini
             with patch.dict("os.environ", {"GEMINI_API_KEY": "fake_key"}):
-                with patch("core.events.emit_event") as mock_emit:
+                with patch("events.state.emit_event") as mock_emit:
                     generate_chat("Hello", policy=RoutingPolicy.CONVERSATIONAL)
                     fallback_events = [c for c in mock_emit.call_args_list if c[0][0] == "LOCAL_CONVERSATION_FALLBACK"]
                     self.assertEqual(len(fallback_events), 1)
@@ -417,7 +417,7 @@ class TestPhase2DLocalConversationModel(unittest.TestCase):
                 mock_pipe.generate.return_value = "Hello! How can I help?"
                 mock_pipe_cls.return_value = mock_pipe
 
-                with patch("services.voice.local_conversation_runtime.emit_event") as mock_emit:
+                with patch("interaction.voice.local_conversation_runtime.emit_event") as mock_emit:
                     runtime.initialize()
                     runtime.generate("Hello")
 

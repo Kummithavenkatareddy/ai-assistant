@@ -7,18 +7,17 @@ Invariants:
 - Planner outputs proposals only; it NEVER executes tools or mutates authoritative task state.
 - Every plan must be a valid Directed Acyclic Graph (DAG) with zero cycles, zero missing dependencies,
   and zero duplicate step IDs.
-- Preserves 100% bidirectional compatibility with core.planner.schemas (PlannerOutput, PlannedTask)
+- Preserves 100% bidirectional compatibility with contracts.planner (PlannerOutput, PlannedTask)
   and contracts.task_graph.TaskGraphContract.
 """
 
 from __future__ import annotations
 
 import uuid
-from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Set, Tuple
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-if TYPE_CHECKING:
-    from core.planner.schemas import PlannerOutput, PlannedTask
+from contracts.planner import PlannerOutput, PlannedTask
 from contracts.task_graph import TaskGraphContract, TaskNode, TaskDependency, WorkflowType, TaskStatus
 
 
@@ -142,9 +141,7 @@ class PlanProposalContract(BaseModel):
         return cls.model_validate(data)
 
     def to_planner_output(self) -> PlannerOutput:
-        """Adapts to legacy core.planner.schemas.PlannerOutput."""
-        from core.planner.schemas import PlannerOutput, PlannedTask
-
+        """Adapts to declarative contracts.planner.PlannerOutput."""
         tasks: List[PlannedTask] = []
         for s in self.steps:
             ctx = dict(s.context)
@@ -188,7 +185,7 @@ class PlanProposalContract(BaseModel):
         output: PlannerOutput,
         task_id: str = "",
     ) -> PlanProposalContract:
-        """Adapts a legacy core.planner.schemas.PlannerOutput into PlanProposalContract."""
+        """Adapts a legacy contracts.planner.PlannerOutput into PlanProposalContract."""
         steps: List[StepPlanContract] = []
         for t in output.tasks:
             ctx = dict(t.context) if t.context else {}

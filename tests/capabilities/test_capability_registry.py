@@ -2,11 +2,11 @@
 Unit tests for core/capability_registry.py and capability contracts.
 """
 
-from core.capability_registry import (
-    CapabilityRegistry,
+from capabilities.registry import CapabilityRegistry
+from contracts.capability import (
     ApplicationCapability,
     ApplicationRegistrationType,
-    CapabilityActionSpec
+    CapabilityActionSpec,
 )
 
 

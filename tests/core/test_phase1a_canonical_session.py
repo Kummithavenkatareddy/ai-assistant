@@ -17,10 +17,10 @@ import pytest
 from unittest.mock import MagicMock, patch
 import numpy as np
 
-from core.session.context import SessionContext, TurnContext
-from core.session.manager import SessionManager, get_session_manager, reset_session_manager
-from services.voice.conversation_session import ConversationSession, ConversationSessionState
-from core.conversation_manager import ConversationManager
+from interaction.sessions.context import SessionContext, TurnContext
+from interaction.sessions.manager import SessionManager, get_session_manager, reset_session_manager
+from interaction.voice.session import ConversationSession, ConversationSessionState
+from interaction.conversation.manager import ConversationManager
 
 
 @pytest.fixture(autouse=True)
@@ -240,7 +240,7 @@ class TestPhase1ACanonicalSession:
         conv_session.stt_router.get_provider = MagicMock(return_value=mock_stt)
 
         # Activate
-        with patch("services.voice.speak.speak"):
+        with patch("interaction.voice.speak.speak"):
             conv_session.activate()
 
         # Voice Turn 1

@@ -12,19 +12,17 @@ import sqlite3
 import pytest
 from unittest.mock import MagicMock
 
-from core.agent_harness import AgentHarness, HarnessStepDecision
-from core.task_state_store import TaskStateStore
-from core.session.context import SessionContext
-from core.coordinator.coordinator import Coordinator
-from core.coordinator.router import FastRouter
-from core.scheduler.scheduler import DeterministicScheduler
-from core.task_graph.task import Task
-from core.task_graph.task_graph import TaskGraph
-from core.task_graph.states import TaskStatus
+from execution.harness import AgentHarness, HarnessStepDecision
+from orchestration.orchestrator import Orchestrator
+from persistence.task_state_store import TaskStateStore
+from orchestration.scheduling.scheduler import DeterministicScheduler
+from orchestration.task_graph.task import Task
+from orchestration.task_graph.task_graph import TaskGraph
+from orchestration.task_graph.states import TaskStatus
 from contracts.task_state import TaskStateEnum
 from security.approval_manager import ApprovalManager, get_approval_manager, reset_approval_manager
 from security.audit_ledger import SecurityAuditLedger
-from security.capability import CapabilitySigner
+from security.capability import CapabilitySigner, reset_capability_signer
 
 
 @pytest.fixture
@@ -86,89 +84,96 @@ class TestHarnessThreadNonStarvation:
         assert task_state.status == TaskStateEnum.WAITING_FOR_USER.value
 
 
-class TestCoordinatorConfirmationResolution:
-    """Verifies Coordinator handles confirmation turns and executes/cancels accordingly."""
+class TestCanonicalConfirmationResolution:
+    """Verifies Orchestrator + ApprovalManager handles confirmation decisions cleanly without blocking."""
 
     def test_affirmative_confirmation_proceeds(self, temp_db):
         db_file, store = temp_db
+        TaskStateStore.set_instance(store)
+        reset_approval_manager(None)
+        reset_capability_signer(None)
+
         scheduler = DeterministicScheduler(max_workers=2)
-        coordinator = Coordinator(
-            scheduler=scheduler,
-            model_manager=MagicMock(),
-            planner=MagicMock(),
-        )
+        orch = Orchestrator(scheduler=scheduler, task_store=store)
+        am = get_approval_manager(db_path=db_file)
 
-        sid = coordinator.session_manager.active_session_id
-        session = coordinator.session_manager.get_session(sid)
+        try:
+            graph = TaskGraph(graph_id="graph_confirm_1", session_id="sess_c1")
+            task = Task(
+                task_id="task_confirm_1",
+                parent_task_id="task_confirm_1",
+                permission_level="CONFIRMATION_REQUIRED",
+                tool_name="files.delete",
+            )
+            graph.add_task(task)
+            scheduler.submit_graph(graph)
 
-        # Submit task graph awaiting confirmation
-        graph = TaskGraph(graph_id="graph_confirm_1")
-        task = Task(
-            task_id="task_confirm_1",
-            permission_level="CONFIRMATION_REQUIRED",
-            tool_name="system.test",
-        )
-        graph.add_task(task)
-        scheduler.submit_graph(graph)
-        coordinator.session_manager.register_graph(sid, "graph_confirm_1")
+            appr_id = am.create_approval_request(
+                task_id="task_confirm_1",
+                session_id="sess_c1",
+                turn_id="turn_c1",
+                agent_identity="ExecutionAgent",
+                tool_name="files.delete",
+                operation="delete",
+                canonical_resource_id="filesystem",
+                arguments={"path": "C:\\target.txt"},
+                human_preview_text="Delete C:\\target.txt",
+            )
 
-        # Register a pending confirmation
-        conf_id = coordinator.session_manager.add_pending_confirmation(
-            session_id=sid,
-            task_id="task_confirm_1",
-            graph_id="graph_confirm_1",
-            action_name="files.delete",
-            details={"path": "C:\\target.txt"},
-        )
-        assert len(session.pending_confirmations) == 1
-
-        # User confirms with affirmative word
-        res = coordinator.handle_turn("yes", session_id=sid, wait_for_completion=False)
-        assert res.status == "SUCCESS"
-        assert "Confirmed" in res.response_text
-        assert len(session.pending_confirmations) == 0
-
-        scheduler.shutdown(wait=False)
+            res = orch.resolve_approval(
+                decision="APPROVED",
+                approval_id=appr_id,
+                session_id="sess_c1",
+            )
+            assert res["success"] is True
+            assert res["status"] == "APPROVED"
+            assert am.get_approval(appr_id)["status"] == "APPROVED"
+        finally:
+            scheduler.shutdown(wait=False)
 
     def test_negative_confirmation_cancels(self, temp_db):
         db_file, store = temp_db
+        TaskStateStore.set_instance(store)
+        reset_approval_manager(None)
+        reset_capability_signer(None)
+
         scheduler = DeterministicScheduler(max_workers=2)
-        coordinator = Coordinator(
-            scheduler=scheduler,
-            model_manager=MagicMock(),
-            planner=MagicMock(),
-        )
+        orch = Orchestrator(scheduler=scheduler, task_store=store)
+        am = get_approval_manager(db_path=db_file)
 
-        sid = coordinator.session_manager.active_session_id
-        session = coordinator.session_manager.get_session(sid)
+        try:
+            graph = TaskGraph(graph_id="graph_confirm_2", session_id="sess_c2")
+            task = Task(
+                task_id="task_confirm_2",
+                parent_task_id="task_confirm_2",
+                permission_level="CONFIRMATION_REQUIRED",
+                tool_name="terminal.execute",
+            )
+            graph.add_task(task)
+            scheduler.submit_graph(graph)
 
-        # Submit task graph awaiting confirmation
-        graph = TaskGraph(graph_id="graph_confirm_2")
-        task = Task(
-            task_id="task_confirm_2",
-            permission_level="CONFIRMATION_REQUIRED",
-            tool_name="system.test",
-        )
-        graph.add_task(task)
-        scheduler.submit_graph(graph)
-        coordinator.session_manager.register_graph(sid, "graph_confirm_2")
+            appr_id = am.create_approval_request(
+                task_id="task_confirm_2",
+                session_id="sess_c2",
+                turn_id="turn_c2",
+                agent_identity="ExecutionAgent",
+                tool_name="terminal.execute",
+                operation="execute",
+                canonical_resource_id="terminal",
+                arguments={"command": "format c:"},
+                human_preview_text="Execute terminal command",
+            )
 
-        conf_id = coordinator.session_manager.add_pending_confirmation(
-            session_id=sid,
-            task_id="task_confirm_2",
-            graph_id="graph_confirm_2",
-            action_name="terminal.execute",
-            details={"command": "format c:"},
-        )
-        assert len(session.pending_confirmations) == 1
-
-        # User denies
-        res = coordinator.handle_turn("no", session_id=sid, wait_for_completion=False)
-        assert res.status == "CANCELLED"
-        assert "cancelled" in res.response_text.lower()
-        assert len(session.pending_confirmations) == 0
-
-        scheduler.shutdown(wait=False)
+            res = orch.resolve_approval(
+                decision="REJECTED",
+                approval_id=appr_id,
+                session_id="sess_c2",
+            )
+            assert res["success"] is True
+            assert res["status"] == "REJECTED"
+            assert am.get_approval(appr_id)["status"] == "REJECTED"
+        finally:
+            scheduler.shutdown(wait=False)
 
 
 class TestStartupCrashRecoverySweep:

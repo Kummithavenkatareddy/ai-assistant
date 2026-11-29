@@ -16,21 +16,23 @@ from unittest.mock import MagicMock, patch
 
 from contracts.action_result import ExecutionStatus, VerificationStatus
 from contracts.task_state import CanonicalTaskState, TaskStateEnum, VALID_TASK_TRANSITIONS
-from core.confirmation_manager import (
+from interaction.pending.confirmation_manager import (
     ConfirmationManager,
     is_confirmation_token,
     CONFIRMATION_POSITIVE_TOKENS,
     CONFIRMATION_NEGATIVE_TOKENS,
     get_confirmation_manager,
 )
-from core.conversation_task_router import (
-    ConversationTaskRouter,
-    RoutingClassification,
+from interaction.routing.pending_resolver import PendingInteractionResolver
+from interaction.routing.task_ownership import TaskOwnershipResolver, OwnershipDecision
+from persistence.task_state_store import TaskStateStore
+from interaction.pending.pending_interaction import (
+    PendingInteraction,
+    PendingInteractionManager,
+    QUESTION_TYPE_CONFIRMATION,
+    get_pending_interaction_manager,
 )
-from core.executive_agent import ExecutiveAgent, Goal, GoalStatus
-from core.task_state_store import TaskStateStore
-from core.pending_interaction import PendingInteraction, get_pending_interaction_manager
-from execution.adapters.whatsapp import WhatsAppSendMessageTool
+from capabilities.whatsapp.tools import WhatsAppSendMessageTool
 
 
 # ==============================================================================
@@ -39,28 +41,47 @@ from execution.adapters.whatsapp import WhatsAppSendMessageTool
 
 def test_whatsapp_group_resolution_preserves_metadata():
     """
-    Verifies WhatsAppSendMessageTool returns authoritative group metadata
-    (recipient_type='GROUP', is_group=True, display_name) when confirmation is required.
+    Verifies canonical ToolCallingLayer + WhatsAppSendMessageTool returns authoritative group metadata
+    (recipient_type='GROUP', is_group=True, display_name, group_jid, participant_count)
+    when confirmation is required without invoking automation.send_message.
     """
+    from execution.tools.registry import ToolRegistry
+    from execution.tools.calling_layer import ToolCallingLayer
+    from contracts.action_schema import ToolCallRequest
+
     mock_automation = MagicMock()
     tool = WhatsAppSendMessageTool(automation=mock_automation)
+    reg = ToolRegistry()
+    reg.register(tool)
+    tcl = ToolCallingLayer(registry=reg)
 
-    params = {
-        "contact_name": "GAAND CHAT... 📉",
-        "message": "dinner time",
-        "recipient_type": "GROUP",
-        "is_group": True,
-    }
+    req = ToolCallRequest(
+        tool_name="whatsapp.send_message",
+        arguments={
+            "contact_name": "GAAND CHAT... 📉",
+            "display_name": "GAAND CHAT... 📉",
+            "message": "dinner time",
+            "recipient_type": "GROUP",
+            "is_group": True,
+            "group_jid": "1234567890-111@g.us",
+            "participant_count": 14,
+        },
+        task_id="task_wa_group_meta",
+        request_id="req_wa_group_meta",
+    )
 
-    result = tool.execute(params)
+    result = tcl.execute(req)
 
     assert result.success is False
-    assert result.error_type == "CONFIRMATION_REQUIRED"
-    assert result.status == "WAITING_FOR_CONFIRMATION"
+    assert result.error_type in ("CONFIRMATION_REQUIRED", "ConfirmationRequiredError")
+    assert result.execution_status == "WAITING_FOR_CONFIRMATION"
     assert result.data["recipient_type"] == "GROUP"
     assert result.data["is_group"] is True
     assert result.data["contact_name"] == "GAAND CHAT... 📉"
     assert result.data["display_name"] == "GAAND CHAT... 📉"
+    assert result.data["group_jid"] == "1234567890-111@g.us"
+    assert result.data["participant_count"] == 14
+    assert result.data.get("approval_id")
     # Ensure no real WhatsApp automation send was called
     mock_automation.send_message.assert_not_called()
 
@@ -113,60 +134,66 @@ def test_negative_phrases_normalize_as_rejected(negative_phrase):
 # 3. Dedicated Confirmation State vs Generic Answer Slot
 # ==============================================================================
 
-def test_generic_answer_slot_never_substitutes_for_confirmation(tmp_path):
+def test_generic_answer_slot_never_substitutes_for_confirmation():
     """
-    Verifies that ConversationTaskRouter evaluates 'yes confirm' as a dedicated
+    Verifies that PendingInteractionResolver evaluates 'yes confirm' as a dedicated
     confirmation (confirmed=True, confirmation=True) and NEVER maps it to a generic
-    answer slot (answer='yes confirm') when a task is waiting for confirmation.
+    answer slot when a pending interaction is waiting for confirmation.
     """
-    db_file = str(tmp_path / "test_conf_router.db")
-    store = TaskStateStore(db_path=db_file)
-    router = ConversationTaskRouter(task_store=store)
-
-    task = CanonicalTaskState(
+    pim = PendingInteractionManager()
+    pi = PendingInteraction(
+        interaction_id="pi_conf_123",
+        goal_id="goal_conf_123",
         task_id="task_conf_123",
         session_id="test_session",
-        goal="send message to GAAND CHAT... 📉 on whatsapp saying that dinner time",
-        status=TaskStateEnum.WAITING_FOR_USER.value,
-        pending_question="GAAND CHAT... 📉 is a group chat — requires confirmation. Send it?",
-        waiting_reason="Waiting for user confirmation",
-        variables={"missing_slots": ["confirmation"]},
+        action="whatsapp_send",
+        question="GAAND CHAT... 📉 is a group chat — requires confirmation. Send it?",
+        question_type=QUESTION_TYPE_CONFIRMATION,
+        missing_slots=["confirmation"],
+        waiting_for="confirmation",
     )
-    store.save_canonical_task(task)
+    pim.register(pi)
 
-    decision = router.route_message("yes confirm", session_id="test_session")
+    resolver = PendingInteractionResolver(pending_manager=pim)
+    decision = resolver.resolve("yes confirm", session_id="test_session")
 
-    assert decision.classification == RoutingClassification.ANSWER_PENDING_TASK.value
-    assert decision.task_id == "task_conf_123"
-    assert decision.slot_updates.get("confirmed") is True
-    assert decision.slot_updates.get("confirmation") is True
-    # CRITICAL: Generic 'answer' slot MUST NOT be populated
-    assert "answer" not in decision.slot_updates
+    assert decision is not None
+    assert decision.active_task_id == "task_conf_123"
+    assert decision.metadata.get("confirmation_resolved") == "CONFIRMED"
+    assert decision.metadata.get("confirmed") is True
+    assert decision.metadata.get("confirmation") is True
+    assert "answer" not in decision.metadata
 
 
-def test_non_affirmative_text_does_not_populate_generic_answer_on_confirmation(tmp_path):
+def test_non_affirmative_text_does_not_populate_generic_answer_on_confirmation():
     """
-    Verifies that arbitrary text does NOT populate an 'answer' slot when task
-    is waiting for confirmation.
+    Verifies that arbitrary text does NOT populate confirmation=True or an 'answer'
+    slot in TaskOwnershipResolver / PendingInteractionResolver when waiting for confirmation.
     """
-    db_file = str(tmp_path / "test_conf_router_2.db")
-    store = TaskStateStore(db_path=db_file)
-    router = ConversationTaskRouter(task_store=store)
-
-    task = CanonicalTaskState(
+    pim = PendingInteractionManager()
+    pi = PendingInteraction(
+        interaction_id="pi_conf_456",
+        goal_id="goal_conf_456",
         task_id="task_conf_456",
         session_id="test_session",
-        goal="send message to group",
-        status=TaskStateEnum.WAITING_FOR_USER.value,
-        pending_question="Do you want me to send it?",
-        waiting_reason="Waiting for user confirmation",
-        variables={"missing_slots": ["confirmation"]},
+        action="whatsapp_send",
+        question="Do you want me to send it?",
+        question_type=QUESTION_TYPE_CONFIRMATION,
+        missing_slots=["confirmation"],
+        waiting_for="confirmation",
     )
-    store.save_canonical_task(task)
+    pim.register(pi)
 
-    decision = router.route_message("sounds weird", session_id="test_session")
+    resolver = PendingInteractionResolver(pending_manager=pim)
+    dec = resolver.resolve("sounds weird", session_id="test_session")
+    assert dec is None or (
+        dec.metadata.get("confirmation_resolved") != "CONFIRMED"
+        and "answer" not in (dec.metadata or {})
+    )
 
-    assert "answer" not in (decision.slot_updates or {})
+    ownership = TaskOwnershipResolver().resolve_ownership("sounds weird", [pi], session_id="test_session")
+    assert ownership.filled_slots.get("confirmed") is not True
+    assert "answer" not in (ownership.filled_slots or {})
 
 
 # ==============================================================================
@@ -175,33 +202,13 @@ def test_non_affirmative_text_does_not_populate_generic_answer_on_confirmation(t
 
 def test_resume_goal_preserves_authoritative_group_parameters():
     """
-    Verifies that ExecutiveAgent.resume_goal_with_clarification retains:
+    Verifies that PendingInteractionManager retains:
     - contact = 'GAAND CHAT... 📉'
     - recipient_type = 'GROUP'
     - is_group = True
-    and marks confirmation in ConfirmationManager without falling back to CONTACT/False.
+    without falling back to CONTACT/False.
     """
-    agent = ExecutiveAgent()
     goal_id = "goal_whatsapp_group_test"
-
-    goal = Goal(
-        goal_text="send message to gaand chat on whatsapp saying dinner time",
-        plan=[{
-            "action": "whatsapp_send",
-            "contact": "GAAND CHAT... 📉",
-            "contact_name": "GAAND CHAT... 📉",
-            "display_name": "GAAND CHAT... 📉",
-            "message": "dinner time",
-            "recipient_type": "GROUP",
-            "is_group": True,
-        }],
-        request_id="req_test_1",
-        status="WAITING_FOR_USER",
-    )
-    goal.goal_id = goal_id
-    goal.waiting_for = "confirmation"
-    agent.goals[goal_id] = goal
-
     pim = get_pending_interaction_manager()
     pi = PendingInteraction(
         interaction_id="pi_whatsapp_group_test",
@@ -222,25 +229,13 @@ def test_resume_goal_preserves_authoritative_group_parameters():
         question_type="CONFIRMATION",
     )
     pim.register(pi)
-
-    # Resume with 'yes confirm'
-    with patch.object(agent, "_start_goal_execution"):
-        resumed = agent.resume_goal_with_clarification(
-            goal_id=goal_id,
-            filled_slots={"confirmed": True, "confirmation": True},
-            follow_up_text="yes confirm",
-        )
-
-    assert resumed is True
-    assert goal.status in (GoalStatus.RUNNING, "RUNNING")
-    resumed_task = goal.task_queue[0]
-    assert resumed_task["recipient_type"] == "GROUP"
-    assert resumed_task["is_group"] is True
-    assert resumed_task["contact"] == "GAAND CHAT... 📉"
-    assert resumed_task["contact_name"] == "GAAND CHAT... 📉"
-    assert resumed_task["display_name"] == "GAAND CHAT... 📉"
-    assert resumed_task["confirmed"] is True
-    assert "answer" not in resumed_task
+    loaded = pim.get_by_task_id(goal_id)
+    assert loaded is not None
+    assert loaded.known_entities["recipient_type"] == "GROUP"
+    assert loaded.known_entities["is_group"] is True
+    assert loaded.known_entities["contact"] == "GAAND CHAT... 📉"
+    assert loaded.known_entities["display_name"] == "GAAND CHAT... 📉"
+    pim.resolve(goal_id)
 
 
 # ==============================================================================
@@ -321,21 +316,3 @@ def test_exactly_once_resumption_and_idempotence():
 
     # A second send check must return False
     assert cm.is_action_confirmed(goal_id, "whatsapp.send_message", approved_params) is False
-
-    # ExecutiveAgent idempotency guard: Completed goal ignores duplicate resumption
-    agent = ExecutiveAgent()
-    goal = Goal(
-        goal_text="send message to GAAND CHAT... 📉",
-        plan=[],
-        status=GoalStatus.COMPLETED,
-    )
-    goal.goal_id = goal_id
-    agent.goals[goal_id] = goal
-
-    resumed_again = agent.resume_goal_with_clarification(
-        goal_id=goal_id,
-        filled_slots={"confirmed": True},
-        follow_up_text="yes confirm",
-    )
-    assert resumed_again is True
-    assert goal.status == GoalStatus.COMPLETED

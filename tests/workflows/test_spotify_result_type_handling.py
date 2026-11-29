@@ -17,7 +17,7 @@ Verifies:
 
 import pytest
 from unittest.mock import patch, MagicMock
-from execution.drivers.spotify.matcher import (
+from capabilities.spotify.matcher import (
     SpotifySearchResult,
     SpotifyResultType,
     parse_query_intent,
@@ -27,8 +27,8 @@ from execution.drivers.spotify.matcher import (
     SPOTIFY_PLAYLIST_NOT_FOUND,
     SPOTIFY_ALBUM_NOT_FOUND,
 )
-from execution.drivers.spotify.controller import SpotifyController
-from execution.verification.spotify import verify_spotify_playback
+from capabilities.spotify.controller import SpotifyController
+from capabilities.spotify.verification import verify_spotify_playback
 
 
 # 1. Mixed results: [TRACK, PLAYLIST, TRACK] with TRACK intent must select TRACK.
@@ -82,7 +82,7 @@ def test_playlist_intent_selects_playlist():
 
 # 4. Track playback verification requires exact selected track.
 def test_track_playback_verification_requires_exact_track():
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Afusic - Pal Pal"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Afusic - Pal Pal"):
         # Expecting 'Pattuma' but playing 'Pal Pal' -> must fail
         verified, status, playing = verify_spotify_playback(
             expected_track="Pattuma",
@@ -93,7 +93,7 @@ def test_track_playback_verification_requires_exact_track():
         assert status == "VERIFICATION_FAILED"
         assert playing == "Afusic - Pal Pal"
 
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Anirudh - Pattuma"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Anirudh - Pattuma"):
         # Expecting 'Pattuma' and playing 'Pattuma' -> must pass
         verified, status, playing = verify_spotify_playback(
             expected_track="Pattuma",
@@ -107,7 +107,7 @@ def test_track_playback_verification_requires_exact_track():
 
 # 5. Playlist playback verification does NOT require an exact predetermined track.
 def test_playlist_playback_verification_does_not_require_predetermined_track():
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Sid Sriram - Undiporaadhey"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Sid Sriram - Undiporaadhey"):
         # For playlist playback, playing_track does not need to equal playlist title 'Telugu All Time Hits'
         verified, status, playing = verify_spotify_playback(
             expected_track="Telugu All Time Hits",

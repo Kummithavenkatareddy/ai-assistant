@@ -38,10 +38,10 @@ from typing import Optional, Dict, Any
 import pytest
 from unittest.mock import MagicMock, patch
 
-from core.session.context import SessionContext, TurnContext
-from core.session.manager import get_session_manager, reset_session_manager
-from core.interaction.types import InteractionType, InteractionDecision
-from core.context.types import (
+from interaction.sessions.context import SessionContext, TurnContext
+from interaction.sessions.manager import get_session_manager, reset_session_manager
+from contracts.decision_routing import InteractionType, InteractionDecision
+from interaction.context.types import (
     ContextPackage,
     UserInputComponent,
     FactItem,
@@ -52,8 +52,8 @@ from core.context.types import (
     MemoryProvider,
     RetrievalProvider,
 )
-from core.context.policies import ContextPolicy, PolicyConfig
-from core.context.manager import (
+from interaction.context.policies import ContextPolicy, PolicyConfig
+from interaction.context.manager import (
     ContextManager,
     get_context_manager,
     reset_context_manager,
@@ -496,9 +496,9 @@ class TestPhase2A5ContextEngineering:
         # No new session created in SessionManager
         assert len(sm._sessions) == initial_sessions
 
-    def test_17_boundary_does_not_invoke_task_scheduler(self):
-        """17. Context Manager does not invoke TaskScheduler."""
-        with patch("core.task_scheduler.TaskScheduler") as mock_ts:
+    def test_17_boundary_does_not_invoke_deterministic_scheduler(self):
+        """17. Context Manager does not invoke DeterministicScheduler."""
+        with patch("orchestration.scheduling.scheduler.DeterministicScheduler") as mock_ts:
             cm = get_context_manager()
             cm.build(
                 turn_context=TurnContext(turn_id="t1", session_id="s1"),
@@ -513,7 +513,7 @@ class TestPhase2A5ContextEngineering:
 
     def test_18_boundary_does_not_invoke_agent_harness(self):
         """18. Context Manager does not invoke AgentHarness."""
-        with patch("core.agent_harness.AgentHarness") as mock_ah:
+        with patch("execution.harness.AgentHarness") as mock_ah:
             cm = get_context_manager()
             cm.build(
                 turn_context=TurnContext(turn_id="t1", session_id="s1"),
@@ -528,7 +528,7 @@ class TestPhase2A5ContextEngineering:
 
     def test_19_boundary_does_not_invoke_browser_or_whatsapp(self):
         """19. Context Manager does not invoke browser/WhatsApp automation."""
-        with patch("services.action_executor.ActionExecutor") as mock_ae:
+        with patch("execution.tools.calling_layer.ToolCallingLayer") as mock_tcl:
             cm = get_context_manager()
             cm.build(
                 turn_context=TurnContext(turn_id="t1", session_id="s1"),
@@ -539,7 +539,7 @@ class TestPhase2A5ContextEngineering:
                     turn_id="t1",
                 ),
             )
-            mock_ae.assert_not_called()
+            mock_tcl.assert_not_called()
 
     def test_20_boundary_does_not_call_external_llm(self):
         """20. Context Manager does not call an external LLM merely to build context."""
@@ -714,7 +714,7 @@ class TestPhase2A5ContextEngineering:
 
     def test_28_observability_emits_context_assembled_event(self):
         """28. Context assembly emits CONTEXT_ASSEMBLED event with safe metadata."""
-        with patch("core.context.manager.emit_event") as mock_emit:
+        with patch("interaction.context.manager.emit_event") as mock_emit:
             session = SessionContext(session_id="sess_obs")
             turn = session.create_turn("What is asyncio?")
             decision = _make_decision(

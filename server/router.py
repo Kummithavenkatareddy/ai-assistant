@@ -13,11 +13,15 @@ from typing import List, Dict, Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from logs.logger import logger
-from core.events import get_system_state, audio_frames_received, vad_active
-from core.unified_input_pipeline import get_unified_pipeline
-from core.confirmation_manager import get_confirmation_manager
-from core.pending_interaction import get_pending_interaction_manager
-from execution.security.path_sanitizer import (
+from events.state import (
+    get_audio_frames_received,
+    get_system_state,
+    get_vad_active,
+)
+from interaction.input_pipeline import get_unified_pipeline
+from interaction.pending.confirmation_manager import get_confirmation_manager
+from interaction.pending.pending_interaction import get_pending_interaction_manager
+from capabilities.filesystem.path_sanitizer import (
     get_path_sanitizer,
     PathTraversalError,
     ForbiddenPathError,
@@ -28,7 +32,7 @@ from security.filesystem_policy import (
     ForbiddenResourceError,
     PermissionDeniedError,
 )
-from execution.adapters.files import FileReadTool
+from capabilities.filesystem.tools import FileReadTool
 from server.auth import verify_token
 from server.schemas import (
     HealthResponse,
@@ -68,14 +72,18 @@ def get_health(request: Request) -> HealthResponse:
     Public loopback healthcheck endpoint polled by Tauri on application startup.
     """
     uptime = time.time() - _server_start_time
+    rt = getattr(request.app.state, "runtime", None)
+    app_ready = bool(getattr(request.app.state, "execution_ready", False))
+    if rt is not None and (getattr(rt, "is_shutdown", False) or getattr(getattr(rt, "scheduler", None), "is_shutdown", False)):
+        app_ready = False
     return HealthResponse(
         status="ok",
-        execution_ready=getattr(request.app.state, "execution_ready", False),
+        execution_ready=app_ready,
         system_state=get_system_state(),
         uptime_seconds=round(uptime, 2),
         version="2.0.0",
-        vad_active=vad_active,
-        audio_frames_received=audio_frames_received,
+        vad_active=get_vad_active(),
+        audio_frames_received=get_audio_frames_received(),
     )
 
 
@@ -170,7 +178,7 @@ def resolve_approval(req: ApprovalResolutionRequest) -> ApprovalResolutionRespon
     Authoritatively records the human operator's decision (APPROVED / REJECTED)
     via the canonical Orchestrator control plane and triggers safe resumption or rejection.
     """
-    from core.orchestrator import get_orchestrator
+    from orchestration.orchestrator import get_orchestrator
 
     decision = req.decision.upper().strip()
     if decision not in ("APPROVED", "REJECTED"):
@@ -281,12 +289,15 @@ def get_telemetry() -> SystemTelemetryResponse:
     mem = psutil.virtual_memory()
     disk = psutil.disk_usage(".")
 
-    from core.task_state_store import get_task_state_store
+    from persistence.task_state_store import get_task_state_store
     store = get_task_state_store()
     active_count = len(store.get_nonterminal_canonical_tasks())
     completed_count = len(store.list_canonical_tasks(status="COMPLETED", limit=500)) + len(
         store.list_canonical_tasks(status="PARTIALLY_COMPLETED", limit=500)
     )
+
+    from events.telemetry import get_telemetry_collector
+    telemetry_snap = get_telemetry_collector().snapshot()
 
     return SystemTelemetryResponse(
         cpu_percent=psutil.cpu_percent(interval=None),
@@ -297,6 +308,7 @@ def get_telemetry() -> SystemTelemetryResponse:
         system_state=get_system_state(),
         active_tasks_count=active_count,
         completed_tasks_count=completed_count,
+        telemetry=telemetry_snap,
     )
 
 
@@ -581,7 +593,7 @@ def list_tasks(
     """
     Retrieves tasks from authoritative SQLite TaskStateStore.
     """
-    from core.task_state_store import get_task_state_store
+    from persistence.task_state_store import get_task_state_store
     store = get_task_state_store()
     c_tasks = store.list_canonical_tasks(status=status, session_id=session_id, limit=limit)
     from server.task_presentation import task_summary
@@ -593,8 +605,8 @@ def get_task_detail(task_id: str) -> TaskDetailResponse:
     """
     Returns full details for a task from TaskStateStore.
     """
-    from core.task_state_store import get_task_state_store
-    from core.orchestrator import get_orchestrator
+    from persistence.task_state_store import get_task_state_store
+    from orchestration.orchestrator import get_orchestrator
 
     store = get_task_state_store()
     t = store.get_canonical_task(task_id)
@@ -661,7 +673,7 @@ def get_task_events(
     """
     Returns persisted timeline events for a task.
     """
-    from core.task_state_store import get_task_state_store
+    from persistence.task_state_store import get_task_state_store
     store = get_task_state_store()
     raw_events = store.get_task_events(task_id, limit=limit)
     items = []
@@ -687,7 +699,7 @@ def cancel_task_endpoint(
     """
     Authoritatively cancels a task through the canonical Orchestrator.
     """
-    from core.orchestrator import get_orchestrator
+    from orchestration.orchestrator import get_orchestrator
 
     reason = req.reason if req and req.reason else "Cancelled by user via desktop UI"
     session_id = getattr(req, "session_id", None) if req else None
@@ -709,9 +721,9 @@ def cancel_task_endpoint(
 def get_agents_telemetry() -> Dict[str, Any]:
     """
     Live operational telemetry for Coordinator, Planner, Executor, Verifier and worker pool.
-    Authoritatively backed by core.orchestrator.get_agents_panel_state().
+    Authoritatively backed by orchestration.orchestrator.get_agents_panel_state().
     """
-    from core.orchestrator import get_orchestrator
+    from orchestration.orchestrator import get_orchestrator
     orch = get_orchestrator()
     return orch.get_agents_panel_state()
 
@@ -741,7 +753,7 @@ def get_filesystem_permissions() -> Dict[str, Any]:
 
     recent_audits = []
     try:
-        from core.task_state_store import get_task_state_store
+        from persistence.task_state_store import get_task_state_store
         store = get_task_state_store()
         with store._get_connection() as conn:
             rows = conn.execute(

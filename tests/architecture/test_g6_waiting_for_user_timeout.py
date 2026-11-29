@@ -17,11 +17,11 @@ from contracts.timeouts import (
     TaskExecutionDeadline,
     ConversationInactivityTimeout,
 )
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 from core.deadline_manager import DeadlineManager
-from core.pending_interaction import PendingInteractionManager, PendingInteraction
-from core.conversation_task_router import ConversationTaskRouter, RoutingClassification
-from core.task_scheduler import TaskScheduler, Task, TaskStatus
+from interaction.pending.pending_interaction import PendingInteractionManager, PendingInteraction
+from interaction.routing.pending_resolver import PendingInteractionResolver
+from orchestration.orchestrator import Orchestrator
 
 
 @pytest.fixture
@@ -40,11 +40,6 @@ def pim():
 @pytest.fixture
 def dm():
     return DeadlineManager()
-
-
-@pytest.fixture
-def router(store):
-    return ConversationTaskRouter(task_store=store)
 
 
 def test_1_task_enters_waiting_for_user_with_timestamps(store):
@@ -213,7 +208,7 @@ def test_5_expiration_clears_pending_interaction_manager_state(store, dm, pim):
     assert pim.get_active(session_id="sess_g6_5") is None
 
 
-def test_6_expired_task_cannot_be_resumed_by_stale_response(store, dm, pim, router):
+def test_6_expired_task_cannot_be_resumed_by_stale_response(store, dm, pim):
     """Req 6: Expired task cannot be resumed by a late stale response."""
     now = 40000.0
     task = CanonicalTaskState(
@@ -248,12 +243,14 @@ def test_6_expired_task_cannot_be_resumed_by_stale_response(store, dm, pim, rout
 
     assert store.get_canonical_task("task_g6_006").status == TaskStateEnum.EXPIRED.value
 
-    # 10 minutes later, user says "John Smith"
-    dec = router.route_message("John Smith", session_id="sess_g6_6")
+    # 10 minutes later, user says "John Smith" — neither PendingInteractionResolver nor TaskStateStore attaches to expired task
+    resolver = PendingInteractionResolver(pending_manager=pim)
+    dec = resolver.resolve("John Smith", session_id="sess_g6_6")
+    assert dec is None or dec.active_task_id != "task_g6_006"
 
-    # Invariant: Must NOT attach to the expired task!
-    assert dec.task_id != "task_g6_006"
-    assert dec.decision != RoutingClassification.ANSWER_PENDING_INPUT.value
+    ok, msg, reloaded = store.resume_canonical_task_from_user("task_g6_006", {"contact": "John Smith"})
+    assert ok is False
+    assert store.get_canonical_task("task_g6_006").status == TaskStateEnum.EXPIRED.value
 
 
 def test_7_explicit_cancellation_beats_timeout(store, pim):
@@ -283,15 +280,9 @@ def test_7_explicit_cancellation_beats_timeout(store, pim):
         expires_at=now + 1800.0,
     ))
 
-    # User explicitly cancels
-    sched = TaskScheduler(num_workers=0)
-    sched._tasks["task_g6_007"] = Task(
-        task_id="task_g6_007",
-        command="Download report",
-        status=TaskStatus.WAITING_FOR_CONFIRMATION,
-    )
-
-    sched.cancel_task("task_g6_007", reason="User cancelled", store=store)
+    # User explicitly cancels via canonical Orchestrator
+    orch = Orchestrator(task_store=store)
+    orch.cancel_task_detailed("task_g6_007", session_id="sess_g6_7", reason="User cancelled")
 
     cancelled_task = store.get_canonical_task("task_g6_007")
     assert cancelled_task.status == TaskStateEnum.CANCELLED.value
@@ -445,11 +436,8 @@ def test_12_existing_non_waiting_tasks_unaffected(store, dm):
     assert dm.is_user_response_expired(running_task, now=now) is False
     assert dm.check_waiting_lifecycle(running_task, now=now) == "NOT_WAITING"
 
-    # Sweep in scheduler ignores running task
-    sched = TaskScheduler()
-    with patch("core.task_state_store.get_task_state_store", return_value=store):
-        expired = sched.check_expired_waiting_tasks()
-        assert "task_g6_running" not in expired
+    # Canonical DeadlineManager ignores running task
+    assert dm.check_waiting_lifecycle(running_task, now=now) == "NOT_WAITING"
 
 
 def test_13_configuration_changes_timeout_correctly():
@@ -466,7 +454,7 @@ def test_13_configuration_changes_timeout_correctly():
 
 
 def test_14_no_uncontrolled_thread_per_waiting_task(store):
-    """Req 14: Scheduler sweep handles waiting expiration without spawning uncontrolled threads per task."""
+    """Req 14: DeadlineManager checks waiting expiration without spawning uncontrolled threads per task."""
     initial_threads = threading.active_count()
 
     # Park 10 waiting tasks
@@ -488,11 +476,17 @@ def test_14_no_uncontrolled_thread_per_waiting_task(store):
     # No additional background threads were created for waiting tasks
     assert threading.active_count() <= initial_threads + 1
 
-    # Scheduler sweep expires all 10 tasks in a single pass
-    sched = TaskScheduler()
-    with patch("core.task_state_store.get_task_state_store", return_value=store):
-        expired_ids = sched.check_expired_waiting_tasks()
-        assert len(expired_ids) == 10
-        for i in range(10):
-            assert f"task_batch_{i}" in expired_ids
-            assert store.get_canonical_task(f"task_batch_{i}").status == TaskStateEnum.EXPIRED.value
+    # Single-pass DeadlineManager expiration across all 10 tasks
+    dm = DeadlineManager()
+    expired_ids = []
+    for i in range(10):
+        tid = f"task_batch_{i}"
+        ct = store.get_canonical_task(tid)
+        if dm.check_waiting_lifecycle(ct, now=now) == "EXPIRED":
+            ok, _ = dm.handle_user_response_timeout(ct, store=store, reason="Waiting timeout")
+            if ok:
+                expired_ids.append(tid)
+    assert len(expired_ids) == 10
+    for i in range(10):
+        assert f"task_batch_{i}" in expired_ids
+        assert store.get_canonical_task(f"task_batch_{i}").status == TaskStateEnum.EXPIRED.value

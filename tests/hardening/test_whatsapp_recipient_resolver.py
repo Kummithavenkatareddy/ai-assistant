@@ -22,7 +22,7 @@ import pytest
 import logging
 from unittest.mock import MagicMock, patch
 
-from execution.drivers.whatsapp.contact_resolver import (
+from capabilities.whatsapp.contact_resolver import (
     WhatsAppSearchResult,
     WhatsAppResultType,
     ContactIdentity,
@@ -32,13 +32,116 @@ from execution.drivers.whatsapp.contact_resolver import (
     aggregate_search_results_into_identities,
     normalize_name,
 )
-from execution.drivers.whatsapp.driver import (
+from capabilities.whatsapp.driver import (
     WhatsAppAutomation,
     WhatsAppContactResolutionSession,
     ContactResolutionSessionState,
 )
-from execution.adapters.whatsapp import WhatsAppSendMessageTool
+from capabilities.whatsapp.tools import WhatsAppSendMessageTool
 from security.permission_manager import PermissionManager, RiskLevel
+
+
+def _build_canonical_whatsapp_harness(tmp_path, fake_automation, monkeypatch, proc_id: str = "proc-wa-9rc1"):
+    """Builds canonical isolated Orchestrator -> Scheduler -> ExecutionAgent -> ToolCallingLayer -> ApprovalManager -> VerifierAgent."""
+    import orchestration.orchestrator as orch_mod
+    from contracts.action_result import ActionResult
+    from interaction.pending.confirmation_manager import ConfirmationManager, reset_confirmation_manager
+    from orchestration.orchestrator import Orchestrator
+    from execution.resources.resource_manager import ResourceManager
+    from orchestration.scheduling.scheduler import DeterministicScheduler
+    from interaction.sessions.manager import reset_session_manager
+    from orchestration.task_graph.task import Task
+    from orchestration.task_graph.task_graph import TaskGraph
+    from persistence.task_state_store import TaskStateStore
+    from agents.verifier_agent import VerifierAgent
+    from execution.tools.calling_layer import ToolCallingLayer
+    from execution.tools.registry import ToolRegistry
+    from execution.verification.base import BaseVerifier
+    from execution.verification.registry import VerificationRegistry
+    from security.approval_manager import ApprovalManager, reset_approval_manager
+    from security.audit_ledger import SecurityAuditLedger
+    from security.capability import CapabilitySigner, reset_capability_signer
+
+    db_file = str(tmp_path / f"wa_{proc_id}.db")
+    monkeypatch.setenv("TESTING", "1")
+    monkeypatch.setenv("SAM_DATABASE_PATH", db_file)
+
+    store = TaskStateStore(db_path=db_file)
+    TaskStateStore.set_instance(store)
+    signer = CapabilitySigner(process_instance_id=proc_id)
+    reset_capability_signer(signer)
+    am = ApprovalManager(db_path=db_file, process_instance_id=proc_id, audit_ledger=SecurityAuditLedger())
+    reset_approval_manager(am)
+    cm = ConfirmationManager()
+    reset_confirmation_manager(cm)
+
+    rm = ResourceManager()
+    reg = ToolRegistry()
+    wa_tool = WhatsAppSendMessageTool(automation=fake_automation)
+    reg.register(wa_tool)
+    calling_layer = ToolCallingLayer(registry=reg, resource_manager=rm)
+
+    class _WhatsAppVerifier(BaseVerifier):
+        domain = "whatsapp"
+
+        def verify(self, action_result: ActionResult, context=None) -> ActionResult:
+            ok = bool(action_result.get("success"))
+            res = (
+                ActionResult.execution_success(action=action_result.action, result=action_result.data)
+                if ok
+                else ActionResult.execution_failure(action=action_result.action, error=action_result.get("error") or "failed")
+            )
+            res.verified = ok
+            res.verification_status = "VERIFIED" if ok else "FAILED"
+            return res
+
+    vreg = VerificationRegistry()
+    verifier_impl = _WhatsAppVerifier()
+    vreg.register_verifier("whatsapp", verifier_impl)
+    vreg.register_verifier("whatsapp.send_message", verifier_impl)
+    verifier = VerifierAgent(registry=vreg)
+
+    scheduler = DeterministicScheduler(tool_calling_layer=calling_layer, resource_manager=rm, max_workers=2)
+    scheduler.verifier_agent = verifier
+    from orchestration.orchestrator import set_orchestrator
+    orch = Orchestrator(scheduler=scheduler, task_store=store)
+    set_orchestrator(orch)
+    reset_session_manager()
+
+    def _plan_wa(goal: str, session_id: str = "sess_wa", request_id=None, params=None):
+        tg = TaskGraph(graph_id="plan_wa", session_id=session_id)
+        tg.add_task(Task(
+            task_id="step_wa",
+            step_id="step_wa",
+            session_id=session_id,
+            goal=goal,
+            tool_name="whatsapp.send_message",
+            tool_arguments=dict(params or {}),
+            retry_policy={"max_retries": 0},
+        ))
+        return tg
+
+    return {
+        "db_path": db_file,
+        "store": store,
+        "am": am,
+        "cm": cm,
+        "signer": signer,
+        "scheduler": scheduler,
+        "orch": orch,
+        "plan_fn": _plan_wa,
+    }
+
+
+def _wait_wa(pred, timeout=5.0):
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        val = pred()
+        if val:
+            return val
+        time.sleep(0.02)
+    return pred()
 
 
 class TestWhatsAppRecipientResolution:
@@ -155,17 +258,25 @@ class TestWhatsAppRecipientResolution:
         assert "CONTACT" in cand_types
         assert "GROUP" in cand_types
 
-    def test_a_send_message_to_group_requires_permission_confirmation(self):
+    def test_a_send_message_to_group_requires_permission_confirmation(self, tmp_path, monkeypatch):
         """
-        Test A: send message to gaand chat saying test
-        Expected:
+        Test A: send message to gaand chat saying test via canonical pipeline:
         - GROUP resolved
         - PermissionManager -> CONFIRMATION_REQUIRED
-        - No send before confirmation
+        - Durable trusted_approvals PENDING created; 0 sends before confirmation
+        - Mutated recipient/message fails claim binding
+        - Explicit rejection blocks send; explicit approval sends once & finishes VERIFIED
         """
+        import sqlite3
+        from contracts.agents.orchestration import OrchestrationRequest
+        from orchestration.orchestrator import reset_orchestrator
+        from persistence.task_state_store import TaskStateStore
+        from security.approval_manager import ApprovalAttemptBindingMismatchError, reset_approval_manager
+        from security.capability import reset_capability_signer
+        from interaction.pending.confirmation_manager import reset_confirmation_manager
+
         pm = PermissionManager()
 
-        # Step 1: Simulated search result for 'gaand chat' returning GROUP
         group_item = MagicMock()
         group_item.Name = "GAAND CHAT... 📉"
 
@@ -192,7 +303,6 @@ class TestWhatsAppRecipientResolution:
                 assert resolved.recipient_type == "GROUP"
                 assert resolved.display_name == "GAAND CHAT... 📉"
 
-        # Step 2: PermissionManager evaluation with group parameters
         perm_res = pm._evaluate_risk("whatsapp_send", {
             "contact": resolved.display_name,
             "contact_name": resolved.display_name,
@@ -203,18 +313,110 @@ class TestWhatsAppRecipientResolution:
         assert perm_res.risk == RiskLevel.CONFIRMATION_REQUIRED
         assert "requires user confirmation" in perm_res.reason
 
-        # Step 3: WhatsAppSendMessageTool rejects execution without prior confirmation
-        tool = WhatsAppSendMessageTool(automation=automation)
-        with patch.object(automation, "resolve_recipient", return_value=resolved):
-            res = tool.execute({
-                "contact_name": "gaand chat",
+        fake_adapter = MagicMock()
+        fake_adapter.resolve_recipient.return_value = resolved
+        fake_adapter.send_message.return_value = (
+            True,
+            "Message sent",
+            {"verified": True, "verification_status": "VERIFIED"},
+        )
+
+        env = _build_canonical_whatsapp_harness(tmp_path, fake_adapter, monkeypatch, proc_id="proc-test-a")
+        try:
+            orch = env["orch"]
+            store = env["store"]
+            am = env["am"]
+            group_params = {
+                "contact_name": resolved.display_name,
                 "message": "test message to group",
-                "confirmed": False
-            })
-            assert res.success is False
-            assert res.error_type == "CONFIRMATION_REQUIRED"
-            assert res.execution_status == "WAITING_FOR_CONFIRMATION"
-            assert "is a group chat — requires confirmation" in res.message
+                "recipient_type": "GROUP",
+                "is_group": True,
+            }
+
+            # 1. Submit unconfirmed GROUP task -> pauses WAITING_FOR_USER with PENDING in trusted_approvals
+            orch.plan_task_graph = lambda goal, session_id="sess_a", request_id=None: env["plan_fn"](goal, session_id, request_id, group_params)
+            orch.submit_task(OrchestrationRequest(task_id="task_group_rej", goal="Send WhatsApp", session_id="sess_a"))
+            assert _wait_wa(lambda: (t := store.get_canonical_task("task_group_rej")) and t.status == "WAITING_FOR_USER")
+            assert fake_adapter.send_message.call_count == 0
+
+            pending = am.list_pending_approvals(session_id="sess_a")
+            assert len(pending) == 1
+            conn = sqlite3.connect(env["db_path"])
+            try:
+                row = conn.execute("SELECT status, canonical_resource_id FROM trusted_approvals WHERE approval_id = ?", (pending[0]["approval_id"],)).fetchone()
+                assert row is not None and row[0] == "PENDING"
+            finally:
+                conn.close()
+
+            # 2. Mutating recipient or message fails resolution/claim binding -> 0 sends
+            bad_args = orch.resolve_approval(
+                decision="APPROVED",
+                approval_id=pending[0]["approval_id"],
+                session_id="sess_a",
+                approved_arguments={"contact_name": "EvilGroup", "message": "test message to group"},
+            )
+            assert bad_args["success"] is False
+            assert fake_adapter.send_message.call_count == 0
+
+            # 3. Rejecting blocks side effects permanently -> 0 sends
+            rej = orch.resolve_approval(decision="REJECTED", approval_id=pending[0]["approval_id"], session_id="sess_a")
+            assert rej["success"] is True and rej["status"] == "REJECTED"
+            assert _wait_wa(lambda: (t := store.get_canonical_task("task_group_rej")) and t.status in ("CANCELLED", "FAILED", "REJECTED"))
+            assert fake_adapter.send_message.call_count == 0
+
+            # 4. Fresh task with explicit APPROVED executes once and completes VERIFIED
+            orch.plan_task_graph = lambda goal, session_id="sess_a", request_id=None: env["plan_fn"](goal, session_id, request_id, group_params)
+            orch.submit_task(OrchestrationRequest(task_id="task_group_ok", goal="Send WhatsApp", session_id="sess_a"))
+            assert _wait_wa(lambda: (t := store.get_canonical_task("task_group_ok")) and t.status == "WAITING_FOR_USER")
+            pending2 = am.list_pending_approvals(session_id="sess_a")
+            assert len(pending2) == 1
+
+            # Approve original parameters first, then verify direct claim with mutated payload fails ApprovalBindingMismatchError
+            ok = orch.resolve_approval(decision="APPROVED", approval_id=pending2[0]["approval_id"], session_id="sess_a")
+            assert ok["success"] is True and ok["status"] == "APPROVED"
+            done = _wait_wa(lambda: (t := store.get_canonical_task("task_group_ok")) and t.status == "COMPLETED" and t)
+            assert done and done.status == "COMPLETED"
+            assert fake_adapter.send_message.call_count == 1
+
+            # Verify direct APPROVED-claim with mutated payload raises ApprovalBindingMismatchError & sends 0
+            orch.plan_task_graph = lambda goal, session_id="sess_a", request_id=None: env["plan_fn"](goal, session_id, request_id, group_params)
+            orch.submit_task(OrchestrationRequest(task_id="task_group_tamper", goal="Send WhatsApp", session_id="sess_a"))
+            assert _wait_wa(lambda: (t := store.get_canonical_task("task_group_tamper")) and t.status == "WAITING_FOR_USER")
+            pending3 = am.list_pending_approvals(session_id="sess_a")
+            assert len(pending3) == 1
+            assert am.record_human_decision(approval_id=pending3[0]["approval_id"], decision="APPROVED", session_id="sess_a") is True
+
+            from security.approval_manager import canonicalize_arguments, compute_payload_sha256
+            tamper_args = {
+                "contact_name": resolved.display_name,
+                "message": "tampered body",
+                "recipient_type": "GROUP",
+                "is_group": True,
+            }
+            tamper_att = store.create_execution_attempt(
+                task_id=pending3[0]["task_id"],
+                approval_id=None,
+                lease_id="lease_tamper",
+                tool_name="whatsapp.send_message",
+                operation="send_message",
+                canonical_resource_id=resolved.display_name,
+                canonical_arg_digest=compute_payload_sha256(canonicalize_arguments(tamper_args)),
+                process_instance_id=env["signer"].process_instance_id,
+            )
+            with pytest.raises(ApprovalAttemptBindingMismatchError):
+                am.claim_approval_for_attempt(
+                    attempt_id=tamper_att,
+                    approval_id=pending3[0]["approval_id"],
+                    lease_id="lease_tamper",
+                )
+            assert fake_adapter.send_message.call_count == 1
+        finally:
+            env["scheduler"].shutdown(wait=False)
+            reset_orchestrator()
+            reset_approval_manager(None)
+            reset_confirmation_manager(None)
+            reset_capability_signer(None)
+            TaskStateStore.set_instance(None)
 
     def test_b_send_message_to_existing_person_flow_unchanged(self):
         """
@@ -300,7 +502,7 @@ class TestWhatsAppRecipientResolution:
         Requirement 5: Support normalized exact/prefix matching so WhatsApp display truncation/emoji
         does not prevent resolution or fail integrity checks.
         """
-        from execution.drivers.whatsapp.contact_resolver import check_recipient_integrity
+        from capabilities.whatsapp.contact_resolver import check_recipient_integrity
 
         cand = ContactIdentity(
             display_name="GAAND CHAT...",
@@ -323,48 +525,70 @@ class TestWhatsAppRecipientResolution:
         )
         assert ok is True
 
-    def test_end_to_end_action_executor_group_confirmation(self):
+    def test_end_to_end_action_executor_group_confirmation(self, tmp_path, monkeypatch):
         """
-        Requirement 10: Group sends MUST reach PermissionManager as GROUP/is_group=True
-        and require confirmation before sending.
+        Canonical E2E group confirmation through Orchestrator -> DeterministicScheduler -> ExecutionAgent
+        -> AgentHarness -> ToolCallingLayer -> ApprovalManager -> Fake Adapter -> VerifierAgent.
         """
-        from services.action_executor import ActionExecutor
-        from execution.drivers.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
-        from core.intent_result import IntentResult
-
-        executor = ActionExecutor.__new__(ActionExecutor)
-        executor.permissions = PermissionManager()
-        executor.tts_enabled = False
-        executor._speak = MagicMock()
-
-        intent = IntentResult(
-            action="whatsapp_send",
-            parameters={"contact": "gaand chat", "message": "this is test message to group. checking safety policy"},
-            confidence=1.0,
-            target="gaand chat"
-        )
+        from contracts.agents.orchestration import OrchestrationRequest
+        from interaction.pending.confirmation_manager import reset_confirmation_manager
+        from orchestration.orchestrator import reset_orchestrator
+        from persistence.task_state_store import TaskStateStore
+        from capabilities.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
+        from security.approval_manager import reset_approval_manager
+        from security.capability import reset_capability_signer
 
         mock_resolved = ResolvedWhatsAppRecipient(
             name="GAAND CHAT... 📉",
             display_name="GAAND CHAT... 📉",
             recipient_type="GROUP",
             is_group=True,
-            status="RESOLVED"
+            status="RESOLVED",
+        )
+        fake_adapter = MagicMock()
+        fake_adapter.resolve_recipient.return_value = mock_resolved
+        fake_adapter.send_message.return_value = (
+            True,
+            "Message sent to GAAND CHAT... 📉",
+            {"verified": True, "verification_status": "VERIFIED"},
         )
 
-        with patch("execution.drivers.whatsapp.driver.WhatsAppAutomation.resolve_recipient", return_value=mock_resolved):
-            with patch("core.confirmation_manager.get_confirmation_manager") as mock_cm_fn:
-                mock_cm = MagicMock()
-                mock_cm.is_action_confirmed.return_value = False
-                mock_cm_fn.return_value = mock_cm
+        env = _build_canonical_whatsapp_harness(tmp_path, fake_adapter, monkeypatch, proc_id="proc-e2e-group")
+        try:
+            orch = env["orch"]
+            store = env["store"]
+            am = env["am"]
+            group_params = {
+                "contact_name": "GAAND CHAT... 📉",
+                "message": "this is test message to group. checking safety policy",
+                "is_group": True,
+                "recipient_type": "GROUP",
+            }
+            orch.plan_task_graph = lambda goal, session_id="sess_e2e_grp", request_id=None: env["plan_fn"](goal, session_id, request_id, group_params)
+            orch.submit_task(OrchestrationRequest(task_id="task_e2e_group", goal="Message group", session_id="sess_e2e_grp"))
 
-                result = executor.execute(intent)
+            waiting = _wait_wa(lambda: (t := store.get_canonical_task("task_e2e_group")) and t.status == "WAITING_FOR_USER" and t)
+            assert waiting and waiting.status == "WAITING_FOR_USER"
+            assert fake_adapter.send_message.call_count == 0
 
-                # The action must require confirmation and NOT proceed to delivery
-                assert result.status_string in ("waiting_user", "waiting_confirmation")
-                assert result.success is False
-                assert intent.parameters.get("is_group") is True
-                assert intent.parameters.get("recipient_type") == "GROUP"
-                assert intent.parameters.get("contact") == "GAAND CHAT... 📉"
-                mock_cm.register_confirmation.assert_called_once()
+            pending = am.list_pending_approvals(session_id="sess_e2e_grp")
+            assert len(pending) == 1
+            assert pending[0]["status"] == "PENDING"
+            assert pending[0]["canonical_resource_id"] == "GAAND CHAT... 📉"
+
+            # Explicitly approving resumes once and finishes verified
+            resumed = orch.resolve_approval(decision="APPROVED", approval_id=pending[0]["approval_id"], session_id="sess_e2e_grp")
+            assert resumed["success"] is True and resumed["status"] == "APPROVED"
+
+            completed = _wait_wa(lambda: (t := store.get_canonical_task("task_e2e_group")) and t.status == "COMPLETED" and t)
+            assert completed and completed.status == "COMPLETED"
+            assert fake_adapter.send_message.call_count == 1
+            assert am.get_approval(pending[0]["approval_id"])["status"] == "CONSUMED"
+        finally:
+            env["scheduler"].shutdown(wait=False)
+            reset_orchestrator()
+            reset_approval_manager(None)
+            reset_confirmation_manager(None)
+            reset_capability_signer(None)
+            TaskStateStore.set_instance(None)
 

@@ -5,8 +5,7 @@ import threading
 from datetime import datetime
 from typing import Optional, Dict, Any
 from logs.logger import logger
-from core.events import emit_event
-from core.goal import GoalStatus
+from events.state import emit_event
 
 class ProactiveEngine:
     """sam's Attention System. Continuously monitors system context and decides if/when to speak proactively."""
@@ -75,7 +74,7 @@ class ProactiveEngine:
 
     def can_interrupt_urgent(self) -> bool:
         """Determines if sam is allowed to interrupt the user for an urgent system alert (bypasses global cooldown)."""
-        from core.events import get_system_state, get_vad_active
+        from events.state import get_system_state, get_vad_active
         from core.request_context import is_foreground_active
 
         # 0. Foreground user request/action is currently running
@@ -101,7 +100,7 @@ class ProactiveEngine:
             
         # 4. Canonical Orchestrator / TaskStateStore has active or waiting tasks
         try:
-            from core.task_state_store import get_task_state_store
+            from persistence.task_state_store import get_task_state_store
             active_canonical = get_task_state_store().get_nonterminal_canonical_tasks()
             for ct in active_canonical:
                 ct_status = str(getattr(ct, "status", "")).upper()
@@ -117,7 +116,7 @@ class ProactiveEngine:
 
         # 4b. ConfirmationManager has pending confirmation
         try:
-            from core.confirmation_manager import get_confirmation_manager
+            from interaction.pending.confirmation_manager import get_confirmation_manager
             if get_confirmation_manager().has_pending():
                 logger.debug("[ProactiveEngine] cannot interrupt: Confirmation is pending.")
                 return False
@@ -282,7 +281,7 @@ class ProactiveEngine:
 
         history_str = ""
         try:
-            from core.conversation_manager import get_conversation_manager
+            from interaction.conversation.manager import get_conversation_manager
             conv_mgr = get_conversation_manager()
             hist = []
             for msg in conv_mgr.messages[-6:]:

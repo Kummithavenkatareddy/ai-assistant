@@ -21,9 +21,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] (%(filename)s:%(lineno)d): %(message)s")
 logger = logging.getLogger("smoke_test_g1")
 
-from core.conversation_manager import ConversationManager, get_conversation_manager
+from interaction.conversation.manager import ConversationManager, get_conversation_manager
 from core.prompt_builder import PromptBuilder
-from core.task_state_store import get_task_state_store
+from persistence.task_state_store import get_task_state_store
 from contracts.task_state import CanonicalTaskState, TaskStateEnum
 from unittest.mock import patch
 

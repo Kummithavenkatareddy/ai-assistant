@@ -44,7 +44,7 @@ from contracts.browser import (
     BrowserTaskState,
     BrowserTaskResult,
 )
-from execution.drivers.browser.dom_analyzer import DOMAnalyzer, get_dom_analyzer
+from capabilities.browser.drivers.dom_analyzer import DOMAnalyzer, get_dom_analyzer
 from capabilities.browser.generic_engine import (
     GenericBrowserEngine,
     BrowserActionPlanner,
@@ -57,8 +57,7 @@ from contracts.task_graph import (
     TaskStatus,
     WorkflowType,
 )
-from core.task_scheduler import get_task_scheduler, reset_task_scheduler
-from core.orchestrator import get_orchestrator, reset_orchestrator
+from orchestration.orchestrator import get_orchestrator, reset_orchestrator
 
 
 @pytest.fixture(autouse=True)
@@ -67,10 +66,7 @@ def clean_environment():
     from execution.tools.registry import get_tool_registry
     get_tool_registry()  # Preload registry before threads run to prevent import lock contention
     reset_orchestrator()
-    reset_task_scheduler()
-    from core.agent_pool import reset_agent_pool
-    reset_agent_pool()
-    from core.pending_interaction import get_pending_interaction_manager
+    from interaction.pending.pending_interaction import get_pending_interaction_manager
     get_pending_interaction_manager().clear()
     with patch("core.task_context_index.get_task_context_index") as mock_tci:
         mock_idx = MagicMock()
@@ -79,8 +75,6 @@ def clean_environment():
         mock_tci.return_value = mock_idx
         yield
     reset_orchestrator()
-    reset_task_scheduler()
-    reset_agent_pool()
     get_pending_interaction_manager().clear()
 
 
@@ -361,13 +355,19 @@ def test_15_browser_cancellation(engine):
 # 16. Browser resource locking
 # ==============================================================================
 def test_16_browser_resource_locking():
-    scheduler = get_task_scheduler()
-    lock = scheduler.get_resource_lock("BROWSER")
-    assert lock.acquire("task_test_1") is True
-    assert lock.acquire("task_test_2") is False
-    lock.release("task_test_1")
-    assert lock.acquire("task_test_2") is True
-    lock.release("task_test_2")
+    from execution.resources.resource_manager import ResourceManager, ResourceTimeoutError
+    import pytest
+
+    ResourceManager.reset()
+    rm = ResourceManager.get_instance()
+    grant1 = rm.acquire(task_id="task_test_1", resource_ids="BROWSER", owner_id="task_test_1")
+    assert grant1.is_active is True
+    with pytest.raises(ResourceTimeoutError):
+        rm.acquire(task_id="task_test_2", resource_ids="BROWSER", owner_id="task_test_2", timeout=0.05)
+    rm.release(grant1)
+    grant2 = rm.acquire(task_id="task_test_2", resource_ids="BROWSER", owner_id="task_test_2")
+    assert grant2.is_active is True
+    rm.release(grant2)
 
 
 # ==============================================================================
@@ -586,7 +586,6 @@ def test_scenario_e_compound_taskgraph():
     Verifies TaskGraph dependencies and Scheduler rules remain authoritative.
     """
     reset_orchestrator()
-    reset_task_scheduler()
     orch = get_orchestrator()
 
     t_browser_a = TaskNode(

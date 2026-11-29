@@ -55,7 +55,7 @@ def main() -> None:
     logger.info(f"[PROCESS] PID={pid} PARENT_PID={parent_pid}")
     logger.info(f"[MAIN] PID={pid}")
     logger.info(f"[MAIN] THREAD={threading.current_thread().name}")
-    from core.task_state_store import get_canonical_database_path
+    from persistence.task_state_store import get_canonical_database_path
     from logs.logger import get_canonical_log_dir
     logger.info(
         f"[ENVIRONMENT] SAM_DATA_DIR={os.environ.get('SAM_DATA_DIR', '(repo)')} "
@@ -63,13 +63,13 @@ def main() -> None:
         f"DATABASE={get_canonical_database_path()}"
     )
     if "--setup-local-conversation-model" in sys.argv:
-        from services.voice.local_conversation_runtime import get_local_conversation_runtime
+        from interaction.voice.local_conversation_runtime import get_local_conversation_runtime
         runtime = get_local_conversation_runtime()
         success = runtime.setup_model()
         sys.exit(0 if success else 1)
 
     if "--conversation-model-smoke-test" in sys.argv:
-        from services.voice.local_conversation_runtime import get_local_conversation_runtime
+        from interaction.voice.local_conversation_runtime import get_local_conversation_runtime
         runtime = get_local_conversation_runtime()
         out = runtime.smoke_test()
         print(out)
@@ -148,14 +148,14 @@ def main() -> None:
             logger.info("[SAM_SHUTDOWN] STEP=2_STOP_WAKE_DETECTION")
             logger.info("[SAM_SHUTDOWN] STEP=3_STOP_MICROPHONE")
             try:
-                from pipelines.voice.speech_input_runtime import get_speech_input_runtime
+                from interaction.voice.speech_input import get_speech_input_runtime
                 get_speech_input_runtime().shutdown()
             except Exception:
                 pass
 
             logger.info("[SAM_SHUTDOWN] STEP=4_FINISH_STOP_TTS")
             try:
-                from pipelines.voice.tts_runtime import get_tts_runtime
+                from interaction.voice.tts import get_tts_runtime
                 get_tts_runtime().shutdown()
             except Exception:
                 pass

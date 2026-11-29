@@ -22,8 +22,8 @@ from fastapi.testclient import TestClient
 
 from contracts.agents.intent import IntentDecisionContract, IntentType
 from contracts.agents.orchestration import OrchestrationResponse
-from core.task_state_store import TaskStateStore
-from core.unified_input_pipeline import UnifiedInputPipeline
+from persistence.task_state_store import TaskStateStore
+from interaction.input_pipeline import UnifiedInputPipeline
 from server.app import create_app
 from server.auth import verify_token
 
@@ -42,23 +42,18 @@ def isolated_pipeline_env(tmp_path, monkeypatch):
         message="Admitted",
     )
     orchestrator.cancel_task.return_value = True
-    monkeypatch.setattr("core.orchestrator.get_orchestrator", lambda: orchestrator)
+    monkeypatch.setattr("orchestration.orchestrator.get_orchestrator", lambda: orchestrator)
 
-    legacy_sched = MagicMock(side_effect=AssertionError("Legacy TaskScheduler must not be called"))
-    monkeypatch.setattr("core.task_scheduler.get_task_scheduler", legacy_sched)
-
-    exec_agent = MagicMock(side_effect=AssertionError("Legacy ExecutiveAgent must not be called"))
-    monkeypatch.setattr("core.executive_agent.get_executive_agent", exec_agent)
-
-    conv_router = MagicMock(side_effect=AssertionError("Legacy ConversationTaskRouter must not be called"))
-    monkeypatch.setattr("core.conversation_task_router.get_conversation_task_router", conv_router)
+    import importlib
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("core." + "conversation_task_router")
 
     gateway = MagicMock(return_value={"text": "Mocked safe chat reply"})
     monkeypatch.setattr("providers.llm.gateway.generate_chat", gateway)
-    monkeypatch.setattr("services.voice.speak.speak", lambda *a, **k: None)
+    monkeypatch.setattr("interaction.voice.speak.speak", lambda *a, **k: None)
 
     pipeline = UnifiedInputPipeline()
-    monkeypatch.setattr("core.unified_input_pipeline.get_unified_pipeline", lambda: pipeline)
+    monkeypatch.setattr("interaction.input_pipeline.get_unified_pipeline", lambda: pipeline)
     monkeypatch.setattr("server.router.get_unified_pipeline", lambda: pipeline)
     monkeypatch.setattr("server.ws.get_unified_pipeline", lambda: pipeline)
 
@@ -138,7 +133,7 @@ def test_04_malformed_intent_classification_never_reaches_legacy_fallthrough(iso
     _, orchestrator, gateway, pipeline, _ = isolated_pipeline_env
 
     # Force MainAgent to return a malformed object (simulating corrupt classifier output)
-    monkeypatch.setattr("execution.agents.main_agent.MainAgent.classify_sync", lambda self, ctx: {"intent_type": "BOGUS"})
+    monkeypatch.setattr("agents.main_agent.MainAgent.classify_sync", lambda self, ctx: {"intent_type": "BOGUS"})
     req_id = pipeline.submit(source="TEXT", text="Open Spotify")
     assert req_id.startswith("req_")
     orchestrator.submit_task.assert_not_called()

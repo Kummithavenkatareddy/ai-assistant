@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import time
 import urllib.parse
-from core.models import ActionResult
+from contracts.action_result import ActionResult
 from capabilities.browser.search.website_adapter import WebsiteAdapter
-from execution.drivers.browser.chrome.chrome_controller import ChromeController
+from capabilities.browser.drivers.chrome.chrome_controller import ChromeController
 
 
 class AmazonAdapter(WebsiteAdapter):

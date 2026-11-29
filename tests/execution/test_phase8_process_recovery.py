@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 from security.approval_manager import ApprovalManager
 from security.audit_ledger import SecurityAuditLedger
 
@@ -21,7 +21,7 @@ CHILD = '''
 import grpc
 import sys, time
 from pathlib import Path
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 db, state, ready, action = sys.argv[1:]
 store = TaskStateStore(db)
 store.create_execution_attempt(task_id='task', tool_name='synthetic', operation='write',

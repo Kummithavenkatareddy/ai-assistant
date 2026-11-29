@@ -4,13 +4,13 @@ Verifier Agent Interface for Sam V2.
 
 from __future__ import annotations
 from abc import ABC, abstractmethod
-from typing import Optional, Dict, Any, TYPE_CHECKING
+from typing import Optional, Dict, Any
 from contracts.action_result import ActionResult
-
-if TYPE_CHECKING:
-    from core.task_graph.task import Task
-    from core.session.context import TaskContext
-    from core.cancellation.token import CancellationToken
+from contracts.protocols import (
+    CancellationTokenProtocol,
+    TaskContextProtocol,
+    TaskProtocol,
+)
 
 
 class IVerifier(ABC):
@@ -26,10 +26,10 @@ class IVerifier(ABC):
     @abstractmethod
     def verify_task(
         self,
-        task: Task,
+        task: TaskProtocol,
         result: ActionResult,
-        context: TaskContext,
-        cancellation_token: Optional[CancellationToken] = None,
+        context: TaskContextProtocol,
+        cancellation_token: Optional[CancellationTokenProtocol] = None,
     ) -> ActionResult:
         """
         Verify that a task's post-conditions have been satisfied.
@@ -40,9 +40,9 @@ class IVerifier(ABC):
     @abstractmethod
     def assess_recovery(
         self,
-        task: Task,
+        task: TaskProtocol,
         failed_result: ActionResult,
-        context: TaskContext,
+        context: TaskContextProtocol,
     ) -> Dict[str, Any]:
         """
         Analyze a failure to determine if it is transient (safe to retry), structural (requires replanning),

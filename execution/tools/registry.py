@@ -3,9 +3,10 @@ Canonical Tool Registry for Sam V2.
 Migrated to execution/tools/registry.py during Phase E7.
 """
 
+import importlib
 import threading
-from typing import Dict, List, Optional
-from contracts.tool import BaseTool
+from typing import Callable, Dict, List, Optional
+from execution.tools.base import BaseTool
 from contracts.schemas import ToolSchema
 
 
@@ -32,9 +33,11 @@ class ToolRegistry:
     and schema extraction for planning and execution.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, wire_global_defaults: bool = True) -> None:
         self._tools: Dict[str, BaseTool] = {}
         self._lock = threading.RLock()
+        if wire_global_defaults:
+            _wire_approval_defaults_bridge()
 
     def register(self, tool: BaseTool, overwrite: bool = False) -> None:
         """
@@ -83,6 +86,7 @@ class ToolRegistry:
         "spotify_pause": "spotify.shortcut",
         "spotify_resume": "spotify.shortcut",
         "browser_open": "browser.open",
+        "perform_web_task": "browser.perform_web_task",
         "browser_search": "browser.search",
         "browser_click": "browser.click",
         "click_element": "browser.click",
@@ -157,6 +161,22 @@ class ToolRegistry:
 
 _DEFAULT_REGISTRY: Optional[ToolRegistry] = None
 _REGISTRY_LOCK = threading.RLock()
+_TOOL_REGISTRY_FACTORY: Optional[Callable[[], ToolRegistry]] = None
+
+
+def register_tool_registry_factory(factory: Optional[Callable[[], ToolRegistry]]) -> None:
+    """Registers the canonical capability tool-registry factory (owned by bootstrap/)."""
+    global _TOOL_REGISTRY_FACTORY
+    with _REGISTRY_LOCK:
+        _TOOL_REGISTRY_FACTORY = factory
+
+
+def _resolve_default_registry_factory() -> Callable[[], ToolRegistry]:
+    if _TOOL_REGISTRY_FACTORY is not None:
+        return _TOOL_REGISTRY_FACTORY
+    # Late dynamic fallback for standalone tests that invoke get_tool_registry() before bootstrap.
+    cap_mod = importlib.import_module("bootstrap.capabilities")
+    return cap_mod.create_default_tool_registry
 
 
 def get_tool_registry() -> ToolRegistry:
@@ -167,9 +187,59 @@ def get_tool_registry() -> ToolRegistry:
     global _DEFAULT_REGISTRY
     with _REGISTRY_LOCK:
         if _DEFAULT_REGISTRY is None:
-            from execution.tools.builtins import create_default_tool_registry
-            _DEFAULT_REGISTRY = create_default_tool_registry()
+            _DEFAULT_REGISTRY = _resolve_default_registry_factory()()
         return _DEFAULT_REGISTRY
+
+
+def create_default_tool_registry_via_factory(*, wire_global_defaults: bool = True) -> ToolRegistry:
+    """Build a fresh ToolRegistry via the registered bootstrap capability factory."""
+    return _resolve_default_registry_factory()(wire_global_defaults=wire_global_defaults)
+
+
+def build_tool_defaults_resolver(registry: ToolRegistry):
+    """Return a runtime-local callable resolving default parameters from ``registry``."""
+    def _resolve(tool_name: str) -> Dict[str, object]:
+        tool = registry.get(tool_name)
+        if tool is None or getattr(tool, "input_schema", None) is None:
+            return {}
+        return {
+            p_name: p_def.default
+            for p_name, p_def in (tool.input_schema.parameters or {}).items()
+            if getattr(p_def, "default", None) is not None
+        }
+    return _resolve
+
+
+def _resolve_tool_schema_defaults(tool_name: str) -> Dict[str, object]:
+    """Return omitted optional parameter defaults from the active or default ToolRegistry."""
+    reg = _DEFAULT_REGISTRY
+    tool = reg.get(tool_name) if reg is not None else None
+    if tool is None:
+        tool = _resolve_default_registry_factory()().get(tool_name)
+    if tool is None or getattr(tool, "input_schema", None) is None:
+        return {}
+    return {
+        p_name: p_def.default
+        for p_name, p_def in (tool.input_schema.parameters or {}).items()
+        if getattr(p_def, "default", None) is not None
+    }
+
+
+def _wire_approval_defaults_bridge() -> None:
+    """Expose registry schema defaults to ApprovalManager without importing execution in security/."""
+    try:
+        from security.approval_manager import register_tool_defaults_resolver
+        register_tool_defaults_resolver(_resolve_tool_schema_defaults)
+    except Exception:
+        pass
+
+
+def set_tool_registry(registry: Optional[ToolRegistry]) -> None:
+    """Binds or clears the process-wide ToolRegistry singleton (used by bootstrap)."""
+    global _DEFAULT_REGISTRY
+    with _REGISTRY_LOCK:
+        _DEFAULT_REGISTRY = registry
+        _wire_approval_defaults_bridge()
 
 
 def reset_tool_registry() -> None:
@@ -185,5 +255,9 @@ __all__ = [
     "DuplicateToolError",
     "ToolNotFoundError",
     "get_tool_registry",
+    "create_default_tool_registry_via_factory",
+    "register_tool_registry_factory",
+    "build_tool_defaults_resolver",
+    "set_tool_registry",
     "reset_tool_registry",
 ]

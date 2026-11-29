@@ -157,6 +157,7 @@ class SystemTelemetryResponse(BaseModel):
     system_state: str
     active_tasks_count: int
     completed_tasks_count: int
+    telemetry: Dict[str, Any] = Field(default_factory=dict)
 
 
 class WebSocketMessage(BaseModel):

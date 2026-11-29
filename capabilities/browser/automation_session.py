@@ -23,8 +23,8 @@ from contracts.browser import (
     PageInteractionMode,
     BrowserActionResult,
 )
-from execution.drivers.browser.chrome_cdp_manager import BrowserSessionState
-from execution.drivers.browser.dom_overlay import BrowserDOMOverlay, OverlayState, get_dom_overlay
+from capabilities.browser.drivers.chrome_cdp_manager import BrowserSessionState
+from capabilities.browser.drivers.dom_overlay import BrowserDOMOverlay, OverlayState, get_dom_overlay
 
 
 class BrowserAutomationSession:

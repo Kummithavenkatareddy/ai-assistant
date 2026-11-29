@@ -83,7 +83,7 @@ class RealBrowserObservationProvider(BrowserObservationProvider):
         if session is not None:
             active_page = session.get_active_page()
             if active_page is not None and hasattr(active_page, "content") and callable(active_page.content):
-                from execution.drivers.browser.controller import BrowserController
+                from capabilities.browser.drivers.controller import BrowserController
                 ctrl = BrowserController.get()
                 def _extract_session_page():
                     try:
@@ -96,7 +96,7 @@ class RealBrowserObservationProvider(BrowserObservationProvider):
                     return html, url, title
 
         # 2. Inspect active page from global BrowserController
-        from execution.drivers.browser.controller import BrowserController
+        from capabilities.browser.drivers.controller import BrowserController
         controller = BrowserController.get()
         if controller._context is not None or getattr(controller, "_started", False):
             active_tab_id = getattr(context, "active_tab_id", None) if context else None

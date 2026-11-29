@@ -29,7 +29,7 @@ from contracts.task_state import (
     CANONICAL_TO_APPROVAL_STATUS_MAP,
     STATE_OWNERSHIP_MATRIX,
 )
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 
 
 @pytest.fixture

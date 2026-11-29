@@ -79,6 +79,7 @@ class FinalTaskResult(BaseModel):
     summary: str = Field(..., description="User-facing concise summary of the outcome")
     completed_steps: List[str] = Field(default_factory=list, description="IDs of steps successfully executed")
     failed_steps: List[str] = Field(default_factory=list, description="IDs of steps that failed")
+    verified_artifacts: List[Dict[str, Any]] = Field(default_factory=list, description="Structured artifacts verified for completed steps")
     verification_summary: Dict[str, Any] = Field(
         default_factory=dict,
         description="Summary of verification evaluations (verified count, failed count, skipped count)"

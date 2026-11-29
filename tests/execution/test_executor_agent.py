@@ -57,7 +57,7 @@ from contracts.agents.execution import (
 )
 from contracts.action_result import ActionResult, ExecutionStatus
 from contracts.schemas import ToolSchema, ToolParameter, PermissionLevel
-from contracts.tool import BaseTool
+from execution.tools.base import BaseTool
 from contracts.action_schema import (
     UnknownToolError,
     UnknownOperationError,
@@ -68,19 +68,19 @@ from contracts.action_schema import (
 )
 from contracts.task_state import FailureClassification
 from core.cancellation.token import CancellationToken
-from core.session.context import TaskContext
-from core.resources.resource_manager import ResourceManager
-from core.resources.resource import LockMode
+from interaction.sessions.context import TaskContext
+from execution.resources.resource_manager import ResourceManager
+from execution.resources.resource import LockMode
 from execution.tools.registry import ToolRegistry
 from execution.tools.calling_layer import ToolCallingLayer
-from execution.agents.execution_agent import (
+from agents.execution_agent import (
     ExecutionAgent,
     PydanticAIExecutionAgent,
     ExecutorContext,
     ToolSelectionProposal,
     EXECUTOR_SYSTEM_PROMPT,
 )
-from execution.agents.verifier_agent import VerifierAgent
+from agents.verifier_agent import VerifierAgent
 from security.capability import CapabilitySigner, ExecutionCapability
 from security.approval_manager import SecurityViolationError, canonicalize_arguments, compute_payload_sha256
 

@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 from server.app import create_app
 from server.auth import set_session_token
-from core.task_state_store import TaskStateStore, get_task_state_store
+from persistence.task_state_store import TaskStateStore, get_task_state_store
 from contracts.task_state import CanonicalTaskState, TaskStateEnum
 
 
@@ -152,15 +152,14 @@ def test_cancel_task_endpoint(client, isolated_task_store):
     )
     isolated_task_store.save_canonical_task(task)
 
-    with patch("core.task_scheduler.get_task_scheduler", side_effect=AssertionError("Legacy TaskScheduler must not be called")):
-        payload = {"task_id": "task_cancel_target", "reason": "Operator abort"}
-        res = client.post("/api/tasks/task_cancel_target/cancel", json=payload)
-        assert res.status_code == 200
-        data = res.json()
-        assert data["task_id"] == "task_cancel_target"
-        assert data["success"] is True
-        assert data["status"] == "CANCELLED"
-        persisted = isolated_task_store.get_canonical_task("task_cancel_target")
-        assert persisted is not None
-        assert persisted.status == "CANCELLED"
+    payload = {"task_id": "task_cancel_target", "reason": "Operator abort"}
+    res = client.post("/api/tasks/task_cancel_target/cancel", json=payload)
+    assert res.status_code == 200
+    data = res.json()
+    assert data["task_id"] == "task_cancel_target"
+    assert data["success"] is True
+    assert data["status"] == "CANCELLED"
+    persisted = isolated_task_store.get_canonical_task("task_cancel_target")
+    assert persisted is not None
+    assert persisted.status == "CANCELLED"
 

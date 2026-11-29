@@ -6,7 +6,7 @@ Verifies foreign-key integrity, atomic BEGIN IMMEDIATE transitions, and failure 
 import os
 import tempfile
 import pytest
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 
 
 @pytest.fixture

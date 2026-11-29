@@ -22,7 +22,7 @@ from services.audio.audio_lock import acquire_microphone_lock, release_microphon
 from services.audio.audio_utils import AudioDeviceManager, validate_audio_device
 
 from services.audio.pyaudio_compat import pyaudio
-from core.events import emit_event
+from events.state import emit_event
 
 
 class AudioInputRuntime:
@@ -162,7 +162,7 @@ class AudioInputRuntime:
         if now - self._last_level_emit >= 0.05:
             self._last_level_emit = now
             try:
-                from core.events import get_vad_active
+                from events.state import get_vad_active
                 is_speech = bool(rms > 0.025 or get_vad_active())
                 norm_level = min(1.0, float(rms * 4.5))
                 emit_event("AUDIO_LEVEL", {
@@ -365,7 +365,7 @@ class AudioInputRuntime:
             if now - self._last_level_emit >= 0.05:
                 self._last_level_emit = now
                 try:
-                    from core.events import get_vad_active
+                    from events.state import get_vad_active
                     is_speech = bool(rms > 0.025 or get_vad_active())
                     norm_level = min(1.0, float(rms * 4.5))
                     emit_event("AUDIO_LEVEL", {

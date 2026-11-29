@@ -15,9 +15,9 @@ import pytest
 from unittest.mock import MagicMock, patch
 
 from contracts.agents.intent import IntentDecisionContract, IntentType
-from core.unified_input_pipeline import UnifiedInputPipeline
-from core.task_state_store import TaskStateStore
-from core.session.manager import SessionManager, get_session_manager
+from interaction.input_pipeline import UnifiedInputPipeline
+from persistence.task_state_store import TaskStateStore
+from interaction.sessions.manager import SessionManager, get_session_manager
 
 
 @pytest.fixture
@@ -30,11 +30,11 @@ def test_chat_fast_path_bypasses_task_creation_and_planning(clean_pipeline):
     """Knowledge question must not insert tasks, invoke planner, or invoke verifier."""
     user_query = "What is the difference between RAM and ROM?"
 
-    with patch("core.task_state_store.TaskStateStore.record_task_created") as mock_create_task, \
-         patch("core.orchestrator.Orchestrator.process_turn") as mock_orchestrator, \
-         patch("core.planner.planner.Planner.plan") as mock_planner, \
-         patch("execution.agents.execution_agent.ExecutionAgent.prepare_execution_request") as mock_executor, \
-         patch("execution.agents.verifier_agent.VerifierAgent.verify") as mock_verifier, \
+    with patch("persistence.task_state_store.TaskStateStore.record_task_created") as mock_create_task, \
+         patch("orchestration.orchestrator.Orchestrator.submit_task") as mock_orchestrator, \
+         patch("orchestration.planning.planner.Planner.plan") as mock_planner, \
+         patch("agents.execution_agent.ExecutionAgent.prepare_execution_request") as mock_executor, \
+         patch("agents.verifier_agent.VerifierAgent.verify") as mock_verifier, \
          patch("providers.llm.gateway.generate_chat", return_value={"text": "RAM is volatile, ROM is non-volatile."}) as mock_llm:
 
         req_id = clean_pipeline.submit(
@@ -63,9 +63,9 @@ def test_explanation_request_fast_path(clean_pipeline):
     """'Explain how TCP works' must route to CHAT and bypass task scheduling."""
     user_query = "Explain how TCP works"
 
-    with patch("core.task_state_store.TaskStateStore.record_task_created") as mock_create_task, \
-         patch("core.orchestrator.Orchestrator.process_turn") as mock_orchestrator, \
-         patch("core.planner.planner.Planner.plan") as mock_planner, \
+    with patch("persistence.task_state_store.TaskStateStore.record_task_created") as mock_create_task, \
+         patch("orchestration.orchestrator.Orchestrator.submit_task") as mock_orchestrator, \
+         patch("orchestration.planning.planner.Planner.plan") as mock_planner, \
          patch("providers.llm.gateway.generate_chat", return_value={"text": "TCP is a connection-oriented protocol."}) as mock_llm:
 
         req_id = clean_pipeline.submit(
@@ -84,9 +84,9 @@ def test_chit_chat_fast_path(clean_pipeline):
     """Greetings and jokes must route directly to conversational fast-path."""
     user_query = "Tell me a joke"
 
-    with patch("core.task_state_store.TaskStateStore.record_task_created") as mock_create_task, \
-         patch("core.orchestrator.Orchestrator.process_turn") as mock_orchestrator, \
-         patch("core.planner.planner.Planner.plan") as mock_planner, \
+    with patch("persistence.task_state_store.TaskStateStore.record_task_created") as mock_create_task, \
+         patch("orchestration.orchestrator.Orchestrator.submit_task") as mock_orchestrator, \
+         patch("orchestration.planning.planner.Planner.plan") as mock_planner, \
          patch("providers.llm.gateway.generate_chat", return_value={"text": "Why do programmers prefer dark mode? Because light attracts bugs!"}) as mock_llm:
 
         clean_pipeline.submit(

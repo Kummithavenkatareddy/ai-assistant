@@ -15,7 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 import psutil
 
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 
 
 def main():

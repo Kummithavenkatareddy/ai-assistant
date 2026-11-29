@@ -11,20 +11,20 @@ import time
 import pytest
 from pathlib import Path
 
-from execution.security.path_sanitizer import (
+from capabilities.filesystem.path_sanitizer import (
     PathSanitizer,
     PathTraversalError,
     ForbiddenPathError,
     get_path_sanitizer,
     PROTECTED_SYSTEM_PATHS,
 )
-from execution.adapters.files import (
+from capabilities.filesystem.tools import (
     FileListTool,
     FileReadTool,
     FileWriteTool,
     FileDeleteTool,
 )
-from execution.drivers.desktop.terminal_actions import (
+from capabilities.terminal.driver import (
     execute_command,
     kill_process_tree,
 )

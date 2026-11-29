@@ -16,11 +16,11 @@ from typing import Dict, Any, Optional
 
 from contracts.action_result import ActionResult, ExecutionStatus, VerificationStatus
 from contracts.schemas import PermissionLevel, ToolSchema, ToolParameter
-from contracts.tool import BaseTool
-from core.session.context import TaskContext
+from execution.tools.base import BaseTool
+from interaction.sessions.context import TaskContext
 from execution.tools.calling_layer import ToolCallingLayer, validate_caller_security
 from execution.tools.registry import ToolRegistry
-from execution.tools.request import ToolCallRequest
+from contracts.action_schema import ToolCallRequest
 from security.approval_manager import SecurityViolationError
 
 

@@ -28,7 +28,7 @@ import json
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
 
-from execution.drivers.browser.chrome_cdp_manager import (
+from capabilities.browser.drivers.chrome_cdp_manager import (
     BrowserMode,
     BrowserSessionState,
     ChromeCDPSessionManager,
@@ -41,13 +41,13 @@ from execution.drivers.browser.chrome_cdp_manager import (
     is_cdp_available,
     CDP_ENDPOINT,
 )
-from execution.drivers.browser.dom_overlay import (
+from capabilities.browser.drivers.dom_overlay import (
     BrowserDOMOverlay,
     OverlayState,
     _build_overlay_js,
     _remove_overlay_js,
 )
-from execution.drivers.browser.dom_analyzer import DOMAnalyzer, SAM_OVERLAY_ATTR
+from capabilities.browser.drivers.dom_analyzer import DOMAnalyzer, SAM_OVERLAY_ATTR
 from capabilities.browser.automation_session import (
     BrowserAutomationSession,
     BrowserAutomationSessionRegistry,
@@ -115,10 +115,10 @@ class TestCaseA_ChromeWithCDP:
         mock_browser = _make_mock_browser(contexts=[_make_mock_context()])
 
         with patch(
-            "execution.drivers.browser.chrome_cdp_manager._probe_cdp",
+            "capabilities.browser.drivers.chrome_cdp_manager._probe_cdp",
             return_value=[{"type": "page", "url": "https://www.abhibus.com/", "id": "t1"}],
         ), patch(
-            "execution.drivers.browser.chrome_cdp_manager._get_cdp_version",
+            "capabilities.browser.drivers.chrome_cdp_manager._get_cdp_version",
             return_value={"Browser": "Chrome/120"},
         ):
             manager = ChromeCDPSessionManager(cdp_endpoint="http://localhost:9222")
@@ -141,7 +141,7 @@ class TestCaseA_ChromeWithCDP:
     async def test_does_not_call_chromium_launch_when_cdp_available(self):
         """CRITICAL: chromium.launch() must never be called when CDP is present."""
         with patch(
-            "execution.drivers.browser.chrome_cdp_manager._probe_cdp",
+            "capabilities.browser.drivers.chrome_cdp_manager._probe_cdp",
             return_value=[{"type": "page", "url": "about:blank", "id": "t1"}],
         ):
             manager = ChromeCDPSessionManager()
@@ -176,16 +176,16 @@ class TestCaseB_ChromeRunningNoCDP:
         """When CDP probe fails and Chrome is already running, we must NOT launch a second browser."""
         launch_called = []
         with patch(
-            "execution.drivers.browser.chrome_cdp_manager._probe_cdp",
+            "capabilities.browser.drivers.chrome_cdp_manager._probe_cdp",
             return_value=None,
         ), patch(
-            "execution.drivers.browser.chrome_cdp_manager._is_chrome_running",
+            "capabilities.browser.drivers.chrome_cdp_manager._is_chrome_running",
             return_value=True,
         ), patch(
-            "execution.drivers.browser.chrome_cdp_manager._discover_active_profile",
+            "capabilities.browser.drivers.chrome_cdp_manager._discover_active_profile",
             return_value="Default",
         ), patch(
-            "execution.drivers.browser.chrome_cdp_manager._launch_chrome_with_cdp",
+            "capabilities.browser.drivers.chrome_cdp_manager._launch_chrome_with_cdp",
             side_effect=lambda **kw: launch_called.append(True),
         ):
             manager = ChromeCDPSessionManager()
@@ -200,16 +200,16 @@ class TestCaseB_ChromeRunningNoCDP:
     async def test_no_cdp_and_launch_fails_returns_false(self):
         """If CDP unavailable and Chrome cannot be launched, return False (not a separate browser)."""
         with patch(
-            "execution.drivers.browser.chrome_cdp_manager._probe_cdp",
+            "capabilities.browser.drivers.chrome_cdp_manager._probe_cdp",
             return_value=None,
         ), patch(
-            "execution.drivers.browser.chrome_cdp_manager._is_chrome_running",
+            "capabilities.browser.drivers.chrome_cdp_manager._is_chrome_running",
             return_value=True,
         ), patch(
-            "execution.drivers.browser.chrome_cdp_manager._discover_active_profile",
+            "capabilities.browser.drivers.chrome_cdp_manager._discover_active_profile",
             return_value="Default",
         ), patch(
-            "execution.drivers.browser.chrome_cdp_manager._launch_chrome_with_cdp",
+            "capabilities.browser.drivers.chrome_cdp_manager._launch_chrome_with_cdp",
             return_value=False,  # Chrome launch failed
         ):
             manager = ChromeCDPSessionManager()
@@ -230,16 +230,16 @@ class TestCaseC_ChromeNotRunning:
     async def test_launches_chrome_with_cdp_when_not_running(self):
         """Chrome not running: launch user's Chrome (not Playwright Chromium)."""
         with patch(
-            "execution.drivers.browser.chrome_cdp_manager._probe_cdp",
+            "capabilities.browser.drivers.chrome_cdp_manager._probe_cdp",
             side_effect=[None, [{"type": "page", "id": "t1"}]],
         ), patch(
-            "execution.drivers.browser.chrome_cdp_manager._is_chrome_running",
+            "capabilities.browser.drivers.chrome_cdp_manager._is_chrome_running",
             return_value=False,
         ), patch(
-            "execution.drivers.browser.chrome_cdp_manager._discover_active_profile",
+            "capabilities.browser.drivers.chrome_cdp_manager._discover_active_profile",
             return_value="Profile 1",
         ) as mock_launch, patch(
-            "execution.drivers.browser.chrome_cdp_manager._launch_chrome_with_cdp",
+            "capabilities.browser.drivers.chrome_cdp_manager._launch_chrome_with_cdp",
             return_value=True,
         ) as mock_launch_cdp:
             manager = ChromeCDPSessionManager()
@@ -270,14 +270,13 @@ class TestProfilePreservation:
     def test_discover_active_profile_prefers_persisted_preference(self):
         """Profile discovery prefers saved preference over Local State."""
         with patch(
-            "execution.drivers.browser.chrome_cdp_manager.ChromeProfileManager",
-            create=True,
+            "capabilities.browser.drivers.chrome.chrome_profile_manager.ChromeProfileManager",
         ) as mock_pm_cls:
             mock_pm = MagicMock()
             mock_pm.get_default_profile.return_value = "Profile 2"
             mock_pm_cls.return_value = mock_pm
 
-            from execution.drivers.browser.chrome_cdp_manager import _discover_active_profile
+            from capabilities.browser.drivers.chrome_cdp_manager import _discover_active_profile
             result = _discover_active_profile()
             # Should prefer persisted pref
             assert result in ("Profile 2", "Default")  # 'Default' if profile mgr not importable
@@ -286,10 +285,10 @@ class TestProfilePreservation:
     async def test_session_tracks_profile_id(self):
         """Session must track the profile_id, not just the window title."""
         with patch(
-            "execution.drivers.browser.chrome_cdp_manager._probe_cdp",
+            "capabilities.browser.drivers.chrome_cdp_manager._probe_cdp",
             return_value=[{"type": "page", "id": "t1"}],
         ), patch(
-            "execution.drivers.browser.chrome_cdp_manager._get_cdp_version",
+            "capabilities.browser.drivers.chrome_cdp_manager._get_cdp_version",
             return_value={"Browser": "Chrome/120"},
         ):
             manager = ChromeCDPSessionManager()
@@ -439,16 +438,16 @@ class TestBrowserRestart:
 
         # First probe returns None (connection dropped), then succeeds
         with patch(
-            "execution.drivers.browser.chrome_cdp_manager._probe_cdp",
+            "capabilities.browser.drivers.chrome_cdp_manager._probe_cdp",
             side_effect=[None, [{"type": "page", "id": "t1"}]],
         ), patch(
-            "execution.drivers.browser.chrome_cdp_manager._is_chrome_running",
+            "capabilities.browser.drivers.chrome_cdp_manager._is_chrome_running",
             return_value=True,
         ), patch(
-            "execution.drivers.browser.chrome_cdp_manager._discover_active_profile",
+            "capabilities.browser.drivers.chrome_cdp_manager._discover_active_profile",
             return_value="Default",
         ), patch(
-            "execution.drivers.browser.chrome_cdp_manager._launch_chrome_with_cdp",
+            "capabilities.browser.drivers.chrome_cdp_manager._launch_chrome_with_cdp",
             return_value=True,
         ):
             async def _fake_connect_cdp(self):
@@ -480,7 +479,7 @@ class TestRuntimeModeGuard:
 
     def test_launch_new_browser_raises_in_controller(self):
         """BrowserController._launch_new_browser() must raise RuntimeError (RUNTIME guard)."""
-        from execution.drivers.browser.controller import BrowserController
+        from capabilities.browser.drivers.controller import BrowserController
         ctrl = BrowserController()
         with pytest.raises(RuntimeError, match="RUNTIME_GUARD"):
             ctrl._launch_new_browser()

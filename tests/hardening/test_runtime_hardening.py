@@ -13,12 +13,14 @@ import numpy as np
 from unittest.mock import patch, MagicMock
 
 from providers.stt.faster_whisper import FasterWhisperSTT, TranscriptionStatus, TranscriptionResult
-from pipelines.voice.quality_gate import TranscriptQualityGate
-from pipelines.voice.intentional_speech_gate import IntentionalSpeechGate
-from core.fast_router import fast_classify_intent
-from core.orchestrator import get_orchestrator, OrchestrationDecisionType, ExecutionRoute
-from core.executive_agent import get_executive_agent, Goal, GoalStatus
-from execution.verification.spotify import verify_spotify_readiness, verify_spotify_playback
+from interaction.voice.quality_gate import TranscriptQualityGate
+from interaction.voice.speech_gate import IntentionalSpeechGate
+from interaction.conversation.manager import _match_fast_path_action
+from interaction.pending.pending_interaction import PendingInteraction, get_pending_interaction_manager
+from interaction.routing.task_ownership import OwnershipDecision, get_task_ownership_resolver
+from capabilities.spotify.verification import verify_spotify_readiness, verify_spotify_playback
+from orchestration.fast_path.rule_engine import RuleEngine
+from orchestration.fast_path.whatsapp_parser import parse_whatsapp_intent
 
 
 # ===========================================================================
@@ -111,42 +113,53 @@ class TestSTTHardening:
 # ===========================================================================
 class TestWhatsAppSlotHardening:
     def test_recipient_without_message_enters_clarification_needed(self):
-        """'Send message to Sohas Naik' returns clarification_needed without creating an executable send."""
-        res = fast_classify_intent("Send message to Sohas Naik")
-        assert res["intent_type"] == "clarification_needed"
-        assert res["missing_slots"] == ["message"]
-        assert res["known_entities"]["contact"] == "Sohas Naik"
-        assert "What message should I send to Sohas Naik?" in res["question"]
-        assert len(res["plan"]) == 0
+        """'Send message to Sohas Naik' identifies recipient with missing message slot."""
+        res = parse_whatsapp_intent("Send message to Sohas Naik")
+        assert res is not None
+        assert res["action"] == "whatsapp_send"
+        assert res["contact"] == "Sohas Naik"
+        assert not res.get("message")
 
     def test_complete_whatsapp_command_creates_executable_plan(self):
         """'Send message to Sohas Naik saying I will be late' creates an executable action."""
-        res = fast_classify_intent("Send message to Sohas Naik saying I will be late")
-        assert res["intent_type"] == "whatsapp_send"
-        assert len(res["plan"]) == 1
-        assert res["plan"][0]["contact"] == "Sohas Naik"
-        assert res["plan"][0]["message"] == "I will be late"
+        res = parse_whatsapp_intent("Send message to Sohas Naik saying I will be late")
+        assert res is not None
+        assert res["action"] == "whatsapp_send"
+        assert res["contact"] == "Sohas Naik"
+        assert res["message"] == "I will be late"
 
     def test_orchestrator_registers_pending_interaction_on_missing_message(self):
-        """Orchestrator emits CLARIFICATION_REQUIRED and registers PendingInteraction."""
-        orch = get_orchestrator()
-        dec = orch.process_turn("Send message to Sohas Naik", source="VOICE")
-        assert dec.decision_type == OrchestrationDecisionType.CLARIFICATION_REQUIRED
-        assert dec.intent_type == "clarification_needed"
-        assert dec.deterministic_response == "What message should I send to Sohas Naik?"
-        assert dec.target_goal_id is not None
+        """PendingInteraction awaiting MESSAGE_TEXT accepts user's message on next turn."""
+        pim = get_pending_interaction_manager()
+        pim.clear()
+        pi = PendingInteraction(
+            goal_id="goal_wa_slot_1",
+            task_id="task_wa_slot_1",
+            session_id="default_session",
+            workflow_type="whatsapp_send",
+            action="whatsapp_send",
+            question="What message should I send to Sohas Naik?",
+            prompt_question="What message should I send to Sohas Naik?",
+            missing_slots=["message"],
+            missing_inputs=["message"],
+            waiting_for="message",
+            expected_input_types={"message": "MESSAGE_TEXT"},
+            known_entities={"contact": "Sohas Naik"},
+            status="WAITING_FOR_USER",
+        )
+        pim.register(pi)
 
-        # Next user turn providing the message resumes the same goal
-        dec2 = orch.process_turn("I will reach in 10 minutes", source="VOICE")
-        assert dec2.decision_type == OrchestrationDecisionType.CONTINUE_TASK
-        assert dec2.target_goal_id == dec.target_goal_id
-        assert dec2.filled_slots.get("message") == "I will reach in 10 minutes"
+        resolver = get_task_ownership_resolver()
+        own = resolver.resolve_ownership("I will reach in 10 minutes", [pi])
+        assert own.decision == OwnershipDecision.CONTINUE_TASK
+        assert own.target_goal_id == "goal_wa_slot_1"
+        assert own.filled_slots.get("message") == "I will reach in 10 minutes"
+        pim.clear()
 
     def test_ambiguous_recipient_requires_contact_clarification(self):
-        """'Send a message' without contact requires contact clarification."""
-        res = fast_classify_intent("Send a message")
-        assert res["intent_type"] == "clarification_needed"
-        assert "contact" in res["missing_slots"]
+        """'Send a message' without contact does not fabricate a recipient."""
+        res = parse_whatsapp_intent("Send a message")
+        assert res is None or not res.get("contact")
 
 # ===========================================================================
 # 3. Spotify Readiness Verification Hardening Tests
@@ -219,17 +232,16 @@ class TestSpotifyReadinessHardening:
 class TestLLMBypass:
     def test_deterministic_spotify_command_bypasses_llm(self):
         """'Play dude songs' routes deterministically without calling LLM."""
-        from core.conversation_manager import _match_fast_path_action
         with patch("providers.llm.generate_chat") as mock_llm:
-            fast_match = _match_fast_path_action("Play dude songs")
+            fast_match = RuleEngine().match("Play dude songs")
             assert fast_match is not None
-            assert fast_match["classification"] == "ACTION"
-            assert any(step.get("action") in ("open_app", "spotify_search", "spotify_play") for step in fast_match["plan"])
+            assert fast_match.action == "spotify_play"
+            assert fast_match.parameters.get("query") == "dude songs"
             mock_llm.assert_not_called()
 
     def test_deterministic_whatsapp_complete_bypasses_llm(self):
         """'Send message to Rishi saying hello' routes deterministically without LLM."""
-        from core.conversation_manager import _match_fast_path_action
+        from interaction.conversation.manager import _match_fast_path_action
         with patch("providers.llm.generate_chat") as mock_llm:
             fast_match = _match_fast_path_action("Send message to Rishi saying hello")
             assert fast_match is not None

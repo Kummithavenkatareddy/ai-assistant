@@ -26,13 +26,13 @@ import pytest
 
 from contracts.action_result import ActionResult, ExecutionStatus
 from contracts.schemas import PermissionLevel, ToolParameter, ToolSchema
-from contracts.tool import BaseTool
-from core.confirmation_manager import ConfirmationManager, get_confirmation_manager, reset_confirmation_manager
-from core.session.context import TaskContext
-from core.task_state_store import TaskStateStore
+from execution.tools.base import BaseTool
+from interaction.pending.confirmation_manager import ConfirmationManager, get_confirmation_manager, reset_confirmation_manager
+from interaction.sessions.context import TaskContext
+from persistence.task_state_store import TaskStateStore
 from execution.tools.calling_layer import ToolCallingLayer
 from execution.tools.registry import ToolRegistry
-from execution.tools.request import ToolCallRequest
+from contracts.action_schema import ToolCallRequest
 from security.approval_manager import (
     ApprovalManager,
     canonicalize_arguments,

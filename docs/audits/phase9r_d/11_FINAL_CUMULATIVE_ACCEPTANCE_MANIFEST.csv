@@ -1,0 +1,140 @@
+source_phase,scenario_id,title,domain,evidence_category,status,details
+9R-D_DIRECT,ACC-01,Composition root builds isolated AppRuntime,bootstrap,A,PASSED,tools=29
+9R-D_DIRECT,ACC-02,All 29 builtin tools registered cleanly,capabilities,A,PASSED,count=29
+9R-D_DIRECT,ACC-03,Two isolated runtimes share isolated DB cleanly,bootstrap,A,PASSED,dual_runtime_ok
+9R-D_DIRECT,ACC-04,ToolContract.verify fails closed UNAVAILABLE,security,C,PASSED,fail_closed
+9R-D_DIRECT,ACC-05,UnifiedInputPipeline strips forged approval/verification metadata & tracks session routing,interaction,B,PASSED,session_routing_and_strip_ok
+9R-D_DIRECT,ACC-06,Terminal verifier fails closed on missing/nonzero/conflicting exit_code,capabilities.terminal,C,PASSED,terminal_verifier_all_paths_ok
+9R-D_DIRECT,ACC-07,Terminal execute tool attaches deterministic exit_code & completed flag,capabilities.terminal,B,PASSED,terminal_execute_ok
+9R-D_DIRECT,ACC-08,WhatsApp verifier rejects destination provenance mismatch,capabilities.whatsapp,C,PASSED,whatsapp_destination_mismatch_rejected
+9R-D_DIRECT,ACC-09,WhatsApp group send rejects contradictory pre_resolved_identity & binds approval once,capabilities.whatsapp,B,PASSED,single_exec_and_provenance_verified
+9R-D_DIRECT,ACC-10,Schema migrations apply idempotently on isolated SQLite DB,persistence,A,PASSED,migrations_applied=4
+9R-D_DIRECT,ACC-11,PendingInteractionResolver resolves confirmation without generic answer slot,interaction,C,PASSED,confirmed_clean
+9R-D_DIRECT,ACC-12,TaskOwnershipResolver excludes terminal tasks & chat greetings,interaction,C,PASSED,non_hijack_and_terminal_filtered
+9R-D_DIRECT,ACC-13,EventBus trailing async overflow emits WS SYNC_REQUIRED with zero follow-up events,events,A,PASSED,sync_required_dropped=35
+9R-D_DIRECT,ACC-14,BoundedAgentCallRunner enforces concurrent slot limit & isolates timeouts,agents,C,PASSED,bounded_capacity_ok
+9R-D_DIRECT,ACC-15,Real DeterministicScheduler updates live WorkerStatus slots under saturation & drains IDLE,orchestration,A,PASSED,busy=2_then_idle
+9R-D_DIRECT,ACC-16,Cold import of services.audio.audio_output before interaction.voice succeeds without cycle,voice,A,PASSED,cold_audio_import_ok
+9R-D_DIRECT,ACC-17,TESTING=1 unconfigured DB path fails closed against prod database/ dir,persistence,A,PASSED,fail_closed=UnsafeDatabasePathError
+9R-D_DIRECT,ACC-18,Zero compatibility shims or retired dormant files exist on disk,architecture,A,PASSED,zero_retired_shims
+9R-D_DIRECT,ACC-19,Top-level production AST import graph is 100% acyclic (runtime_top_level_scc_count=0),architecture,A,PASSED,modules=408 runtime_sccs=0 union_max_scc=45
+9R-D_DIRECT,ACC-20,Isolated rt1 shutdown leaves rt2 DB & memory functional,bootstrap,A,PASSED,peer_preserved
+9R-D_DIRECT,ACC-21,Headless 0-WS backend + 2-WS handshake INITIAL_STATE + REST /api/tasks recovery,transport,A,PASSED,headless_0_to_2_ws_rest_ok
+9R-D_DIRECT,ACC-22,All 251 sam-backend.spec hidden_imports resolve & build_sidecar.py clean,packaging,A,PASSED,hidden_imports=251_ok
+9R-D_DIRECT,ACC-23,"Clean-source snapshot (excluding scratch, DB, env, models) boots, executes, verifies & shuts down",packaging,A,PASSED,FINAL_SNAPSHOT_COPIED=575 RC=0 STDOUT=SNAPSHOT_9RD_OK 29 VERIFIED
+9R-D_DIRECT,ACC-24,Frontend Vitest suite (11 files / 61 tests) & tsc && vite build,frontend,A,PASSED,vitest_and_vite_build_ok
+9R-D_DIRECT,ACC-25,PyInstaller sidecar executable build & Tauri native NSIS packaging (cargo check / tauri build),packaging,F,BLOCKED_MISSING_TOOLCHAIN,PyInstaller missing in virtualenv; cargo check exited 101 because src-tauri/binaries/sam-backend does not exist; unauthorized installation prohibited.
+9R-D_DIRECT,ACC-26,Live hardware / OpenVINO NPU / physical mic-speaker / live desktop Chrome+WhatsApp+Spotify / live Gemini-Ollama E2E,live_hardware_and_apps,D,EXCLUDED_BY_OFFLINE_GUARD,Excluded under offline TESTING=1 acceptance gate and/or missing physical desktop/hardware state.
+9R-D_DIRECT,ACC-27,Phase 9E dynamic live task replanning on mid-flight user modification & multi-step complex desktop chaining,roadmap_phase9e,G,DEFERRED_TO_PHASE_9E,Intentionally outside Phase 9R-D scope; deferred to Phase 9E after baseline certification.
+9R-C8_PROBE,C8-01,Startup/shutdown AppRuntime & EventBus wiring,bootstrap,A,REVERIFIED_OR_COVERED_PASS,startup/shutdown bound and torn down cleanly
+9R-C8_PROBE,C8-02,Repeated startup/shutdown/restart cycle creates fresh components,bootstrap,A,REVERIFIED_OR_COVERED_PASS,fresh EventBus & DeterministicScheduler across restart
+9R-C8_PROBE,C8-03,Isolated Runtime A/B keep distinct tool defaults resolvers,bootstrap,A,REVERIFIED_OR_COVERED_PASS,runtime-local tool defaults resolver preserved
+9R-C8_PROBE,C8-04,Isolated Runtime A shutdown leaves Runtime B active,bootstrap,A,REVERIFIED_OR_COVERED_PASS,rt_a shutdown left rt_b operational
+9R-C8_PROBE,C8-05,MainAgent offline TestModel classification via BoundedAgentCallRunner,agents,B,REVERIFIED_OR_COVERED_PASS,intent=IntentType.ACTIONABLE_TASK
+9R-C8_PROBE,C8-06,PlannerOutput -> Deterministic DAG TaskGraph dependency edges,planning,A,REVERIFIED_OR_COVERED_PASS,2-step DAG constructed with s1->s2 dependency
+9R-C8_PROBE,C8-07,PlanValidator rejects cyclic plan dependencies fail-closed,planning,A,REVERIFIED_OR_COVERED_PASS,cycle rejected: Cyclic dependency detected: Cyclic dependency detected in TaskGraph along path: a -> b -> a
+9R-C8_PROBE,C8-08,DeterministicScheduler executes DAG tasks in dependency order,scheduling,A,REVERIFIED_OR_COVERED_PASS,"order=['probe.first', 'probe.second']"
+9R-C8_PROBE,C8-09,BoundedAgentCallRunner cooperative cancellation & late discard,concurrency,A,REVERIFIED_OR_COVERED_PASS,cooperative cancel + late discard count=1
+9R-C8_PROBE,C8-10,UnifiedInputPipeline bounded session routing telemetry,ingress,A,REVERIFIED_OR_COVERED_PASS,pipeline session routing tracked & cleared
+9R-C8_PROBE,C8-11,ToolCallingLayer -> BaseTool.execute -> _do_execute,execution,A,REVERIFIED_OR_COVERED_PASS,ToolCallingLayer -> BaseTool.execute -> _do_execute succeeded
+9R-C8_PROBE,C8-12,BaseTool legacy execute auto-relocation & dual override rejection,execution,A,REVERIFIED_OR_COVERED_PASS,legacy execute() auto-relocated & dual override rejected
+9R-C8_PROBE,C8-13,Forged confirmation and recipient provenance keys rejected,security,A,REVERIFIED_OR_COVERED_PASS,all forged flags & provenance keys rejected recursively
+9R-C8_PROBE,C8-14,Concurrent barrier enforces single-use ExecutionCapability,security,A,REVERIFIED_OR_COVERED_PASS,at most 1 execution under concurrent capability race
+9R-C8_PROBE,C8-15,Mid-execution crash after INVOKING preserves OUTCOME_UNKNOWN,execution,A,REVERIFIED_OR_COVERED_PASS,post-INVOKING failure recorded OUTCOME_UNKNOWN
+9R-C8_PROBE,C8-16,Default ToolContract.verify fails closed UNAVAILABLE,contracts,A,REVERIFIED_OR_COVERED_PASS,ToolContract.verify defaults to UNAVAILABLE / verified=False
+9R-C8_PROBE,C8-17,Tampered approval argument digest fails closed,security,A,REVERIFIED_OR_COVERED_PASS,tampered approval argument digest rejected fail-closed
+9R-C8_PROBE,C8-18,Orchestrator.resolve_approval enforces session binding,security,A,REVERIFIED_OR_COVERED_PASS,mismatched session rejected: Approval 'appr-04a3c65a3eb24b3d9008df7539b4dfd8' does not belong to session 'sess_wrong'.
+9R-C8_PROBE,C8-19,WhatsApp group_jid enforces CONFIRMATION_REQUIRED trust boundary,security,A,REVERIFIED_OR_COVERED_PASS,group_jid triggers CONFIRMATION_REQUIRED deterministically
+9R-C8_PROBE,C8-20,Terminal policy classifies risk purely without subprocess execution,security,A,REVERIFIED_OR_COVERED_PASS,"terminal risk classified: (False, <RiskLevel.DANGEROUS: 3>, ""Command 'rm -rf' is on the denylist."")"
+9R-C8_PROBE,C8-21,Nested metadata bypass_verification rejected before dispatch,security,A,REVERIFIED_OR_COVERED_PASS,nested bypass_verification in metadata rejected
+9R-C8_PROBE,C8-22,TaskStateStore canonical transitions & monotonic versioning,persistence,A,REVERIFIED_OR_COVERED_PASS,"status=RUNNING, task_version=3"
+9R-C8_PROBE,C8-23,TESTING=1 unconfigured DB path fails closed against prod DB,persistence,A,REVERIFIED_OR_COVERED_PASS,unconfigured TESTING=1 DB path failed closed
+9R-C8_PROBE,C8-24,Migration 007 rolls back atomically on duplicate-PK content conflict,persistence,A,REVERIFIED_OR_COVERED_PASS,conflicting PK rolled back preserving original & legacy tables
+9R-C8_PROBE,C8-25,"Canonical EventBus error isolation, owner cleanup & shutdown",events,A,REVERIFIED_OR_COVERED_PASS,"error isolation, owner cleanup, shutdown verified"
+9R-C8_PROBE,C8-26,TelemetryCollector bounds & recursive secret/payload redaction,telemetry,A,REVERIFIED_OR_COVERED_PASS,bounded samples + recursive redaction verified
+9R-C8_PROBE,C8-27,Read-only task/agent/readiness projections without core.agent_pool,projections,A,REVERIFIED_OR_COVERED_PASS,all 3 read-only projections accurate with 0 agent_pool usage
+9R-C8_PROBE,C8-28,Voice interruption dimension leaves RUNNING task state intact,state,A,REVERIFIED_OR_COVERED_PASS,voice barge-in did not overwrite RUNNING task
+9R-C8_PROBE,C8-29,"WebSocket slow-client drop, session scoping, dedup & 0 DB writes",transport,A,REVERIFIED_OR_COVERED_PASS,"WS slow client dropped, sessions isolated, dup suppressed, 0 DB writes"
+9R-C8_PROBE,C8-30,FastAPI REST + WS INITIAL_STATE & INITIAL_SNAPSHOT recovery,transport,A,REVERIFIED_OR_COVERED_PASS,REST + WS INITIAL_STATE & INITIAL_SNAPSHOT recovered t30 cleanly
+9R-C8_PROBE,C8-31,EventBus MAX_TOPICS=256 and non_blocking subscriber isolation,events,A,REVERIFIED_OR_COVERED_PASS,MAX_TOPICS=256 enforced & non_blocking delivery non-blocking
+9R-C8_PROBE,C8-32,TelemetryCollector metric/counter caps and inline bearer/key redaction,telemetry,A,REVERIFIED_OR_COVERED_PASS,metric/counter caps=128 & inline secret redaction verified
+9R-C8_PROBE,C8-33,Scoped RuntimeState and TelemetryCollector multi-runtime isolation,state,A,REVERIFIED_OR_COVERED_PASS,runtime_state_scope & telemetry_scope isolate concurrent runtimes
+9R-C8_PROBE,C8-34,Canonical UnifiedInputPipeline untrusted control metadata rejection,interaction,A,REVERIFIED_OR_COVERED_PASS,canonical interaction.input_pipeline.UnifiedInputPipeline strips forged metadata
+9R-C8_PROBE,C8-35,Retired conversation_task_router has 0 production callers,interaction,A,REVERIFIED_OR_COVERED_PASS,0 production callers of core.conversation_task_router confirmed
+9R-C8_PROBE,C8-36,ContextManager vs ContextAssembler role separation,context,A,REVERIFIED_OR_COVERED_PASS,ContextManager (ContextPackage) and ContextAssembler (DecisionContext) role-separated
+9R-C8_PROBE,C8-37,PendingInteraction clarification vs ConfirmationManager separation,pending,A,REVERIFIED_OR_COVERED_PASS,PendingInteraction clarification & ConfirmationManager UI view separated
+9R-C8_PROBE,C8-38,SessionContext turn creation and barge-in generation invalidation,sessions,A,REVERIFIED_OR_COVERED_PASS,SessionContext generation token invalidated cleanly on barge-in
+9R-C8_PROBE,C8-39,ConversationSession releases _lock during pipeline submission,voice,A,REVERIFIED_OR_COVERED_PASS,ConversationSession._lock released before pipeline submission
+9R-C8_PROBE,C8-40,VoiceInputEvent enforces partial vs final transcript boundary,voice,A,REVERIFIED_OR_COVERED_PASS,VoiceInputEvent enforces partial vs final boundary contract
+9R-C8_PROBE,C8-41,Voice barge-in and goodbye exit leave RUNNING task untouched,voice,A,REVERIFIED_OR_COVERED_PASS,Voice barge-in and goodbye exit leave RUNNING task untouched
+9R-C8_PROBE,C8-42,TTSRuntime audio egress decoupled from server.ws via callback,voice,A,REVERIFIED_OR_COVERED_PASS,interaction.voice.tts has 0 server.* imports & supports callback registration
+9R-C8_PROBE,C8-43,Memory layer decoupled from services and isolated to temp DB,memory,A,REVERIFIED_OR_COVERED_PASS,memory/ isolated to temp DB & decoupled from services/
+9R-C8_PROBE,C8-44,GraphBuilder gateway cutover and gemini_client context callback decoupling,providers,A,REVERIFIED_OR_COVERED_PASS,graph_builder uses gateway directly & gemini_client uses context callback
+9R-C8_PROBE,C8-45,OllamaProvider and OpenAICompatibleAdapter HTTP session pooling,providers,A,REVERIFIED_OR_COVERED_PASS,OllamaProvider and OpenAICompatibleAdapter pool & close HTTP sessions
+9R-C8_PROBE,C8-46,BoundedAgentCallRunner isolates provider timeouts cleanly,concurrency,A,REVERIFIED_OR_COVERED_PASS,BoundedAgentCallRunner isolates timeout & preserves subsequent call availability
+9R-C8_PROBE,C8-47,providers.resource_manager canonical with intact models mirror,providers,A,REVERIFIED_OR_COVERED_PASS,providers.resource_manager canonical & models/resource_manager intact pending commit
+9R-C8_PROBE,C8-48,"AppRuntime owns interaction, runtime_state, and telemetry components",bootstrap,A,REVERIFIED_OR_COVERED_PASS,"AppRuntime explicitly owns session/context managers, runtime_state & telemetry"
+9R-C8_PROBE,C8-49,Lifecycle startup/shutdown/restart rebuilds interaction cleanly,bootstrap,A,REVERIFIED_OR_COVERED_PASS,Lifecycle shutdown->restart cleanly rebuilds session_manager & AppRuntime
+9R-C8_RETIRED,C8-50,Core/voice/pipeline compatibility shims preserve identical class identity,shims,H,SUPERSEDED_SHIMS_RETIRED_9RC9,Compatibility shims verified & permanently deleted in 9R-C9 (ACC-18)
+9R-C8_PROBE,C8-51,EventBus bounded non_blocking async queue drops excess cleanly,events,A,REVERIFIED_OR_COVERED_PASS,EventBus bounded async queue enforced (dropped=24)
+9R-C8_PROBE,C8-52,Isolated Runtime A shutdown preserves Runtime B memory instances,memory,A,REVERIFIED_OR_COVERED_PASS,Isolated Runtime A shutdown preserves Runtime B memory manager
+9R-C8_PROBE,C8-53,ConversationSession post-lock generation re-check discards stale turn,voice,A,REVERIFIED_OR_COVERED_PASS,ConversationSession discards invalidated turn across lock-free L1 gap
+9R-C8_PROBE,C8-54,Provider pooled HTTP sessions closed cleanly on shutdown,providers,A,REVERIFIED_OR_COVERED_PASS,Provider HTTP sessions pooled and closed cleanly via factory
+9R-C8_PROBE,C8-55,"Bootstrap registers 29 canonical tools, 9 capabilities, and verifiers",capabilities,B,REVERIFIED_OR_COVERED_PASS,"29 canonical tools, 9 app capabilities, and domain verifiers registered via bootstrap"
+9R-C8_PROBE,C8-56,"Browser capability, planner, workflow, and verifier consolidated cleanly",browser,B,REVERIFIED_OR_COVERED_PASS,"Browser tools, task planner, workflow, and verifier consolidated cleanly"
+9R-C8_PROBE,C8-57,"WhatsApp consolidation, group risk gate, and cycle elimination",whatsapp,B,REVERIFIED_OR_COVERED_PASS,"WhatsApp capability consolidated, group confirmation gated, cycles eliminated"
+9R-C8_PROBE,C8-58,Terminal isolated from desktop with fail-closed verification,terminal,A,REVERIFIED_OR_COVERED_PASS,Terminal capability isolated from desktop and verified fail-closed
+9R-C8_PROBE,C8-59,"Spotify consolidation, shortcut cycle eliminated, verifier fail-closed",spotify,B,REVERIFIED_OR_COVERED_PASS,"Spotify consolidated, controller<->shortcuts cycle broken, verifier fail-closed"
+9R-C8_PROBE,C8-60,"Desktop, filesystem, VS Code, Antigravity, utilities consolidated",capabilities,B,REVERIFIED_OR_COVERED_PASS,"Desktop, filesystem, VS Code, Antigravity, and utilities capabilities verified"
+9R-C8_RETIRED,C8-61,Phase 9R-C8 compatibility shims preserve identical class identity,shims,H,SUPERSEDED_SHIMS_RETIRED_9RC9,Compatibility shims verified & permanently deleted in 9R-C9 (ACC-18)
+9R-C8_PROBE,C8-62,Full-runtime AST max SCC reduced cleanly below 55,architecture,A,REVERIFIED_OR_COVERED_PASS,"full_runtime max_scc=48 (<=55), nodes=582"
+9R-C7_HISTORICAL,C7-01,Startup/shutdown AppRuntime & EventBus wiring,bootstrap,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-02,Repeated startup/shutdown/restart cycle creates fresh components,bootstrap,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-03,Isolated Runtime A/B keep distinct tool defaults resolvers,bootstrap,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-04,Isolated Runtime A shutdown leaves Runtime B active,bootstrap,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-05,MainAgent offline TestModel classification via BoundedAgentCallRunner,agents,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-06,PlannerOutput -> Deterministic DAG TaskGraph dependency edges,planning,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-07,PlanValidator rejects cyclic plan dependencies fail-closed,planning,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-08,DeterministicScheduler executes DAG tasks in dependency order,scheduling,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-09,BoundedAgentCallRunner cooperative cancellation & late discard,concurrency,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-10,UnifiedInputPipeline bounded session routing telemetry,ingress,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-11,ToolCallingLayer -> BaseTool.execute -> _do_execute,execution,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-12,BaseTool legacy execute auto-relocation & dual override rejection,execution,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-13,Forged confirmation and recipient provenance keys rejected,security,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-14,Concurrent barrier enforces single-use ExecutionCapability,security,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-15,Mid-execution crash after INVOKING preserves OUTCOME_UNKNOWN,execution,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-16,Default ToolContract.verify fails closed UNAVAILABLE,contracts,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-17,Tampered approval argument digest fails closed,security,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-18,Orchestrator.resolve_approval enforces session binding,security,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-19,WhatsApp group_jid enforces CONFIRMATION_REQUIRED trust boundary,security,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-20,Terminal policy classifies risk purely without subprocess execution,security,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-21,Nested metadata bypass_verification rejected before dispatch,security,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-22,TaskStateStore canonical transitions & monotonic versioning,persistence,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-23,TESTING=1 unconfigured DB path fails closed against prod DB,persistence,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-24,Migration 007 rolls back atomically on duplicate-PK content conflict,persistence,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-25,"Canonical EventBus error isolation, owner cleanup & shutdown",events,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-26,TelemetryCollector bounds & recursive secret/payload redaction,telemetry,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-27,Read-only task/agent/readiness projections without core.agent_pool,projections,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-28,Voice interruption dimension leaves RUNNING task state intact,state,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-29,"WebSocket slow-client drop, session scoping, dedup & 0 DB writes",transport,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-30,FastAPI REST + WS INITIAL_STATE & INITIAL_SNAPSHOT recovery,transport,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-31,EventBus MAX_TOPICS=256 and non_blocking subscriber isolation,events,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-32,TelemetryCollector metric/counter caps and inline bearer/key redaction,telemetry,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-33,Scoped RuntimeState and TelemetryCollector multi-runtime isolation,state,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-34,Canonical UnifiedInputPipeline untrusted control metadata rejection,interaction,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-35,Retired conversation_task_router has 0 production callers,interaction,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-36,ContextManager vs ContextAssembler role separation,context,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-37,PendingInteraction clarification vs ConfirmationManager separation,pending,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-38,SessionContext turn creation and barge-in generation invalidation,sessions,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-39,ConversationSession releases _lock during pipeline submission,voice,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-40,VoiceInputEvent enforces partial vs final transcript boundary,voice,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-41,Voice barge-in and goodbye exit leave RUNNING task untouched,voice,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-42,TTSRuntime audio egress decoupled from server.ws via callback,voice,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-43,Memory layer decoupled from services and isolated to temp DB,memory,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-44,GraphBuilder gateway cutover and gemini_client context callback decoupling,providers,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-45,OllamaProvider and OpenAICompatibleAdapter HTTP session pooling,providers,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-46,BoundedAgentCallRunner isolates provider timeouts cleanly,concurrency,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-47,providers.resource_manager canonical with intact models mirror,providers,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-48,"AppRuntime owns interaction, runtime_state, and telemetry components",bootstrap,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-49,Lifecycle startup/shutdown/restart rebuilds interaction cleanly,bootstrap,H,HISTORICAL_PASS,
+9R-C7_HISTORICAL,C7-50,Core/voice/pipeline compatibility shims preserve identical class identity,shims,H,HISTORICAL_PASS,

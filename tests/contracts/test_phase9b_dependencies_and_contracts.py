@@ -13,14 +13,6 @@ from contracts.action_schema import ExecutionRequest, ToolCallRequest
 from contracts.agents.execution import ExecutionOutcome, StepExecutionReport, StepExecutionRequest
 from contracts.agents.intent import IntentDecisionContract, IntentType
 from contracts.decision_routing import InteractionDecision, InteractionType
-from core.interaction.types import (
-    InteractionDecision as LegacyInteractionDecision,
-    InteractionType as LegacyInteractionType,
-)
-from execution.tools.request import (
-    ExecutionRequest as LegacyExecutionRequest,
-    ToolCallRequest as LegacyToolCallRequest,
-)
 
 
 @pytest.mark.parametrize(
@@ -29,8 +21,8 @@ from execution.tools.request import (
         "import memory, core",
         "import core, memory",
         "from memory.memory_manager import MemoryManager",
-        "from core.task_state_store import TaskStateStore",
-        "from core.context_assembler import ContextAssembler",
+        "from persistence.task_state_store import TaskStateStore",
+        "from interaction.context.assembler import ContextAssembler",
         "from contracts.agents.intent import IntentDecisionContract",
         "from contracts.agents.execution import StepExecutionRequest, StepExecutionReport",
     ],
@@ -48,8 +40,8 @@ def test_fresh_subprocess_import_orders_and_no_heavy_side_effects(import_stmt, t
     probe = f"{import_stmt}; import sys; assert 'pyaudio' not in sys.modules"
     if import_stmt.startswith("from contracts."):
         probe += (
-            "; assert 'core.orchestrator' not in sys.modules"
-            "; assert 'execution.adapters' not in sys.modules"
+            "; assert 'orchestration.orchestrator' not in sys.modules"
+            "; assert 'capabilities' not in sys.modules"
             "; assert 'sqlite3' in sys.modules or True"
         )
 
@@ -66,12 +58,11 @@ def test_fresh_subprocess_import_orders_and_no_heavy_side_effects(import_stmt, t
         assert not db_path.exists(), "Importing neutral contracts must not create or touch SQLite DB"
 
 
-def test_single_canonical_definitions_preserved_via_reexports():
-    assert LegacyInteractionType is InteractionType
-    assert LegacyInteractionDecision is InteractionDecision
-    assert LegacyToolCallRequest is ToolCallRequest
-    assert LegacyExecutionRequest is ToolCallRequest
+def test_single_canonical_definitions_preserved():
     assert ExecutionRequest is ToolCallRequest
+    assert InteractionType.__module__ == "contracts.decision_routing"
+    assert InteractionDecision.__module__ == "contracts.decision_routing"
+    assert ToolCallRequest.__module__ == "contracts.action_schema"
 
 
 def test_intent_contract_pydantic_and_interaction_roundtrip():

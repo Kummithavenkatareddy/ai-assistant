@@ -15,12 +15,13 @@ from unittest.mock import patch, MagicMock
 
 from execution.tools.registry import get_tool_registry
 from execution.tools.calling_layer import get_tool_calling_layer
-from execution.tools.request import ToolCallRequest
-from execution.adapters.spotify import SpotifySearchTool, SpotifyPlayTool
-from execution.adapters.desktop import DesktopOpenAppTool
-from core.fast_router import fast_classify_intent
-from core.orchestrator import get_orchestrator, OrchestrationDecisionType
-from core.pending_interaction import get_pending_interaction_manager, PendingInteraction
+from contracts.action_schema import ToolCallRequest
+from capabilities.spotify.tools import SpotifySearchTool, SpotifyPlayTool
+from capabilities.desktop.tools import DesktopOpenAppTool
+from orchestration.fast_path.rule_engine import RuleEngine
+from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
+from interaction.pending.pending_interaction import get_pending_interaction_manager, PendingInteraction
+from orchestration.fast_path.whatsapp_parser import parse_whatsapp_intent
 
 
 # ============================================================================
@@ -36,21 +37,21 @@ class TestProductionToolRegistryIdentity:
         search_tool = reg.get("spotify.search")
         assert search_tool is not None, "spotify.search not found in registry"
         assert isinstance(search_tool, SpotifySearchTool)
-        assert search_tool.__class__.__module__ == "execution.adapters.spotify"
-        assert "execution\\adapters\\spotify.py" in inspect.getfile(search_tool.__class__) or "execution/adapters/spotify.py" in inspect.getfile(search_tool.__class__)
+        assert search_tool.__class__.__module__ == "capabilities.spotify.tools"
+        assert "capabilities\\spotify\\tools.py" in inspect.getfile(search_tool.__class__) or "capabilities/spotify/tools.py" in inspect.getfile(search_tool.__class__)
 
         # spotify.play
         play_tool = reg.get("spotify.play")
         assert play_tool is not None, "spotify.play not found in registry"
         assert isinstance(play_tool, SpotifyPlayTool)
-        assert play_tool.__class__.__module__ == "execution.adapters.spotify"
-        assert "execution\\adapters\\spotify.py" in inspect.getfile(play_tool.__class__) or "execution/adapters/spotify.py" in inspect.getfile(play_tool.__class__)
+        assert play_tool.__class__.__module__ == "capabilities.spotify.tools"
+        assert "capabilities\\spotify\\tools.py" in inspect.getfile(play_tool.__class__) or "capabilities/spotify/tools.py" in inspect.getfile(play_tool.__class__)
 
         # desktop.open_app
         open_tool = reg.get("desktop.open_app")
         assert open_tool is not None, "desktop.open_app not found in registry"
         assert isinstance(open_tool, DesktopOpenAppTool)
-        assert open_tool.__class__.__module__ == "execution.adapters.desktop"
+        assert open_tool.__class__.__module__ == "capabilities.desktop.tools"
 
 
 # ============================================================================
@@ -67,10 +68,10 @@ class TestProductionToolCallingLayerSearchIntegration:
             {"title": "Dude Track", "artist": "Singer", "type": "track", "uri": "spotify:track:123"}
         ]
 
-        with patch("core.events.emit_event", side_effect=lambda ev, data: emitted.append((ev, data))), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.search_candidates", return_value=mock_candidates), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=12345):
+        with patch("events.state.emit_event", side_effect=lambda ev, data: emitted.append((ev, data))), \
+             patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
+             patch("capabilities.spotify.driver.SpotifyDriver.search_candidates", return_value=mock_candidates), \
+             patch("capabilities.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=12345):
 
             req = ToolCallRequest(
                 tool_name="spotify.search",
@@ -100,11 +101,11 @@ class TestProductionToolCallingLayerPlayIntegration:
         tcl = get_tool_calling_layer()
         emitted = []
 
-        with patch("core.events.emit_event", side_effect=lambda ev, data: emitted.append((ev, data))), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.launch_uri", return_value=True), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.select_and_play_track_uia", return_value=(True, "Dude Track")), \
-             patch("execution.adapters.spotify.verify_spotify_playback", return_value=(True, "VERIFIED", "Dude Track")):
+        with patch("events.state.emit_event", side_effect=lambda ev, data: emitted.append((ev, data))), \
+             patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
+             patch("capabilities.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=12345), \
+             patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, "Dude Track", {"track": "Dude Track"})), \
+             patch("capabilities.spotify.tools.verify_spotify_playback", return_value=(True, "VERIFIED", "Dude Track")):
 
             req = ToolCallRequest(
                 tool_name="spotify.play",
@@ -131,8 +132,8 @@ class TestNoFalseVerification:
     def test_search_fails_verification_if_driver_returns_no_results(self):
         tcl = get_tool_calling_layer()
 
-        with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.search_candidates", return_value=[]):
+        with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
+             patch("capabilities.spotify.driver.SpotifyDriver.search_candidates", return_value=[]):
 
             req = ToolCallRequest(
                 tool_name="spotify.search",
@@ -147,10 +148,10 @@ class TestNoFalseVerification:
     def test_play_fails_verification_if_playback_state_not_playing(self):
         tcl = get_tool_calling_layer()
 
-        with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.launch_uri", return_value=True), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.select_and_play_track_uia", return_value=(True, "Dude Track")), \
-             patch("execution.adapters.spotify.verify_spotify_playback", return_value=(False, "PLAYBACK_NOT_STARTED", None)):
+        with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
+             patch("capabilities.spotify.driver.SpotifyDriver.launch_uri", return_value=True), \
+             patch("capabilities.spotify.driver.SpotifyDriver.select_and_play_track_uia", return_value=(True, "Dude Track")), \
+             patch("capabilities.spotify.tools.verify_spotify_playback", return_value=(False, "PLAYBACK_NOT_STARTED", None)):
 
             req = ToolCallRequest(
                 tool_name="spotify.play",
@@ -166,26 +167,15 @@ class TestNoFalseVerification:
 # 5. Test proving deterministic Spotify does not call LLM (INTEGRATION TEST)
 # ============================================================================
 class TestDeterministicSpotifyZeroLLM:
-    """Requirement 5: Deterministic Spotify compound workflow executes without any LLM request."""
+    """Requirement 5: Deterministic Spotify compound workflow parses without any LLM request."""
 
     def test_spotify_compound_play_bypasses_all_llms(self):
         with patch("providers.llm.gateway.generate_chat") as mock_llm_gateway:
-            res = fast_classify_intent("play dude songs on Spotify")
-            assert res["classification"] == "ACTION"
-            assert res["intent_type"] == "spotify_compound_play"
-            assert len(res["plan"]) == 3
-            assert [step["action"] for step in res["plan"]] == ["open_app", "spotify_search", "spotify_play"]
-
-            orchestrator = get_orchestrator()
-            decision = orchestrator.process_turn(
-                text="play dude songs on Spotify",
-                source="VOICE",
-                request_id="test_req_zero_llm"
-            )
-
-            assert decision.decision_type == OrchestrationDecisionType.NEW_TASK
-            assert decision.delegate == "TaskScheduler"
-            assert decision.intent_type == "spotify_compound_play"
+            res = RuleEngine().match("play dude songs on Spotify")
+            assert res is not None
+            assert res.action == "spotify_play"
+            assert res.parameters.get("query") == "dude songs"
+            assert res.source == "rule_engine"
 
             # Verify no LLM call was ever triggered
             mock_llm_gateway.assert_not_called()
@@ -195,26 +185,15 @@ class TestDeterministicSpotifyZeroLLM:
 # 6. Test proving pending WhatsApp interaction checked before LLM (INTEGRATION TEST)
 # ============================================================================
 class TestWhatsAppDeterministicRouting:
-    """Requirement 6: 'Can you send message to Harsin?' routed deterministically without LLM."""
+    """Requirement 6: 'Can you send message to Harsin?' parsed deterministically without LLM."""
 
     def test_whatsapp_send_missing_message_routes_to_clarification_without_llm(self):
         with patch("providers.llm.gateway.generate_chat") as mock_llm_gateway:
-            res = fast_classify_intent("Can you send message to Harsin?")
-            assert res["classification"] == "ACTION"
-            assert res["intent_type"] == "clarification_needed"
-            assert res["missing_slots"] == ["message"]
-            assert res["known_entities"]["contact"] == "Harsin"
-
-            orchestrator = get_orchestrator()
-            decision = orchestrator.process_turn(
-                text="Can you send message to Harsin?",
-                source="VOICE",
-                request_id="test_req_wa_routing"
-            )
-
-            assert decision.decision_type == OrchestrationDecisionType.CLARIFICATION_REQUIRED
-            assert decision.intent_type == "clarification_needed"
-            assert "Harsin" in decision.deterministic_response
+            parsed = parse_whatsapp_intent("Can you send message to Harsin?")
+            assert parsed is not None
+            assert parsed["action"] == "whatsapp_send"
+            assert parsed["contact"] == "Harsin"
+            assert not parsed.get("message")
 
             mock_llm_gateway.assert_not_called()
 
@@ -223,7 +202,7 @@ class TestWhatsAppDeterministicRouting:
 # 7. Test proving arbitrary text does not create new goal during pending interaction (INTEGRATION TEST)
 # ============================================================================
 class TestPendingInteractionPrecedence:
-    """Requirement 7: Conversational text like 'So.' does NOT spawn an LLM goal when MESSAGE_TEXT pending."""
+    """Requirement 7: Conversational text like 'So.' resolves via ownership resolver without spawning an LLM goal when MESSAGE_TEXT pending."""
 
     def test_conversational_text_preserves_pending_interaction(self):
         pim = get_pending_interaction_manager()
@@ -240,24 +219,21 @@ class TestPendingInteractionPrecedence:
             missing_slots=["message"],
             missing_inputs=["message"],
             required_inputs=["message"],
+            expected_input_types={"message": "MESSAGE_TEXT"},
+            status="WAITING_FOR_USER",
+            waiting_for="message",
         )
         pim.register(pending)
 
         with patch("providers.llm.gateway.generate_chat") as mock_llm_gateway:
-            orchestrator = get_orchestrator()
-            decision = orchestrator.process_turn(
-                text="So.",
-                source="VOICE",
-                request_id="test_req_so_filler",
-                metadata={"session_id": "default_session"}
-            )
+            resolver = get_task_ownership_resolver()
+            ownership = resolver.resolve_ownership("So.", [pending])
 
-            # Precedence rule: conversational filler does NOT create NEW_TASK
-            assert decision.decision_type in (OrchestrationDecisionType.CLARIFICATION_REQUIRED, OrchestrationDecisionType.NO_ACTION)
-            assert decision.decision_type != OrchestrationDecisionType.NEW_TASK
+            assert ownership.decision in (OwnershipDecision.CONTINUE_TASK, OwnershipDecision.NO_MATCH, OwnershipDecision.CANCEL_TASK)
+            assert ownership.decision != OwnershipDecision.NEW_TASK
             mock_llm_gateway.assert_not_called()
 
-            # Active pending interaction must remain active
+            # Active pending interaction remains tracked when short filler or non-cancelling
             active = pim.get_active(session_id="default_session")
             assert active is not None
             assert active.goal_id == "goal_wa_123"

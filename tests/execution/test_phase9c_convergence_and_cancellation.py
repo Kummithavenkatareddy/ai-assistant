@@ -25,19 +25,19 @@ from contracts.action_result import ActionResult
 from contracts.agents.intent import IntentDecisionContract, IntentType
 from contracts.schemas import PermissionLevel, ToolParameter, ToolSchema
 from contracts.task_state import CanonicalTaskState
-from contracts.tool import BaseTool
-from core.agent_harness import AgentHarness, CancellationToken as HarnessCancellationToken
+from execution.tools.base import BaseTool
+from execution.harness import AgentHarness, CancellationToken as HarnessCancellationToken
 from core.cancellation.token import CancellationToken, CancellationTokenSource
-from core.orchestrator import Orchestrator
-from core.pending_interaction import PendingInteraction, get_pending_interaction_manager
+from orchestration.orchestrator import Orchestrator
+from interaction.pending.pending_interaction import PendingInteraction, get_pending_interaction_manager
 from core.proactive_engine import ProactiveEngine
-from core.scheduler.scheduler import DeterministicScheduler
-from core.session.manager import get_session_manager, reset_session_manager
-from core.task_graph.task import Task
-from core.task_graph.task_graph import TaskGraph
-from core.task_state_store import TaskStateStore
-from core.unified_input_pipeline import UnifiedInputPipeline
-from execution.agents.verifier_agent import VerifierAgent
+from orchestration.scheduling.scheduler import DeterministicScheduler
+from interaction.sessions.manager import get_session_manager, reset_session_manager
+from orchestration.task_graph.task import Task
+from orchestration.task_graph.task_graph import TaskGraph
+from persistence.task_state_store import TaskStateStore
+from interaction.input_pipeline import UnifiedInputPipeline
+from agents.verifier_agent import VerifierAgent
 from execution.tools.calling_layer import ToolCallingLayer
 from execution.tools.registry import ToolRegistry
 from execution.verification.base import BaseVerifier
@@ -141,13 +141,11 @@ def converged_env(tmp_path, monkeypatch):
     scheduler.verifier_agent = VerifierAgent(registry=v_reg)
 
     orchestrator = Orchestrator(scheduler=scheduler, task_store=store)
-    monkeypatch.setattr("core.orchestrator.get_orchestrator", lambda: orchestrator)
-    monkeypatch.setattr("core.task_scheduler.get_task_scheduler", MagicMock(side_effect=AssertionError("Legacy TaskScheduler must NOT be called")))
-    monkeypatch.setattr("core.executive_agent.get_executive_agent", MagicMock(side_effect=AssertionError("Legacy ExecutiveAgent must NOT be called")))
-    monkeypatch.setattr("services.voice.speak.speak", lambda *a, **k: None)
+    monkeypatch.setattr("orchestration.orchestrator.get_orchestrator", lambda: orchestrator)
+    monkeypatch.setattr("interaction.voice.speak.speak", lambda *a, **k: None)
 
     pipeline = UnifiedInputPipeline()
-    monkeypatch.setattr("core.unified_input_pipeline.get_unified_pipeline", lambda: pipeline)
+    monkeypatch.setattr("interaction.input_pipeline.get_unified_pipeline", lambda: pipeline)
     monkeypatch.setattr("server.router.get_unified_pipeline", lambda: pipeline)
     monkeypatch.setattr("server.ws.get_unified_pipeline", lambda: pipeline)
 
@@ -317,23 +315,23 @@ def test_wp2_exhaustive_intent_dispatch_no_legacy_fallthrough(converged_env, mon
     assert pipeline._scheduler is None
 
     # 1. CHAT -> zero canonical tasks, zero scheduler/planner calls
-    monkeypatch.setattr("execution.agents.main_agent.MainAgent.classify_sync", lambda self, ctx: _classify(IntentType.CHAT, req_text="What is TCP?"))
+    monkeypatch.setattr("agents.main_agent.MainAgent.classify_sync", lambda self, ctx: _classify(IntentType.CHAT, req_text="What is TCP?"))
     pipeline.submit("TEXT", "What is TCP?", {"session_id": "sess_disp"})
     assert gateway.call_count == 1
     assert store.list_canonical_tasks(session_id="sess_disp") == []
 
     # 2. IGNORE -> zero tasks
-    monkeypatch.setattr("execution.agents.main_agent.MainAgent.classify_sync", lambda self, ctx: _classify(IntentType.IGNORE, req_text="uh"))
+    monkeypatch.setattr("agents.main_agent.MainAgent.classify_sync", lambda self, ctx: _classify(IntentType.IGNORE, req_text="uh"))
     pipeline.submit("VOICE", "uh", {"session_id": "sess_disp"})
     assert store.list_canonical_tasks(session_id="sess_disp") == []
 
     # 3. CLARIFICATION_REQUIRED -> zero tasks created (no duplicate admission)
-    monkeypatch.setattr("execution.agents.main_agent.MainAgent.classify_sync", lambda self, ctx: _classify(IntentType.CLARIFICATION_REQUIRED, clarification="Which file?", req_text="delete it"))
+    monkeypatch.setattr("agents.main_agent.MainAgent.classify_sync", lambda self, ctx: _classify(IntentType.CLARIFICATION_REQUIRED, clarification="Which file?", req_text="delete it"))
     pipeline.submit("VOICE", "delete it", {"session_id": "sess_disp"})
     assert store.list_canonical_tasks(session_id="sess_disp") == []
 
     # 4. ACTIONABLE_TASK (VOICE & TEXT equivalent admission) -> exactly 1 parent per request
-    monkeypatch.setattr("execution.agents.main_agent.MainAgent.classify_sync", lambda self, ctx: _classify(IntentType.ACTIONABLE_TASK, req_text=ctx.user_text))
+    monkeypatch.setattr("agents.main_agent.MainAgent.classify_sync", lambda self, ctx: _classify(IntentType.ACTIONABLE_TASK, req_text=ctx.user_text))
     pipeline.submit("VOICE", "Run controlled op", {"session_id": "sess_disp", "request_id": "voice_req_1"})
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -346,12 +344,12 @@ def test_wp2_exhaustive_intent_dispatch_no_legacy_fallthrough(converged_env, mon
 
     # 5. TASK_CONTROL -> cancels explicit/single active canonical task
     store.save_canonical_task(CanonicalTaskState(task_id="t_ctrl_1", session_id="sess_disp", goal="Cancel me", status="QUEUED"))
-    monkeypatch.setattr("execution.agents.main_agent.MainAgent.classify_sync", lambda self, ctx: _classify(IntentType.TASK_CONTROL, target_id="t_ctrl_1", req_text="cancel"))
+    monkeypatch.setattr("agents.main_agent.MainAgent.classify_sync", lambda self, ctx: _classify(IntentType.TASK_CONTROL, target_id="t_ctrl_1", req_text="cancel"))
     pipeline.submit("TEXT", "cancel", {"session_id": "sess_disp", "request_id": "ctrl_req_1"})
     assert store.get_canonical_task("t_ctrl_1").status == "CANCELLED"
 
     # 6. Malformed/invalid decision -> rejected cleanly, never hits self._scheduler or legacy fallthrough
-    monkeypatch.setattr("execution.agents.main_agent.MainAgent.classify_sync", lambda self, ctx: {"bad": "decision"})
+    monkeypatch.setattr("agents.main_agent.MainAgent.classify_sync", lambda self, ctx: {"bad": "decision"})
     pipeline.submit("TEXT", "broken", {"session_id": "sess_disp", "request_id": "bad_req_1"})
     assert not any(t.goal == "broken" for t in store.list_canonical_tasks(session_id="sess_disp"))
 

@@ -28,8 +28,8 @@ from pydantic_ai.messages import (
 
 from logs.logger import logger
 from providers.llm.gateway import is_provider_available, classify_provider_error, _sanitize_error_msg
-from models.resource_manager.requests import ModelRequest as SamModelRequest, ModelRole, ModelPriority
-from models.resource_manager.interfaces import IModelResourceManager
+from providers.resource_manager.requests import ModelRequest as SamModelRequest, ModelRole, ModelPriority
+from providers.resource_manager.interfaces import IModelResourceManager
 
 
 def sanitize_planner_error(msg: str) -> str:
@@ -110,7 +110,10 @@ class SamGatewayModel(Model):
                         else:
                             user_prompts.append(content)
 
-        combined_system = "\n\n".join(system_prompts)
+        combined_system = self._augment_system_with_output_schema(
+            "\n\n".join(system_prompts),
+            model_request_parameters,
+        )
         combined_user = "\n\n".join(user_prompts)
 
         # 4. Dispatch through SAM's Authoritative ModelResourceManager
@@ -133,33 +136,61 @@ class SamGatewayModel(Model):
                 logger.error(f"[SamGatewayModel] ModelManager inference failed: {sanitized_err}")
                 raise RuntimeError(f"ModelManager inference failed: {sanitized_err}")
 
-            raw_text = res.output or ""
-
-            # Extract structured JSON block if output tools are expected
-            if model_request_parameters.output_tools:
-                parsed_dict = self._extract_json(raw_text)
-                output_tool = model_request_parameters.output_tools[0]
-                call_id = f"call_out_{uuid.uuid4().hex[:8]}"
-                return ModelResponse(
-                    parts=[ToolCallPart(output_tool.name, parsed_dict, tool_call_id=call_id)],
-                    model_name=self.model_name,
-                )
-
-            return ModelResponse(parts=[TextPart(raw_text)], model_name=self.model_name)
+            return self._build_model_response(res.output or "", model_request_parameters)
 
         # Production agents use the existing gateway when no resource-manager
         # adapter was injected. Never construct a provider or fallback chain here.
         from providers.llm.gateway import generate_chat, RoutingPolicy
-        response = await asyncio.to_thread(generate_chat, prompt=combined_user,
-                                           system_instruction=combined_system,
-                                           policy=RoutingPolicy.CLOUD_AGENT)
+        response = await asyncio.to_thread(
+            generate_chat,
+            prompt=combined_user,
+            system_instruction=combined_system,
+            policy=RoutingPolicy.CLOUD_AGENT,
+        )
         raw_text = response.get("text", "")
         if not raw_text or len(raw_text) > 262144:
             raise ValueError("Gateway returned empty or oversized agent output")
+        return self._build_model_response(raw_text, model_request_parameters)
+
+    @staticmethod
+    def _augment_system_with_output_schema(
+        system_prompt: str,
+        model_request_parameters: Optional[ModelRequestParameters],
+    ) -> str:
+        """Appends exact PydanticAI output_tools JSON schema to system instructions."""
+        if not model_request_parameters or not getattr(model_request_parameters, "output_tools", None):
+            return system_prompt
+        output_tool = model_request_parameters.output_tools[0]
+        schema = getattr(output_tool, "parameters_json_schema", None)
+        if not schema:
+            return system_prompt
+        schema_json = json.dumps(schema, ensure_ascii=True, separators=(",", ":"))
+        contract_block = (
+            "[STRUCTURED OUTPUT CONTRACT]\n"
+            f"Respond ONLY with a single valid JSON object conforming strictly to schema '{output_tool.name}'. "
+            "Do NOT wrap the object in extra keys (e.g. 'plan' or 'tasks') or include extra undeclared fields.\n"
+            f"JSON Schema: {schema_json}"
+        )
+        return f"{system_prompt}\n\n{contract_block}".strip() if system_prompt else contract_block
+
+    def _build_model_response(
+        self,
+        raw_text: str,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        """Converts raw gateway text into a PydanticAI ToolCallPart or TextPart response."""
         if model_request_parameters.output_tools:
             output_tool = model_request_parameters.output_tools[0]
-            return ModelResponse(parts=[ToolCallPart(output_tool.name, self._extract_json(raw_text),
-                                 tool_call_id=f"call_out_{uuid.uuid4().hex[:8]}")], model_name=self.model_name)
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        output_tool.name,
+                        self._extract_json(raw_text),
+                        tool_call_id=f"call_out_{uuid.uuid4().hex[:8]}",
+                    )
+                ],
+                model_name=self.model_name,
+            )
         return ModelResponse(parts=[TextPart(raw_text)], model_name=self.model_name)
 
     @staticmethod

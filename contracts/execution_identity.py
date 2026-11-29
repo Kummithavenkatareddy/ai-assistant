@@ -1,7 +1,7 @@
 """
 Canonical identifiers and correlation tracking for Sam V2.
 Consolidated into contracts/ during Phase E2.
-Preserves 100% backward compatibility with core.session.identifiers.
+Preserves 100% backward compatibility with interaction.sessions.identifiers.
 """
 
 import uuid

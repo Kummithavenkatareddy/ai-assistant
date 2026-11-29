@@ -1,10 +1,37 @@
+import contextlib
+import contextvars
 import json
 import os
-from typing import Optional
+import threading
+from typing import Callable, Iterator, Optional
 from PIL.Image import Image
 
 from logs.logger import logger
 import providers.llm as ai
+
+_context_builder_lock = threading.Lock()
+_gemini_context_builder: Optional[Callable[[str], str]] = None
+_SCOPED_GEMINI_CONTEXT_BUILDER: contextvars.ContextVar[Optional[Callable[[str], str]]] = contextvars.ContextVar(
+    "sam_scoped_gemini_context_builder",
+    default=None,
+)
+
+
+def register_gemini_context_builder(builder: Optional[Callable[[str], str]]) -> None:
+    """Registers an optional context builder callback without coupling providers/ to interaction/ or services/."""
+    global _gemini_context_builder
+    with _context_builder_lock:
+        _gemini_context_builder = builder
+
+
+@contextlib.contextmanager
+def gemini_context_builder_scope(builder: Optional[Callable[[str], str]]) -> Iterator[None]:
+    """Bind a runtime-scoped Gemini context builder via ContextVar."""
+    token = _SCOPED_GEMINI_CONTEXT_BUILDER.set(builder)
+    try:
+        yield
+    finally:
+        _SCOPED_GEMINI_CONTEXT_BUILDER.reset(token)
 
 # ---------------------------------------------------------------------------
 # System prompt – instructs Gemini to return structured JSON only
@@ -127,48 +154,38 @@ MODELS = ["gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash-lite", 
 _client = None  # Kept as placeholder for compatibility / mocks
 
 
-def ask_gemini(user_text: str) -> Optional[dict]:
+def ask_gemini(
+    user_text: str,
+    *,
+    system_instruction: Optional[str] = None,
+    context_text: Optional[str] = None,
+) -> Optional[dict]:
     """
     Send a natural-language command to Gemini and return the parsed JSON dict.
     Tries the fallback model chain if quota limit or API failures occur.
-
-    Args:
-        user_text: The transcribed user voice command.
-
-    Returns:
-        A dict parsed from Gemini's JSON response, or None if parsing fails.
     """
-    context = ""
-    try:
-        from services.assistant_manager import assistant
-        if assistant and getattr(assistant, "conversation_mode", False):
-            # Lazy import to break circular dependency: core.llm_router -> brain.gemini_client -> core.llm_router
-            from core.llm_router import _get_conversation_context, _get_working_memory_context
-            context = _get_working_memory_context(user_text) + _get_conversation_context()
-    except Exception as e:
-        logger.warning(f"Error checking assistant conversation mode for Gemini: {e}")
+    extra_ctx = context_text
+    if extra_ctx is None:
+        scoped_builder = _SCOPED_GEMINI_CONTEXT_BUILDER.get()
+        if scoped_builder is not None:
+            builder = scoped_builder
+        else:
+            with _context_builder_lock:
+                builder = _gemini_context_builder
+        if callable(builder):
+            try:
+                extra_ctx = builder(user_text) or ""
+            except Exception as exc:
+                logger.warning(f"[Gemini] Registered context builder error: {exc}")
+                extra_ctx = ""
 
-    # Inject screen context if available
-    screen_context = ""
-    try:
-        from core.vision_manager import get_vision_manager
-        ctx = get_vision_manager().get_cached_context()
-        if ctx:
-            screen_context = (
-                f"Current Screen Context:\n"
-                f"Summary: {ctx['summary']}\n"
-                f"Last Analyzed: {ctx['timestamp']}\n\n"
-            )
-    except Exception:
-        pass
-
-    full_prompt = f"{screen_context}{context}Convert the following user input: {user_text}" if (context or screen_context) else user_text
+    full_prompt = f"{extra_ctx}Convert the following user input: {user_text}" if extra_ctx else user_text
     logger.info(f"[Gemini] Prompt: {full_prompt!r}")
 
     try:
         res = ai.generate_chat(
             prompt=full_prompt,
-            system_instruction=SYSTEM_PROMPT,
+            system_instruction=system_instruction or SYSTEM_PROMPT,
             temperature=0.1,
             provider="gemini"
         )

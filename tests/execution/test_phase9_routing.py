@@ -3,11 +3,11 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
-from core.orchestrator import Orchestrator
-from core.task_state_store import TaskStateStore
-from core.task_graph.task import Task
-from core.task_graph.task_graph import TaskGraph
-from core.unified_input_pipeline import UnifiedInputPipeline
+from orchestration.orchestrator import Orchestrator
+from persistence.task_state_store import TaskStateStore
+from orchestration.task_graph.task import Task
+from orchestration.task_graph.task_graph import TaskGraph
+from interaction.input_pipeline import UnifiedInputPipeline
 from server.app import create_app
 from server.auth import verify_token
 
@@ -23,14 +23,12 @@ def ingress(tmp_path, monkeypatch):
         graph.add_task(Task(task_id='step-' + kwargs['request_id'], goal='Synthetic', tool_name='synthetic'))
         return graph
     monkeypatch.setattr(orchestrator, 'plan_task_graph', plan)
-    monkeypatch.setattr('core.orchestrator.get_orchestrator', lambda: orchestrator)
-    legacy = MagicMock(side_effect=AssertionError('legacy scheduler admission'))
-    monkeypatch.setattr('core.task_scheduler.get_task_scheduler', legacy)
+    monkeypatch.setattr('orchestration.orchestrator.get_orchestrator', lambda: orchestrator)
     pipeline = UnifiedInputPipeline()
-    monkeypatch.setattr('core.unified_input_pipeline.get_unified_pipeline', lambda: pipeline)
+    monkeypatch.setattr('interaction.input_pipeline.get_unified_pipeline', lambda: pipeline)
     monkeypatch.setattr('server.router.get_unified_pipeline', lambda: pipeline)
     monkeypatch.setattr('server.ws.get_unified_pipeline', lambda: pipeline)
-    monkeypatch.setattr('services.voice.speak.speak', lambda *a, **k: None)
+    monkeypatch.setattr('interaction.voice.speak.speak', lambda *a, **k: None)
     gateway = MagicMock(return_value={'text': 'Synthetic response'})
     monkeypatch.setattr('providers.llm.gateway.generate_chat', gateway)
     app = create_app()
@@ -38,7 +36,7 @@ def ingress(tmp_path, monkeypatch):
     yield store, scheduler, pipeline, TestClient(app), gateway
 
 
-@pytest.mark.parametrize('source', ['REST', 'VOICE', 'V2'])
+@pytest.mark.parametrize('source', ['REST', 'VOICE', 'TEXT'])
 def test_actionable_admission_converges(ingress, source):
     store, scheduler, pipeline, client, _ = ingress
     if source == 'REST':
@@ -47,10 +45,7 @@ def test_actionable_admission_converges(ingress, source):
     elif source == 'VOICE':
         pipeline.submit('VOICE', 'Open Calculator')
     else:
-        from core.integration.production_adapter import V2ProductionAdapter
-        adapter = V2ProductionAdapter()
-        assert adapter.runtime is None
-        adapter.submit_text('Open Calculator')
+        pipeline.submit('TEXT', 'Open Calculator')
     tasks = store.get_nonterminal_canonical_tasks()
     assert len(tasks) == 1
     assert store.get_latest_task_plan(tasks[0].task_id)

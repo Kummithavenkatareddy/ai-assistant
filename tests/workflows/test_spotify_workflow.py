@@ -22,12 +22,10 @@ Tests cover:
 import pytest
 from unittest.mock import patch, MagicMock
 
-from core.fast_router import fast_classify_intent
-from core.orchestrator import get_orchestrator, OrchestrationDecisionType, ExecutionRoute
-from core.executive_agent import get_executive_agent, Goal
-from core.planner.task_graph_planner import TaskGraphPlanner
-from execution.drivers.spotify.shortcuts import SpotifyShortcut, SpotifyShortcutsManager
-from execution.drivers.spotify.matcher import (
+from orchestration.orchestrator import get_orchestrator
+from orchestration.planning.graph_builder import TaskGraphPlanner
+from capabilities.spotify.shortcuts import SpotifyShortcut, SpotifyShortcutsManager
+from capabilities.spotify.matcher import (
     SpotifyResultType,
     SpotifySearchResult,
     parse_query_intent,
@@ -35,8 +33,8 @@ from execution.drivers.spotify.matcher import (
     analyze_and_rank_results,
     normalize_query,
 )
-from execution.verification.spotify import verify_spotify_readiness, verify_spotify_playback
-from execution.adapters.spotify import (
+from capabilities.spotify.verification import verify_spotify_readiness, verify_spotify_playback
+from capabilities.spotify.tools import (
     SpotifySearchTool,
     SpotifySelectResultTool,
     SpotifyPlayTool,
@@ -85,11 +83,10 @@ def test_verify_spotify_readiness():
 def test_spotify_query_preservation():
     """Verify query 'Bohemian Rhapsody' is preserved exactly without being altered to 'spotify'."""
     cmd = "play Bohemian Rhapsody on spotify"
-    decision = fast_classify_intent(cmd)
-    assert decision.get("intent_type") == "spotify_compound_play"
-    search_task = next(t for t in decision.get("plan", []) if t.get("action") == "spotify_search")
-    assert search_task.get("query").lower() == "bohemian rhapsody"
-    assert search_task.get("target") == "spotify"
+    planner = TaskGraphPlanner()
+    graph = planner.build_fast_deterministic_graph(cmd)
+    search_task = next(t for t in graph.tasks if t.operation == "search")
+    assert search_task.inputs.get("query").lower() == "bohemian rhapsody"
 
 
 def test_spotify_search_argument_preservation_in_planner():
@@ -175,18 +172,19 @@ def test_spotify_select_result_tool_execution():
 def test_spotify_play_tool_with_selected_uri():
     """Verify SpotifyPlayTool accepts structured result/uri without blindly re-searching."""
     tool = SpotifyPlayTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.launch_uri", return_value=True) as mock_launch, \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.get_playback_state", return_value="PLAYING"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.get_playing_track", return_value="Dude (From 'Aavesham')"), \
-         patch("execution.adapters.spotify.verify_spotify_playback", return_value=(True, "VERIFIED", "Dude")):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
+         patch("capabilities.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=12345), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, "Dude (From 'Aavesham')", {"track": "Dude (From 'Aavesham')"})) as mock_play_track, \
+         patch("capabilities.spotify.tools.verify_spotify_playback", return_value=(True, "VERIFIED", "Dude")):
         res = tool.execute({
             "query": "dude songs",
             "uri": "spotify:track:dude123",
             "track_title": "Dude (From 'Aavesham')",
         })
         assert res.is_success is True
-        mock_launch.assert_called_once_with("spotify:track:dude123")
+        mock_play_track.assert_called_once()
+        selected_arg = mock_play_track.call_args[0][0]
+        assert selected_arg.get("uri") == "spotify:track:dude123"
 
 
 # ==============================================================================
@@ -195,7 +193,7 @@ def test_spotify_play_tool_with_selected_uri():
 
 def test_verify_spotify_playback_matching():
     """Verify playback verification passes only when playing == True and track matches."""
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Dude - Sushin Shyam"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Dude - Sushin Shyam"):
         ok, reason, playing_track = verify_spotify_playback("dude songs", timeout=0.5)
         assert ok is True
         assert "VERIFIED" in reason
@@ -203,7 +201,7 @@ def test_verify_spotify_playback_matching():
 
 def test_verify_spotify_playback_mismatch_rejected():
     """Verify playback verification fails when wrong track is playing."""
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Taylor Swift - Blank Space"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Taylor Swift - Blank Space"):
         ok, reason, playing_track = verify_spotify_playback("dude songs", timeout=0.5)
         assert ok is False
         assert "VERIFICATION_FAILED" in reason
@@ -211,7 +209,7 @@ def test_verify_spotify_playback_mismatch_rejected():
 
 def test_verify_spotify_playback_paused_rejected():
     """Verify playback verification fails when playback is stopped/none."""
-    with patch("execution.verification.spotify.get_spotify_song", return_value="None"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="None"):
         ok, reason, playing_track = verify_spotify_playback("dude songs", timeout=0.5)
         assert ok is False
         assert "UNAVAILABLE" in reason
@@ -265,9 +263,10 @@ def test_spotify_shortcuts_manager_all_actions():
 def test_spotify_deterministic_workflow_zero_llm():
     """Verify full orchestrator direct graph planning for 'play dude songs on spotify' uses 0 LLM calls."""
     orch = get_orchestrator()
-    with patch("providers.llm.generate_chat") as mock_llm:
+    with patch("providers.llm.gateway.generate_chat") as mock_llm:
         graph = orch.plan_task_graph("play dude songs on spotify", session_id="test_session")
-        assert len(graph.tasks) > 0
+        tasks = list(graph.get_all_tasks()) if hasattr(graph, "get_all_tasks") else list(graph.tasks)
+        assert len(tasks) > 0
         mock_llm.assert_not_called()
 
 
@@ -287,29 +286,17 @@ def test_critical_regression_dude_songs_query_preservation():
     """
     cmd = "play dude songs on spotify"
 
-    # Step 1: FastRouter classification
-    fast_dec = fast_classify_intent(cmd)
-    search_step = next(s for s in fast_dec["plan"] if s["action"] == "spotify_search")
-    assert search_step.get("query") == "dude songs"
-    assert search_step.get("target") == "spotify"
-
-    # Step 2: TaskGraphPlanner DAG creation
+    # Step 1: TaskGraphPlanner DAG creation
     planner = TaskGraphPlanner()
     graph = planner.build_fast_deterministic_graph(cmd)
     search_task = next(t for t in graph.tasks if t.operation == "search")
     assert search_task.inputs.get("query") == "dude songs"
+    assert search_task.inputs.get("query") != "spotify"
 
-    # Step 3: ExecutiveAgent tool mapping
-    exec_agent = get_executive_agent()
-    plan_item = {"action": "spotify_search", "query": "dude songs", "target": "spotify"}
-    tool_name, tool_params = exec_agent._map_action_to_tool("spotify_search", "spotify", plan_item)
-    assert tool_name in ("spotify.search", "spotify.play")
-    assert tool_params.get("query") == "dude songs"
-    assert tool_params.get("query") != "spotify"
-
-    # Step 4: Spotify Search Tool invocation
+    # Step 2: Spotify Search Tool invocation with planned params
     search_tool = SpotifySearchTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.search_candidates", return_value=[{"title": "Dude", "artist": "Sushin Shyam", "type": "track", "uri": "spotify:track:dude123"}]) as mock_driver_search:
+    tool_params = {"query": search_task.inputs.get("query")}
+    with patch("capabilities.spotify.driver.SpotifyDriver.search_candidates", return_value=[{"title": "Dude", "artist": "Sushin Shyam", "type": "track", "uri": "spotify:track:dude123"}]) as mock_driver_search:
         tool_res = search_tool.execute(tool_params)
         assert tool_res.is_success is True
         mock_driver_search.assert_called_once_with("dude songs")

@@ -3,7 +3,7 @@ Unit tests for core/task_context.py and core/task_context_index.py.
 """
 
 from core.task_context import TaskContext
-from core.session.context import TurnContext
+from interaction.sessions.context import TurnContext
 
 
 def test_task_context_lifecycle():

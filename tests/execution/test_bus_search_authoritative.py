@@ -13,8 +13,8 @@ Verifies:
 import pytest
 from unittest.mock import MagicMock, patch
 from contracts.action_result import ActionResult, VerificationStatus
-from execution.adapters.browser import BrowserSearchBusesTool
-from execution.verification.browser import BrowserVerifier
+from capabilities.browser.tools import BrowserSearchBusesTool
+from capabilities.browser.verification import BrowserVerifier
 from capabilities.browser.task_manager import BrowserTaskManager
 from contracts.browser import BrowserTaskResult, BrowserTaskStateEnum
 

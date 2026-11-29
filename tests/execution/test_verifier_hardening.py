@@ -25,13 +25,13 @@ from contracts.agents.execution import (
     ExecutionOutcome,
 )
 from contracts.schemas import PermissionLevel, ToolSchema, ToolParameter
-from contracts.tool import BaseTool
-from core.session.context import TaskContext
-from core.task_graph.task import Task
-from execution.agents.verifier_agent import VerifierAgent
+from execution.tools.base import BaseTool
+from interaction.sessions.context import TaskContext
+from orchestration.task_graph.task import Task
+from agents.verifier_agent import VerifierAgent
 from execution.tools.calling_layer import ToolCallingLayer
 from execution.tools.registry import ToolRegistry
-from execution.tools.request import ToolCallRequest
+from contracts.action_schema import ToolCallRequest
 from execution.verification.registry import VerificationRegistry
 from execution.verification.base import BaseVerifier
 

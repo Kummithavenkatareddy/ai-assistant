@@ -1,0 +1,22 @@
+source_file,source_symbol,destination_file,destination_symbol,migration_type,phase,notes
+contracts/tool.py,BaseTool,execution/tools/base.py,BaseTool,SPLIT,9R-C3,Security enforcement + template execute() moved; contracts/tool.py now has pure ToolContract
+contracts/tool.py,BaseTool.execute,execution/tools/base.py,BaseTool.execute,SPLIT,9R-C3,Full template method with capability/approval/reservation guards
+core/planner/schemas.py,PlannedTask,contracts/planner.py,PlannedTask,MIGRATE+REEXPORT,9R-C3,Canonical definition in contracts/planner.py; core/planner/schemas.py re-exports
+core/planner/schemas.py,PlannerOutput,contracts/planner.py,PlannerOutput,MIGRATE+REEXPORT,9R-C3,Canonical definition in contracts/planner.py; core/planner/schemas.py re-exports
+core/models.py,ActionResult,contracts/action_result.py,ActionResult,ALREADY_MIGRATED,9R-C3,core/models.py deleted; 21 consumers migrated
+core/models.py,RetryPolicy,contracts/schemas.py,RetryPolicy,ALREADY_MIGRATED,9R-C3,core/models.py deleted; consumers migrated + should_retry() added
+contracts/agents/planning.py,PlanProposalContract.to_planner_output (lazy core.planner.schemas import),contracts/planner.py,PlannedTask+PlannerOutput,LAZY_IMPORT_ELIMINATED,9R-C3,Direct module-level import from contracts.planner
+contracts/timeouts.py,get_default_user_response_timeout (lazy services.config_manager import),contracts/timeouts.py,set_user_response_timeout_resolver callback,LAZY_IMPORT_ELIMINATED,9R-C3,Resolver callback registered by services/config_manager.py via weakref
+contracts/tool.py,BaseTool.execute (lazy security.approval_manager.SecurityViolationError),execution/tools/base.py,BaseTool.execute,LAZY_IMPORT_ELIMINATED,9R-C3,Security imports now top-level in execution/tools/base.py
+contracts/tool.py,BaseTool.execute (lazy security.capability.MissingExecutionCapabilityError),execution/tools/base.py,BaseTool.execute,LAZY_IMPORT_ELIMINATED,9R-C3,Security imports now top-level in execution/tools/base.py
+contracts/tool.py,BaseTool.execute (lazy security.capability.get_capability_signer),execution/tools/base.py,BaseTool.execute,LAZY_IMPORT_ELIMINATED,9R-C3,Security imports now top-level in execution/tools/base.py
+contracts/tool.py,BaseTool.execute (lazy security.approval_manager.canonicalize_arguments),execution/tools/base.py,BaseTool.execute,LAZY_IMPORT_ELIMINATED,9R-C3,Security imports now top-level in execution/tools/base.py
+contracts/tool.py,BaseTool.execute (lazy security.approval_manager.compute_payload_sha256),execution/tools/base.py,BaseTool.execute,LAZY_IMPORT_ELIMINATED,9R-C3,Security imports now top-level in execution/tools/base.py
+contracts/agents/coordinator.py,TYPE_CHECKING TurnContext+SystemEvent+CancellationToken,contracts/protocols.py,TurnContextProtocol+SystemEventProtocol+CancellationTokenProtocol,TYPE_CHECKING_ELIMINATED,9R-C3,Protocol types replace TYPE_CHECKING block
+contracts/agents/executor.py,TYPE_CHECKING TaskProtocol+TaskContextProtocol+CancellationToken,contracts/protocols.py,TaskProtocol+TaskContextProtocol+CancellationTokenProtocol,TYPE_CHECKING_ELIMINATED,9R-C3,Protocol types replace TYPE_CHECKING block
+contracts/agents/planner.py,TYPE_CHECKING TaskGraphProtocol+TaskProtocol+TurnContext+CancellationToken,contracts/protocols.py,TaskGraphProtocol+TaskProtocol+TurnContextProtocol+CancellationTokenProtocol,TYPE_CHECKING_ELIMINATED,9R-C3,Protocol types replace TYPE_CHECKING block
+contracts/agents/verifier.py,TYPE_CHECKING TaskProtocol+TaskContextProtocol+CancellationToken,contracts/protocols.py,TaskProtocol+TaskContextProtocol+CancellationTokenProtocol,TYPE_CHECKING_ELIMINATED,9R-C3,Protocol types replace TYPE_CHECKING block
+contracts/action_schema.py,TYPE_CHECKING CancellationToken,contracts/protocols.py,CancellationTokenProtocol,TYPE_CHECKING_ELIMINATED,9R-C3,Protocol type replaces TYPE_CHECKING import
+server/app.py,lifespan (inline startup logic),bootstrap/lifecycle.py,startup()+shutdown(),EXTRACT,9R-C3,Server lifespan delegates to bootstrap.lifecycle
+execution/tools/__init__.py,eager import of execution.tools.builtins,execution/tools/__init__.py,__getattr__ PEP 562 lazy resolution,LAZY_FACTORY_EXPORT,9R-C3,Prevents circular import when adapters import execution.tools.base.BaseTool
+execution/agents/execution_agent.py,StepExecutionReport metadata fields tool_verified+tool_message,contracts/agents/execution.py,tool_reported_verified+tool_summary (typed fields),FIELD_HARDENING,9R-C3,Typed fields replace arbitrary metadata keys

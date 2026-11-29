@@ -186,3 +186,11 @@ def task_scope(
         _local.user_initiated = old_meta.get("user_initiated")
         _local.session_id = old_meta.get("session_id")
         _local.reason = old_meta.get("reason")
+
+
+try:
+    from events.state import register_request_id_resolver as _register_request_id_resolver
+
+    _register_request_id_resolver(get_request_id)
+except Exception:
+    pass

@@ -17,7 +17,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from providers.stt.openvino_whisper import get_openvino_stt_engine, TranscriptionStatus
-from pipelines.voice.tts_runtime import get_tts_runtime
+from interaction.voice.tts import get_tts_runtime
 import scipy.signal
 
 

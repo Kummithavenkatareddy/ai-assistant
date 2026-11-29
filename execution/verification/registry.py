@@ -10,16 +10,23 @@ Provides centralized resolution of domain-specific verifiers:
 
 from __future__ import annotations
 
-from typing import Optional, Dict, Any
+import importlib
+import threading
+from typing import Any, Callable, Dict, Optional
 
 from logs.logger import logger
 from contracts.action_result import ActionResult, VerificationStatus
 from execution.verification.base import BaseVerifier
-from execution.verification.desktop import DesktopVerifier
-from execution.verification.spotify import SpotifyVerifier
-from execution.verification.whatsapp import WhatsAppVerifier
-from execution.verification.browser import BrowserVerifier
-from execution.verification.filesystem import FilesystemVerifier
+
+_VERIFIER_LOCK = threading.Lock()
+_BUILTIN_VERIFIER_LOADER: Optional[Callable[["VerificationRegistry"], None]] = None
+
+
+def register_builtin_verifier_loader(loader: Optional[Callable[["VerificationRegistry"], None]]) -> None:
+    """Register canonical verifier loader (owned by bootstrap/capabilities)."""
+    global _BUILTIN_VERIFIER_LOADER
+    with _VERIFIER_LOCK:
+        _BUILTIN_VERIFIER_LOADER = loader
 
 
 class VerificationRegistry:
@@ -31,7 +38,7 @@ class VerificationRegistry:
 
     def __init__(self) -> None:
         self._verifiers: Dict[str, BaseVerifier] = {}
-        self._default_verifier = DesktopVerifier()
+        self._default_verifier: Optional[BaseVerifier] = None
         self._initialize_built_in_verifiers()
 
     @classmethod
@@ -45,48 +52,29 @@ class VerificationRegistry:
         cls._instance = None
 
     def _initialize_built_in_verifiers(self) -> None:
-        spotify_verifier = SpotifyVerifier()
-        whatsapp_verifier = WhatsAppVerifier()
-        browser_verifier = BrowserVerifier()
-        desktop_verifier = DesktopVerifier()
-        filesystem_verifier = FilesystemVerifier()
-
-        # Filesystem mappings
-        for key in (
-            "file", "filesystem", "file.create", "file.write", "file.delete", "file.move",
-            "file.read", "dir", "directory", "folder", "folder.create", "dir.create"
-        ):
-            self._verifiers[key] = filesystem_verifier
-
-        # Spotify mappings
-        for key in ("spotify", "spotify.play", "spotify.open", "spotify.search", "spotify.pause"):
-            self._verifiers[key] = spotify_verifier
-
-        # WhatsApp mappings
-        for key in ("whatsapp", "whatsapp.send_message", "whatsapp.search_contact", "whatsapp.open"):
-            self._verifiers[key] = whatsapp_verifier
-
-        # Browser / Chrome mappings
-        for key in ("chrome", "browser", "browser.open", "browser.search", "google", "edge"):
-            self._verifiers[key] = browser_verifier
-
-        # Desktop / Windows app mappings
-        for key in (
-            "desktop", "word", "notepad", "calculator", "vscode",
-            "file_explorer", "paint", "cmd", "powershell", "excel", "powerpoint"
-        ):
-            self._verifiers[key] = desktop_verifier
+        with _VERIFIER_LOCK:
+            loader = _BUILTIN_VERIFIER_LOADER
+        if loader is not None:
+            loader(self)
+        else:
+            # Late dynamic fallback for standalone tests calling VerificationRegistry() directly
+            importlib.import_module("bootstrap.capabilities").register_builtin_verifiers(self)
+        if self._default_verifier is None:
+            self._default_verifier = self._verifiers.get("desktop")
 
     def register_verifier(self, key: str, verifier: BaseVerifier) -> None:
         """Register a custom or specialized verifier for an application or tool key."""
         clean_key = key.strip().lower()
         self._verifiers[clean_key] = verifier
+        if clean_key == "desktop" and self._default_verifier is None:
+            self._default_verifier = verifier
         logger.info(f"[VerificationRegistry] Registered verifier '{verifier.__class__.__name__}' for '{clean_key}'")
 
     def get_verifier(self, app_or_tool: str) -> BaseVerifier:
         """Resolves the appropriate verifier for the given app or tool identifier."""
+        fallback = self._default_verifier or self._verifiers.get("desktop")
         if not app_or_tool:
-            return self._default_verifier
+            return fallback  # type: ignore[return-value]
 
         clean = app_or_tool.strip().lower()
         if clean in self._verifiers:
@@ -98,7 +86,7 @@ class VerificationRegistry:
             if prefix in self._verifiers:
                 return self._verifiers[prefix]
 
-        return self._default_verifier
+        return fallback  # type: ignore[return-value]
 
     def verify_action(
         self,

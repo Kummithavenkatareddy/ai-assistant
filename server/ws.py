@@ -8,31 +8,46 @@ import time
 import uuid
 import asyncio
 import threading
+from collections import deque
 from typing import Set, Dict, Any, Optional, List
 from fastapi import WebSocket, WebSocketDisconnect
 from logs.logger import logger
-from core.event_bus import get_event_bus
-from core.events import get_system_state
-from core.unified_input_pipeline import get_unified_pipeline
-from core.confirmation_manager import get_confirmation_manager
-from core.pending_interaction import get_pending_interaction_manager
+from events.bus import get_event_bus
+from events.state import get_system_state
+from events.telemetry import get_telemetry_collector, redact_sensitive_fields
+from interaction.input_pipeline import get_unified_pipeline
+from interaction.pending.confirmation_manager import get_confirmation_manager
+from interaction.pending.pending_interaction import get_pending_interaction_manager
 from server.auth import verify_ws_token
 
 
 class WebSocketConnectionManager:
     """
     Manages active WebSocket connections from the Tauri/React desktop frontend.
-    Bridges EventBus publications asynchronously to connected WebSockets.
+    Bridges EventBus publications asynchronously to connected WebSockets without owning durable state.
     """
 
     def __init__(self):
         self._active_connections: Set[WebSocket] = set()
         self._connection_locks: Dict[WebSocket, asyncio.Lock] = {}
         self._client_sessions: Dict[WebSocket, str] = {}
+        self._client_bound_sessions: Dict[WebSocket, str] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._event_bus_subscribed = False
+        self._subscribed_bus: Optional[Any] = None
+        self._send_timeout_seconds: float = 2.0
+        self._recent_event_ids: deque = deque(maxlen=256)
+        self._seq_counter: int = 0
+        self._seq_lock = threading.Lock()
         self._conversation_history: List[Dict[str, Any]] = []
         self._history_lock = threading.Lock()
+        self._overflow_lock = threading.Lock()
+        self._last_seen_bus_dropped: int = 0
+
+    def _next_event_seq(self) -> int:
+        with self._seq_lock:
+            self._seq_counter += 1
+            return self._seq_counter
 
     def has_active_clients(self) -> bool:
         """Returns True if at least one authenticated frontend WebSocket is connected."""
@@ -44,17 +59,85 @@ class WebSocketConnectionManager:
         self._ensure_event_bus_subscription()
 
     def _ensure_event_bus_subscription(self) -> None:
-        """Subscribes manager to central EventBus once."""
-        if not self._event_bus_subscribed:
-            try:
-                bus = get_event_bus()
-                bus.subscribe("*", self._on_event_bus_event)
-                self._event_bus_subscribed = True
-                logger.info("[WS_MANAGER] Subscribed to central EventBus.")
-            except Exception as exc:
-                logger.error(f"[WS_MANAGER] Failed subscribing to EventBus: {exc}")
+        """Subscribes manager to the current canonical EventBus once."""
+        try:
+            bus = get_event_bus()
+            if self._event_bus_subscribed and self._subscribed_bus is bus:
+                return
+            if self._subscribed_bus is not None and self._subscribed_bus is not bus:
+                try:
+                    self._subscribed_bus.unsubscribe_owner("ws_manager")
+                except Exception:
+                    pass
+            bus.subscribe("*", self._on_event_bus_event, owner_id="ws_manager", non_blocking=True)
+            if hasattr(bus, "register_overflow_listener"):
+                bus.register_overflow_listener(self._on_event_bus_overflow, owner_id="ws_manager")
+            self._subscribed_bus = bus
+            self._event_bus_subscribed = True
+            self._register_audio_egress()
+            logger.info("[WS_MANAGER] Subscribed to canonical EventBus.")
+        except Exception as exc:
+            logger.error(f"[WS_MANAGER] Failed subscribing to EventBus: {exc}")
 
-    async def connect(self, websocket: WebSocket, token: Optional[str] = None) -> bool:
+    def _register_audio_egress(self) -> None:
+        """Registers WebSocket TTS audio streaming callbacks without reversing dependency direction."""
+        try:
+            from interaction.voice.tts import register_audio_egress_handler
+            register_audio_egress_handler(
+                has_clients=self.has_active_clients,
+                send_audio=self.send_tts_audio_sync,
+                cancel_audio=self.cancel_tts_audio_sync,
+            )
+        except Exception:
+            pass
+
+    def clear_subscriptions(self) -> None:
+        """Detaches WS manager subscription from its bound EventBus cleanly."""
+        if self._subscribed_bus is not None:
+            try:
+                self._subscribed_bus.unsubscribe_owner("ws_manager")
+            except Exception:
+                pass
+        self._subscribed_bus = None
+        self._event_bus_subscribed = False
+
+    def _build_initial_snapshots(self, explicit_session: Optional[str]) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Collects read-only canonical task and sanitized pending-approval snapshots."""
+        task_snapshots: List[Dict[str, Any]] = []
+        try:
+            from persistence.task_state_store import get_task_state_store
+            from server.task_presentation import task_summary
+            store = get_task_state_store()
+            tasks = store.list_canonical_tasks(session_id=explicit_session, limit=10000)
+            task_snapshots = [
+                task_summary(
+                    t,
+                    store.get_latest_task_plan(t.task_id) if t.status == "RUNNING" else None,
+                ).model_dump()
+                for t in tasks
+            ]
+        except Exception:
+            pass
+
+        pending_approvals_pub: List[Dict[str, Any]] = []
+        try:
+            from security.approval_manager import ApprovalManager, get_approval_manager
+            am = get_approval_manager()
+            am.expire_overdue_approvals()
+            pending_approvals_pub = [
+                ApprovalManager.to_public_approval_dict(r)
+                for r in am.list_pending_approvals(session_id=explicit_session)
+            ]
+        except Exception:
+            pass
+        return task_snapshots, pending_approvals_pub
+
+    async def connect(
+        self,
+        websocket: WebSocket,
+        token: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> bool:
         """Accepts and registers a new WebSocket client if authenticated."""
         client_host = websocket.client.host if websocket.client else "unknown"
         if not verify_ws_token(token, client_host):
@@ -64,6 +147,12 @@ class WebSocketConnectionManager:
         await websocket.accept()
         self._active_connections.add(websocket)
         self._connection_locks[websocket] = asyncio.Lock()
+        explicit_session: Optional[str] = None
+        if session_id is not None:
+            normalized = str(session_id).strip()
+            if normalized and normalized != "default_session":
+                explicit_session = normalized
+                self._client_bound_sessions[websocket] = normalized
         logger.info(f"[WS_MANAGER] Client connected ({client_host}). Active count: {len(self._active_connections)}")
 
         # Query current microphone status
@@ -80,29 +169,16 @@ class WebSocketConnectionManager:
         except Exception:
             pass
 
-        # Send initial handshake state
-        from core.task_state_store import get_task_state_store
-        from server.task_presentation import task_summary
-        from security.approval_manager import ApprovalManager, get_approval_manager
-        store = get_task_state_store()
-        task_snapshots = [task_summary(t, store.get_latest_task_plan(t.task_id) if t.status == "RUNNING" else None).model_dump() for t in
-                          store.list_canonical_tasks(limit=10000)]
-        pending_approvals_pub: List[Dict[str, Any]] = []
-        try:
-            am = get_approval_manager()
-            am.expire_overdue_approvals()
-            pending_approvals_pub = [
-                ApprovalManager.to_public_approval_dict(r)
-                for r in am.list_pending_approvals()
-            ]
-        except Exception:
-            pass
+        # Send initial handshake state from durable store projection
+        task_snapshots, pending_approvals_pub = self._build_initial_snapshots(explicit_session)
         initial_state = {
             "type": "INITIAL_STATE",
             "state": get_system_state(),
             "tasks": task_snapshots,
             "pending_approvals": pending_approvals_pub,
             "mic_status": mic_status,
+            "session_id": explicit_session,
+            "event_seq": self._next_event_seq(),
             "timestamp": time.time(),
             "time_str": time.strftime("%H:%M:%S"),
         }
@@ -118,6 +194,7 @@ class WebSocketConnectionManager:
         """Removes a disconnected client and cleans up ingress sessions."""
         self._active_connections.discard(websocket)
         self._connection_locks.pop(websocket, None)
+        self._client_bound_sessions.pop(websocket, None)
         sess_id = self._client_sessions.pop(websocket, None)
         if sess_id:
             try:
@@ -138,9 +215,16 @@ class WebSocketConnectionManager:
             try:
                 if lock:
                     async with lock:
-                        await conn.send_bytes(data)
+                        await asyncio.wait_for(conn.send_bytes(data), timeout=self._send_timeout_seconds)
                 else:
-                    await conn.send_bytes(data)
+                    await asyncio.wait_for(conn.send_bytes(data), timeout=self._send_timeout_seconds)
+            except asyncio.TimeoutError:
+                logger.warning("[WS_MANAGER] Slow WS client timed out during binary send; dropping client.")
+                try:
+                    get_telemetry_collector().increment_counter("ws_slow_client_timeouts")
+                except Exception:
+                    pass
+                dead_connections.add(conn)
             except Exception as e:
                 logger.debug(f"[WS_MANAGER] Error sending bytes to client: {e}")
                 dead_connections.add(conn)
@@ -149,23 +233,52 @@ class WebSocketConnectionManager:
             self._active_connections.discard(dead)
             self._connection_locks.pop(dead, None)
             self._client_sessions.pop(dead, None)
+            self._client_bound_sessions.pop(dead, None)
 
     async def broadcast(self, message: Dict[str, Any]) -> None:
-        """Broadcasts a JSON message to all active clients with per-connection serialization."""
+        """Broadcasts a JSON message with per-connection timeout isolation and session filtering."""
         if not self._active_connections:
             return
 
-        text_data = json.dumps(message)
+        outbound = dict(message)
+        if "event_seq" not in outbound:
+            outbound["event_seq"] = self._next_event_seq()
+
+        raw_session = outbound.get("session_id")
+        if not raw_session and isinstance(outbound.get("data"), dict):
+            raw_session = outbound["data"].get("session_id")
+        target_session = str(raw_session).strip() if raw_session else ""
+
+        text_data = json.dumps(outbound)
         dead_connections = set()
 
         for conn in list(self._active_connections):
+            client_session = self._client_bound_sessions.get(conn)
+            if (
+                target_session
+                and target_session != "default_session"
+                and client_session
+                and client_session != "default_session"
+                and client_session != target_session
+            ):
+                continue
+
             lock = self._connection_locks.get(conn)
             try:
                 if lock:
                     async with lock:
-                        await conn.send_text(text_data)
+                        await asyncio.wait_for(conn.send_text(text_data), timeout=self._send_timeout_seconds)
                 else:
-                    await conn.send_text(text_data)
+                    await asyncio.wait_for(conn.send_text(text_data), timeout=self._send_timeout_seconds)
+            except asyncio.TimeoutError:
+                logger.warning("[WS_MANAGER] Slow WS client timed out during JSON broadcast; dropping client.")
+                try:
+                    tc = get_telemetry_collector()
+                    tc.increment_counter("ws_slow_client_timeouts")
+                    tc.increment_counter("ws_dropped_events")
+                except Exception:
+                    pass
+                dead_connections.add(conn)
             except Exception as e:
                 logger.debug(f"[WS_MANAGER] Error sending to client: {e}")
                 dead_connections.add(conn)
@@ -173,19 +286,38 @@ class WebSocketConnectionManager:
         for dead in dead_connections:
             self._active_connections.discard(dead)
             self._connection_locks.pop(dead, None)
+            self._client_sessions.pop(dead, None)
+            self._client_bound_sessions.pop(dead, None)
 
     def _on_event_bus_event(self, event_type: str, data: Any) -> None:
         """
-        Thread-safe callback invoked by EventBus on worker threads.
-        Dispatches async broadcast onto the server's asyncio event loop.
+        Thread-safe read-only projection subscriber invoked by EventBus on worker threads.
+        Forwards normalized, redacted notifications asynchronously to connected clients.
+        Never writes durable task/approval state back to SQLite.
         """
         if not self._active_connections or not self._loop:
             return
 
-        payload = data if isinstance(data, dict) else {"raw": data}
+        raw_payload = data if isinstance(data, dict) else {"raw": data}
+        payload = redact_sensitive_fields(raw_payload) if isinstance(raw_payload, dict) else {"raw": raw_payload}
         ts_str = time.strftime("%H:%M:%S")
 
         data_inner = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        explicit_ev_id = payload.get("event_id") or data_inner.get("event_id")
+        if explicit_ev_id is not None:
+            ev_id_str = str(explicit_ev_id)
+            with self._seq_lock:
+                if ev_id_str in self._recent_event_ids:
+                    try:
+                        get_telemetry_collector().increment_counter("ws_duplicate_events_suppressed")
+                    except Exception:
+                        pass
+                    return
+                self._recent_event_ids.append(ev_id_str)
+            ev_id = ev_id_str
+        else:
+            ev_id = f"ev_{int(time.time()*1000)}_{uuid.uuid4().hex[:6]}"
+
         task_id = (
             payload.get("task_id")
             or payload.get("goal_id")
@@ -196,12 +328,18 @@ class WebSocketConnectionManager:
         agent_id = payload.get("agent_id") or data_inner.get("agent_id")
         tool_name = payload.get("tool_name") or payload.get("action") or data_inner.get("action")
         attempt_id = payload.get("attempt_id") or data_inner.get("attempt_id")
-
-        ev_id = payload.get("event_id") or f"ev_{int(time.time()*1000)}_{uuid.uuid4().hex[:6]}"
+        session_id = (
+            payload.get("session_id")
+            or data_inner.get("session_id")
+            or (payload.get("metadata") or {}).get("session_id")
+        )
+        event_seq = payload.get("event_seq") or data_inner.get("event_seq") or self._next_event_seq()
 
         message = {
             "type": event_type,
             "event_id": str(ev_id),
+            "event_seq": int(event_seq),
+            "session_id": str(session_id) if session_id else None,
             "task_id": str(task_id) if task_id else None,
             "agent_id": str(agent_id) if agent_id else None,
             "tool_name": str(tool_name) if tool_name else None,
@@ -211,13 +349,20 @@ class WebSocketConnectionManager:
             "time_str": ts_str,
         }
 
-        # Normalize high-value UI events
+        # Normalize high-value UI events via read-only projection
         if task_id:
-            from core.task_state_store import get_task_state_store
-            from server.task_presentation import task_summary
-            task = get_task_state_store().get_canonical_task(str(task_id))
-            if task:
-                message["task_snapshot"] = task_summary(task, get_task_state_store().get_latest_task_plan(task.task_id) if task.status == "RUNNING" else None).model_dump()
+            try:
+                from persistence.task_state_store import get_task_state_store
+                from server.task_presentation import task_summary
+                store = get_task_state_store()
+                task = store.get_canonical_task(str(task_id))
+                if task:
+                    message["task_snapshot"] = task_summary(
+                        task,
+                        store.get_latest_task_plan(task.task_id) if task.status == "RUNNING" else None,
+                    ).model_dump()
+            except Exception:
+                pass
 
         if event_type == "AUDIO_LEVEL":
             lvl_source = payload.get("source") or data_inner.get("source") or "MIC"
@@ -257,13 +402,13 @@ class WebSocketConnectionManager:
         elif event_type.startswith("state:"):
             message["state"] = event_type.split(":", 1)[1]
 
-        # Record conversation events in ring buffer for initial snapshot delivery
+        # Record conversation events in bounded ring buffer for initial snapshot delivery
         if message.get("type") == "USER_EVENT":
             with self._history_lock:
-                ev_id = message.get("event_id")
+                ev_id_cur = message.get("event_id")
                 client_id = message.get("client_message_id")
                 dup = any(
-                    (ev_id and m.get("event_id") == ev_id) or
+                    (ev_id_cur and m.get("event_id") == ev_id_cur) or
                     (client_id and m.get("client_message_id") == client_id)
                     for m in self._conversation_history
                 )
@@ -272,39 +417,55 @@ class WebSocketConnectionManager:
                     if len(self._conversation_history) > 100:
                         self._conversation_history.pop(0)
 
-        # Auto-persist task events to SQLite TaskStateStore if task_id is present
-        if task_id and (
-            event_type.startswith("TASK_")
-            or event_type.startswith("TOOL_")
-            or event_type.startswith("VERIFICATION_")
-            or event_type in (
-                "CONFIRMATION_REQUIRED",
-                "EXECUTION_STARTED",
-                "PLAN_CREATED",
-                "DRIVER_STARTED",
-                "DRIVER_COMPLETED",
-                "ACTION_IN_PROGRESS",
-                "WAITING_APPROVAL",
-                "OUTCOME_UNKNOWN",
-            )
-        ):
-            try:
-                from core.task_state_store import get_task_state_store
-                store = get_task_state_store()
-                store.record_task_event(
-                    task_id=str(task_id),
-                    event_type=event_type,
-                    execution_id=str(attempt_id or ""),
-                    payload=payload,
-                )
-            except Exception:
-                pass
-
         try:
             if self._loop.is_running():
                 asyncio.run_coroutine_threadsafe(self.broadcast(message), self._loop)
+                self._emit_sync_required_if_dropped()
         except Exception as exc:
             logger.debug(f"[WS_MANAGER] Cross-thread broadcast error: {exc}")
+
+    def _on_event_bus_overflow(self, dropped_count: int) -> None:
+        """Invoked out-of-band by EventBus when trailing events drop with no follow-up event."""
+        self._emit_sync_required_if_dropped(dropped_count)
+
+    def _emit_sync_required_if_dropped(self, dropped_count: Optional[int] = None) -> None:
+        """Emits SYNC_REQUIRED idempotently when EventBus async drop counter advances."""
+        if not self._loop or not self._active_connections:
+            return
+        try:
+            if dropped_count is None:
+                if self._subscribed_bus is None or not hasattr(self._subscribed_bus, "get_stats"):
+                    return
+                dropped = int(self._subscribed_bus.get_stats().get("async_dropped_count", 0))
+            else:
+                dropped = int(dropped_count)
+        except Exception:
+            return
+
+        with self._overflow_lock:
+            if dropped <= self._last_seen_bus_dropped:
+                return
+            self._last_seen_bus_dropped = dropped
+
+        try:
+            get_telemetry_collector().increment_counter("ws_overflow_resync_emitted")
+        except Exception:
+            pass
+        try:
+            if self._loop.is_running():
+                asyncio.run_coroutine_threadsafe(
+                    self.broadcast(
+                        {
+                            "type": "SYNC_REQUIRED",
+                            "reason": "event_bus_overflow",
+                            "dropped_count": dropped,
+                            "timestamp": time.time(),
+                        }
+                    ),
+                    self._loop,
+                )
+        except Exception as exc:
+            logger.debug(f"[WS_MANAGER] SYNC_REQUIRED broadcast error: {exc}")
 
     async def handle_client_message(self, websocket: WebSocket, raw_text: str) -> None:
         """Parses and handles an incoming command or action from a connected React client."""
@@ -361,7 +522,8 @@ class WebSocketConnectionManager:
             conf_id = msg.get("confirmation_id")
             appr_id = msg.get("approval_id")
             user_id = msg.get("user_id", "desktop_user")
-            session_id = msg.get("session_id")
+            bound_session = self._client_bound_sessions.get(websocket) or self._client_sessions.get(websocket)
+            session_id = bound_session or msg.get("session_id")
             parent_task_id = msg.get("parent_task_id")
             plan_id = msg.get("plan_id")
             plan_version = msg.get("plan_version")
@@ -393,7 +555,7 @@ class WebSocketConnectionManager:
                 }))
                 return
 
-            from core.orchestrator import get_orchestrator
+            from orchestration.orchestrator import get_orchestrator
             res = get_orchestrator().resolve_approval(
                 decision=decision,
                 approval_id=appr_id,
@@ -439,7 +601,7 @@ class WebSocketConnectionManager:
             task_id = str(msg.get("task_id") or "").strip()
             reason = msg.get("reason", "Cancelled by user via desktop UI")
             session_id = msg.get("session_id")
-            from core.orchestrator import get_orchestrator
+            from orchestration.orchestrator import get_orchestrator
             res = get_orchestrator().cancel_task_detailed(
                 task_id,
                 reason=reason,
@@ -478,25 +640,29 @@ class WebSocketConnectionManager:
             except Exception:
                 pass
 
-            # 3. Get pending approvals
-            pending_approvals = []
-            try:
-                from security.approval_manager import get_approval_manager
-                am = get_approval_manager()
-                pending_approvals = am.get_pending_approvals()
-            except Exception:
-                pass
+            # 3. Get authoritative durable task and pending-approval snapshots
+            explicit_session = self._client_bound_sessions.get(websocket)
+            task_snapshots, pending_approvals = self._build_initial_snapshots(explicit_session)
 
-            # 4. Get conversation history snapshot
+            # 4. Get conversation history snapshot (session-filtered if explicitly bound)
             with self._history_lock:
-                conv_history = list(self._conversation_history)
+                if explicit_session:
+                    conv_history = [
+                        dict(m) for m in self._conversation_history
+                        if not m.get("session_id") or m.get("session_id") == explicit_session
+                    ]
+                else:
+                    conv_history = list(self._conversation_history)
 
             snapshot = {
                 "type": "INITIAL_SNAPSHOT",
                 "system_state": get_system_state(),
                 "mic_status": mic_status,
+                "tasks": task_snapshots,
                 "conversation": conv_history,
                 "pending_approvals": pending_approvals,
+                "session_id": explicit_session,
+                "event_seq": self._next_event_seq(),
                 "initial_greeting_released": True,
                 "timestamp": time.time(),
             }
@@ -594,7 +760,7 @@ class WebSocketConnectionManager:
         elif msg_type == "PLAYBACK_STARTED":
             req_id = msg.get("request_id")
             try:
-                from pipelines.voice.tts_runtime import get_tts_runtime
+                from interaction.voice.tts import get_tts_runtime
                 tts = get_tts_runtime()
                 if hasattr(tts, "on_client_playback_started"):
                     tts.on_client_playback_started(req_id)
@@ -604,7 +770,7 @@ class WebSocketConnectionManager:
         elif msg_type == "PLAYBACK_COMPLETED":
             req_id = msg.get("request_id")
             try:
-                from pipelines.voice.tts_runtime import get_tts_runtime
+                from interaction.voice.tts import get_tts_runtime
                 tts = get_tts_runtime()
                 if hasattr(tts, "on_client_playback_completed"):
                     tts.on_client_playback_completed(req_id)
@@ -614,7 +780,7 @@ class WebSocketConnectionManager:
         elif msg_type == "PLAYBACK_INTERRUPTED":
             req_id = msg.get("request_id")
             try:
-                from pipelines.voice.tts_runtime import get_tts_runtime
+                from interaction.voice.tts import get_tts_runtime
                 tts = get_tts_runtime()
                 if hasattr(tts, "on_client_playback_interrupted"):
                     tts.on_client_playback_interrupted(req_id)

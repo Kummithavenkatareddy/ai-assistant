@@ -14,20 +14,19 @@ import os
 import time
 import uuid
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
-from core.coordinator.coordinator import Coordinator
-from core.scheduler.scheduler import DeterministicScheduler
-from core.executive_agent import ExecutiveAgent
-from core.planner.task_graph_planner import TaskGraphPlanner
-from execution.agents.execution_agent import ExecutionAgent
-from execution.agents.verifier_agent import VerifierAgent
+from orchestration.orchestrator import Orchestrator
+from orchestration.scheduling.scheduler import DeterministicScheduler
+from interaction.input_pipeline import UnifiedInputPipeline
+from agents.execution_agent import ExecutionAgent
+from agents.verifier_agent import VerifierAgent
 from execution.tools.calling_layer import ToolCallingLayer
-from execution.tools.builtins import create_default_tool_registry
-from core.task_graph.task import Task
-from core.task_graph.task_graph import TaskGraph
+from bootstrap.capabilities import create_default_tool_registry
+from orchestration.task_graph.task import Task
+from orchestration.task_graph.task_graph import TaskGraph
 from core.cancellation.token import CancellationToken
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 from security.approval_manager import (
     ApprovalManager,
     canonicalize_arguments,
@@ -35,15 +34,16 @@ from security.approval_manager import (
 )
 from security.capability import CapabilitySigner
 from security.audit_ledger import SecurityAuditLedger
-from execution.adapters.files import FileWriteTool, FileReadTool, FileDeleteTool
-from execution.security.path_sanitizer import PathSanitizer
+from capabilities.filesystem.tools import FileWriteTool, FileReadTool, FileDeleteTool
+from capabilities.filesystem.path_sanitizer import PathSanitizer
 
 
 @pytest.fixture
 def integrated_system(tmp_path):
-    """Provides a fully wired, isolated SAM runtime environment."""
+    """Provides a fully wired, isolated canonical SAM runtime environment."""
     db_file = str(tmp_path / "sam_e2e_memory.db")
     store = TaskStateStore(db_path=db_file)
+    TaskStateStore.set_instance(store)
     audit_ledger = SecurityAuditLedger()
     proc_id = f"proc-e2e-{uuid.uuid4().hex[:6]}"
 
@@ -63,22 +63,10 @@ def integrated_system(tmp_path):
         max_workers=2,
     )
 
-    planner = TaskGraphPlanner()
+    orchestrator = Orchestrator(scheduler=scheduler, task_store=store)
+    pipeline = UnifiedInputPipeline()
     executor = ExecutionAgent()
     verifier = VerifierAgent()
-    executive = ExecutiveAgent()
-
-    mock_model_mgr = MagicMock()
-    mock_model_res = MagicMock(success=True, output="Hello! I am SAM.")
-    mock_model_mgr.execute_request.return_value = mock_model_res
-
-    coordinator = Coordinator(
-        scheduler=scheduler,
-        model_manager=mock_model_mgr,
-        planner=planner,
-        executive_agent=executive,
-        tool_registry=tool_registry,
-    )
 
     yield {
         "db_file": db_file,
@@ -86,8 +74,8 @@ def integrated_system(tmp_path):
         "approval_mgr": approval_mgr,
         "signer": signer,
         "scheduler": scheduler,
-        "coordinator": coordinator,
-        "planner": planner,
+        "orchestrator": orchestrator,
+        "pipeline": pipeline,
         "executor": executor,
         "verifier": verifier,
         "workspace": tmp_path,
@@ -103,13 +91,17 @@ class TestEndToEndSystemIntegration:
 
     def test_e2e_conversational_fast_path(self, integrated_system):
         """Conversational turns bypass task scheduling entirely."""
-        coordinator = integrated_system["coordinator"]
+        orchestrator = integrated_system["orchestrator"]
+        pipeline = integrated_system["pipeline"]
         scheduler = integrated_system["scheduler"]
 
-        result = coordinator.handle_turn("Hello, how are you?")
-        assert result.status == "CHAT"
-        assert "Hello!" in result.response_text
-        assert len(scheduler._graphs) == 0
+        with patch("orchestration.orchestrator.get_orchestrator", return_value=orchestrator), \
+             patch("providers.llm.gateway.generate_chat", return_value={"text": "Hello! I am SAM."}) as mock_chat, \
+             patch("interaction.voice.speak.speak"):
+            req_id = pipeline.submit(source="TEXT", text="Hello, how are you?")
+            assert req_id is not None
+            assert mock_chat.called
+            assert len(scheduler._graphs) == 0
 
     def test_e2e_autonomous_safe_file_workflow(self, integrated_system):
         """Safe file creation and reading executes cleanly through tool calling layer."""

@@ -1,11 +1,11 @@
 import time
 from typing import Optional
 from logs.logger import logger
-from providers.wakeword.detector import WakeWordDetector
+from services.wakeword.engine import SamWakeWordEngine
 
 class WakeWordService:
     def __init__(self) -> None:
-        self.detector: Optional[WakeWordDetector] = None
+        self.detector: Optional[SamWakeWordEngine] = None
         self._last_detection_timestamp: float = 0.0
 
     @property
@@ -25,7 +25,7 @@ class WakeWordService:
             from services.audio.audio_utils import AudioDeviceManager
             if audio_device is None:
                 audio_device = AudioDeviceManager.get_input_device(caller="WakeWordService.start", purpose="wake_detection")
-            self.detector = WakeWordDetector(audio_device=audio_device)
+            self.detector = SamWakeWordEngine(audio_device=audio_device)
             self.detector.start()
             logger.info("[WakeWordService] Started successfully.")
             return True

@@ -26,10 +26,10 @@ from contracts.task_state import (
     TERMINAL_TASK_STATES,
 )
 from contracts.context import DecisionOutput
-from core.task_state_store import TaskStateStore
-from core.context_assembler import ContextAssembler
+from persistence.task_state_store import TaskStateStore
+from interaction.context.assembler import ContextAssembler
 from core.prompt_builder import PromptBuilder
-from core.agent_harness import (
+from execution.harness import (
     AgentHarness,
     FailureClassification,
     HarnessStepDecision,

@@ -26,8 +26,8 @@ from contracts.browser import (
     BrowserTaskState,
     BrowserTaskResult,
 )
-from execution.drivers.browser.dom_analyzer import DOMAnalyzer, get_dom_analyzer
-from execution.drivers.browser.controller import BrowserController
+from capabilities.browser.drivers.dom_analyzer import DOMAnalyzer, get_dom_analyzer
+from capabilities.browser.drivers.controller import BrowserController
 
 
 class BrowserActionPlanner:

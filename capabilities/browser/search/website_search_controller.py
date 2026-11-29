@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Dict, Optional, Any, List
 from logs.logger import logger
-from core.models import ActionResult
+from contracts.action_result import ActionResult
 from capabilities.browser.search.website_adapter import WebsiteAdapter
 from capabilities.browser.search.adapters import (
     YouTubeAdapter,
@@ -67,7 +67,7 @@ class WebsiteSearchController:
             return adapter.search(query, **kwargs)
 
         logger.info(f"[WebsiteSearchController] No specialized adapter for '{site}'. Routing via generic search.")
-        from execution.drivers.browser.chrome_window import ChromeController
+        from capabilities.browser.drivers.chrome_window import ChromeController
         import urllib.parse
         chrome = ChromeController.get()
         clean_site = site.strip() if site else ""

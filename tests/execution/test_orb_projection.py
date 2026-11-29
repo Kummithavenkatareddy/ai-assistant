@@ -31,7 +31,7 @@ def test_search_and_coordination_are_structured_operations():
 
 
 def test_persisted_step_activity_progress_and_concurrency(tmp_path):
-    from core.task_state_store import TaskStateStore
+    from persistence.task_state_store import TaskStateStore
     store = TaskStateStore(str(tmp_path / "orb.db"))
     task = CanonicalTaskState(task_id="parent", status="RUNNING")
     store.save_canonical_task(task)

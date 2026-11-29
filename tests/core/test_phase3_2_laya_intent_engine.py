@@ -41,20 +41,19 @@ import time
 import pytest
 from unittest.mock import MagicMock, patch
 
-from core.interaction.types import InteractionType, InteractionDecision
-from core.interaction.laya_classifier import LayaIntentClassifier, LayaDecisionResult
-from core.interaction.pending_interaction_resolver import PendingInteractionResolver
-from core.interaction.router import Layer1IntentRouter
-from core.pending_interaction import (
+from contracts.decision_routing import InteractionType, InteractionDecision
+from interaction.routing.laya_classifier import LayaIntentClassifier, LayaDecisionResult
+from interaction.routing.pending_resolver import PendingInteractionResolver
+from interaction.routing.layer1_router import Layer1IntentRouter
+from interaction.pending.pending_interaction import (
     get_pending_interaction_manager,
     PendingInteractionManager,
     PendingInteraction,
 )
-from core.confirmation_manager import ConfirmationManager
-from core.session.context import SessionContext
-from core.orchestrator import is_valid_contact_name
+from interaction.pending.confirmation_manager import ConfirmationManager
+from interaction.sessions.context import SessionContext
+from orchestration.orchestrator import is_valid_contact_name
 from core.slot_types import parse_contact
-from core.conversation_task_router import ConversationTaskRouter, RoutingClassification
 
 
 # ==============================================================================
@@ -259,22 +258,22 @@ class TestGroupB_PendingInteractions:
 class TestGroupC_AuthoritativeRouting:
     """Tests canonical authority and non-contamination across downstream components."""
 
-    def test_chat_decision_respected_by_conversation_task_router(self):
-        router = ConversationTaskRouter()
-        metadata = {
-            "interaction_type": "CHAT",
-            "interaction_decision": {
-                "interaction_type": "CHAT",
-                "confidence": 0.95,
-                "reason": "Canonical CHAT"
-            }
-        }
-        routing_dec = router.route_message(
-            text="Tell me a joke.",
-            metadata=metadata
+    def test_chat_decision_respected_across_canonical_routers(self):
+        from agents.main_agent import MainAgent, MainAgentContext
+        from contracts.agents.intent import IntentType as AgentIntentType
+
+        l1 = Layer1IntentRouter()
+        l1_dec = l1.classify("Tell me a joke.")
+        assert l1_dec.interaction_type == InteractionType.CHAT
+
+        ma = MainAgent()
+        ma_dec = ma.classify_sync(
+            MainAgentContext(
+                user_text="Tell me a joke.",
+                active_tasks=[{"task_id": "t_active", "action": "play spotify", "status": "RUNNING"}],
+            )
         )
-        assert routing_dec.decision == RoutingClassification.CONVERSATION.value
-        assert routing_dec.task_id is None
+        assert ma_dec.intent_type == AgentIntentType.CHAT
 
     def test_task_control_stops_immediately(self):
         router = Layer1IntentRouter()
@@ -298,30 +297,23 @@ class TestGroupC_AuthoritativeRouting:
         )
         assert decision.interaction_type == InteractionType.CHAT
 
-    def test_abandonment_in_conversation_task_router_cancels_waiting_task(self):
-        from core.task_state_store import TaskStateStore, CanonicalTaskState, TaskStateEnum
-        store = TaskStateStore()
-        task = CanonicalTaskState(
+    def test_abandonment_in_pending_resolver_abandons_waiting_interaction(self):
+        pim = PendingInteractionManager()
+        pi = PendingInteraction(
+            goal_id="g_wa_wait",
             task_id="t_wa_wait",
             session_id="s_test",
-            goal="Send WhatsApp message",
-            status=TaskStateEnum.WAITING_FOR_USER.value,
-            pending_question="Who should I send the message to?",
-            pending_input_schema={"input_type": "CONTACT"}
+            question="Who should I send the message to?",
+            missing_slots=["contact"],
+            waiting_for="contact",
         )
-        store.save_canonical_task(task)
+        pim.register(pi)
 
-        router = ConversationTaskRouter(task_store=store)
-        decision = router.route_message(
-            text="New request",
-            session_id="s_test",
-            metadata={"request_id": "r1"}
-        )
-
-        assert decision.decision == RoutingClassification.NEW_TASK.value
-        # The waiting task was cancelled and not assigned "New request" as contact
-        updated_task = store.get_canonical_task("t_wa_wait")
-        assert updated_task.status == TaskStateEnum.CANCELLED.value
+        resolver = PendingInteractionResolver(pending_manager=pim)
+        decision = resolver.resolve("New request", session_id="s_test", turn_id="turn_aband")
+        # Explicit abandonment clears active interaction and lets utterance start freshly
+        assert decision is None
+        assert pim.get_active("s_test") is None
 
 
 # ==============================================================================
@@ -332,12 +324,12 @@ class TestGroupD_WakeLifecycle:
     """Tests duplicate wake event debouncing and detector reset."""
 
     def test_duplicate_wake_debounced_in_activation_cycle(self):
-        from services.voice.conversation_session import ConversationSession, ConversationSessionState
+        from interaction.voice.session import ConversationSession, ConversationSessionState
         session = ConversationSession(session_id="s_wake_test")
         session.wake_detector = MagicMock()
         session._wake_response_enabled = True
 
-        with patch("services.voice.speak.speak") as mock_speak:
+        with patch("interaction.voice.speak.speak") as mock_speak:
             # First wake activation
             session.activate()
             assert mock_speak.call_count == 1
@@ -359,7 +351,7 @@ class TestGroupE_RuntimeIntegrity:
     """Tests resident singleton, CPU fallback, and failure containment."""
 
     def test_classifier_loads_once_resident(self):
-        from core.interaction.laya_classifier import get_laya_intent_classifier
+        from interaction.routing.laya_classifier import get_laya_intent_classifier
         clf1 = get_laya_intent_classifier()
         clf2 = get_laya_intent_classifier()
         assert clf1 is clf2

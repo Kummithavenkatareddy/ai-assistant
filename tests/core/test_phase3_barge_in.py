@@ -39,14 +39,18 @@ import numpy as np
 import pytest
 from unittest.mock import MagicMock, patch
 
-from core.session.context import SessionContext, TurnContext
-from core.session.manager import get_session_manager, reset_session_manager
-from core.interaction.types import InteractionType, InteractionDecision
-from core.interaction.router import get_layer1_intent_router, reset_layer1_intent_router
-from core.context.manager import get_context_manager, reset_context_manager
-from core.unified_input_pipeline import UnifiedInputPipeline
-from core.pending_interaction import get_pending_interaction_manager, PendingInteraction
-from services.voice.conversation_session import ConversationSession, ConversationSessionState
+from contracts.agents.intent import IntentDecisionContract, IntentType
+from contracts.task_state import CanonicalTaskState
+from interaction.sessions.context import SessionContext, TurnContext
+from interaction.sessions.manager import get_session_manager, reset_session_manager
+from contracts.decision_routing import InteractionType, InteractionDecision
+from interaction.routing.layer1_router import get_layer1_intent_router, reset_layer1_intent_router
+from interaction.context.manager import get_context_manager, reset_context_manager
+from orchestration.orchestrator import get_orchestrator
+from persistence.task_state_store import TaskStateStore, get_task_state_store
+from interaction.input_pipeline import UnifiedInputPipeline
+from interaction.pending.pending_interaction import get_pending_interaction_manager, PendingInteraction
+from interaction.voice.session import ConversationSession, ConversationSessionState
 
 
 @pytest.fixture(autouse=True)
@@ -55,10 +59,14 @@ def clean_singletons():
     reset_session_manager()
     reset_layer1_intent_router()
     reset_context_manager()
+    get_pending_interaction_manager().clear()
+    TaskStateStore.set_instance(None)
     yield
     reset_session_manager()
     reset_layer1_intent_router()
     reset_context_manager()
+    get_pending_interaction_manager().clear()
+    TaskStateStore.set_instance(None)
 
 
 class TestPhase3BargeIn:
@@ -75,7 +83,7 @@ class TestPhase3BargeIn:
         session.start()
         session._set_state(ConversationSessionState.SPEAKING)
 
-        with patch("services.voice.speak.interrupt_speech") as mock_interrupt:
+        with patch("interaction.voice.speak.interrupt_speech") as mock_interrupt:
             # Provide 2 consecutive frames of strong speech (each 80ms, rms=0.035)
             speech_frame = np.full(1280, 0.05, dtype=np.float32)
             session.on_audio_frame(speech_frame, rms=0.035)
@@ -94,7 +102,7 @@ class TestPhase3BargeIn:
         session.start()
         session._set_state(ConversationSessionState.SPEAKING)
 
-        with patch("services.voice.speak.interrupt_speech") as mock_interrupt:
+        with patch("interaction.voice.speak.interrupt_speech") as mock_interrupt:
             session.trigger_barge_in()
             mock_interrupt.assert_called_once()
             assert session.state == ConversationSessionState.TRANSCRIBING
@@ -158,28 +166,39 @@ class TestPhase3BargeIn:
         sess = sm.create_session("sess_stale_suppress")
         turn = sess.create_turn("Tell me a long story.")
 
+        chat_intent = IntentDecisionContract(
+            intent_type=IntentType.CHAT,
+            confidence=0.95,
+            normalized_user_request="Tell me a long story.",
+            original_text="Tell me a long story.",
+            session_id=sess.session_id,
+            conversation_id=sess.conversation_id,
+            classification_reason="Mocked deterministic CHAT classification",
+        )
+
         # Simulate barge-in occurring while generate_chat is executing:
         # Before speak is called, the generation has been invalidated
-        with patch("providers.llm.gateway.generate_chat") as mock_llm:
-            def slow_llm_that_ignores_cancellation(*args, **kwargs):
-                # Interruption occurs in background during model execution
-                sess.invalidate_generation(turn_id=turn.turn_id, reason="User barged in")
-                return {"text": "A long time ago in a galaxy far away..."}
+        with patch("agents.main_agent.MainAgent.classify_sync", return_value=chat_intent):
+            with patch("providers.llm.gateway.generate_chat") as mock_llm:
+                def slow_llm_that_ignores_cancellation(*args, **kwargs):
+                    # Interruption occurs in background during model execution
+                    sess.invalidate_generation(turn_id=turn.turn_id, reason="User barged in")
+                    return {"text": "A long time ago in a galaxy far away..."}
 
-            mock_llm.side_effect = slow_llm_that_ignores_cancellation
+                mock_llm.side_effect = slow_llm_that_ignores_cancellation
 
-            with patch("services.voice.speak.speak") as mock_speak:
-                with patch("core.unified_input_pipeline.emit_event") as mock_emit:
-                    pipeline.submit(
-                        source="VOICE",
-                        text="Tell me a long story.",
-                        metadata={"session_id": sess.session_id, "turn_id": turn.turn_id}
-                    )
-                    # speak must NOT have been called with the stale response!
-                    mock_speak.assert_not_called()
-                    # VOICE_GENERATION_DISCARDED must have been emitted
-                    discarded = [c for c in mock_emit.call_args_list if c[0][0] == "VOICE_GENERATION_DISCARDED"]
-                    assert len(discarded) == 1
+                with patch("interaction.voice.speak.speak") as mock_speak:
+                    with patch("interaction.input_pipeline.emit_event") as mock_emit:
+                        pipeline.submit(
+                            source="VOICE",
+                            text="Tell me a long story.",
+                            metadata={"session_id": sess.session_id, "turn_id": turn.turn_id}
+                        )
+                        # speak must NOT have been called with the stale response!
+                        mock_speak.assert_not_called()
+                        # VOICE_GENERATION_DISCARDED must have been emitted
+                        discarded = [c for c in mock_emit.call_args_list if c[0][0] == "VOICE_GENERATION_DISCARDED"]
+                        assert len(discarded) == 1
 
     # -----------------------------------------------------------------------
     # 3. Turn Identity & Session Continuity
@@ -231,15 +250,28 @@ class TestPhase3BargeIn:
         sess.invalidate_generation(turn_id=turn1.turn_id)
 
         turn2 = sess.create_turn("No, explain Paxos.")
-        with patch("providers.llm.gateway.generate_chat", return_value={"text": "Paxos is a consensus protocol."}) as mock_llm:
-            with patch("services.voice.speak.speak") as mock_speak:
-                pipeline.submit(
-                    source="VOICE",
-                    text="No, explain Paxos.",
-                    metadata={"session_id": sess.session_id, "turn_id": turn2.turn_id}
-                )
-                mock_llm.assert_called_once()
-                mock_speak.assert_called_once_with("Paxos is a consensus protocol.")
+        chat_intent = IntentDecisionContract(
+            intent_type=IntentType.CHAT,
+            confidence=0.95,
+            normalized_user_request="No, explain Paxos.",
+            original_text="No, explain Paxos.",
+            session_id=sess.session_id,
+            conversation_id=sess.conversation_id,
+            classification_reason="Mocked deterministic CHAT classification",
+        )
+        with patch("agents.main_agent.MainAgent.classify_sync", return_value=chat_intent):
+            with patch("providers.llm.gateway.generate_chat", return_value={"text": "Paxos is a consensus protocol."}) as mock_llm:
+                with patch("interaction.voice.speak.speak") as mock_speak:
+                    pipeline.submit(
+                        source="VOICE",
+                        text="No, explain Paxos.",
+                        metadata={"session_id": sess.session_id, "turn_id": turn2.turn_id}
+                    )
+                    mock_llm.assert_called_once()
+                    mock_speak.assert_called_once_with("Paxos is a consensus protocol.")
+                    assert turn1.response_status == "INTERRUPTED"
+                    assert turn2.response_status == "COMPLETED"
+                    assert turn1.session_id == turn2.session_id == sess.session_id
 
     def test_11_chat_isolation_preserved_on_interrupted_chat(self):
         """11. Neither interrupted CHAT nor subsequent CHAT enters task scheduling."""
@@ -248,8 +280,8 @@ class TestPhase3BargeIn:
         sess = sm.create_session("sess_chat_iso")
         turn = sess.create_turn("What is a thread?")
 
-        with patch("core.task_scheduler.TaskScheduler.create_task") as mock_sched:
-            with patch("core.agent_harness.AgentHarness") as mock_harness:
+        with patch("orchestration.scheduling.scheduler.DeterministicScheduler.submit_graph") as mock_sched:
+            with patch("execution.harness.AgentHarness") as mock_harness:
                 with patch("providers.llm.gateway.generate_chat", return_value={"text": "A thread is an execution unit."}):
                     pipeline.submit(
                         source="VOICE",
@@ -264,40 +296,94 @@ class TestPhase3BargeIn:
     # -----------------------------------------------------------------------
 
     def test_12_barge_in_control_cancels_active_task(self):
-        """12. Saying 'Stop' while assistant is speaking or executing cancels active task."""
+        """12. Saying 'Stop' with an active canonical task interrupts speech and cancels via Orchestrator/TaskStateStore."""
         pipeline = UnifiedInputPipeline()
         sm = get_session_manager()
         sess = sm.create_session("sess_task_ctrl_cancel")
         sess.active_task_id = "task_running_123"
 
-        with patch("services.voice.speak.interrupt_speech") as mock_interrupt:
-            with patch("core.task_state_store.TaskStateStore.transition_canonical_task") as mock_trans:
+        store = get_task_state_store()
+        store.create_canonical_task_once(
+            CanonicalTaskState(
+                task_id="task_running_123",
+                goal="Open browser",
+                session_id=sess.session_id,
+                status="RUNNING",
+            )
+        )
+
+        with patch("interaction.voice.speak.interrupt_speech") as mock_interrupt:
+            with patch.object(
+                get_orchestrator(),
+                "cancel_task_detailed",
+                wraps=get_orchestrator().cancel_task_detailed,
+            ) as spy_cancel:
                 pipeline.submit(
                     source="VOICE",
                     text="Stop.",
                     metadata={"session_id": sess.session_id, "active_task_id": "task_running_123"}
                 )
                 mock_interrupt.assert_called_once()
-                mock_trans.assert_called_once()
-                call_args = mock_trans.call_args[0]
-                assert call_args[0] == "task_running_123"
-                assert mock_trans.call_args[1]["target_state"] == "CANCELLED"
+                spy_cancel.assert_called_once_with(
+                    "task_running_123",
+                    reason="User cancellation",
+                    session_id=sess.session_id,
+                )
+                updated = store.get_canonical_task("task_running_123")
+                assert updated is not None
+                assert updated.status == "CANCELLED"
 
     def test_13_executive_agent_goal_cancelled_on_task_control(self):
-        """13. Active goal in ExecutiveAgent is cleanly cancelled via TASK_CONTROL."""
-        pipeline = UnifiedInputPipeline()
-        with patch("core.executive_agent.ExecutiveAgent.cancel_active_goal", return_value=True) as mock_cancel_goal:
-            pipeline.submit(
-                source="VOICE",
-                text="Cancel that.",
+        """13. Speech barge-in alone preserves background task; explicit cancellation uses Orchestrator without ExecutiveAgent."""
+        sm = get_session_manager()
+        sess = sm.create_session("sess_canonical_cancel_13")
+        store = get_task_state_store()
+        store.create_canonical_task_once(
+            CanonicalTaskState(
+                task_id="task_bg_13",
+                goal="Background task",
+                session_id=sess.session_id,
+                status="RUNNING",
             )
-            mock_cancel_goal.assert_called_once()
+        )
+        sess.active_task_id = "task_bg_13"
+
+        # Speech interruption without explicit cancel stops TTS while preserving background execution
+        voice_sess = ConversationSession(session_context=sess)
+        voice_sess.start()
+        voice_sess._set_state(ConversationSessionState.SPEAKING)
+        with patch("interaction.voice.speak.interrupt_speech") as mock_interrupt_speech:
+            voice_sess.trigger_barge_in()
+            mock_interrupt_speech.assert_called_once()
+            assert voice_sess.state == ConversationSessionState.TRANSCRIBING
+        voice_sess.stop()
+        assert store.get_canonical_task("task_bg_13").status == "RUNNING"
+
+        # Explicit cancellation routes through Orchestrator.cancel_task_detailed -> TaskStateStore
+        pipeline = UnifiedInputPipeline()
+        with patch("interaction.voice.speak.interrupt_speech"):
+            with patch.object(
+                get_orchestrator(),
+                "cancel_task_detailed",
+                wraps=get_orchestrator().cancel_task_detailed,
+            ) as spy_cancel:
+                pipeline.submit(
+                    source="VOICE",
+                    text="Cancel that.",
+                    metadata={"session_id": sess.session_id, "active_task_id": "task_bg_13"},
+                )
+                spy_cancel.assert_called_once_with(
+                    "task_bg_13",
+                    reason="User cancellation",
+                    session_id=sess.session_id,
+                )
+                assert store.get_canonical_task("task_bg_13").status == "CANCELLED"
 
     def test_14_no_duplicate_task_created_on_interruption(self):
         """14. Cancelling an active task does not spawn a new task."""
         pipeline = UnifiedInputPipeline()
-        with patch("core.task_scheduler.TaskScheduler.create_task") as mock_sched:
-            with patch("core.orchestrator.Orchestrator.process_turn") as mock_orch:
+        with patch("orchestration.scheduling.scheduler.DeterministicScheduler.submit_graph") as mock_sched:
+            with patch("orchestration.orchestrator.Orchestrator.submit_task") as mock_orch:
                 pipeline.submit(
                     source="VOICE",
                     text="Abort.",
@@ -330,22 +416,34 @@ class TestPhase3BargeIn:
         assert pim.get_active(session_id="sess_clar_cancel") is None
 
     def test_16_clarification_does_not_remain_stale_after_barge_in(self):
-        """16. Session pending_interaction is cleared so subsequent turns start fresh."""
+        """16. Session pending_interaction and PendingInteractionManager entry are cleared on explicit cancel."""
         sm = get_session_manager()
         sess = sm.create_session("sess_clar_stale")
-        t1 = sess.create_turn("Which file?")
+        sess.create_turn("Which file?")
         sess.pending_interaction = {"question": "Which file?"}
+
+        pim = get_pending_interaction_manager()
+        pim.register(
+            PendingInteraction(
+                goal_id="goal_clar_16",
+                task_id="task_clar_16",
+                question="Which file?",
+                session_id=sess.session_id,
+            )
+        )
 
         pipeline = UnifiedInputPipeline()
         t2 = sess.create_turn("Cancel.")
-        pipeline.submit(
-            source="VOICE",
-            text="Cancel.",
-            metadata={"session_id": sess.session_id, "turn_id": t2.turn_id}
-        )
+        with patch("interaction.voice.speak.interrupt_speech"):
+            pipeline.submit(
+                source="VOICE",
+                text="Cancel.",
+                metadata={"session_id": sess.session_id, "turn_id": t2.turn_id}
+            )
         # Turn completes with CANCELLED and pending_interaction is cleared
         assert t2.response_status == "CANCELLED"
         assert sess.pending_interaction is None
+        assert pim.get_active(session_id=sess.session_id) is None
 
     # -----------------------------------------------------------------------
     # 7. TTS Interruption & Single Speaker Authority
@@ -356,7 +454,7 @@ class TestPhase3BargeIn:
         from services.tts_service import get_tts_service
         tts_service = get_tts_service()
         with patch.object(tts_service._runtime, "stop") as mock_stop:
-            from services.voice.speak import interrupt_speech
+            from interaction.voice.speak import interrupt_speech
             interrupt_speech()
             mock_stop.assert_called_once()
 
@@ -388,14 +486,24 @@ class TestPhase3BargeIn:
         gen_id, token = sess.create_generation(turn.turn_id)
         sess.invalidate_generation(turn.turn_id)
 
-        with patch("providers.llm.gateway.generate_chat", return_value={"text": "Late answer"}):
-            with patch("services.voice.speak.speak") as mock_speak:
-                pipeline.submit(
-                    source="VOICE",
-                    text="Question A",
-                    metadata={"session_id": sess.session_id, "turn_id": turn.turn_id}
-                )
-                mock_speak.assert_not_called()
+        chat_intent = IntentDecisionContract(
+            intent_type=IntentType.CHAT,
+            confidence=0.95,
+            normalized_user_request="Question A",
+            original_text="Question A",
+            session_id=sess.session_id,
+            conversation_id=sess.conversation_id,
+            classification_reason="Mocked deterministic CHAT classification",
+        )
+        with patch("agents.main_agent.MainAgent.classify_sync", return_value=chat_intent):
+            with patch("providers.llm.gateway.generate_chat", return_value={"text": "Late answer"}):
+                with patch("interaction.voice.speak.speak") as mock_speak:
+                    pipeline.submit(
+                        source="VOICE",
+                        text="Question A",
+                        metadata={"session_id": sess.session_id, "turn_id": turn.turn_id}
+                    )
+                    mock_speak.assert_not_called()
 
     def test_20_race_b_tts_starts_while_barge_in_occurs(self):
         """20. Race B: TTS is actively playing when barge-in is triggered."""
@@ -405,7 +513,7 @@ class TestPhase3BargeIn:
         session.start()
         session._set_state(ConversationSessionState.SPEAKING)
 
-        with patch("services.voice.speak.interrupt_speech") as mock_interrupt:
+        with patch("interaction.voice.speak.interrupt_speech") as mock_interrupt:
             session.trigger_barge_in()
             mock_interrupt.assert_called_once()
             assert session.state == ConversationSessionState.TRANSCRIBING
@@ -435,7 +543,7 @@ class TestPhase3BargeIn:
         session.start()
         session._set_state(ConversationSessionState.SPEAKING)
 
-        with patch("services.voice.conversation_session.emit_event") as mock_emit:
+        with patch("interaction.voice.session.emit_event") as mock_emit:
             frame = np.full(1280, 0.04, dtype=np.float32)
             # Frame 1: consecutive = 1
             session.on_audio_frame(frame, rms=0.035)
@@ -463,7 +571,7 @@ class TestPhase3BargeIn:
         session.start()
         session._set_state(ConversationSessionState.SPEAKING)
 
-        with patch("services.voice.speak.interrupt_speech") as mock_interrupt:
+        with patch("interaction.voice.speak.interrupt_speech") as mock_interrupt:
             # Low bleed frames below threshold (e.g., rms=0.012)
             bleed_frame = np.full(1280, 0.012, dtype=np.float32)
             for _ in range(5):
@@ -481,7 +589,7 @@ class TestPhase3BargeIn:
         session.start()
         session._set_state(ConversationSessionState.SPEAKING)
 
-        with patch("services.voice.speak.interrupt_speech") as mock_interrupt:
+        with patch("interaction.voice.speak.interrupt_speech") as mock_interrupt:
             pop_frame = np.full(1280, 0.05, dtype=np.float32)
             quiet_frame = np.zeros(1280, dtype=np.float32)
 
@@ -505,7 +613,7 @@ class TestPhase3BargeIn:
         session.start()
         session._set_state(ConversationSessionState.SPEAKING)
 
-        with patch("services.voice.speak.interrupt_speech") as mock_interrupt:
+        with patch("interaction.voice.speak.interrupt_speech") as mock_interrupt:
             speech_frame = np.full(1280, 0.04, dtype=np.float32)
             session.on_audio_frame(speech_frame, rms=0.03)
             session.on_audio_frame(speech_frame, rms=0.03)
@@ -594,7 +702,7 @@ class TestPhase3BargeIn:
 
         # When UnifiedInputPipeline attempts to deliver the old completed generation:
         with patch("providers.llm.gateway.generate_chat", return_value={"text": final_old_output}):
-            with patch("services.voice.speak.speak") as mock_speak:
+            with patch("interaction.voice.speak.speak") as mock_speak:
                 pipeline.submit(
                     source="VOICE",
                     text="Explain quantum computing in depth",
@@ -609,11 +717,22 @@ class TestPhase3BargeIn:
                 assert t1.response_status == "INTERRUPTED"
 
     def test_30_stop_command_routes_to_task_control_preserving_session(self):
-        """30. Saying 'Stop' during active conversation routes to TASK_CONTROL rather than abruptly terminating session."""
-        from core.interaction.router import get_layer1_intent_router
+        """30. Saying 'Stop' with an active task routes to TASK_CONTROL rather than terminating session."""
+        from interaction.routing.layer1_router import get_layer1_intent_router
         router = get_layer1_intent_router()
         sm = get_session_manager()
         sess = sm.create_session("sess_stop_ctrl")
+
+        store = get_task_state_store()
+        store.create_canonical_task_once(
+            CanonicalTaskState(
+                task_id="task_stop_30",
+                goal="Play music",
+                session_id=sess.session_id,
+                status="RUNNING",
+            )
+        )
+        sess.active_task_id = "task_stop_30"
 
         decision = router.classify(
             text="Stop",
@@ -624,14 +743,57 @@ class TestPhase3BargeIn:
 
         pipeline = UnifiedInputPipeline()
         turn = sess.create_turn(user_transcript="Stop", turn_id="turn_ctrl_1")
-        with patch("services.voice.speak.interrupt_speech") as mock_interrupt:
-            req_id = pipeline.submit(
+        with patch("interaction.voice.speak.interrupt_speech") as mock_interrupt:
+            pipeline.submit(
                 source="VOICE",
                 text="Stop",
                 metadata={"session_id": sess.session_id, "turn_id": "turn_ctrl_1"}
             )
             mock_interrupt.assert_called_once()
-            # Session is not killed; turn completes as CANCELLED
+            # Session is not killed; turn completes as CANCELLED and canonical task stops
             assert turn.response_status == "CANCELLED"
+            assert store.get_canonical_task("task_stop_30").status == "CANCELLED"
             assert sm.get_session(sess.session_id) is not None
+
+    def test_31_silence_and_low_confidence_stt_rejected_without_speaking(self):
+        """31. Real quality gate rejects silence, low-confidence noise, and high no_speech_prob without speaking."""
+        from interaction.voice.quality_gate import TranscriptQualityGate
+
+        for bad_text, conf, no_speech in [
+            ("", "HIGH", 0.0),
+            ("uh", "HIGH", 0.0),
+            ("thank you for watching.", "HIGH", 0.1),
+            ("open something", "LOW", 0.2),
+            ("hello sam", 0.45, 0.1),
+            ("ambient murmur", "HIGH", 0.85),
+        ]:
+            valid, _ = TranscriptQualityGate.evaluate(
+                transcript=bad_text,
+                confidence=conf,
+                no_speech_prob=no_speech,
+            )
+            assert valid is False
+
+    def test_32_non_speech_noise_frames_do_not_trigger_barge_in_or_false_chat(self):
+        """32. Ambient noise and casual non-addressed utterances are discarded cleanly by speech gates."""
+        from interaction.voice.speech_gate import IntentionalSpeechGate, SpeechDecision
+
+        sm = get_session_manager()
+        sess = sm.create_session("sess_noise_gate_32")
+        voice_sess = ConversationSession(session_context=sess)
+        voice_sess.start()
+        voice_sess._set_state(ConversationSessionState.SPEAKING)
+
+        with patch("interaction.voice.speak.interrupt_speech") as mock_interrupt:
+            noise_frame = np.full(1280, 0.005, dtype=np.float32)
+            voice_sess.on_audio_frame(noise_frame, rms=0.005)
+            voice_sess.on_audio_frame(noise_frame, rms=0.005)
+            mock_interrupt.assert_not_called()
+            assert voice_sess.state == ConversationSessionState.SPEAKING
+        voice_sess.stop()
+
+        gate = IntentionalSpeechGate()
+        casual = gate.evaluate("yeah maybe I should grab coffee later", conversation_state="IDLE")
+        assert casual.decision in (SpeechDecision.DISCARD, SpeechDecision.UNCERTAIN)
+        assert casual.accepted is False
 

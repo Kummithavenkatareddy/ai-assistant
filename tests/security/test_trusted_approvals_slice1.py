@@ -24,8 +24,8 @@ import uuid
 import pytest
 
 from contracts.action_result import ActionResult, ExecutionStatus
-from contracts.tool import BaseTool
-from core.task_state_store import TaskStateStore
+from execution.tools.base import BaseTool
+from persistence.task_state_store import TaskStateStore
 from execution.tools.calling_layer import (
     ToolCallingLayer,
     validate_caller_security,

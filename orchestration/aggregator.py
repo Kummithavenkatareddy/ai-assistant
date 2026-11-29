@@ -20,7 +20,7 @@ from contracts.task_graph import (
     TaskStatus,
     WorkflowType,
 )
-from core.task_graph.engine import TaskGraphEngine
+from orchestration.task_graph.engine import TaskGraphEngine
 
 
 class TaskResultAggregator:

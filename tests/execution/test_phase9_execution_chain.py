@@ -4,17 +4,17 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 from contracts.action_result import ActionResult
 from contracts.schemas import ToolSchema, ToolParameter
-from contracts.tool import BaseTool
-from core.agent_harness import AgentHarness
-from core.orchestrator import Orchestrator
-from core.scheduler.scheduler import DeterministicScheduler
-from core.task_state_store import TaskStateStore
-from core.unified_input_pipeline import UnifiedInputPipeline
+from execution.tools.base import BaseTool
+from execution.harness import AgentHarness
+from orchestration.orchestrator import Orchestrator
+from orchestration.scheduling.scheduler import DeterministicScheduler
+from persistence.task_state_store import TaskStateStore
+from interaction.input_pipeline import UnifiedInputPipeline
 from execution.tools.registry import ToolRegistry
 from execution.tools.calling_layer import ToolCallingLayer
 from execution.verification.registry import VerificationRegistry
-from execution.verification.filesystem import FilesystemVerifier
-from execution.agents.verifier_agent import VerifierAgent
+from capabilities.filesystem.verification import FilesystemVerifier
+from agents.verifier_agent import VerifierAgent
 from server.app import create_app
 from server.auth import verify_token
 
@@ -47,7 +47,7 @@ def test_multistep_http_typed_harness_verification_parent(tmp_path, monkeypatch)
     verifiers.register_verifier('desktop.open_app', FilesystemVerifier())
     scheduler.verifier_agent = VerifierAgent(registry=verifiers)
     orchestrator = Orchestrator(scheduler=scheduler, task_store=store)
-    monkeypatch.setattr('core.orchestrator.get_orchestrator', lambda: orchestrator)
+    monkeypatch.setattr('orchestration.orchestrator.get_orchestrator', lambda: orchestrator)
     pipeline = UnifiedInputPipeline()
     monkeypatch.setattr('server.router.get_unified_pipeline', lambda: pipeline)
     seen = []

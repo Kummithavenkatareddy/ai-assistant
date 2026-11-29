@@ -4,8 +4,8 @@ import pytest
 
 from contracts.task_state import CanonicalTaskState
 from contracts.agents.orchestration import OrchestrationRequest
-from core.orchestrator import Orchestrator
-from core.task_state_store import TaskStateStore
+from orchestration.orchestrator import Orchestrator
+from persistence.task_state_store import TaskStateStore
 
 
 @pytest.mark.parametrize("status,target", [

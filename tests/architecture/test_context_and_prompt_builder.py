@@ -49,7 +49,7 @@ from contracts.context import (
     DecisionContext,
     DecisionOutput,
 )
-from core.context_assembler import ContextAssembler, _scope_element_id
+from interaction.context.assembler import ContextAssembler, _scope_element_id
 from core.prompt_builder import PromptBuilder
 from memory.layered_memory_manager import MemoryContextBundle
 from memory.memory_layers import (

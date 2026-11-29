@@ -1,4 +1,4 @@
-﻿"""
+"""
 tests/hardening/test_g8_memory_context_bounds.py
 
 G8: Memory Context Bounds Hardening.
@@ -293,7 +293,7 @@ def test_g8_fifty_large_records_within_budget():
 # ============================================================================
 
 def test_g8_context_assembler_constants_intact():
-    from core.context_assembler import ContextAssembler
+    from interaction.context.assembler import ContextAssembler
     ca = ContextAssembler()
     assert ca.max_visible_chars == 600
     assert ca.DEFAULT_MAX_SEMANTIC_CHARS == 800
@@ -301,7 +301,7 @@ def test_g8_context_assembler_constants_intact():
 
 
 def test_g8_assembler_huge_bundle_does_not_overflow(tmp_path):
-    from core.context_assembler import ContextAssembler
+    from interaction.context.assembler import ContextAssembler
     from core.prompt_builder import PromptBuilder
     from contracts.task_state import CanonicalTaskState
     from memory.layered_memory_manager import MemoryContextBundle

@@ -6,7 +6,7 @@ Defines:
 1. StepExecutionRequest: bounded execution input dispatched to the Executor Agent.
 2. StepExecutionReport: structured outcome report with explicit distinction between
    SUCCEEDED, FAILED, and OUTCOME_UNKNOWN.
-3. Bidirectional compatibility with execution.tools.request.ToolCallRequest and contracts.action_result.ActionResult.
+3. Bidirectional compatibility with contracts.action_schema.ToolCallRequest and contracts.action_result.ActionResult.
 4. Security Invariant: Execution parameters derived by the Executor must still pass through
    AgentHarness -> ToolCallingLayer -> ApprovalManager before invoking OS tools.
 """
@@ -39,6 +39,57 @@ class ExecutionOutcome(str, Enum):
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_FORBIDDEN_CALLER_FLAGS = frozenset({
+    "bypass_approval",
+    "confirmed",
+    "_confirmed",
+    "approved",
+    "is_confirmed",
+    "is_approved",
+    "bypass_permission",
+    "skip_confirmation",
+    "trusted_override",
+    "force_safe",
+    "_resolved_identity",
+    "pre_resolved_identity",
+    "_recipient_validated",
+})
+
+_FORBIDDEN_META_FLAGS = _FORBIDDEN_CALLER_FLAGS | frozenset({
+    "tool_verified",
+    "tool_reported_verified",
+    "assume_verified",
+    "force_verified",
+    "trust_execution",
+    "skip_verification",
+    "bypass_verification",
+})
+
+
+def _find_forbidden_key(obj: Any, forbidden: frozenset[str], depth: int = 6) -> Optional[str]:
+    if depth <= 0:
+        raise ValueError("Security violation: Nested mapping exceeds security validation depth")
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in forbidden and (bool(v) or kl in (
+                "bypass_approval", "confirmed", "_confirmed", "approved",
+                "is_confirmed", "tool_verified", "tool_reported_verified",
+            )):
+                return str(k)
+            if isinstance(v, (dict, list, tuple)):
+                hit = _find_forbidden_key(v, forbidden, depth - 1)
+                if hit:
+                    return hit
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            if isinstance(item, (dict, list, tuple)):
+                hit = _find_forbidden_key(item, forbidden, depth - 1)
+                if hit:
+                    return hit
+    return None
 
 
 class StepExecutionRequest(BaseModel):
@@ -78,18 +129,31 @@ class StepExecutionRequest(BaseModel):
     @field_validator("parameters")
     @classmethod
     def reject_untrusted_caller_flags(cls, v: Dict[str, Any]) -> Dict[str, Any]:
-        """SECURITY INVARIANT: Reject any caller-supplied approval or confirmation bypass flags."""
-        forbidden_flags = {"bypass_approval", "confirmed", "_confirmed", "approved", "is_confirmed"}
-        for k in v.keys():
-            if k in forbidden_flags:
-                raise ValueError(
-                    f"Security violation: Caller supplied forbidden parameter '{k}'. "
-                    "Approvals must be issued solely by ApprovalManager."
-                )
+        """SECURITY INVARIANT: Reject any caller-supplied approval, provenance, or verification bypass flags (including nested)."""
+        hit = _find_forbidden_key(v, _FORBIDDEN_META_FLAGS)
+        if hit:
+            raise ValueError(
+                f"Security violation: Caller supplied forbidden parameter '{hit}'. "
+                "Approvals must be issued solely by ApprovalManager."
+            )
+        return v
+
+    @field_validator("metadata")
+    @classmethod
+    def reject_untrusted_verification_metadata(cls, v: Dict[str, Any]) -> Dict[str, Any]:
+        """SECURITY INVARIANT: Reject caller-forged verification/approval claims inside metadata (including nested)."""
+        hit = _find_forbidden_key(v, _FORBIDDEN_META_FLAGS)
+        if hit:
+            raise ValueError(
+                f"Security violation: Caller supplied forbidden metadata key '{hit}'. "
+                "Verification and approval status cannot be asserted by request metadata."
+            )
         return v
 
     def to_tool_call_request(self) -> ToolCallRequest:
         """Adapts StepExecutionRequest to the canonical ToolCallRequest for ToolCallingLayer."""
+        self.reject_untrusted_caller_flags(self.parameters)
+        self.reject_untrusted_verification_metadata(self.metadata)
         idem_key = self.metadata.get("idempotency_key") or f"idem_{self.task_id}_{self.step_id}_{self.attempt_id}"
         return ToolCallRequest(
             call_id=f"call_{self.step_id}_{self.attempt_id}",
@@ -136,6 +200,14 @@ class StepExecutionReport(BaseModel):
     evidence_references: List[Dict[str, Any]] = Field(
         default_factory=list,
         description="References to observation logs, screenshots, or execution hashes"
+    )
+    tool_reported_verified: bool = Field(
+        default=False,
+        description="Typed self-reported verification signal from the tool; VerifierAgent remains authoritative"
+    )
+    tool_summary: Optional[str] = Field(
+        default=None,
+        description="Typed tool execution summary message"
     )
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Report metadata")
 
@@ -185,14 +257,15 @@ class StepExecutionReport(BaseModel):
 
         res = ActionResult(
             success=success,
+            verified=bool(self.tool_reported_verified) if self.outcome == ExecutionOutcome.SUCCEEDED else False,
             action=self.tool_name,
             message=self.error_message or (
                 "Awaiting human approval"
                 if self.outcome == ExecutionOutcome.WAITING_FOR_CONFIRMATION
-                else f"Step {self.step_id} {self.outcome.value}"
+                else (self.tool_summary or f"Step {self.step_id} {self.outcome.value}")
             ),
             data=self.result_data or {},
-            error=self.error_message,
+            error=self.error_message if self.outcome != ExecutionOutcome.SUCCEEDED else None,
             execution_status=status,
             verification_status=verif_status,
             error_code=self.error_code,
@@ -266,12 +339,22 @@ class StepExecutionReport(BaseModel):
         resolved_tool_name = act_type() if callable(act_type) else (act_type or action_result.get("action") or action_result.get("tool_name") or "")
 
         err_msg_prop = getattr(action_result, "error_message", None)
-        resolved_err_msg = err_msg_prop() if callable(err_msg_prop) else (err_msg_prop or action_result.get("error") or action_result.get("message"))
+        if outcome == ExecutionOutcome.SUCCEEDED:
+            resolved_err_msg = action_result.get("error")
+        else:
+            resolved_err_msg = err_msg_prop() if callable(err_msg_prop) else (err_msg_prop or action_result.get("error") or action_result.get("message"))
 
         err_cd_prop = getattr(action_result, "error_code", None)
         resolved_err_cd = err_cd_prop() if callable(err_cd_prop) else (err_cd_prop or action_result.get("error_code"))
         if is_waiting and not resolved_err_cd:
             resolved_err_cd = "CONFIRMATION_REQUIRED"
+
+        meta_out = {
+            k: v
+            for k, v in dict(action_result.get("metadata", {})).items()
+            if k not in ("tool_verified", "tool_reported_verified", "tool_message")
+        }
+        raw_message = action_result.get("message")
 
         return cls(
             task_id=task_id,
@@ -285,7 +368,9 @@ class StepExecutionReport(BaseModel):
             error_classification=err_class,
             duration_seconds=max(0.0, float(duration_seconds or (action_result.get("duration_ms", 0.0) / 1000.0))),
             evidence_references=list(action_result.get("metadata", {}).get("evidence_references", [])),
-            metadata=dict(action_result.get("metadata", {})),
+            tool_reported_verified=bool(action_result.get("verified", False)) if outcome == ExecutionOutcome.SUCCEEDED else False,
+            tool_summary=str(raw_message) if raw_message else None,
+            metadata=meta_out,
         )
 
 

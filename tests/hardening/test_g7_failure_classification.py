@@ -1,4 +1,4 @@
-﻿"""
+"""
 tests/hardening/test_g7_failure_classification.py
 
 G7: Failure Classification Hardening.
@@ -11,7 +11,7 @@ Verifies:
 - Existing known-recoverable cases (retry-later) still pass.
 """
 import pytest
-from core.agent_harness import classify_failure, FailureClassification
+from execution.harness import classify_failure, FailureClassification
 
 
 class TestKnownCategories:
@@ -181,12 +181,12 @@ class TestVerifierExceptionClassification:
     def test_verifier_exception_is_environment_failure(self, tmp_path):
         """AgentHarness _verify_action: custom verifier that raises gives ENVIRONMENT_FAILURE."""
         import time
-        from core.agent_harness import (
+        from execution.harness import (
             AgentHarness,
             FailureClassification,
             VerificationResult,
         )
-        from core.task_state_store import TaskStateStore
+        from persistence.task_state_store import TaskStateStore
         from contracts.context import DecisionOutput
 
         db = str(tmp_path / "verif_test.db")

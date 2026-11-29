@@ -13,17 +13,17 @@ from services.audio.audio_input_runtime import AudioInputRuntime
 from services.audio.audio_output import AudioOutput
 from services.audio.audio_lock import acquire_microphone_lock, release_microphone_lock, get_current_microphone_owner
 from services.wakeword.engine import SamWakeWordEngine
-from services.voice.conversation_session import (
+from interaction.voice.session import (
     ConversationSession,
     ConversationSessionState,
     get_conversation_session,
 )
-from pipelines.voice.intentional_speech_gate import IntentionalSpeechGate, SpeechDecision
-from pipelines.voice.tts_runtime import TTSRuntime, get_tts_runtime
-from services.voice.runtime_state import TTSState, AudioDeviceStatus
-from core.events import emit_event
-from core.event_bus import get_event_bus
-from core.unified_input_pipeline import get_unified_pipeline
+from interaction.voice.speech_gate import IntentionalSpeechGate, SpeechDecision
+from interaction.voice.tts import TTSRuntime, get_tts_runtime
+from interaction.voice.runtime_state import TTSState, AudioDeviceStatus
+from events.state import emit_event
+from events.bus import get_event_bus
+from interaction.input_pipeline import get_unified_pipeline
 
 
 class TestVoiceRuntimeHardening:
@@ -69,7 +69,7 @@ class TestVoiceRuntimeHardening:
         session.wake_detector = mock_detector
         session._set_state(ConversationSessionState.IDLE)
 
-        with patch("services.voice.speak.speak"):
+        with patch("interaction.voice.speak.speak"):
             frame = np.ones(1280, dtype=np.float32) * 0.1
             session.on_audio_frame(frame, rms=0.1)
 
@@ -93,7 +93,7 @@ class TestVoiceRuntimeHardening:
         session.stt_router.get_provider = MagicMock(return_value=mock_stt)
 
         # 1st Wake Detection: Enters ACTIVE_LISTENING
-        with patch("services.voice.speak.speak"):
+        with patch("interaction.voice.speak.speak"):
             session.activate()
         assert session.state == ConversationSessionState.ACTIVE_LISTENING
 
@@ -146,7 +146,7 @@ class TestVoiceRuntimeHardening:
         mock_stt.transcribe.return_value = "stop listening"
         session.stt_router.get_provider = MagicMock(return_value=mock_stt)
 
-        with patch("services.voice.speak.speak"):
+        with patch("interaction.voice.speak.speak"):
             session._set_state(ConversationSessionState.INPUT_READY)
             session._process_turn_async(np.zeros(1280, dtype=np.float32))
 

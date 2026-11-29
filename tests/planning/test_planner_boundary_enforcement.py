@@ -13,11 +13,11 @@ from typing import Dict, Any, Optional
 
 from contracts.agents.planning import PlanProposalContract, StepPlanContract
 from contracts.schemas import PermissionLevel, ToolSchema, ToolParameter
-from contracts.tool import BaseTool
-from core.planner.planner import Planner
-from core.planner.validator import PlanValidator, PlanValidationError
-from core.session.context import SessionContext, TurnContext
-from execution.agents.planner_agent import PydanticAIPlannerAgent, PlannerContext
+from execution.tools.base import BaseTool
+from orchestration.planning.planner import Planner
+from orchestration.planning.validator import PlanValidator, PlanValidationError
+from interaction.sessions.context import SessionContext, TurnContext
+from agents.planner_agent import PydanticAIPlannerAgent, PlannerContext
 from execution.tools.registry import ToolRegistry
 from pydantic_ai.models.test import TestModel
 

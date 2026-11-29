@@ -39,9 +39,17 @@ debug_calls.txt
 
 # Databases
 database/*.db
+database/*.db-wal
+database/*.db-shm
+database/*.db-journal
 database/*.sqlite
 *.db
 *.sqlite
+
+# Tracked runtime profile remediation & ephemeral audit scratch artifacts
+scratch/chrome_profile/
+docs/audits/**/scratch/
+docs/audits/**/scratch_*
 
 # Data files
 data/

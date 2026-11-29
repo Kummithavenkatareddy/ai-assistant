@@ -23,12 +23,52 @@ Governing Principles:
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
+import threading
 import time
 from dataclasses import dataclass, field
-from typing import Optional, Dict, Any, List, Set
+from typing import Callable, Optional, Dict, Any, Iterator, List, Set
 
 DEFAULT_USER_RESPONSE_TIMEOUT_SECONDS: float = 1800.0  # 30 minutes
+_TIMEOUT_RESOLVER_LOCK = threading.RLock()
+_USER_RESPONSE_TIMEOUT_RESOLVER: Optional[Callable[[], Optional[float]]] = None
+_SCOPED_TIMEOUT_RESOLVER: contextvars.ContextVar[Optional[Callable[[], Optional[float]]]] = contextvars.ContextVar(
+    "sam_scoped_user_response_timeout_resolver",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def timeout_resolver_scope(
+    resolver: Optional[Callable[[], Optional[float]]],
+) -> Iterator[None]:
+    """Scopes a runtime-specific timeout resolver without mutating global state."""
+    token = _SCOPED_TIMEOUT_RESOLVER.set(resolver)
+    try:
+        yield
+    finally:
+        _SCOPED_TIMEOUT_RESOLVER.reset(token)
+
+
+def set_user_response_timeout_resolver(
+    resolver: Optional[Callable[[], Optional[float]]],
+) -> None:
+    """
+    Registers an application-supplied timeout resolver callback (typically wired
+    by bootstrap/ConfigManager) so contracts/ stays free of services imports.
+    Pass None to clear the resolver.
+    """
+    global _USER_RESPONSE_TIMEOUT_RESOLVER
+    with _TIMEOUT_RESOLVER_LOCK:
+        _USER_RESPONSE_TIMEOUT_RESOLVER = resolver
+
+
+def get_user_response_timeout_resolver() -> Optional[Callable[[], Optional[float]]]:
+    """Returns the currently registered user-response timeout resolver, if any."""
+    with _TIMEOUT_RESOLVER_LOCK:
+        return _USER_RESPONSE_TIMEOUT_RESOLVER
 
 
 def get_default_user_response_timeout() -> float:
@@ -36,8 +76,9 @@ def get_default_user_response_timeout() -> float:
     Retrieves the configured user-response timeout in seconds.
     Priority order:
     1. Environment variable USER_RESPONSE_TIMEOUT_SECONDS
-    2. settings.json under tasks.user_response_timeout_seconds
-    3. DEFAULT_USER_RESPONSE_TIMEOUT_SECONDS (1800.0s / 30m)
+    2. Task/runtime-scoped resolver via ``timeout_resolver_scope``
+    3. Registered global config timeout resolver (e.g., settings.json tasks.user_response_timeout_seconds)
+    4. DEFAULT_USER_RESPONSE_TIMEOUT_SECONDS (1800.0s / 30m)
     """
     env_val = os.getenv("USER_RESPONSE_TIMEOUT_SECONDS")
     if env_val:
@@ -45,14 +86,23 @@ def get_default_user_response_timeout() -> float:
             return float(env_val)
         except ValueError:
             pass
-    try:
-        from services.config_manager import ConfigManager
-        cfg = ConfigManager()
-        val = cfg.settings.get("tasks", {}).get("user_response_timeout_seconds")
-        if val is not None:
-            return float(val)
-    except Exception:
-        pass
+    scoped = _SCOPED_TIMEOUT_RESOLVER.get()
+    if scoped is not None:
+        try:
+            val = scoped()
+            if val is not None:
+                return float(val)
+        except Exception:
+            pass
+    with _TIMEOUT_RESOLVER_LOCK:
+        resolver = _USER_RESPONSE_TIMEOUT_RESOLVER
+    if resolver is not None:
+        try:
+            val = resolver()
+            if val is not None:
+                return float(val)
+        except Exception:
+            pass
     return DEFAULT_USER_RESPONSE_TIMEOUT_SECONDS
 
 
@@ -246,6 +296,9 @@ class TaskTimeoutConfig:
 
 __all__ = [
     "DEFAULT_USER_RESPONSE_TIMEOUT_SECONDS",
+    "set_user_response_timeout_resolver",
+    "get_user_response_timeout_resolver",
+    "timeout_resolver_scope",
     "get_default_user_response_timeout",
     "LLMRequestTimeout",
     "ToolExecutionTimeout",

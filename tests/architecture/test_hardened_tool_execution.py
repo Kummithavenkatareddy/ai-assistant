@@ -39,14 +39,14 @@ from contracts.action_schema import (
 )
 from contracts.task_state import CanonicalTaskState, TaskStateEnum
 from contracts.context import DecisionOutput
-from contracts.tool import BaseTool
+from execution.tools.base import BaseTool
 from contracts.schemas import ToolSchema, ToolParameter, PermissionLevel
-from core.session.context import TaskContext
-from core.resources.resource_manager import ResourceManager
-from core.resources.desktop_focus import DesktopFocusManager, get_desktop_focus_manager
-from core.resources.resource import LockMode
-from core.task_state_store import TaskStateStore
-from core.agent_harness import AgentHarness, HarnessStepDecision, VerificationResult
+from interaction.sessions.context import TaskContext
+from execution.resources.resource_manager import ResourceManager
+from execution.resources.desktop_focus import DesktopFocusManager, get_desktop_focus_manager
+from execution.resources.resource import LockMode
+from persistence.task_state_store import TaskStateStore
+from execution.harness import AgentHarness, HarnessStepDecision, VerificationResult
 from execution.tools.registry import ToolRegistry, get_tool_registry
 from execution.tools.calling_layer import ToolCallingLayer, get_tool_calling_layer
 from security.permission_manager import PermissionManager, RiskLevel, PermissionResult

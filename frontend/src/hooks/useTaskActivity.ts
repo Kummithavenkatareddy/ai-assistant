@@ -30,7 +30,7 @@ export function useTaskActivity(connected: boolean) {
       finally { busy = false; }
     };
     const unsubscribe = webSocketService.subscribeMessages(message => {
-      if (message.type === "INITIAL_STATE") {
+      if (message.type === "INITIAL_STATE" || message.type === "INITIAL_SNAPSHOT" || message.type === "SYNC_REQUIRED") {
         const snapshots = message.tasks;
         if (Array.isArray(snapshots) && snapshots.every(isTaskSnapshot)) {
           setTasks(prev => mergeTaskSnapshots(prev, snapshots));

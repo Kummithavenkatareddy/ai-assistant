@@ -32,7 +32,7 @@ from logs.logger import logger
 from contracts.task_state import CanonicalTaskState
 
 if TYPE_CHECKING:
-    from core.task_state_store import TaskStateStore
+    from persistence.task_state_store import TaskStateStore
 from memory.memory_layers import (
     MemoryLayerType,
     MemoryLayerSpec,
@@ -51,9 +51,6 @@ from memory.memory_layers import (
     PER_RECORD_SEMANTIC_CHARS,
     PER_RECORD_PREFERENCE_CHARS,
 )
-
-_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_DEFAULT_DB_PATH = os.path.join(_REPO_ROOT, "database", "memory.db")
 
 
 class MemoryContextBundle:
@@ -167,11 +164,12 @@ class LayeredMemoryManager:
         db_path: Optional[str] = None,
         task_store: Optional[TaskStateStore] = None,
     ) -> None:
-        self.db_path = db_path or _DEFAULT_DB_PATH
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        from persistence.database import resolve_memory_database_path, ensure_parent_dir
+        self.db_path = resolve_memory_database_path(db_path)
+        ensure_parent_dir(self.db_path)
         self._db_lock = threading.RLock()
         if task_store is None:
-            from core.task_state_store import get_task_state_store
+            from persistence.task_state_store import get_task_state_store
             task_store = get_task_state_store(self.db_path)
         self._task_store = task_store
         self._bootstrap()
@@ -182,17 +180,33 @@ class LayeredMemoryManager:
         db_path: Optional[str] = None,
         task_store: Optional[TaskStateStore] = None,
     ) -> "LayeredMemoryManager":
+        from persistence.database import resolve_memory_database_path
+        target_path = resolve_memory_database_path(db_path)
         with cls._lock:
-            if cls._instance is None:
-                cls._instance = cls(db_path, task_store)
+            if cls._instance is None or (db_path is None and cls._instance.db_path != target_path):
+                cls._instance = cls(target_path, task_store)
             return cls._instance
+
+    @classmethod
+    def reset_instance(cls, target_db_path: Optional[str] = None) -> None:
+        """Resets singleton for test isolation (optionally scoped to target_db_path)."""
+        with cls._lock:
+            if cls._instance is not None and target_db_path is not None:
+                cur_path = getattr(cls._instance, "db_path", None)
+                if cur_path and os.path.abspath(str(cur_path)) != os.path.abspath(str(target_db_path)):
+                    return
+            cls._instance = None
 
     @contextmanager
     def _conn(self):
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=30000")
+        from persistence.database import open_sqlite_connection
+        conn, should_close = open_sqlite_connection(
+            self.db_path,
+            timeout=30.0,
+            foreign_keys=False,
+            wal_mode=True,
+            owner_key=f"layered_memory:{self.db_path}",
+        )
         try:
             yield conn
             conn.commit()
@@ -200,67 +214,16 @@ class LayeredMemoryManager:
             conn.rollback()
             raise
         finally:
-            conn.close()
+            if should_close:
+                conn.close()
 
     def _bootstrap(self) -> None:
-        """Initializes tables for conversation sessions, episodic, semantic, and user preferences."""
+        """Initializes tables for conversation sessions, episodic strategies, semantic, and user preferences."""
+        from persistence.migrations import ensure_layered_memory_schema
+
         with self._db_lock:
             with self._conn() as conn:
-                conn.executescript("""
-                    CREATE TABLE IF NOT EXISTS conversation_sessions (
-                        session_id       TEXT PRIMARY KEY,
-                        conversation_id  TEXT NOT NULL DEFAULT '',
-                        active_topic     TEXT NOT NULL DEFAULT 'General',
-                        user_mood        TEXT NOT NULL DEFAULT 'neutral',
-                        turns            TEXT NOT NULL DEFAULT '[]',
-                        last_active_at   REAL NOT NULL
-                    );
-
-                    CREATE INDEX IF NOT EXISTS idx_conv_sess_id
-                        ON conversation_sessions(session_id);
-
-                    CREATE TABLE IF NOT EXISTS episodic_memories (
-                        episode_id           TEXT PRIMARY KEY,
-                        task_type            TEXT NOT NULL DEFAULT '',
-                        goal                 TEXT NOT NULL DEFAULT '',
-                        summary              TEXT NOT NULL DEFAULT '',
-                        successful_strategy  TEXT NOT NULL DEFAULT '',
-                        tool_sequence        TEXT NOT NULL DEFAULT '[]',
-                        outcome              TEXT NOT NULL DEFAULT 'SUCCESS',
-                        lessons_learned      TEXT NOT NULL DEFAULT '',
-                        timestamp            REAL NOT NULL
-                    );
-
-                    CREATE INDEX IF NOT EXISTS idx_episodic_type
-                        ON episodic_memories(task_type);
-
-                    CREATE TABLE IF NOT EXISTS semantic_knowledge (
-                        record_id         TEXT PRIMARY KEY,
-                        concept           TEXT NOT NULL DEFAULT '',
-                        category          TEXT NOT NULL DEFAULT '',
-                        content           TEXT NOT NULL DEFAULT '',
-                        related_entities  TEXT NOT NULL DEFAULT '[]',
-                        confidence        REAL NOT NULL DEFAULT 1.0,
-                        source            TEXT NOT NULL DEFAULT 'USER_EXPLICIT',
-                        timestamp         REAL NOT NULL
-                    );
-
-                    CREATE INDEX IF NOT EXISTS idx_semantic_cat
-                        ON semantic_knowledge(category);
-
-                    CREATE TABLE IF NOT EXISTS user_preferences (
-                        preference_id       TEXT PRIMARY KEY,
-                        key                 TEXT UNIQUE NOT NULL,
-                        category            TEXT NOT NULL DEFAULT '',
-                        value               TEXT NOT NULL DEFAULT '',
-                        applicable_tools    TEXT NOT NULL DEFAULT '[]',
-                        applicable_intents  TEXT NOT NULL DEFAULT '[]',
-                        timestamp           REAL NOT NULL
-                    );
-
-                    CREATE INDEX IF NOT EXISTS idx_user_pref_cat
-                        ON user_preferences(category);
-                """)
+                ensure_layered_memory_schema(conn, lock=self._db_lock)
                 logger.info(f"[LayeredMemoryManager] Bootstrapped memory layers at {self.db_path}")
 
     # --------------------------------------------------------------------------
@@ -373,7 +336,7 @@ class LayeredMemoryManager:
             try:
                 with self._conn() as conn:
                     conn.execute("""
-                        INSERT INTO episodic_memories (
+                        INSERT INTO task_episode_strategies (
                             episode_id, task_type, goal, summary, successful_strategy,
                             tool_sequence, outcome, lessons_learned, timestamp
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -408,7 +371,7 @@ class LayeredMemoryManager:
         with self._db_lock:
             try:
                 with self._conn() as conn:
-                    cur = conn.execute("SELECT * FROM episodic_memories ORDER BY timestamp DESC")
+                    cur = conn.execute("SELECT * FROM task_episode_strategies ORDER BY timestamp DESC")
                     rows = cur.fetchall()
                     matches: List[Tuple[float, EpisodicMemoryRecord]] = []
                     goal_words = set(re.findall(r"\w+", goal.lower()))

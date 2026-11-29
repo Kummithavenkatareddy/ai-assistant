@@ -9,13 +9,13 @@ import numpy as np
 import pytest
 from unittest.mock import MagicMock, patch, call
 
-from services.voice.conversation_session import (
+from interaction.voice.session import (
     ConversationSession,
     ConversationSessionState,
     NATURAL_WAKE_ACKS,
 )
 from providers.wakeword.openwakeword_provider import OpenWakeWordDetector
-from core.event_bus import get_event_bus
+from events.bus import get_event_bus
 
 
 class TestWakeDiagnosticsAndReliability:
@@ -92,7 +92,7 @@ class TestWakeDiagnosticsAndReliability:
             if completed_event:
                 completed_event.set()
 
-        with patch("services.voice.speak.speak", side_effect=mock_speak):
+        with patch("interaction.voice.speak.speak", side_effect=mock_speak):
             # 1st wake: accepted
             session.activate()
             assert len(speak_calls) == 1

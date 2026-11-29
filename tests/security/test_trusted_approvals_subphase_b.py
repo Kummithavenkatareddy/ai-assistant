@@ -42,14 +42,14 @@ from starlette.testclient import TestClient
 from contracts.action_result import ActionResult, ExecutionStatus
 from contracts.action_schema import StructuredAction
 from contracts.schemas import PermissionLevel
-from contracts.tool import BaseTool
-from core.confirmation_manager import ConfirmationManager, get_confirmation_manager, reset_confirmation_manager
-from core.task_state_store import TaskStateStore, get_task_state_store
-from execution.adapters.files import FileDeleteTool, FileWriteTool
-from execution.adapters.terminal import TerminalExecuteTool
-from execution.adapters.whatsapp import WhatsAppSendMessageTool
+from execution.tools.base import BaseTool
+from interaction.pending.confirmation_manager import ConfirmationManager, get_confirmation_manager, reset_confirmation_manager
+from persistence.task_state_store import TaskStateStore, get_task_state_store
+from capabilities.filesystem.tools import FileDeleteTool, FileWriteTool
+from capabilities.terminal.tools import TerminalExecuteTool
+from capabilities.whatsapp.tools import WhatsAppSendMessageTool
 from execution.tools.calling_layer import ToolCallingLayer
-from execution.tools.builtins import create_default_tool_registry
+from bootstrap.capabilities import create_default_tool_registry
 from security.approval_manager import (
     ApprovalManager,
     ApprovalNotFoundError,

@@ -4,13 +4,13 @@ Execution Agent Interface for Sam V2.
 
 from __future__ import annotations
 from abc import ABC, abstractmethod
-from typing import Optional, Dict, Any, TYPE_CHECKING
+from typing import Optional, Dict, Any
 from contracts.action_result import ActionResult
-
-if TYPE_CHECKING:
-    from core.task_graph.task import Task
-    from core.session.context import TaskContext
-    from core.cancellation.token import CancellationToken
+from contracts.protocols import (
+    CancellationTokenProtocol,
+    TaskContextProtocol,
+    TaskProtocol,
+)
 
 
 class IExecutionAgent(ABC):
@@ -27,9 +27,9 @@ class IExecutionAgent(ABC):
     @abstractmethod
     def prepare_execution(
         self,
-        task: Task,
-        context: TaskContext,
-        cancellation_token: Optional[CancellationToken] = None,
+        task: TaskProtocol,
+        context: TaskContextProtocol,
+        cancellation_token: Optional[CancellationTokenProtocol] = None,
     ) -> Dict[str, Any]:
         """
         Derive the exact tool invocation parameter dictionary from task state and execution context.
@@ -39,9 +39,9 @@ class IExecutionAgent(ABC):
     @abstractmethod
     def evaluate_result(
         self,
-        task: Task,
+        task: TaskProtocol,
         raw_result: ActionResult,
-        context: TaskContext,
+        context: TaskContextProtocol,
     ) -> ActionResult:
         """
         Evaluate and augment the raw tool execution result before passing to verifier or coordinator.

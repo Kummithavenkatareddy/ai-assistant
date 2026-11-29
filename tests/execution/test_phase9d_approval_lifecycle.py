@@ -35,20 +35,20 @@ from contracts.agents.orchestration import FinalTaskOutcome, OrchestrationReques
 from contracts.task_graph import TaskGraphContract, TaskNode
 from contracts.schemas import PermissionLevel, ToolParameter, ToolSchema
 from contracts.task_state import CanonicalTaskState
-from contracts.tool import BaseTool
-from core.confirmation_manager import ConfirmationManager, reset_confirmation_manager
-from core.orchestrator import Orchestrator
-from core.resources.resource_manager import ResourceManager
-from core.scheduler.scheduler import DeterministicScheduler
-from core.session.manager import reset_session_manager
-from core.task_graph.states import TaskStatus
-from core.task_graph.task import Task
-from core.task_graph.task_graph import TaskGraph
-from core.task_state_store import TaskStateStore
-from core.unified_input_pipeline import UnifiedInputPipeline
-from execution.agents.execution_agent import ExecutorContext, ExecutionAgent
-from execution.agents.main_agent import MainAgent, set_main_agent
-from execution.agents.verifier_agent import VerifierAgent
+from execution.tools.base import BaseTool
+from interaction.pending.confirmation_manager import ConfirmationManager, reset_confirmation_manager
+from orchestration.orchestrator import Orchestrator
+from execution.resources.resource_manager import ResourceManager
+from orchestration.scheduling.scheduler import DeterministicScheduler
+from interaction.sessions.manager import reset_session_manager
+from orchestration.task_graph.states import TaskStatus
+from orchestration.task_graph.task import Task
+from orchestration.task_graph.task_graph import TaskGraph
+from persistence.task_state_store import TaskStateStore
+from interaction.input_pipeline import UnifiedInputPipeline
+from agents.execution_agent import ExecutorContext, ExecutionAgent
+from agents.main_agent import MainAgent, set_main_agent
+from agents.verifier_agent import VerifierAgent
 from execution.tools.calling_layer import ToolCallingLayer
 from execution.tools.registry import ToolRegistry
 from execution.verification.base import BaseVerifier
@@ -190,9 +190,9 @@ def _build_env(tmp_path, proc_id="proc-phase9d-test"):
     verifier = VerifierAgent(registry=vreg)
     scheduler = DeterministicScheduler(tool_calling_layer=calling_layer, resource_manager=rm, max_workers=4)
     scheduler.verifier_agent = verifier
-    import core.orchestrator as orch_mod
+    from orchestration.orchestrator import set_orchestrator
     orch = Orchestrator(scheduler=scheduler, task_store=store)
-    orch_mod._orchestrator_instance = orch
+    set_orchestrator(orch)
 
     reset_session_manager()
     return {
@@ -218,11 +218,11 @@ def env9d(tmp_path, monkeypatch):
     monkeypatch.setenv("SAM_DATABASE_PATH", str(tmp_path / "phase9d.db"))
     monkeypatch.setenv("SAM_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("TESTING", "1")
-    monkeypatch.setattr("services.voice.speak.speak", lambda *a, **k: None)
+    monkeypatch.setattr("interaction.voice.speak.speak", lambda *a, **k: None)
     e = _build_env(tmp_path)
     yield e
     e["scheduler"].shutdown(wait=False)
-    from core.orchestrator import reset_orchestrator
+    from orchestration.orchestrator import reset_orchestrator
     reset_orchestrator()
     reset_approval_manager(None)
     reset_confirmation_manager(None)
@@ -866,7 +866,7 @@ def test_wp8_crash_recovery_pending_approved_invoking_and_completed(tmp_path, mo
     assert len(env2["sibling_tool"].invocations) == 0
 
     env2["scheduler"].shutdown(wait=False)
-    from core.orchestrator import reset_orchestrator
+    from orchestration.orchestrator import reset_orchestrator
     reset_orchestrator()
     reset_approval_manager(None)
     reset_confirmation_manager(None)

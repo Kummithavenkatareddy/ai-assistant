@@ -60,8 +60,9 @@ def build_sidecar(clean: bool = False) -> bool:
     print(f"Copying sidecar bundle to: {dest_dir}")
     shutil.copytree(DIST_DIR, dest_dir)
 
-    if source_exe.exists():
-        print(f"Primary executable ready at: {source_exe}")
+    dest_exe = dest_dir / "sam-backend.exe"
+    if dest_exe.exists():
+        print(f"Primary executable ready at: {dest_exe}")
 
     return True
 

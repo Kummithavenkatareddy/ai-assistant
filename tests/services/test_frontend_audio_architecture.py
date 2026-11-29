@@ -21,12 +21,12 @@ from services.audio.audio_input_runtime import AudioInputRuntime
 from services.audio.audio_lock import get_current_microphone_owner
 from server.audio_ingress import AudioIngressGateway
 from tests.server.test_audio_ingress import make_sam1_frame
-from services.voice.conversation_session import (
+from interaction.voice.session import (
     ConversationSession,
     ConversationSessionState,
 )
-from pipelines.voice.tts_runtime import TTSRuntime
-from services.voice.runtime_state import TTSState
+from interaction.voice.tts import TTSRuntime
+from interaction.voice.runtime_state import TTSState
 from services.audio.audio_protocol import unpack_audio_output_chunk, SAM2_MAGIC
 
 
@@ -94,7 +94,7 @@ class TestFrontendOwnedAudioArchitecture:
         session.start()
         assert session.state == ConversationSessionState.IDLE
 
-        with patch("services.voice.speak.speak"):
+        with patch("interaction.voice.speak.speak"):
             sam1_bytes = make_sam1_frame(sequence=1, session_id="test_sess_03")
             gateway.process_binary_frame(sam1_bytes, session_id="test_sess_03")
 
@@ -114,7 +114,7 @@ class TestFrontendOwnedAudioArchitecture:
 
         dispatched_packets = []
 
-        def mock_send_tts(request_id, samples, sample_rate, chunk_samples=2400):
+        def mock_send_tts(request_id, samples, sample_rate, chunk_samples=2400, should_abort=None):
             from services.audio.audio_protocol import pack_audio_output_chunk
             for i in range(0, len(samples), chunk_samples):
                 chunk = samples[i : i + chunk_samples]
@@ -125,9 +125,14 @@ class TestFrontendOwnedAudioArchitecture:
             tts_runtime.on_client_playback_completed(request_id)
             return True
 
-        mock_ws_manager.send_tts_audio_sync.side_effect = mock_send_tts
+        from interaction.voice.tts import register_audio_egress_handler, clear_audio_egress_handler
 
-        with patch("server.ws.ws_manager", mock_ws_manager):
+        register_audio_egress_handler(
+            has_clients=mock_ws_manager.has_active_clients,
+            send_audio=mock_send_tts,
+            cancel_audio=mock_ws_manager.cancel_tts_audio_sync,
+        )
+        try:
             # Synthesize 48000 samples (2 seconds at 24kHz)
             dummy_samples = np.zeros(48000, dtype=np.float32)
             with patch.object(tts_runtime, "synthesize", return_value=(dummy_samples, 24000)):
@@ -146,6 +151,8 @@ class TestFrontendOwnedAudioArchitecture:
                     assert first_packet.header.magic == SAM2_MAGIC
                     assert first_packet.header.sampleRate == 24000
                     assert first_packet.header.channels == 1
+        finally:
+            clear_audio_egress_handler()
 
         tts_runtime.shutdown()
 
@@ -154,10 +161,9 @@ class TestFrontendOwnedAudioArchitecture:
         session = ConversationSession()
         session._set_state(ConversationSessionState.SPEAKING)
 
-        with patch("server.ws.ws_manager.cancel_tts_audio_sync") as mock_cancel:
-            with patch("services.voice.speak.interrupt_speech") as mock_interrupt:
-                session.trigger_barge_in()
+        with patch("interaction.voice.speak.interrupt_speech") as mock_interrupt:
+            session.trigger_barge_in()
 
-                # Session transitioned to INTERRUPTING then TRANSCRIBING
-                mock_interrupt.assert_called_once()
-                assert session.state == ConversationSessionState.TRANSCRIBING
+            # Session transitioned to INTERRUPTING then TRANSCRIBING
+            mock_interrupt.assert_called_once()
+            assert session.state == ConversationSessionState.TRANSCRIBING

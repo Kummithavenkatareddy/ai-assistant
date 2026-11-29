@@ -551,7 +551,7 @@ class SamWakeWordEngine(WakeWordEngine):
                         logger.debug("[VOICE] AUDIO_FRAME_RECEIVED")
 
                     self._total_frames += 1
-                    from core.events import increment_audio_frames
+                    from events.state import increment_audio_frames
                     increment_audio_frames()
 
                     # Convert to 16kHz mono int16 array in memory

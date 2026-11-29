@@ -14,12 +14,12 @@ import time
 import urllib.parse
 from typing import Optional, Dict, Any
 from logs.logger import logger
-from core.models import ActionResult
+from contracts.action_result import ActionResult
 from capabilities.browser.state import BrowserVerificationStatus
 from capabilities.browser.adapters.base import BaseWebsiteAdapter
-from execution.drivers.browser.navigation_manager import BrowserNavigationManager
-from execution.drivers.browser.interaction_manager import BrowserInteractionManager
-from execution.drivers.browser.chrome_session import ChromeSessionManager
+from capabilities.browser.drivers.navigation_manager import BrowserNavigationManager
+from capabilities.browser.drivers.interaction_manager import BrowserInteractionManager
+from capabilities.browser.drivers.chrome_session import ChromeSessionManager
 
 
 class YouTubeAdapter(BaseWebsiteAdapter):

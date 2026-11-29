@@ -9,7 +9,7 @@ Verifies:
 import os
 import sqlite3
 from memory.memory_manager import MemoryManager
-from execution.drivers.whatsapp.contacts_db import ContactDB
+from capabilities.whatsapp.contacts_db import ContactDB
 
 
 def test_memory_db_isolation(tmp_path):

@@ -23,7 +23,7 @@ from contracts.task_state import (
     TERMINAL_TASK_STATES,
     VALID_TASK_TRANSITIONS,
 )
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 
 
 @pytest.fixture

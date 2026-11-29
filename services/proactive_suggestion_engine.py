@@ -4,7 +4,7 @@ import datetime
 import json
 from typing import Dict, Any, Optional, List
 from logs.logger import logger
-from core.events import emit_event, get_system_state
+from events.state import emit_event, get_system_state
 from memory.memory_manager import get_memory
 from services.context_collector import SystemContextCollector
 

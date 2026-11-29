@@ -6,7 +6,7 @@ Defines the typed intent decision produced by the Main Agent when processing use
 Invariants:
 - Categorizes intent into CHAT, ACTIONABLE_TASK, TASK_CONTROL, CLARIFICATION_REQUIRED, or IGNORE.
 - Strict confidence bounds in [0.0, 1.0].
-- Preserves 100% bidirectional compatibility with core.interaction.types.InteractionDecision.
+- Preserves 100% bidirectional compatibility with contracts.decision_routing.InteractionDecision.
 - CRITICAL: Intent classification is NOT permission authorization. An intent proposal never authorizes execution.
 """
 

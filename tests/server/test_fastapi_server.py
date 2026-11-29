@@ -113,7 +113,7 @@ def test_authentication_token_enforcement():
 
 def test_resolve_approval_without_pending(client):
     """Verifies POST /api/approvals/resolve reports NOT_FOUND when no approval is active."""
-    with patch("core.confirmation_manager.get_confirmation_manager") as mock_cm:
+    with patch("interaction.pending.confirmation_manager.get_confirmation_manager") as mock_cm:
         mock_cm.return_value.get_pending.return_value = None
         payload = {
             "decision": "APPROVED",

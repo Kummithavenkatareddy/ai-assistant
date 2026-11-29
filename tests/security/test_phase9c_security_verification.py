@@ -22,14 +22,14 @@ import pytest
 
 from contracts.action_result import ActionResult
 from contracts.schemas import PermissionLevel, ToolParameter, ToolSchema
-from contracts.tool import BaseTool
-from core.confirmation_manager import ConfirmationManager, reset_confirmation_manager
-from core.session.context import TaskContext
-from core.task_state_store import TaskStateStore
-from core.unified_input_pipeline import UnifiedInputPipeline
+from execution.tools.base import BaseTool
+from interaction.pending.confirmation_manager import ConfirmationManager, reset_confirmation_manager
+from interaction.sessions.context import TaskContext
+from persistence.task_state_store import TaskStateStore
+from interaction.input_pipeline import UnifiedInputPipeline
 from execution.tools.calling_layer import ToolCallingLayer
 from execution.tools.registry import ToolRegistry
-from execution.tools.request import ToolCallRequest
+from contracts.action_schema import ToolCallRequest
 from security.approval_manager import (
     ApprovalManager,
     canonicalize_arguments,
@@ -344,13 +344,13 @@ def test_wp0_diagnostic_logging_redacts_structured_secrets(monkeypatch, caplog):
     # Integration check through UnifiedInputPipeline.submit with SAM_DIAGNOSTIC_LOG_CONTENT=1
     monkeypatch.setenv("SAM_DIAGNOSTIC_LOG_CONTENT", "1")
     monkeypatch.setattr("providers.llm.gateway.generate_chat", lambda **_: {"text": "ok"})
-    monkeypatch.setattr("services.voice.speak.speak", lambda *a, **k: None)
+    monkeypatch.setattr("interaction.voice.speak.speak", lambda *a, **k: None)
 
     from contracts.agents.intent import IntentDecisionContract, IntentType
     pipeline = UnifiedInputPipeline()
     with monkeypatch.context() as mp:
         mp.setattr(
-            "execution.agents.main_agent.MainAgent.classify_sync",
+            "agents.main_agent.MainAgent.classify_sync",
             lambda self, ctx: IntentDecisionContract(
                 intent_type=IntentType.CHAT,
                 confidence=0.95,

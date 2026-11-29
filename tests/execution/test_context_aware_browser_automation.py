@@ -31,8 +31,8 @@ from contracts.browser import (
     InvalidBrowserStateTransitionError,
     VALID_BROWSER_STATE_TRANSITIONS,
 )
-from core.task_state_store import TaskStateStore, get_task_state_store
-from execution.drivers.browser.dom_analyzer import DOMAnalyzer
+from persistence.task_state_store import TaskStateStore, get_task_state_store
+from capabilities.browser.drivers.dom_analyzer import DOMAnalyzer
 from capabilities.browser.context_builder import BrowserContextBuilder
 from capabilities.browser.decision_engine import (
     BrowserDecisionEngine,
@@ -43,7 +43,7 @@ from capabilities.browser.decision_engine import (
 from capabilities.browser.validator import BrowserActionValidator
 from capabilities.browser.recovery import BrowserRecoveryManager, RecoveryStrategy
 from capabilities.browser.task_manager import BrowserTaskManager, get_browser_task_manager
-from execution.verification.browser import BrowserVerifier
+from capabilities.browser.verification import BrowserVerifier
 from security.permission_manager import PermissionManager, RiskLevel
 
 

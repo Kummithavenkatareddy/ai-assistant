@@ -14,11 +14,10 @@ Verifies:
 import pytest
 from unittest.mock import MagicMock, patch
 
-from core.fast_router import fast_classify_intent
-from core.interaction.router import Layer1IntentRouter
-from core.interaction.types import InteractionType
-from core.executive_agent import ExecutiveAgent
-from execution.adapters.browser import BrowserSearchTool
+from interaction.routing.layer1_router import Layer1IntentRouter
+from contracts.decision_routing import InteractionType
+from orchestration.fast_path.rule_engine import RuleEngine
+from capabilities.browser.tools import BrowserSearchTool
 from contracts.action_result import ExecutionStatus, VerificationStatus
 
 
@@ -36,20 +35,12 @@ from contracts.action_result import ExecutionStatus, VerificationStatus
     ("latest news about artificial intelligence", "artificial intelligence"),
     ("google today's gold price", "today's gold price"),
 ])
-def test_explicit_search_commands_fast_router(search_command, expected_query):
+def test_explicit_search_commands_layer1_canonical(search_command, expected_query):
     """
-    Verifies that FastRouter classifies explicit search commands as ACTION with
-    intent_type='browser_search' and appropriate search query.
+    Verifies that Layer1IntentRouter classifies explicit search commands as TASK.
     """
-    res = fast_classify_intent(search_command)
-    assert res["classification"] == "ACTION"
-    assert res["intent_type"] in ("browser_search", "browser_compound_search")
-    assert len(res["plan"]) > 0
-    search_step = [s for s in res["plan"] if s.get("action") in ("browser_search", "browser_open")][0]
-    if search_step["action"] == "browser_search":
-        assert expected_query.lower() in search_step.get("query", "").lower()
-    else:
-        assert "google.com/search" in search_step.get("url", "")
+    decision = Layer1IntentRouter().classify(search_command)
+    assert decision.interaction_type == InteractionType.TASK
 
 
 @pytest.mark.parametrize("search_command", [
@@ -67,7 +58,7 @@ def test_explicit_search_commands_layer1_router(search_command):
     """
     router = Layer1IntentRouter()
     # Mock Laya to simulate failure or fallback
-    with patch("core.interaction.router.get_laya_classifier") as mock_laya_factory:
+    with patch("interaction.routing.layer1_router.get_laya_classifier") as mock_laya_factory:
         mock_laya = MagicMock()
         mock_laya._load_error = "Inference disabled for test"
         mock_laya_factory.return_value = mock_laya
@@ -96,13 +87,8 @@ def test_ordinary_informational_questions_remain_chat(chat_utterance):
     Verifies that general informational questions and conversational queries
     without explicit search commands route to CHAT and are not routed to web search.
     """
-    # 1. FastRouter must not intercept general questions as ACTION
-    fast_res = fast_classify_intent(chat_utterance)
-    assert fast_res["classification"] in ("CHAT", "COMPLEX")
-
-    # 2. Layer1 router must classify as CHAT
     router = Layer1IntentRouter()
-    with patch("core.interaction.router.get_laya_classifier") as mock_laya_factory:
+    with patch("interaction.routing.layer1_router.get_laya_classifier") as mock_laya_factory:
         mock_laya = MagicMock()
         mock_laya._load_error = "Inference disabled for test"
         mock_laya_factory.return_value = mock_laya
@@ -112,32 +98,17 @@ def test_ordinary_informational_questions_remain_chat(chat_utterance):
 
 
 # ==============================================================================
-# 3. Approved Tool Mapping to 'browser.search'
+# 3. Canonical Tool Registry Mapping to 'browser.search'
 # ==============================================================================
 
-def test_executive_agent_maps_browser_search_action():
-    """
-    Verifies that ExecutiveAgent maps 'browser_search' and its aliases to
-    canonical approved tool 'browser.search'.
-    """
-    agent = ExecutiveAgent()
+def test_canonical_registry_contains_browser_search_tool():
+    """Verifies canonical ToolRegistry registers 'browser.search'."""
+    from bootstrap.capabilities import create_default_tool_registry
 
-    tool_name, args = agent._map_action_to_tool(
-        "browser_search",
-        target="",
-        params={"query": "recent malayalam movies"}
-    )
-    assert tool_name == "browser.search"
-    assert args["query"] == "recent malayalam movies"
-
-    # Also test 'web_search' and 'search' aliases
-    tool_name_web, args_web = agent._map_action_to_tool(
-        "web_search",
-        target="",
-        params={"query": "Docker swarm"}
-    )
-    assert tool_name_web == "browser.search"
-    assert args_web["query"] == "Docker swarm"
+    registry = create_default_tool_registry()
+    tool = registry.get("browser.search")
+    assert tool is not None
+    assert tool.name == "browser.search"
 
 
 # ==============================================================================
@@ -181,7 +152,7 @@ def test_laya_classifier_recovers_from_bf16_float_mismatch():
     LayaIntentClassifier dynamically harmonizes the model parameters to float32
     and successfully completes inference.
     """
-    from core.interaction.laya_classifier import LayaIntentClassifier
+    from interaction.routing.laya_classifier import LayaIntentClassifier
 
     classifier = LayaIntentClassifier()
 

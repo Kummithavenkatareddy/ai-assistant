@@ -313,8 +313,8 @@ def parse_contact(text: str) -> Optional[Tuple[str, str]]:
     if not text:
         return None
 
-    from core.orchestrator import is_valid_contact_name
-    from core.confirmation_manager import is_confirmation_token, CONFIRMATION_TOKENS
+    from orchestration.orchestrator import is_valid_contact_name
+    from interaction.pending.confirmation_manager import is_confirmation_token, CONFIRMATION_TOKENS
     clean = text.strip().strip("\"'").rstrip(".!?")
     if not clean:
         return None
@@ -333,7 +333,7 @@ def parse_contact(text: str) -> Optional[Tuple[str, str]]:
 
     # 1. Deterministic ContactsDB lookup first (exact match)
     try:
-        from execution.drivers.whatsapp.contacts_db import get_db
+        from capabilities.whatsapp.contacts_db import get_db
         db = get_db()
         exact = db.get_by_name(cand)
         if exact:

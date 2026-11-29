@@ -100,8 +100,8 @@ def test_production_execute_goal_fails_closed_on_cdp_failure():
     btm = BrowserTaskManager(observation_provider=RealBrowserObservationProvider())
     goal = BrowserGoal(goal_type="search", query="Bangalore buses", platform="abhibus")
 
-    with patch("execution.drivers.browser.chrome_cdp_manager._probe_cdp", return_value=None), \
-         patch("execution.drivers.browser.chrome_cdp_manager._is_chrome_running", return_value=True):
+    with patch("capabilities.browser.drivers.chrome_cdp_manager._probe_cdp", return_value=None), \
+         patch("capabilities.browser.drivers.chrome_cdp_manager._is_chrome_running", return_value=True):
         res = btm.execute_goal(goal, max_steps=1)
         assert res.verified is False
         assert res.error == "NoUsableCDPSession"
@@ -208,14 +208,14 @@ def test_browser_verification_works_with_test_provider():
 
 def test_no_second_browser_launched_when_existing_chrome_lacks_cdp():
     """Assertion 9: If Chrome is already running without remote debugging, no second browser is started."""
-    from execution.drivers.browser.chrome_cdp_manager import _launch_chrome_with_cdp
+    from capabilities.browser.drivers.chrome_cdp_manager import _launch_chrome_with_cdp
 
     btm = BrowserTaskManager(observation_provider=RealBrowserObservationProvider())
     goal = BrowserGoal(goal_type="navigate", url="https://example.com")
 
-    with patch("execution.drivers.browser.chrome_cdp_manager._probe_cdp", return_value=None), \
-         patch("execution.drivers.browser.chrome_cdp_manager._is_chrome_running", return_value=True), \
-         patch("execution.drivers.browser.chrome_cdp_manager._launch_chrome_with_cdp") as mock_launch:
+    with patch("capabilities.browser.drivers.chrome_cdp_manager._probe_cdp", return_value=None), \
+         patch("capabilities.browser.drivers.chrome_cdp_manager._is_chrome_running", return_value=True), \
+         patch("capabilities.browser.drivers.chrome_cdp_manager._launch_chrome_with_cdp") as mock_launch:
 
         res = btm.execute_goal(goal, max_steps=1)
         assert res.error == "NoUsableCDPSession"

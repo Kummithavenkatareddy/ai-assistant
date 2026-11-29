@@ -12,10 +12,10 @@ from contracts.task_state import (
     TaskStateEnum,
     is_valid_task_transition,
 )
-from core.task_graph.states import TaskStatus, is_legal_transition
-from core.task_graph.task import Task
-from core.task_graph.task_graph import TaskGraph
-from core.task_state_store import TaskStateStore
+from orchestration.task_graph.states import TaskStatus, is_legal_transition
+from orchestration.task_graph.task import Task
+from orchestration.task_graph.task_graph import TaskGraph
+from persistence.task_state_store import TaskStateStore
 from server.task_presentation import task_summary
 
 

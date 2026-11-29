@@ -13,7 +13,7 @@ from typing import Optional, Dict, Any
 import numpy as np
 from logs.logger import logger
 from services.audio.audio_output import AudioOutput
-from services.voice.runtime_state import AudioDeviceStatus
+from interaction.voice.runtime_state import AudioDeviceStatus
 
 
 class AudioRuntime:

@@ -26,19 +26,19 @@ from orchestration.fast_path.whatsapp_parser import (
 )
 from core.canonical_task import normalize_task, _infer_args_from_text
 from security.permission_manager import PermissionManager, RiskLevel
-from execution.drivers.whatsapp.driver import (
+from capabilities.whatsapp.driver import (
     WhatsAppAutomation,
     MockUIControl,
     WhatsAppExecutionResult,
     WhatsAppState,
 )
-from execution.drivers.whatsapp.contact_resolver import (
+from capabilities.whatsapp.contact_resolver import (
     WhatsAppContactResolver,
     ContactIdentity,
     ResolutionStatus,
 )
-from execution.verification.whatsapp import verify_active_chat
-from execution.adapters.whatsapp import WhatsAppSendMessageTool
+from capabilities.whatsapp.verification import verify_active_chat
+from capabilities.whatsapp.tools import WhatsAppSendMessageTool
 from contracts.schemas import PermissionLevel
 
 
@@ -566,7 +566,7 @@ class TestSequentialChatNavigation:
 
         target_identity = ContactIdentity(display_name="Harshith", normalized_name="harshith")
 
-        with patch("execution.drivers.whatsapp.driver.focus_window_deterministic"), \
+        with patch("capabilities.whatsapp.driver.focus_window_deterministic"), \
              patch.object(automation, "_get_active_chat_title_live", return_value="Harshith"):
             automation._uia_client = MagicMock()
             automation._uia_client.UIA_InvokePatternId = 10000
@@ -595,7 +595,7 @@ class TestSequentialChatNavigation:
 
         mock_el2.GetCurrentPattern.side_effect = get_pattern_side_effect
 
-        with patch("execution.drivers.whatsapp.driver.focus_window_deterministic"), \
+        with patch("capabilities.whatsapp.driver.focus_window_deterministic"), \
              patch.object(automation, "_get_active_chat_title_live", return_value="Harshith"):
             automation._uia_client.UIA_SelectionItemPatternId = 10002
             ok2, header2 = automation._navigate_to_candidate_live(

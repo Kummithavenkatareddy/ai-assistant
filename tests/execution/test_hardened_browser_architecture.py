@@ -35,7 +35,7 @@ from contracts.browser import (
     SemanticElement,
     SemanticDOM,
 )
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 from capabilities.browser.automation_session import (
     BrowserAutomationSession,
     BrowserAutomationSessionRegistry,
@@ -50,7 +50,7 @@ from capabilities.browser.generic_engine import (
     GenericBrowserEngine,
     BrowserActionPlanner,
 )
-from execution.drivers.browser.dom_analyzer import DOMAnalyzer, get_dom_analyzer
+from capabilities.browser.drivers.dom_analyzer import DOMAnalyzer, get_dom_analyzer
 from capabilities.browser.discovery import (
     PlatformDiscovery,
     PlatformCandidate,
@@ -459,7 +459,7 @@ def test_dom_only_execution_no_foreground_stealing(dom_analyzer):
 
     sem_dom = dom_analyzer.analyze(BHIBUS_LANDING_HTML, url="https://bhibus.com")
 
-    with patch("execution.drivers.browser.interaction_manager.BrowserInteractionManager.press_key") as mock_press_key, \
+    with patch("capabilities.browser.drivers.interaction_manager.BrowserInteractionManager.press_key") as mock_press_key, \
          patch("ctypes.windll.user32.SetForegroundWindow", create=True) as mock_set_fg, \
          patch("ctypes.windll.user32.keybd_event", create=True) as mock_keybd:
 
@@ -765,7 +765,7 @@ def test_12_browser_click_and_type_tools_execution():
     page's SemanticDOM, matching elements by label, placeholder, or synonyms (e.g. From / Source)
     without stealing physical OS focus.
     """
-    from execution.adapters.browser import BrowserClickTool, BrowserTypeTool
+    from capabilities.browser.tools import BrowserClickTool, BrowserTypeTool
     from capabilities.browser.generic_engine import GenericBrowserEngine
 
     engine = GenericBrowserEngine()
@@ -808,32 +808,18 @@ def test_12_browser_click_and_type_tools_execution():
 
 
 # ==============================================================================
-# 13. ExecutiveAgent Action-to-Tool Dispatch
+# 13. Canonical Browser Tool Registry Dispatch
 # ==============================================================================
 
-def test_13_executive_agent_routing_without_desktop_crash():
+def test_13_canonical_browser_tools_registered_without_desktop_collision():
     """
-    Test 13: ExecutiveAgent._map_action_to_tool routes 'input_text' and 'click_element'
-    to canonical browser tools instead of 'desktop.open_app'.
+    Test 13: Canonical ToolRegistry registers browser.type, browser.click, and
+    browser.search_buses cleanly (replacing legacy ExecutiveAgent._map_action_to_tool).
     """
-    from core.executive_agent import ExecutiveAgent
-    from core.goal import Goal
+    from bootstrap.capabilities import create_default_tool_registry
 
-    agent = ExecutiveAgent()
-    goal = Goal(goal_id="g_test_bus", goal_text="open abhibus and search for buses")
-
-    # input_text -> browser.type
-    tool1, args1 = agent._map_action_to_tool("input_text", "source field", {"text": "Nellore"}, goal=goal)
-    assert tool1 == "browser.type"
-    assert args1["text"] == "Nellore"
-    assert args1["target"] == "source field"
-
-    # click_element -> browser.click
-    tool2, args2 = agent._map_action_to_tool("click_element", "source button", {}, goal=goal)
-    assert tool2 == "browser.click"
-    assert args2["target"] == "source button"
-
-    # search_buses -> browser.search_buses
-    tool3, args3 = agent._map_action_to_tool("search_buses", "", {"origin": "Nellore", "destination": "Bangalore"}, goal=goal)
-    assert tool3 == "browser.search_buses"
+    registry = create_default_tool_registry()
+    assert registry.get("browser.type") is not None
+    assert registry.get("browser.click") is not None
+    assert registry.get("browser.search_buses") is not None
 

@@ -13,16 +13,14 @@ import time
 import uuid
 from dataclasses import dataclass, field, asdict
 from enum import Enum
-from typing import Dict, Any, Optional, Union, List, TYPE_CHECKING
+from typing import Dict, Any, Optional, Union, List
 
 from contracts.execution_identity import (
     ExecutionIdentity,
     generate_correlation_id,
     generate_idempotency_key,
 )
-
-if TYPE_CHECKING:
-    from core.cancellation.token import CancellationToken
+from contracts.protocols import CancellationTokenProtocol
 
 
 class ActionRiskLevel(str, Enum):
@@ -237,7 +235,7 @@ class ToolCallRequest:
     turn_id: Optional[str] = None
     idempotency_key: Optional[str] = None
     timeout: Optional[float] = None
-    cancellation_token: Optional[CancellationToken] = None
+    cancellation_token: Optional[CancellationTokenProtocol] = None
     requested_by: str = "Agent"
     correlation_id: str = field(default_factory=generate_correlation_id)
     created_at: float = field(default_factory=time.time)

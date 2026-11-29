@@ -31,17 +31,17 @@ from security.filesystem_policy import (
     FilesystemSecurityViolationError,
     get_filesystem_policy,
 )
-from execution.security.path_sanitizer import (
+from capabilities.filesystem.path_sanitizer import (
     PathSanitizer,
     PathTraversalError,
     ForbiddenPathError,
     get_path_sanitizer,
 )
-from execution.adapters.safe_writer import (
+from capabilities.filesystem.safe_writer import (
     SafeFileWriter,
     get_safe_file_writer,
 )
-from execution.adapters.files import (
+from capabilities.filesystem.tools import (
     FileListTool,
     FileReadTool,
     FileWriteTool,

@@ -5,15 +5,15 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from core.scheduler.scheduler import DeterministicScheduler
-from core.task_graph.task import Task
-from core.task_graph.task_graph import TaskGraph
-from core.task_state_store import TaskStateStore
-from core.resources.errors import ResourceTimeoutError
+from orchestration.scheduling.scheduler import DeterministicScheduler
+from orchestration.task_graph.task import Task
+from orchestration.task_graph.task_graph import TaskGraph
+from persistence.task_state_store import TaskStateStore
+from execution.resources.errors import ResourceTimeoutError
 from execution.tools.calling_layer import validate_caller_security
 from security.approval_manager import SecurityViolationError
 from providers.llm.gateway import _sanitize_error_msg
-from core.orchestrator import Orchestrator
+from orchestration.orchestrator import Orchestrator
 from contracts.task_state import CanonicalTaskState
 
 

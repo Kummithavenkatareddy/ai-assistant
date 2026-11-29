@@ -21,7 +21,7 @@ from capabilities.browser.discovery import (
     get_platform_discovery,
 )
 from capabilities.browser.task_manager import BrowserTaskManager
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 
 
 

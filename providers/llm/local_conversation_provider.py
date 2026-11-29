@@ -14,7 +14,7 @@ from typing import Optional, Dict, Any, List
 from logs.logger import logger
 from providers.llm.base import BaseProvider
 from core.exceptions import LocalInferenceError
-from services.voice.local_conversation_runtime import (
+from interaction.voice.local_conversation_runtime import (
     LocalConversationRuntime,
     get_local_conversation_runtime,
 )

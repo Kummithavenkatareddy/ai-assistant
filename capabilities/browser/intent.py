@@ -94,7 +94,7 @@ def parse_browser_intent(text: str) -> Optional[BrowserIntent]:
     # Circular import safety
     from capabilities.browser.website_resolver import resolve_website
     from capabilities.browser.date_normalizer import normalize_date, normalize_city
-    from orchestration.planning.browser_planner import BrowserTaskPlanner
+    from capabilities.browser.task_planner import BrowserTaskPlanner
     from capabilities.browser.state import BrowserTaskType
 
     # 0. Check high-level BrowserTaskPlanner first for structured tasks

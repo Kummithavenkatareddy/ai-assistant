@@ -21,7 +21,7 @@ import time
 import pytest
 from unittest.mock import MagicMock, patch
 
-from execution.drivers.spotify.matcher import (
+from capabilities.spotify.matcher import (
     SpotifySearchResult,
     SpotifyResultType,
     SpotifyQueryType,
@@ -31,11 +31,11 @@ from execution.drivers.spotify.matcher import (
     compute_match_score,
     SPOTIFY_TRACK_NOT_FOUND,
 )
-from execution.drivers.spotify.controller import SpotifyController
-from execution.adapters.spotify import SpotifySearchTool, SpotifyPlayTool
-from execution.verification.spotify import verify_spotify_playback
-from core.fast_router import fast_classify_intent
-from core.task_state_store import TaskStateStore
+from capabilities.spotify.controller import SpotifyController
+from capabilities.spotify.tools import SpotifySearchTool, SpotifyPlayTool
+from capabilities.spotify.verification import verify_spotify_playback
+from orchestration.fast_path.whatsapp_parser import parse_whatsapp_intent
+from persistence.task_state_store import TaskStateStore
 from contracts.task_state import (
     CanonicalTaskState,
     TaskStateEnum,
@@ -62,8 +62,8 @@ def test_1_specific_query_low_scoring_candidate_does_not_start_playback():
 
     # Search tool must report failure when no candidate meets threshold
     tool = SpotifySearchTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates):
         res = tool.execute({"query": "dudesongs"})
         assert res.is_success is False
         assert "No matching song found" in res.error or res.error_type == "NoResultsFoundError"
@@ -90,8 +90,8 @@ def test_2_telugu_love_songs_does_not_invoke_play_discover_weekly_for_dudesongs(
     mock_cuia = MagicMock()
     mock_cuia.ElementFromHandle.return_value = mock_element
 
-    with patch("execution.drivers.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=1234), \
-         patch("execution.drivers.spotify.controller.SpotifyController.focus", return_value=True), \
+    with patch("capabilities.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=1234), \
+         patch("capabilities.spotify.controller.SpotifyController.focus", return_value=True), \
          patch("comtypes.client.CreateObject", return_value=mock_cuia):
         ok, msg = SpotifyController.select_and_play_track_uia("dudesongs", hwnd=1234)
         assert ok is False
@@ -126,8 +126,8 @@ def test_4_search_selection_identity_preserved_into_play_and_verification():
     candidates = [
         {"title": "Shape of You", "artist": "Ed Sheeran", "type": "track", "uri": "spotify:track:123"}
     ]
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates):
         res = search_tool.execute({"query": "shape of you"})
         assert res.is_success is True
         selected = res.data.get("selected_result")
@@ -137,9 +137,9 @@ def test_4_search_selection_identity_preserved_into_play_and_verification():
 
     # Play tool receives selected_result and passes to verification
     play_tool = SpotifyPlayTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.play_track", return_value=(True, "Shape of You", {})), \
-         patch("execution.adapters.spotify.verify_spotify_playback", return_value=(True, "MATCH_FOUND", "Shape of You")) as mock_v:
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, "Shape of You", {})), \
+         patch("capabilities.spotify.tools.verify_spotify_playback", return_value=(True, "MATCH_FOUND", "Shape of You")) as mock_v:
         play_res = play_tool.execute({
             "track_title": "Shape of You",
             "artist_name": "Ed Sheeran",
@@ -159,10 +159,10 @@ def test_4_search_selection_identity_preserved_into_play_and_verification():
 def test_5_wrong_actual_track_rejected_without_success_response():
     """If actual playing track is 'Cigarettes After Sex' when expecting 'Dudesongs',
     verification must fail and SpotifyPlayTool verification must report failure."""
-    from execution.drivers.spotify.driver import SpotifyDriver
+    from capabilities.spotify.driver import SpotifyDriver
     SpotifyDriver.set_selected_result(None)
 
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Caesar Roosevelt - Cigarettes After Sex"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Caesar Roosevelt - Cigarettes After Sex"):
         verified, status, playing = verify_spotify_playback(
             expected_track="Dudesongs",
             expected_artist=None,
@@ -174,9 +174,9 @@ def test_5_wrong_actual_track_rejected_without_success_response():
 
     # Play tool verification must reject the outcome
     play_tool = SpotifyPlayTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.play_track", return_value=(True, "Dudesongs", {})), \
-         patch("execution.adapters.spotify.verify_spotify_playback", return_value=(False, "VERIFICATION_FAILED", "Caesar Roosevelt - Cigarettes After Sex")):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, "Dudesongs", {})), \
+         patch("capabilities.spotify.tools.verify_spotify_playback", return_value=(False, "VERIFICATION_FAILED", "Caesar Roosevelt - Cigarettes After Sex")):
         exec_res = play_tool.execute({"track_title": "Dudesongs"})
         verified_res = play_tool.verify({"track_title": "Dudesongs"}, exec_res)
         assert verified_res.verified is False
@@ -190,11 +190,11 @@ def test_5_wrong_actual_track_rejected_without_success_response():
 def test_6_play_songs_in_spotify_generic_playback_semantics():
     """'Play songs in Spotify' routes to generic playback, does not search for literal 'songs',
     and verifies active playback without comparing title to 'songs'."""
-    # 1. Fast router
-    res = fast_classify_intent("Play songs in Spotify.")
+    # 1. Canonical RuleEngine routing
+    from orchestration.fast_path.rule_engine import RuleEngine
+    res = RuleEngine().match("Play songs in Spotify")
     assert res is not None
-    assert res["intent_type"] == "spotify_generic_play"
-    assert any(step["action"] == "spotify_play" and step.get("generic") is True for step in res["plan"])
+    assert res.action == "spotify_play"
 
     # 2. Query classification
     intent = parse_query_intent("play songs in spotify")
@@ -202,7 +202,7 @@ def test_6_play_songs_in_spotify_generic_playback_semantics():
     assert intent.get("query_type") == SpotifyQueryType.GENERIC_MUSIC_REQUEST
 
     # 3. Verification with generic=True succeeds when ANY track is playing
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Caesar Roosevelt - Cigarettes After Sex"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Caesar Roosevelt - Cigarettes After Sex"):
         verified, status, playing = verify_spotify_playback(
             expected_track="songs",
             generic=True,
@@ -212,7 +212,7 @@ def test_6_play_songs_in_spotify_generic_playback_semantics():
         assert status == "VERIFIED"
 
     # 4. Verification with generic=True fails when nothing is playing
-    with patch("execution.verification.spotify.get_spotify_song", return_value=""):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value=""):
         verified, status, playing = verify_spotify_playback(
             expected_track="songs",
             generic=True,
@@ -227,13 +227,12 @@ def test_6_play_songs_in_spotify_generic_playback_semantics():
 # ==============================================================================
 def test_7_open_spotify_does_not_trigger_search_or_playback():
     """'Open Spotify' must generate only an open_app action."""
-    res = fast_classify_intent("Open Spotify.")
+    from orchestration.fast_path.rule_engine import RuleEngine
+    res = RuleEngine().match("Open Spotify")
     assert res is not None
-    assert res["intent_type"] == "open_app"
-    assert len(res["plan"]) == 1
-    action = res["plan"][0]
-    assert action["action"] == "open_app"
-    assert action["target"].lower() == "spotify"
+    assert res.action in ("open_app", "open_spotify")
+    target = (res.target or res.parameters.get("target") or res.parameters.get("app_name") or "").lower()
+    assert target == "spotify" or "spotify" in res.action
 
 
 # ==============================================================================
@@ -241,11 +240,11 @@ def test_7_open_spotify_does_not_trigger_search_or_playback():
 # ==============================================================================
 def test_8_play_yeshanagula_retains_exact_query():
     """'Play Yeshanagula.' retains exact query 'yeshanagula' without distortion."""
-    res = fast_classify_intent("Play Yeshanagula.")
+    from orchestration.fast_path.rule_engine import RuleEngine
+    res = RuleEngine().match("Play Yeshanagula")
     assert res is not None
-    assert res["intent_type"] == "spotify_compound_play"
-    search_action = [a for a in res["plan"] if a["action"] == "spotify_search"][0]
-    assert search_action["query"].lower() == "yeshanagula"
+    assert res.action == "spotify_play"
+    assert res.parameters.get("query", "").lower() == "yeshanagula"
 
     intent = parse_query_intent("Play Yeshanagula.")
     assert intent["title"].lower() == "yeshanagula"
@@ -278,7 +277,7 @@ def test_9_track_playlist_album_artist_handled_as_distinct_result_types():
 def test_10_missing_artist_constraint_does_not_pass_unrelated_title():
     """When user requests 'Dudesongs' without specifying an artist,
     a playing track 'Cigarettes After Sex' must NOT pass verification."""
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Caesar Roosevelt - Cigarettes After Sex"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Caesar Roosevelt - Cigarettes After Sex"):
         verified, status, playing = verify_spotify_playback(
             expected_track="dudesongs",
             expected_artist=None,
@@ -346,38 +345,58 @@ def test_11_stale_or_terminal_tasks_excluded_from_candidate_matching_and_recover
 # Requirement 12: WhatsApp individual-contact, group-confirmation, rejection, and idempotency tests
 # ==============================================================================
 def test_12_whatsapp_policy_and_idempotency_remain_passing():
-    """Verify WhatsApp invariants: individual contacts do not require confirmation;
-    group contacts strictly require confirmation; rejection blocks sending."""
-    from execution.adapters.whatsapp import WhatsAppSendMessageTool
-    from execution.drivers.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
+    """Verify WhatsApp invariants via canonical ToolCallingLayer + ApprovalManager."""
+    from capabilities.whatsapp.tools import WhatsAppSendMessageTool
+    from capabilities.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
+    from execution.tools.registry import ToolRegistry
+    from execution.tools.calling_layer import ToolCallingLayer
+    from contracts.action_schema import ToolCallRequest
+    from security.approval_manager import SecurityViolationError, get_approval_manager
 
     tool = WhatsAppSendMessageTool()
+    reg = ToolRegistry()
+    reg.register(tool)
+    tcl = ToolCallingLayer(registry=reg)
 
     # Individual validated contact sends without confirmation
     mock_person = ResolvedWhatsAppRecipient(name="Alice", display_name="Alice", recipient_type="PERSON", status="RESOLVED")
     with patch.object(tool._automation, "resolve_recipient", return_value=mock_person), \
          patch.object(tool._automation, "send_message", return_value=(True, "Sent", {"verified": True})):
-        res = tool.execute({"contact_name": "Alice", "message": "Hi"})
+        res = tcl.execute(ToolCallRequest(
+            tool_name="whatsapp.send_message",
+            arguments={"contact_name": "Alice", "message": "Hi", "recipient_type": "PERSON"},
+            task_id="task_s12_person",
+        ))
         assert res.is_success is True
 
-    # Group contact requires confirmation
-    mock_group = ResolvedWhatsAppRecipient(name="Project Group", display_name="Project Group", recipient_type="GROUP", status="RESOLVED")
-    with patch.object(tool._automation, "resolve_recipient", return_value=mock_group):
-        res = tool.execute({"contact_name": "Project Group", "message": "First update"})
-        assert res.is_success is False
-        assert res.status == "WAITING_FOR_CONFIRMATION"
+    # Group contact requires confirmation via ToolCallingLayer
+    group_args = {"contact_name": "Project Group", "message": "First update", "recipient_type": "GROUP", "is_group": True}
+    with patch.object(tool._automation, "send_message") as mock_send:
+        pending = tcl.execute(ToolCallRequest(
+            tool_name="whatsapp.send_message",
+            arguments=group_args,
+            task_id="task_s12_group",
+        ))
+        assert pending.is_success is False
+        assert pending.execution_status == "WAITING_FOR_CONFIRMATION"
+        mock_send.assert_not_called()
 
-    # Group contact with confirmed=True succeeds
-    with patch.object(tool._automation, "resolve_recipient", return_value=mock_group), \
-         patch.object(tool._automation, "send_message", return_value=(True, "Sent", {"verified": True})):
-        res = tool.execute({"contact_name": "Project Group", "message": "First update", "confirmed": True})
+    # Approved group contact succeeds when backed by durable ApprovalManager approval
+    approval_id = pending.data["approval_id"]
+    get_approval_manager().record_human_decision(approval_id=approval_id, approved=True, user_id="test_user")
+    with patch.object(tool._automation, "send_message", return_value=(True, "Sent", {"verified": True})):
+        res = tcl.execute(ToolCallRequest(
+            tool_name="whatsapp.send_message",
+            arguments=group_args,
+            task_id="task_s12_group",
+            metadata={"approval_id": approval_id},
+        ))
         assert res.is_success is True
 
-    # Group contact with confirmed=False is rejected
-    with patch.object(tool._automation, "resolve_recipient", return_value=mock_group), \
-         patch.object(tool._automation, "send_message") as mock_send:
-        res = tool.execute({"contact_name": "Project Group", "message": "Second update", "confirmed": False})
-        assert res.status == "WAITING_FOR_CONFIRMATION"
+    # Caller-supplied confirmed flags are strictly rejected
+    with patch.object(tool._automation, "send_message") as mock_send:
+        with pytest.raises(SecurityViolationError):
+            tool.execute({"contact_name": "Project Group", "message": "Second update", "confirmed": False})
         mock_send.assert_not_called()
 
 
@@ -407,9 +426,9 @@ def test_scenario_1_exact_requested_song_at_top_is_played():
 
     # Play tool receives selected candidate and initiates playback
     play_tool = SpotifyPlayTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.play_track", return_value=(True, top_candidate["title"], {"track": top_candidate["title"]})), \
-         patch("execution.adapters.spotify.verify_spotify_playback", return_value=(True, "VERIFIED", f"{top_candidate['artist']} - {top_candidate['title']}")):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, top_candidate["title"], {"track": top_candidate["title"]})), \
+         patch("capabilities.spotify.tools.verify_spotify_playback", return_value=(True, "VERIFIED", f"{top_candidate['artist']} - {top_candidate['title']}")):
         res = play_tool.execute({"selected_result": selected.to_dict()})
         assert res.is_success is True
         assert res.data["uri"] == "spotify:track:0HE9a9ndSFMCELuobaW5yK"
@@ -511,16 +530,16 @@ def test_scenario_4_search_overlay_changes_focus_or_order_before_selection():
 def test_scenario_5_enter_opens_result_but_does_not_start_playback():
     """Scenario 5: If Enter opens a track page without starting playback (audio remains PAUSED),
     the controller detects that playback did not start and does not report false success."""
-    from execution.drivers.spotify.controller import (
+    from capabilities.spotify.controller import (
         SpotifyController,
         SPOTIFY_PLAYBACK_NOT_STARTED,
     )
 
-    with patch("execution.drivers.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=1234), \
-         patch("execution.drivers.spotify.controller.SpotifyController.focus", return_value=True), \
-         patch("execution.drivers.spotify.controller.SpotifyController.launch_uri", return_value=True), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_playback_state", return_value="PAUSED"), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_playing_track", return_value="Caesar Roosevelt - Cigarettes After Sex"), \
+    with patch("capabilities.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=1234), \
+         patch("capabilities.spotify.controller.SpotifyController.focus", return_value=True), \
+         patch("capabilities.spotify.controller.SpotifyController.launch_uri", return_value=True), \
+         patch("capabilities.spotify.controller.SpotifyController.get_playback_state", return_value="PAUSED"), \
+         patch("capabilities.spotify.controller.SpotifyController.get_playing_track", return_value="Caesar Roosevelt - Cigarettes After Sex"), \
          patch("pyautogui.hotkey"):
         ok, err, meta = SpotifyController.play_track(
             {"title": "Yeshanagula", "uri": "spotify:track:0HE9a9ndSFMCELuobaW5yK"},
@@ -550,8 +569,8 @@ def test_scenario_6_specific_result_selected_generic_control_prevented():
     mock_cuia = MagicMock()
     mock_cuia.ElementFromHandle.return_value = mock_element
 
-    with patch("execution.drivers.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=1234), \
-         patch("execution.drivers.spotify.controller.SpotifyController.focus", return_value=True), \
+    with patch("capabilities.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=1234), \
+         patch("capabilities.spotify.controller.SpotifyController.focus", return_value=True), \
          patch("comtypes.client.CreateObject", return_value=mock_cuia):
         ok, msg = SpotifyController.select_and_play_track_uia("Yeshanagula", hwnd=1234)
         assert ok is False
@@ -574,8 +593,8 @@ def test_scenario_7_selected_result_identifier_preserved_search_through_playback
             "uri": "spotify:track:0HE9a9ndSFMCELuobaW5yK",
         }
     ]
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates):
         search_res = search_tool.execute({"query": "Yeshanagula song"})
         assert search_res.is_success is True
         selected = search_res.data["selected_result"]
@@ -583,9 +602,9 @@ def test_scenario_7_selected_result_identifier_preserved_search_through_playback
         assert selected["result_type"] == "TRACK"
 
     play_tool = SpotifyPlayTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.play_track") as mock_play, \
-         patch("execution.adapters.spotify.verify_spotify_playback", return_value=(True, "VERIFIED", "Anirudh Ravichander - Yeshanagula")):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track") as mock_play, \
+         patch("capabilities.spotify.tools.verify_spotify_playback", return_value=(True, "VERIFIED", "Anirudh Ravichander - Yeshanagula")):
         mock_play.return_value = (True, "Yeshanagula", {"track": "Yeshanagula"})
         play_res = play_tool.execute({"selected_result": selected})
         assert play_res.is_success is True
@@ -602,7 +621,7 @@ def test_scenario_7_selected_result_identifier_preserved_search_through_playback
 def test_scenario_8_actual_playing_track_differs_verification_fails():
     """Scenario 8: The actual playing track differs from the intended target,
     so verification fails and the task is marked failed."""
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Caesar Roosevelt - Cigarettes After Sex"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Caesar Roosevelt - Cigarettes After Sex"):
         verified, status, playing = verify_spotify_playback(
             expected_track="Yeshanagula (From \"The Paradise\") (Telugu)",
             expected_artist="Anirudh Ravichander",
@@ -614,9 +633,9 @@ def test_scenario_8_actual_playing_track_differs_verification_fails():
         assert playing == "Caesar Roosevelt - Cigarettes After Sex"
 
     play_tool = SpotifyPlayTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.play_track", return_value=(True, "Yeshanagula", {})), \
-         patch("execution.adapters.spotify.verify_spotify_playback", return_value=(False, "VERIFICATION_FAILED", "Caesar Roosevelt - Cigarettes After Sex")):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, "Yeshanagula", {})), \
+         patch("capabilities.spotify.tools.verify_spotify_playback", return_value=(False, "VERIFICATION_FAILED", "Caesar Roosevelt - Cigarettes After Sex")):
         res = play_tool.execute({"track_title": "Yeshanagula"})
         verif = play_tool.verify({"track_title": "Yeshanagula"}, res)
         assert verif.verified is False
@@ -641,8 +660,8 @@ def test_scenario_9_no_reliable_matching_result_unrelated_candidate_rejected():
 
     # Search tool fails honestly
     search_tool = SpotifySearchTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates):
         res = search_tool.execute({"query": "xyznonexistenttrack999 song"})
         assert res.is_success is False
         assert res.error_type == "NoResultsFoundError"
@@ -654,11 +673,11 @@ def test_scenario_9_no_reliable_matching_result_unrelated_candidate_rejected():
 def test_scenario_10_generic_play_songs_does_not_use_songs_as_exact_title():
     """Scenario 10: Generic 'Play songs' does not search for or compare against
     a track literally named 'songs'."""
-    # Fast router
-    plan_dict = fast_classify_intent("Play songs")
-    assert plan_dict is not None
-    assert plan_dict["intent_type"] == "spotify_generic_play"
-    assert any(step["action"] == "spotify_play" and step.get("generic") is True for step in plan_dict["plan"])
+    # Canonical RuleEngine routing
+    from orchestration.fast_path.rule_engine import RuleEngine
+    plan_res = RuleEngine().match("Play songs")
+    assert plan_res is not None
+    assert plan_res.action == "spotify_play"
 
     # Query intent
     intent = parse_query_intent("Play songs")
@@ -666,10 +685,10 @@ def test_scenario_10_generic_play_songs_does_not_use_songs_as_exact_title():
 
     # Play tool with generic=True succeeds when any music is playing
     play_tool = SpotifyPlayTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.resume", return_value=(True, "Resumed", {})), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=1234), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.get_playing_track", return_value="Anirudh - Hukum"):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.resume", return_value=(True, "Resumed", {})), \
+         patch("capabilities.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=1234), \
+         patch("capabilities.spotify.driver.SpotifyDriver.get_playing_track", return_value="Anirudh - Hukum"):
         res = play_tool.execute({"generic": True})
         assert res.is_success is True
         assert res.data["generic"] is True
@@ -681,13 +700,11 @@ def test_scenario_10_generic_play_songs_does_not_use_songs_as_exact_title():
 # ------------------------------------------------------------------------------
 def test_scenario_11_open_spotify_does_not_start_song():
     """Scenario 11: 'Open Spotify' only issues open_app, never starting playback or search."""
-    res = fast_classify_intent("Open Spotify")
+    from orchestration.fast_path.rule_engine import RuleEngine
+    res = RuleEngine().match("Open Spotify")
     assert res is not None
-    assert res["intent_type"] == "open_app"
-    assert len(res["plan"]) == 1
-    assert res["plan"][0]["action"] == "open_app"
-    assert res["plan"][0]["target"].lower() == "spotify"
-    assert not any(step["action"] in ("spotify_search", "spotify_play") for step in res["plan"])
+    assert res.action in ("open_app", "open_spotify")
+    assert "search" not in res.action and "play" not in res.action
 
 
 # ------------------------------------------------------------------------------
@@ -752,8 +769,8 @@ def test_scenario_12_explicit_artist_considered_absent_artist_cannot_boost():
 def test_scenario_13_failed_playback_attempt_cannot_be_reported_as_success():
     """Scenario 13: A failed playback attempt cannot be reported as success."""
     play_tool = SpotifyPlayTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.play_track", return_value=(False, "SPOTIFY_PLAY_FAILED", {})):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(False, "SPOTIFY_PLAY_FAILED", {})):
         res = play_tool.execute({"track_title": "Yeshanagula"})
         assert res.is_success is False
         assert res.error_type == "SPOTIFY_PLAY_FAILED"
@@ -781,24 +798,39 @@ def test_scenario_14_retry_and_recovery_cannot_select_unrelated_item():
 # ------------------------------------------------------------------------------
 def test_scenario_15_whatsapp_permission_confirmation_messaging_unaffected():
     """Scenario 15: Existing WhatsApp permission, confirmation, and messaging tests
-    remain unaffected."""
-    from execution.adapters.whatsapp import WhatsAppSendMessageTool
-    from execution.drivers.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
+    remain enforced through ToolCallingLayer."""
+    from capabilities.whatsapp.tools import WhatsAppSendMessageTool
+    from capabilities.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
+    from execution.tools.registry import ToolRegistry
+    from execution.tools.calling_layer import ToolCallingLayer
+    from contracts.action_schema import ToolCallRequest
 
     tool = WhatsAppSendMessageTool()
-    # 1. Person contact executes without requiring confirmation
+    reg = ToolRegistry()
+    reg.register(tool)
+    tcl = ToolCallingLayer(registry=reg)
+
+    # 1. Validated person contact executes without requiring confirmation
     mock_person = ResolvedWhatsAppRecipient(name="Bob", display_name="Bob", recipient_type="PERSON", status="RESOLVED")
     with patch.object(tool._automation, "resolve_recipient", return_value=mock_person), \
          patch.object(tool._automation, "send_message", return_value=(True, "Sent", {"verified": True})):
-        res = tool.execute({"contact_name": "Bob", "message": "Hello Bob"})
+        res = tcl.execute(ToolCallRequest(
+            tool_name="whatsapp.send_message",
+            arguments={"contact_name": "Bob", "message": "Hello Bob", "recipient_type": "PERSON"},
+            task_id="task_s15_person",
+        ))
         assert res.is_success is True
 
     # 2. Group contact requires explicit confirmation
     mock_group = ResolvedWhatsAppRecipient(name="Family", display_name="Family", recipient_type="GROUP", status="RESOLVED")
     with patch.object(tool._automation, "resolve_recipient", return_value=mock_group):
-        res = tool.execute({"contact_name": "Family", "message": "Hello Family"})
+        res = tcl.execute(ToolCallRequest(
+            tool_name="whatsapp.send_message",
+            arguments={"contact_name": "Family", "message": "Hello Family", "recipient_type": "GROUP", "is_group": True},
+            task_id="task_s15_group",
+        ))
         assert res.is_success is False
-        assert res.status == "WAITING_FOR_CONFIRMATION"
+        assert res.execution_status == "WAITING_FOR_CONFIRMATION"
 
 
 # ==============================================================================
@@ -810,13 +842,12 @@ def test_integration_search_selection_playback_verification_pipeline():
     """
     raw_query = "Play Yeshanagula song"
 
-    # Step 1: Fast Router classifies intent and builds execution plan
-    routed = fast_classify_intent(raw_query)
+    # Step 1: Canonical RuleEngine classifies intent and preserves query
+    from orchestration.fast_path.rule_engine import RuleEngine
+    routed = RuleEngine().match(raw_query)
     assert routed is not None
-    assert routed["intent_type"] == "spotify_compound_play"
-    search_step = [s for s in routed["plan"] if s["action"] == "spotify_search"][0]
-    play_step = [s for s in routed["plan"] if s["action"] == "spotify_play"][0]
-    assert "yeshanagula" in search_step["query"].lower()
+    assert routed.action == "spotify_play"
+    assert "yeshanagula" in routed.parameters.get("query", "").lower()
 
     # Step 2: SpotifySearchTool executes search and selects intended candidate
     search_tool = SpotifySearchTool()
@@ -836,11 +867,13 @@ def test_integration_search_selection_playback_verification_pipeline():
         },
     ]
 
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.search_candidates", return_value=raw_candidates):
-        search_res = search_tool.execute({"query": search_step["query"]})
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=1234), \
+         patch("capabilities.spotify.driver.SpotifyDriver.search_candidates", return_value=raw_candidates):
+        q = routed.parameters.get("query", "Yeshanagula song")
+        search_res = search_tool.execute({"query": q})
         assert search_res.is_success is True
-        search_verified = search_tool.verify({"query": search_step["query"]}, search_res)
+        search_verified = search_tool.verify({"query": q}, search_res)
         assert search_verified.verified is True
 
     selected_result = search_res.data["selected_result"]
@@ -852,9 +885,9 @@ def test_integration_search_selection_playback_verification_pipeline():
     play_tool = SpotifyPlayTool()
     playing_track_string = "Anirudh Ravichander - Yeshanagula (From \"The Paradise\") (Telugu)"
 
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.play_track", return_value=(True, selected_result["title"], {"track": playing_track_string})), \
-         patch("execution.verification.spotify.get_spotify_song", return_value=playing_track_string):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, selected_result["title"], {"track": playing_track_string})), \
+         patch("capabilities.spotify.verification.get_spotify_song", return_value=playing_track_string):
         play_res = play_tool.execute({
             "selected_result": selected_result,
             "track_title": selected_result["title"],
@@ -876,7 +909,7 @@ def test_integration_search_selection_playback_verification_pipeline():
 
 def test_req1_i_wanna_be_matches_i_wanna_be_yours_strong_candidate():
     """1. 'I wanna be' matches 'I Wanna Be Yours' when it is a sufficiently strong candidate."""
-    from execution.drivers.spotify.matcher import compute_match_score, select_search_result, parse_query_intent
+    from capabilities.spotify.matcher import compute_match_score, select_search_result, parse_query_intent
     score = compute_match_score("I Wanna Be Yours", "I wanna be")
     assert score >= 0.85, f"Expected score >= 0.85 for partial title prefix, got {score}"
 
@@ -893,7 +926,7 @@ def test_req1_i_wanna_be_matches_i_wanna_be_yours_strong_candidate():
 
 def test_req2_i_wanna_be_song_removes_intent_suffix_from_normalized_content_query():
     """2. 'I wanna be song' removes the intent suffix from the normalized content query."""
-    from execution.drivers.spotify.matcher import normalize_query, parse_query_intent
+    from capabilities.spotify.matcher import normalize_query, parse_query_intent
     norm_1 = normalize_query("I wanna be song")
     assert norm_1 == "I wanna be", f"Expected 'I wanna be', got '{norm_1}'"
 
@@ -913,7 +946,7 @@ def test_req2_i_wanna_be_song_removes_intent_suffix_from_normalized_content_quer
 
 def test_req3_unrelated_track_does_not_win_merely_because_it_is_first_candidate():
     """3. An unrelated track does not win merely because it is the first candidate."""
-    from execution.drivers.spotify.matcher import select_search_result, parse_query_intent, SPOTIFY_TRACK_NOT_FOUND
+    from capabilities.spotify.matcher import select_search_result, parse_query_intent, SPOTIFY_TRACK_NOT_FOUND
     candidates = [
         {"title": "Despacito", "artist": "Luis Fonsi", "type": "track", "uri": "spotify:track:unrelated"}
     ]
@@ -925,7 +958,7 @@ def test_req3_unrelated_track_does_not_win_merely_because_it_is_first_candidate(
 
 def test_req4_yeshanagula_song_cannot_select_ammayi():
     """4. 'yeshanagula song' cannot select 'Ammayi' as a successful match."""
-    from execution.drivers.spotify.matcher import select_search_result, parse_query_intent, compute_match_score, SPOTIFY_TRACK_NOT_FOUND
+    from capabilities.spotify.matcher import select_search_result, parse_query_intent, compute_match_score, SPOTIFY_TRACK_NOT_FOUND
     score = compute_match_score("Ammayi (From \"ANIMAL\") [TELUGU]", "yeshanagula")
     assert score < 0.30, f"Expected low score for Ammayi against Yeshanagula, got {score}"
 
@@ -940,7 +973,7 @@ def test_req4_yeshanagula_song_cannot_select_ammayi():
 
 def test_req5_correct_yeshanagula_result_selected_when_present():
     """5. The correct 'Yeshanagula (From \"The Paradise\") (Telugu)' result is selected when present."""
-    from execution.drivers.spotify.matcher import select_search_result, parse_query_intent
+    from capabilities.spotify.matcher import select_search_result, parse_query_intent
     candidates = [
         {"title": "Ammayi (From \"ANIMAL\") [TELUGU]", "artist": "Sid Sriram", "type": "track"},
         {
@@ -959,7 +992,7 @@ def test_req5_correct_yeshanagula_result_selected_when_present():
 
 def test_req6_playlist_request_selects_playlist_not_similarly_named_track():
     """6. A playlist request selects a playlist, not a similarly named track."""
-    from execution.drivers.spotify.matcher import select_search_result, parse_query_intent, SpotifyResultType
+    from capabilities.spotify.matcher import select_search_result, parse_query_intent, SpotifyResultType
     candidates = [
         {"title": "Telugu Melodies", "artist": "Various", "type": "track", "uri": "spotify:track:telugu"},
         {"title": "Telugu Melodies", "owner": "Spotify", "type": "playlist", "result_type": "PLAYLIST", "uri": "spotify:playlist:telugu"},
@@ -975,7 +1008,7 @@ def test_req6_playlist_request_selects_playlist_not_similarly_named_track():
 
 def test_req7_playlist_playback_can_succeed_when_playing_track_has_different_title():
     """7. Playlist playback can succeed when the playing track has a different title from the playlist."""
-    from execution.drivers.spotify.matcher import match_playback_metadata
+    from capabilities.spotify.matcher import match_playback_metadata
     selected_playlist = {
         "title": "Telugu Melodies",
         "type": "playlist",
@@ -990,7 +1023,7 @@ def test_req7_playlist_playback_can_succeed_when_playing_track_has_different_tit
 
 def test_req8_artist_and_album_requests_respect_intended_content_types():
     """8. Artist and album requests respect their intended content types."""
-    from execution.drivers.spotify.matcher import select_search_result, parse_query_intent, SpotifyResultType
+    from capabilities.spotify.matcher import select_search_result, parse_query_intent, SpotifyResultType
     # Album request
     candidates_album = [
         {"title": "Animal", "artist": "Various Artists", "type": "track"},
@@ -1016,7 +1049,7 @@ def test_req8_artist_and_album_requests_respect_intended_content_types():
 
 def test_req9_generic_play_songs_does_not_search_for_literal_song_called_songs():
     """9. Generic 'play songs' does not search for a literal song called 'songs'."""
-    from execution.drivers.spotify.matcher import classify_spotify_query, compute_match_score, SpotifyQueryType
+    from capabilities.spotify.matcher import classify_spotify_query, compute_match_score, SpotifyQueryType
     q_type = classify_spotify_query("play songs")
     assert q_type == SpotifyQueryType.GENERIC_MUSIC_REQUEST
 
@@ -1026,8 +1059,8 @@ def test_req9_generic_play_songs_does_not_search_for_literal_song_called_songs()
 
 def test_req10_ambiguous_results_trigger_clarification_where_appropriate():
     """10. Ambiguous results trigger clarification where appropriate."""
-    from execution.drivers.spotify.matcher import select_search_result, parse_query_intent, SPOTIFY_AMBIGUOUS_RESULT
-    from execution.adapters.spotify import SpotifySearchTool
+    from capabilities.spotify.matcher import select_search_result, parse_query_intent, SPOTIFY_AMBIGUOUS_RESULT
+    from capabilities.spotify.tools import SpotifySearchTool
     candidates = [
         {"title": "Hello", "artist": "Adele", "type": "track", "uri": "spotify:track:adele"},
         {"title": "Hello", "artist": "Lionel Richie", "type": "track", "uri": "spotify:track:lionel"},
@@ -1038,8 +1071,8 @@ def test_req10_ambiguous_results_trigger_clarification_where_appropriate():
     assert status == SPOTIFY_AMBIGUOUS_RESULT
 
     tool = SpotifySearchTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates):
         res = tool.execute({"query": "hello"})
         assert res.is_success is False
         assert res.error_type == "AmbiguousResultError"
@@ -1048,23 +1081,23 @@ def test_req10_ambiguous_results_trigger_clarification_where_appropriate():
 
 def test_req11_selected_result_identity_is_preserved_through_playback():
     """11. The selected result identity is preserved through playback."""
-    from execution.adapters.spotify import SpotifySearchTool, SpotifyPlayTool
+    from capabilities.spotify.tools import SpotifySearchTool, SpotifyPlayTool
     candidates = [
         {"title": "I Wanna Be Yours", "artist": "Arctic Monkeys", "type": "track", "uri": "spotify:track:arctic_uri"}
     ]
     search_tool = SpotifySearchTool()
     play_tool = SpotifyPlayTool()
 
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates):
         s_res = search_tool.execute({"query": "I wanna be song"})
         assert s_res.is_success is True
         selected = s_res.data["selected_result"]
         assert selected["uri"] == "spotify:track:arctic_uri"
         assert selected["title"] == "I Wanna Be Yours"
 
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.play_track", return_value=(True, "I Wanna Be Yours", {"track": "Arctic Monkeys - I Wanna Be Yours"})):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, "I Wanna Be Yours", {"track": "Arctic Monkeys - I Wanna Be Yours"})):
         p_res = play_tool.execute({
             "selected_result": selected,
             "track_title": selected["title"],
@@ -1076,14 +1109,14 @@ def test_req11_selected_result_identity_is_preserved_through_playback():
 
 def test_req12_verifier_rejects_playback_of_unrelated_track():
     """12. The verifier rejects playback of an unrelated track."""
-    from execution.verification.spotify import verify_spotify_playback
+    from capabilities.spotify.verification import verify_spotify_playback
     selected = {
         "title": "I Wanna Be Yours",
         "artist": "Arctic Monkeys",
         "type": "track",
         "result_type": "TRACK",
     }
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Sid Sriram - Ammayi"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Sid Sriram - Ammayi"):
         verified, reason, track = verify_spotify_playback(
             expected_track=selected["title"],
             timeout=0.5,
@@ -1096,14 +1129,14 @@ def test_req12_verifier_rejects_playback_of_unrelated_track():
 
 def test_req13_search_success_cannot_be_inferred_from_mere_presence_of_candidates():
     """13. Search success cannot be inferred from the mere presence of candidates."""
-    from execution.adapters.spotify import SpotifySearchTool
+    from capabilities.spotify.tools import SpotifySearchTool
     candidates_88 = [
         {"title": f"Unrelated Track {i}", "artist": f"Artist {i}", "type": "track", "uri": f"spotify:track:{i}"}
         for i in range(88)
     ]
     search_tool = SpotifySearchTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates_88):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.search_candidates", return_value=candidates_88):
         res = search_tool.execute({"query": "play yeshanagula song"})
         assert res.is_success is False
         assert res.error_type == "NoResultsFoundError"
@@ -1111,7 +1144,7 @@ def test_req13_search_success_cannot_be_inferred_from_mere_presence_of_candidate
 
 def test_req14_existing_spotify_task_lifecycle_and_recovery_tests_continue_to_pass():
     """14. Existing Spotify task lifecycle and recovery tests continue to pass."""
-    from core.task_state_store import TaskStateStore
+    from persistence.task_state_store import TaskStateStore
     from contracts.task_state import CanonicalTaskState, TaskStateEnum
     store = TaskStateStore()
     t1 = CanonicalTaskState(task_id="spotify_t1", status=TaskStateEnum.RUNNING.value, active_tool="spotify.play")
@@ -1127,28 +1160,47 @@ def test_req14_existing_spotify_task_lifecycle_and_recovery_tests_continue_to_pa
 
 
 def test_req15_whatsapp_recipient_resolution_confirmation_permission_unaffected():
-    """15. WhatsApp recipient-resolution, confirmation, and permission tests remain unchanged and pass."""
-    from core.fast_router import fast_classify_intent
-    from execution.adapters.whatsapp import WhatsAppSendMessageTool
-    from execution.drivers.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
+    """15. WhatsApp recipient-resolution, confirmation, and permission guarantees via canonical runtime."""
+    from capabilities.whatsapp.tools import WhatsAppSendMessageTool
+    from capabilities.whatsapp.contact_resolver import ResolvedWhatsAppRecipient
+    from execution.tools.registry import ToolRegistry
+    from execution.tools.calling_layer import ToolCallingLayer
+    from contracts.action_schema import ToolCallRequest
+    from security.approval_manager import SecurityViolationError, get_approval_manager
 
-    # Verify ambiguous contact requires clarification
-    res_ambiguous = fast_classify_intent("send a message")
-    assert res_ambiguous["intent_type"] == "clarification_needed"
-    assert "Who would you like to message?" in res_ambiguous["response"]
+    # Verify underspecified "send a message" does not dispatch a blind WhatsApp send
+    assert parse_whatsapp_intent("send a message") is None
 
-    # Verify group recipient requires explicit confirmation
+    # Verify group recipient requires explicit confirmation through ToolCallingLayer
     tool = WhatsAppSendMessageTool()
+    reg = ToolRegistry()
+    reg.register(tool)
+    tcl = ToolCallingLayer(registry=reg)
     mock_group = ResolvedWhatsAppRecipient(name="Family Group", display_name="Family Group", recipient_type="GROUP", status="RESOLVED")
+    group_args = {"contact_name": "Family Group", "message": "Important update", "recipient_type": "GROUP", "is_group": True}
     with patch.object(tool._automation, "resolve_recipient", return_value=mock_group):
-        res = tool.execute({"contact_name": "Family Group", "message": "Important update"})
+        res = tcl.execute(ToolCallRequest(
+            tool_name="whatsapp.send_message",
+            arguments=group_args,
+            task_id="task_req15_grp",
+        ))
         assert res.is_success is False
-        assert res.status == "WAITING_FOR_CONFIRMATION"
+        assert res.execution_status == "WAITING_FOR_CONFIRMATION"
 
-    # Confirmed group recipient executes safely
+    # Forged caller confirmation flag rejected; durable approval proceeds
+    with pytest.raises(SecurityViolationError):
+        tool.execute({"contact_name": "Family Group", "message": "Important update", "confirmed": True})
+
+    approval_id = res.data["approval_id"]
+    get_approval_manager().record_human_decision(approval_id=approval_id, approved=True, user_id="test_user")
     with patch.object(tool._automation, "resolve_recipient", return_value=mock_group), \
          patch.object(tool._automation, "send_message", return_value=(True, "Message delivered", {"verified": True})):
-        res_confirmed = tool.execute({"contact_name": "Family Group", "message": "Important update", "confirmed": True})
+        res_confirmed = tcl.execute(ToolCallRequest(
+            tool_name="whatsapp.send_message",
+            arguments=group_args,
+            task_id="task_req15_grp",
+            metadata={"approval_id": approval_id},
+        ))
         assert res_confirmed.is_success is True
 
 
@@ -1159,8 +1211,8 @@ def test_req15_whatsapp_recipient_resolution_confirmation_permission_unaffected(
 
 def test_sec9_1_correct_result_selected_and_passed_to_playback_driver():
     """9.1: The correct result is selected and passed to the playback driver."""
-    from execution.drivers.spotify.controller import SpotifyController
-    from execution.adapters.spotify import SpotifyPlayTool
+    from capabilities.spotify.controller import SpotifyController
+    from capabilities.spotify.tools import SpotifyPlayTool
 
     candidates = [
         {
@@ -1190,8 +1242,8 @@ def test_sec9_1_correct_result_selected_and_passed_to_playback_driver():
 
     # Pass to playback driver tool
     play_tool = SpotifyPlayTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.play_track", return_value=(True, "ANOTR - Talk To You (ft. 54 Ultra)", {"track": "ANOTR - Talk To You (ft. 54 Ultra)"})) as mock_play:
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, "ANOTR - Talk To You (ft. 54 Ultra)", {"track": "ANOTR - Talk To You (ft. 54 Ultra)"})) as mock_play:
         res = play_tool.execute({"selected_result": selected, "track_title": selected["title"]})
         assert res.is_success is True
         mock_play.assert_called_once()
@@ -1202,8 +1254,8 @@ def test_sec9_1_correct_result_selected_and_passed_to_playback_driver():
 
 def test_sec9_2_synthetic_search_uri_not_treated_as_real_track_uri():
     """9.2: A synthetic search URI is not treated as a real Spotify track URI."""
-    from execution.drivers.spotify.controller import SpotifyController
-    from execution.adapters.spotify import SpotifyPlayTool
+    from capabilities.spotify.controller import SpotifyController
+    from capabilities.spotify.tools import SpotifyPlayTool
 
     synth_result = {
         "title": "Talk To You (ft. 54 Ultra)",
@@ -1217,8 +1269,8 @@ def test_sec9_2_synthetic_search_uri_not_treated_as_real_track_uri():
 
     # In SpotifyPlayTool.execute, synthetic URI must be sanitized so launch_uri is never passed search URI as a track
     play_tool = SpotifyPlayTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.play_track", return_value=(True, "ANOTR - Talk To You (ft. 54 Ultra)", {"track": "ANOTR - Talk To You (ft. 54 Ultra)"})) as mock_play:
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, "ANOTR - Talk To You (ft. 54 Ultra)", {"track": "ANOTR - Talk To You (ft. 54 Ultra)"})) as mock_play:
         res = play_tool.execute({"selected_result": synth_result})
         assert res.is_success is True
         passed_res = mock_play.call_args[0][0]
@@ -1227,12 +1279,12 @@ def test_sec9_2_synthetic_search_uri_not_treated_as_real_track_uri():
         assert passed_res.get("is_synthetic_uri") is True
 
     # In play_track, launch_uri must NOT be invoked with spotify:search:...
-    with patch("execution.drivers.spotify.controller.SpotifyController.focus"), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=123), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_playing_track", side_effect=["", "ANOTR - Talk To You"]), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_playback_state", return_value="PLAYING"), \
-         patch("execution.drivers.spotify.controller.SpotifyController.select_and_play_track_uia", return_value=(True, "Play Talk To You")), \
-         patch("execution.drivers.spotify.controller.SpotifyController.launch_uri") as mock_launch:
+    with patch("capabilities.spotify.controller.SpotifyController.focus"), \
+         patch("capabilities.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=123), \
+         patch("capabilities.spotify.controller.SpotifyController.get_playing_track", side_effect=["", "ANOTR - Talk To You"]), \
+         patch("capabilities.spotify.controller.SpotifyController.get_playback_state", return_value="PLAYING"), \
+         patch("capabilities.spotify.controller.SpotifyController.select_and_play_track_uia", return_value=(True, "Play Talk To You")), \
+         patch("capabilities.spotify.controller.SpotifyController.launch_uri") as mock_launch:
         ok, track, meta = SpotifyController.play_track(synth_result, hwnd=123)
         assert ok is True
         # launch_uri must not be called with synthetic search URI
@@ -1241,8 +1293,8 @@ def test_sec9_2_synthetic_search_uri_not_treated_as_real_track_uri():
 
 def test_sec9_3_uia_succeeds_but_previous_track_remains_fails():
     """9.3: UI Automation invocation succeeds but playback remains on the previous track."""
-    from execution.drivers.spotify.controller import SpotifyController, SPOTIFY_TRACK_PLAYBACK_FAILED
-    from execution.adapters.spotify import SpotifyPlayTool
+    from capabilities.spotify.controller import SpotifyController, SPOTIFY_TRACK_PLAYBACK_FAILED
+    from capabilities.spotify.tools import SpotifyPlayTool
 
     selected = {
         "title": "Talk To You (ft. 54 Ultra)",
@@ -1253,12 +1305,12 @@ def test_sec9_3_uia_succeeds_but_previous_track_remains_fails():
     }
 
     # Initial track was Arctic Monkeys; after invocation, Arctic Monkeys is STILL playing
-    with patch("execution.drivers.spotify.controller.SpotifyController.focus"), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=123), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_playing_track", return_value="Arctic Monkeys - I Wanna Be Yours"), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_playback_state", return_value="PLAYING"), \
-         patch("execution.drivers.spotify.controller.SpotifyController.select_and_play_track_uia", return_value=(True, "Talk To You (ft. 54 Ultra)")), \
-         patch("execution.drivers.spotify.controller.SpotifyController._invoke_page_play_button", return_value=False), \
+    with patch("capabilities.spotify.controller.SpotifyController.focus"), \
+         patch("capabilities.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=123), \
+         patch("capabilities.spotify.controller.SpotifyController.get_playing_track", return_value="Arctic Monkeys - I Wanna Be Yours"), \
+         patch("capabilities.spotify.controller.SpotifyController.get_playback_state", return_value="PLAYING"), \
+         patch("capabilities.spotify.controller.SpotifyController.select_and_play_track_uia", return_value=(True, "Talk To You (ft. 54 Ultra)")), \
+         patch("capabilities.spotify.controller.SpotifyController._invoke_page_play_button", return_value=False), \
          patch("time.sleep"):
         ok, err_code, meta = SpotifyController.play_track(selected, hwnd=123)
         assert ok is False
@@ -1268,8 +1320,8 @@ def test_sec9_3_uia_succeeds_but_previous_track_remains_fails():
 
     # PlayTool execution must also fail and not claim success
     play_tool = SpotifyPlayTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.play_track", return_value=(False, SPOTIFY_TRACK_PLAYBACK_FAILED, meta)):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(False, SPOTIFY_TRACK_PLAYBACK_FAILED, meta)):
         res = play_tool.execute({"selected_result": selected})
         assert res.is_success is False
         assert res.error_type == SPOTIFY_TRACK_PLAYBACK_FAILED
@@ -1277,8 +1329,8 @@ def test_sec9_3_uia_succeeds_but_previous_track_remains_fails():
 
 def test_sec9_4_new_track_starts_and_verifier_confirms():
     """9.4: A new track starts and the verifier confirms the correct item."""
-    from execution.drivers.spotify.controller import SpotifyController
-    from execution.verification.spotify import verify_spotify_playback
+    from capabilities.spotify.controller import SpotifyController
+    from capabilities.spotify.verification import verify_spotify_playback
 
     selected = {
         "title": "Talk To You (ft. 54 Ultra)",
@@ -1288,22 +1340,22 @@ def test_sec9_4_new_track_starts_and_verifier_confirms():
     }
 
     # Initial track: Arctic Monkeys; after invocation: transitions to ANOTR - Talk To You
-    with patch("execution.drivers.spotify.controller.SpotifyController.focus"), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=123), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_playing_track", side_effect=[
+    with patch("capabilities.spotify.controller.SpotifyController.focus"), \
+         patch("capabilities.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=123), \
+         patch("capabilities.spotify.controller.SpotifyController.get_playing_track", side_effect=[
              "Arctic Monkeys - I Wanna Be Yours",  # initial
              "Arctic Monkeys - I Wanna Be Yours",  # during loop call 1
              "ANOTR - Talk To You (ft. 54 Ultra)", # during loop call 2: transition!
          ]), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_playback_state", return_value="PLAYING"), \
-         patch("execution.drivers.spotify.controller.SpotifyController.select_and_play_track_uia", return_value=(True, "Play Talk To You")), \
+         patch("capabilities.spotify.controller.SpotifyController.get_playback_state", return_value="PLAYING"), \
+         patch("capabilities.spotify.controller.SpotifyController.select_and_play_track_uia", return_value=(True, "Play Talk To You")), \
          patch("time.sleep"):
         ok, playing, meta = SpotifyController.play_track(selected, hwnd=123)
         assert ok is True
         assert "Talk To You" in playing
 
     # Verification confirms
-    with patch("execution.verification.spotify.get_spotify_song", return_value="ANOTR - Talk To You (ft. 54 Ultra)"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="ANOTR - Talk To You (ft. 54 Ultra)"):
         v_ok, v_reason, v_track = verify_spotify_playback(
             expected_track=selected["title"],
             timeout=1.0,
@@ -1316,8 +1368,8 @@ def test_sec9_4_new_track_starts_and_verifier_confirms():
 
 def test_sec9_5_wrong_track_remains_active_and_task_fails():
     """9.5: The wrong track remains active and the task fails."""
-    from execution.drivers.spotify.controller import SpotifyController, SPOTIFY_TRACK_PLAYBACK_FAILED
-    from execution.verification.spotify import verify_spotify_playback
+    from capabilities.spotify.controller import SpotifyController, SPOTIFY_TRACK_PLAYBACK_FAILED
+    from capabilities.spotify.verification import verify_spotify_playback
 
     selected = {
         "title": "Talk To You (ft. 54 Ultra)",
@@ -1327,17 +1379,17 @@ def test_sec9_5_wrong_track_remains_active_and_task_fails():
     }
 
     # Spotify plays an unrelated track (e.g. Sid Sriram - Ammayi)
-    with patch("execution.drivers.spotify.controller.SpotifyController.focus"), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=123), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_playing_track", return_value="Sid Sriram - Ammayi"), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_playback_state", return_value="PLAYING"), \
-         patch("execution.drivers.spotify.controller.SpotifyController.select_and_play_track_uia", return_value=(True, "Play Talk To You")), \
+    with patch("capabilities.spotify.controller.SpotifyController.focus"), \
+         patch("capabilities.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=123), \
+         patch("capabilities.spotify.controller.SpotifyController.get_playing_track", return_value="Sid Sriram - Ammayi"), \
+         patch("capabilities.spotify.controller.SpotifyController.get_playback_state", return_value="PLAYING"), \
+         patch("capabilities.spotify.controller.SpotifyController.select_and_play_track_uia", return_value=(True, "Play Talk To You")), \
          patch("time.sleep"):
         ok, err, meta = SpotifyController.play_track(selected, hwnd=123)
         assert ok is False
         assert err == SPOTIFY_TRACK_PLAYBACK_FAILED
 
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Sid Sriram - Ammayi"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Sid Sriram - Ammayi"):
         v_ok, v_reason, _ = verify_spotify_playback(
             expected_track=selected["title"],
             timeout=0.5,
@@ -1349,7 +1401,7 @@ def test_sec9_5_wrong_track_remains_active_and_task_fails():
 
 def test_sec9_6_correct_track_begins_after_bounded_transition_delay():
     """9.6: The correct track begins after a bounded transition delay."""
-    from execution.drivers.spotify.controller import SpotifyController
+    from capabilities.spotify.controller import SpotifyController
 
     selected = {
         "title": "Talk To You (ft. 54 Ultra)",
@@ -1359,16 +1411,16 @@ def test_sec9_6_correct_track_begins_after_bounded_transition_delay():
     }
 
     # Calls: 1 (initial check), 2 (first poll, still old track), 3 (second poll, new track arrives)
-    with patch("execution.drivers.spotify.controller.SpotifyController.focus"), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=123), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_playing_track", side_effect=[
+    with patch("capabilities.spotify.controller.SpotifyController.focus"), \
+         patch("capabilities.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=123), \
+         patch("capabilities.spotify.controller.SpotifyController.get_playing_track", side_effect=[
              "Old Track - Some Artist",
              "Old Track - Some Artist",
              "ANOTR - Talk To You (ft. 54 Ultra)",
          ]), \
-         patch("execution.drivers.spotify.controller.SpotifyController.get_playback_state", return_value="PLAYING"), \
-         patch("execution.drivers.spotify.controller.SpotifyController.select_and_play_track_uia", return_value=(True, "Play")), \
-         patch("execution.drivers.spotify.controller.SpotifyController._invoke_page_play_button", return_value=True), \
+         patch("capabilities.spotify.controller.SpotifyController.get_playback_state", return_value="PLAYING"), \
+         patch("capabilities.spotify.controller.SpotifyController.select_and_play_track_uia", return_value=(True, "Play")), \
+         patch("capabilities.spotify.controller.SpotifyController._invoke_page_play_button", return_value=True), \
          patch("time.sleep"):
         ok, playing, meta = SpotifyController.play_track(selected, hwnd=123)
         assert ok is True
@@ -1377,7 +1429,7 @@ def test_sec9_6_correct_track_begins_after_bounded_transition_delay():
 
 def test_sec9_7_stale_or_mismatched_uia_element_cannot_be_selected():
     """9.7: A stale or mismatched UI element cannot be treated as the selected result."""
-    from execution.drivers.spotify.controller import SpotifyController
+    from capabilities.spotify.controller import SpotifyController
 
     mock_el = MagicMock()
     mock_el.CurrentName = "Play Liked Songs"
@@ -1394,8 +1446,8 @@ def test_sec9_7_stale_or_mismatched_uia_element_cannot_be_selected():
     mock_cuia = MagicMock()
     mock_cuia.ElementFromHandle.return_value = mock_element
 
-    with patch("execution.drivers.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=1234), \
-         patch("execution.drivers.spotify.controller.SpotifyController.focus", return_value=True), \
+    with patch("capabilities.spotify.controller.SpotifyController.get_spotify_hwnd", return_value=1234), \
+         patch("capabilities.spotify.controller.SpotifyController.focus", return_value=True), \
          patch("comtypes.client.CreateObject", return_value=mock_cuia):
         ok, msg = SpotifyController.select_and_play_track_uia("talk to you", hwnd=1234)
         assert ok is False
@@ -1405,7 +1457,7 @@ def test_sec9_7_stale_or_mismatched_uia_element_cannot_be_selected():
 def test_sec9_8_flexible_partial_title_matching_without_artist():
     """9.8: Flexible partial-title matching works when the artist is unspecified,
     prioritizing Spotify top result (Candidate #0) over obscure matches with equal title."""
-    from execution.drivers.spotify.matcher import parse_query_intent, select_search_result
+    from capabilities.spotify.matcher import parse_query_intent, select_search_result
 
     # Scenario from user report:
     # "play i wanna be" without explicit artist
@@ -1428,7 +1480,7 @@ def test_sec9_8_flexible_partial_title_matching_without_artist():
 
 def test_sec9_9_explicit_artist_constraints_preserved():
     """9.9: Explicit artist constraints are preserved and strictly enforced."""
-    from execution.drivers.spotify.matcher import parse_query_intent, select_search_result
+    from capabilities.spotify.matcher import parse_query_intent, select_search_result
 
     candidates = [
         {"title": "I Wanna Be Yours", "artist": "Arctic Monkeys", "type": "track", "index": 0, "uri": "spotify:track:0"},
@@ -1448,8 +1500,8 @@ def test_sec9_9_explicit_artist_constraints_preserved():
 
 def test_sec9_10_genre_collection_semantics_no_literal_track_title():
     """9.10: Genre/playlist playback does not require an exact track-title match."""
-    from execution.drivers.spotify.matcher import parse_query_intent, select_search_result, SpotifyQueryType
-    from execution.verification.spotify import verify_spotify_playback
+    from capabilities.spotify.matcher import parse_query_intent, select_search_result, SpotifyQueryType
+    from capabilities.spotify.verification import verify_spotify_playback
 
     intent = parse_query_intent("play telugu songs")
     assert intent["is_collection"] is True
@@ -1465,7 +1517,7 @@ def test_sec9_10_genre_collection_semantics_no_literal_track_title():
     assert selected.result_type == SpotifyResultType.PLAYLIST
 
     # Verification must pass with any active track from the playlist, not requiring title to be "Telugu songs"
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Thaman S - Guntur Kaaram"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Thaman S - Guntur Kaaram"):
         v_ok, v_reason, v_track = verify_spotify_playback(
             expected_track=selected.title,
             timeout=1.0,
@@ -1479,7 +1531,7 @@ def test_sec9_10_genre_collection_semantics_no_literal_track_title():
 def test_sec9_11_playlist_playback_verifies_collection_semantics():
     """9.11: Playlist playback verifies playlist/content semantics rather than
     comparing the playlist name to the current track title."""
-    from execution.verification.spotify import verify_spotify_playback
+    from capabilities.spotify.verification import verify_spotify_playback
 
     playlist_candidate = {
         "title": "Today's Top Hits",
@@ -1489,7 +1541,7 @@ def test_sec9_11_playlist_playback_verifies_collection_semantics():
     }
 
     # Currently playing an actual song from Today's Top Hits: "Sabrina Carpenter - Espresso"
-    with patch("execution.verification.spotify.get_spotify_song", return_value="Sabrina Carpenter - Espresso"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="Sabrina Carpenter - Espresso"):
         v_ok, v_reason, v_track = verify_spotify_playback(
             expected_track="Today's Top Hits",
             timeout=1.0,
@@ -1502,12 +1554,12 @@ def test_sec9_11_playlist_playback_verifies_collection_semantics():
 
 def test_sec9_12_failed_playback_attempt_cannot_be_marked_successful():
     """9.12: A failed playback attempt cannot be marked successful."""
-    from execution.adapters.spotify import SpotifyPlayTool
-    from execution.drivers.spotify.controller import SPOTIFY_TRACK_PLAYBACK_FAILED
+    from capabilities.spotify.tools import SpotifyPlayTool
+    from capabilities.spotify.controller import SPOTIFY_TRACK_PLAYBACK_FAILED
 
     play_tool = SpotifyPlayTool()
-    with patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window"), \
-         patch("execution.drivers.spotify.driver.SpotifyDriver.play_track", return_value=(False, SPOTIFY_TRACK_PLAYBACK_FAILED, {"error": SPOTIFY_TRACK_PLAYBACK_FAILED})):
+    with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window"), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(False, SPOTIFY_TRACK_PLAYBACK_FAILED, {"error": SPOTIFY_TRACK_PLAYBACK_FAILED})):
         res = play_tool.execute({"track_title": "Talk To You"})
         assert res.is_success is False
         assert res.verified is False

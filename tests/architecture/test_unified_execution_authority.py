@@ -31,23 +31,24 @@ from contracts.timeouts import (
     TaskExecutionDeadline,
 )
 from contracts.context import DecisionContext
-from core.task_state_store import TaskStateStore
-from core.agent_harness import (
+from persistence.task_state_store import TaskStateStore
+from execution.harness import (
     AgentHarness,
     HarnessStepDecision,
     HarnessTaskResult,
     VerificationResult,
 )
-from core.conversation_task_router import (
-    ConversationTaskRouter,
-    RoutingClassification,
-    get_conversation_task_router,
-)
-from core.task_scheduler import TaskScheduler, Task, TaskStatus
-from core.resources.resource_manager import ResourceManager
+from agents.main_agent import MainAgent, MainAgentContext
+from contracts.agents.intent import IntentType
+from orchestration.orchestrator import Orchestrator
+from orchestration.scheduling.scheduler import DeterministicScheduler
+from orchestration.task_graph.task import Task
+from orchestration.task_graph.task_graph import TaskGraph
+from orchestration.task_graph.states import TaskStatus
+from execution.resources.resource_manager import ResourceManager
 from execution.tools.calling_layer import ToolCallingLayer
 from execution.tools.registry import get_tool_registry
-from contracts.tool import BaseTool
+from execution.tools.base import BaseTool
 from contracts.schemas import ToolSchema, ToolParameter, PermissionLevel
 
 
@@ -106,41 +107,55 @@ class TestPhase11RuntimeScenarios:
                 result.verification_status = "VERIFIED"
                 return result
 
+        from execution.verification.base import BaseVerifier
+        from execution.verification.registry import VerificationRegistry
+        from agents.verifier_agent import VerifierAgent
+
+        class _OkDesktopVerifier(BaseVerifier):
+            domain = "desktop"
+            def verify(self, action_result, context=None):
+                action_result.verified = True
+                action_result.verification_status = "VERIFIED"
+                return action_result
+
+        vreg = VerificationRegistry()
+        vreg.register_verifier("desktop", _OkDesktopVerifier())
+        vreg.register_verifier("desktop.open_app", _OkDesktopVerifier())
+
+        orig_open_tool = reg.get("desktop.open_app")
         reg.register(MockDesktopOpenApp(), overwrite=True)
 
-        sched = TaskScheduler()
-        task = Task(
-            task_id="task_chrome_fast_001",
-            command="open Chrome",
-            source="TEXT",
-            classification="ACTION",
-            plan=[{"action": "open_app", "target": "chrome"}],
-            metadata={
-                "execution_route": "DETERMINISTIC_COMMAND",
-                "delegate": "SamHarness",
-                "deterministic_response": "Chrome opened.",
-            },
-        )
+        scheduler = DeterministicScheduler(tool_calling_layer=ToolCallingLayer(registry=reg), max_workers=1)
+        scheduler.verifier_agent = VerifierAgent(registry=vreg)
+        try:
+            temp_task_store.save_canonical_task(CanonicalTaskState(
+                task_id="task_chrome_fast_001",
+                goal="open Chrome",
+                status=TaskStateEnum.RUNNING.value,
+            ))
+            graph = TaskGraph(graph_id="plan_chrome_fast_001")
+            task = Task(
+                task_id="task_chrome_fast_001_step",
+                parent_task_id="task_chrome_fast_001",
+                step_id="step_1",
+                goal="open Chrome",
+                tool_name="desktop.open_app",
+                tool_arguments={"app_name": "chrome"},
+                input_context={"plan_id": "plan_chrome_fast_001", "plan_version": "1"},
+            )
+            graph.add_task(task)
+            scheduler.submit_graph(graph)
+            ev = scheduler._graph_events.get("plan_chrome_fast_001")
+            if ev:
+                ev.wait(timeout=8.0)
 
-        with patch("core.task_state_store.TaskStateStore.get_instance", return_value=temp_task_store), \
-             patch("execution.drivers.desktop.app_actions.verify_active_app", return_value=True), \
-             patch("services.voice.speak.speak") as mock_speak:
-            sched._handle_action_task(task)
-
-        # Invariant 1: Task completed through AgentHarness
-        assert task.status == TaskStatus.COMPLETED
-        assert task.result["success"] is True
-        assert task.result["app"] == "chrome"
-
-        # Invariant 2: Side-effect executed through ToolCallingLayer
-        assert "chrome" in executed_apps
-
-        # Invariant 3: Authoritative canonical state in TaskStateStore is COMPLETED
-        can_task = temp_task_store.get_canonical_task("task_chrome_fast_001")
-        assert can_task is not None
-        assert can_task.status == TaskStateEnum.COMPLETED.value
-        assert len(can_task.checkpoints) >= 1
-        mock_speak.assert_called_with("Chrome opened.")
+            assert task.status == TaskStatus.COMPLETED
+            assert "chrome" in executed_apps
+            assert temp_task_store.get_canonical_task("task_chrome_fast_001") is not None
+        finally:
+            scheduler.shutdown(wait=False)
+            if orig_open_tool is not None:
+                reg.register(orig_open_tool, overwrite=True)
 
     def test_scenario_2_multi_step_task_canonical_execution(self, temp_task_store, clean_rm):
         """
@@ -278,19 +293,19 @@ class TestPhase11RuntimeScenarios:
         )
         temp_task_store.save_canonical_task(task)
 
-        router = ConversationTaskRouter(task_store=temp_task_store)
-        decision = router.route_message(
-            text="How is it going?",
-            session_id="session_test",
-            conversation_id="conv_test",
+        agent = MainAgent()
+        decision = agent.classify_sync(
+            MainAgentContext(
+                user_text="How is it going?",
+                session_id="session_test",
+                conversation_id="conv_test",
+                active_tasks=[{"task_id": "task_running_004", "action": "Scraping travel options", "status": "RUNNING"}],
+            )
         )
 
         # Must NOT cancel or mutate task
-        assert decision.classification in (
-            RoutingClassification.CONTINUE_ACTIVE_TASK.value,
-            RoutingClassification.NORMAL_CONVERSATION.value,
-        )
-        assert decision.classification != RoutingClassification.CANCEL_TASK.value
+        assert decision.intent_type == IntentType.CHAT
+        assert (decision.metadata or {}).get("control_action") != "CANCEL"
 
         persisted = temp_task_store.get_canonical_task("task_running_004")
         assert persisted.status == TaskStateEnum.RUNNING.value
@@ -310,19 +325,23 @@ class TestPhase11RuntimeScenarios:
         )
         temp_task_store.save_canonical_task(task_a)
 
-        router = ConversationTaskRouter(task_store=temp_task_store)
-        decision = router.route_message(
-            text="Cancel that task",
-            session_id="session_test_5",
-            conversation_id="conv_test_5",
+        agent = MainAgent()
+        decision = agent.classify_sync(
+            MainAgentContext(
+                user_text="Cancel that task",
+                session_id="session_test_5",
+                conversation_id="conv_test_5",
+                active_tasks=[{"task_id": "task_cancel_target_005", "action": "Long running export", "status": "RUNNING"}],
+            )
         )
 
-        assert decision.classification == RoutingClassification.CANCEL_TASK.value
-        assert decision.task_id == "task_cancel_target_005"
+        assert decision.intent_type == IntentType.TASK_CONTROL
+        assert (decision.metadata or {}).get("control_action") == "CANCEL"
+        assert decision.target_task_id == "task_cancel_target_005"
 
         # Transition in store
         temp_task_store.transition_canonical_task(
-            task_id=decision.task_id,
+            task_id=decision.target_task_id,
             to_state=TaskStateEnum.CANCELLED.value,
             reason="User cancelled task",
         )
@@ -333,7 +352,7 @@ class TestPhase11RuntimeScenarios:
     def test_scenario_6_unrelated_new_task_preserves_running_task(self, temp_task_store):
         """
         TEST 6: While a task is running, issue an unrelated new task:
-        "What is the weather in Paris?"
+        "Open Spotify."
         Verify the existing task continues unless explicit cancellation semantics require otherwise.
         """
         task_active = CanonicalTaskState(
@@ -345,15 +364,18 @@ class TestPhase11RuntimeScenarios:
         )
         temp_task_store.save_canonical_task(task_active)
 
-        router = ConversationTaskRouter(task_store=temp_task_store)
-        decision = router.route_message(
-            text="What is the weather in Paris?",
-            session_id="session_test_6",
-            conversation_id="conv_test_6",
+        agent = MainAgent()
+        decision = agent.classify_sync(
+            MainAgentContext(
+                user_text="Open Spotify.",
+                session_id="session_test_6",
+                conversation_id="conv_test_6",
+                active_tasks=[{"task_id": "task_bus_search_006", "action": "Book bus from Bangalore to Hyderabad", "status": "RUNNING"}],
+            )
         )
 
-        # Unrelated command must be classified as NEW_TASK
-        assert decision.classification == RoutingClassification.NEW_TASK.value
+        # Unrelated command must be classified as ACTIONABLE_TASK without mutating running task
+        assert decision.intent_type == IntentType.ACTIONABLE_TASK
 
         # Existing task remains strictly RUNNING
         persisted = temp_task_store.get_canonical_task("task_bus_search_006")

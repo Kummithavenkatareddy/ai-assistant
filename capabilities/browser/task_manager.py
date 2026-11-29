@@ -28,8 +28,8 @@ from contracts.browser import (
     PageInteractionMode,
     DestinationVerification,
 )
-from core.task_state_store import TaskStateStore, get_task_state_store
-from execution.drivers.browser.dom_analyzer import DOMAnalyzer, get_dom_analyzer
+from persistence.task_state_store import TaskStateStore, get_task_state_store
+from capabilities.browser.drivers.dom_analyzer import DOMAnalyzer, get_dom_analyzer
 from capabilities.browser.context_builder import BrowserContextBuilder, BrowserDecisionContext
 from capabilities.browser.decision_engine import BrowserDecisionEngine
 from capabilities.browser.validator import BrowserActionValidator, ValidationResult
@@ -37,8 +37,8 @@ from capabilities.browser.recovery import BrowserRecoveryManager, RecoveryStrate
 from capabilities.browser.automation_session import BrowserAutomationSession, get_session_registry
 from capabilities.browser.navigation_lifecycle import get_navigation_lifecycle
 from capabilities.browser.discovery import get_platform_discovery
-from execution.verification.browser import BrowserVerifier
-from core.pending_interaction import get_pending_interaction_manager, PendingInteraction
+from capabilities.browser.verification import BrowserVerifier
+from interaction.pending.pending_interaction import get_pending_interaction_manager, PendingInteraction
 from capabilities.browser.observation_provider import (
     BrowserObservationProvider,
     RealBrowserObservationProvider,
@@ -287,7 +287,7 @@ class BrowserTaskManager:
         raw_date = getattr(browser_goal, "date", None) or (browser_goal.get("date") if isinstance(browser_goal, dict) else "") or raw_vars.get("date") or raw_vars.get("travel_date") or ""
         norm_date = ""
         if raw_date:
-            from core.canonical_task import parse_and_normalize_date, extract_and_normalize_date_from_text
+            from capabilities.browser.date_normalizer import parse_and_normalize_date, extract_and_normalize_date_from_text
             norm_date = parse_and_normalize_date(str(raw_date)) or extract_and_normalize_date_from_text(str(raw_date)) or str(raw_date)
 
         variables = dict(raw_vars)
@@ -502,14 +502,14 @@ class BrowserTaskManager:
         is_mocked_env = not is_live_execution
 
         if is_live_execution:
-            from execution.drivers.browser.chrome_cdp_manager import (
+            from capabilities.browser.drivers.chrome_cdp_manager import (
                 _probe_cdp,
                 CDP_ENDPOINT,
                 _is_chrome_running,
                 _launch_chrome_with_cdp,
                 BrowserSessionState,
             )
-            from execution.drivers.browser.controller import BrowserController
+            from capabilities.browser.drivers.controller import BrowserController
 
             logger.info(f"[BROWSER_CDP] checking endpoint={CDP_ENDPOINT}")
             targets = _probe_cdp(CDP_ENDPOINT)
@@ -713,6 +713,8 @@ class BrowserTaskManager:
                         return BrowserTaskResult(
                             summary=f"Task completed successfully: {context.goal}",
                             data=res_data,
+                            url=obs.url,
+                            title=obs.title,
                             verified=True,
                             steps_executed=step,
                         )

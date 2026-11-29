@@ -27,7 +27,7 @@ import hashlib
 from typing import Dict, Any, Optional, List, Union
 
 from contracts.action_result import ActionResult, ExecutionStatus, VerificationStatus
-from contracts.tool import BaseTool
+from execution.tools.base import BaseTool
 from contracts.schemas import PermissionLevel
 from contracts.execution_identity import ExecutionIdentity
 from contracts.action_schema import (
@@ -41,13 +41,13 @@ from contracts.action_schema import (
     PermissionDeniedError,
     ResourceLockTimeoutError,
 )
-from core.session.context import TaskContext
+from interaction.sessions.context import TaskContext
 from core.cancellation.token import CancellationToken
-from core.resources.resource_manager import ResourceManager
-from core.resources.errors import ResourceTimeoutError
-from core.resources.desktop_focus import DesktopFocusManager, get_desktop_focus_manager
+from execution.resources.resource_manager import ResourceManager
+from execution.resources.errors import ResourceTimeoutError
+from execution.resources.desktop_focus import DesktopFocusManager, get_desktop_focus_manager
 from execution.tools.registry import ToolRegistry, ToolNotFoundError
-from execution.tools.request import ToolCallRequest
+from contracts.action_schema import ToolCallRequest
 from security.permission_manager import PermissionManager, RiskLevel
 
 logger = logging.getLogger(__name__)
@@ -59,7 +59,20 @@ FORBIDDEN_CALLER_FLAGS = frozenset({
     "_confirmed",
     "approved",
     "is_confirmed",
+    "is_approved",
     "bypass_approval",
+    "bypass_permission",
+    "skip_recipient_check",
+    "force_safe",
+    "trusted_override",
+    "skip_confirmation",
+    "skip_verification",
+    "bypass_verification",
+    "tool_verified",
+    "tool_reported_verified",
+    "assume_verified",
+    "force_verified",
+    "trust_execution",
 })
 
 
@@ -132,15 +145,39 @@ class ToolCallingLayer:
         resource_manager: Optional[ResourceManager] = None,
         desktop_focus_manager: Optional[DesktopFocusManager] = None,
         is_shadow_mode: bool = False,
+        approval_manager: Optional[Any] = None,
+        capability_signer: Optional[Any] = None,
+        task_store: Optional[Any] = None,
     ) -> None:
         self.registry = registry
         self.permission_manager = permission_manager or PermissionManager()
         self.resource_manager = resource_manager or ResourceManager.get_instance()
         self.desktop_focus_manager = desktop_focus_manager or get_desktop_focus_manager()
         self.is_shadow_mode = is_shadow_mode
+        self._approval_manager = approval_manager
+        self._capability_signer = capability_signer
+        self._task_store = task_store
         self._cache_lock = threading.RLock()
         self._idempotency_cache: Dict[str, ActionResult] = {}
         self._request_cache: Dict[str, ActionResult] = {}
+
+    def _get_approval_manager(self) -> Any:
+        if self._approval_manager is not None:
+            return self._approval_manager
+        from security.approval_manager import get_approval_manager
+        return get_approval_manager()
+
+    def _get_capability_signer(self) -> Any:
+        if self._capability_signer is not None:
+            return self._capability_signer
+        from security.capability import get_capability_signer
+        return get_capability_signer()
+
+    def _get_task_store(self) -> Any:
+        if self._task_store is not None:
+            return self._task_store
+        from persistence.task_state_store import TaskStateStore
+        return TaskStateStore.get_instance()
 
     def execute(
         self,
@@ -223,7 +260,7 @@ class ToolCallingLayer:
                     logger.info(f"[ToolCallingLayer] Returning cached result for {tool_name} (request_id: {request.request_id})")
                     return self._request_cache[cache_key]
 
-        # Convert ToolCallRequest to StructuredAction
+        # Convert ToolCallRequest to StructuredAction and preserve session/turn/metadata on context
         structured_action = StructuredAction(
             tool=request.tool_name,
             operation="",
@@ -231,10 +268,27 @@ class ToolCallingLayer:
             task_id=request.task_id or (context.task_id if context else ""),
             observation_ref=getattr(request, "observation_ref", None),
         )
+        req_meta = dict(getattr(request, "metadata", {}) or {})
+        if request.request_id and "request_id" not in req_meta:
+            req_meta["request_id"] = request.request_id
+        setattr(structured_action, "metadata", req_meta)
+
+        eff_context = context
+        if eff_context is None:
+            eff_context = TaskContext(
+                task_id=structured_action.task_id or structured_action.action_id,
+                session_id=request.session_id or "default_session",
+                turn_id=request.turn_id or "default_turn",
+                goal=f"Execute {structured_action.canonical_name}",
+                parameters=dict(request.arguments or {}),
+            )
+            eff_context.metadata = dict(req_meta)
+            if request.is_shadow:
+                eff_context.is_shadow = True
 
         res = self.execute_action(
             action=structured_action,
-            context=context,
+            context=eff_context,
             active_observation_id=active_observation_id,
             cancellation_token=request.cancellation_token,
         )
@@ -382,10 +436,11 @@ class ToolCallingLayer:
                 return res
 
         # Step 2: Reject stale observation references
-        if action.observation_ref and active_observation_id:
-            if action.observation_ref != active_observation_id:
+        action_obs_ref = getattr(action, "observation_ref", None) or (getattr(action, "metadata", None) or {}).get("observation_ref")
+        if action_obs_ref and active_observation_id:
+            if action_obs_ref != active_observation_id:
                 err_msg = (
-                    f"Stale observation reference: Action references '{action.observation_ref}', "
+                    f"Stale observation reference: Action references '{action_obs_ref}', "
                     f"but current grounded observation is '{active_observation_id}'. Action must be replanned."
                 )
                 logger.warning("[ToolCallingLayer] %s", err_msg)
@@ -502,7 +557,7 @@ class ToolCallingLayer:
             task_id = (context.task_id if context else None) or (action.task_id if action else None)
             if not is_confirmed:
                 try:
-                    from core.confirmation_manager import get_confirmation_manager
+                    from interaction.pending.confirmation_manager import get_confirmation_manager
                     cm = get_confirmation_manager()
                     if task_id and cm.is_action_confirmed(task_id, tool.name, validated_args):
                         is_confirmed = True
@@ -575,12 +630,11 @@ class ToolCallingLayer:
             conf_id = None
             try:
                 from security.approval_manager import (
-                    get_approval_manager,
                     canonicalize_arguments,
                     compute_payload_sha256,
                 )
                 arg_digest = compute_payload_sha256(canonicalize_arguments(clean_params))
-                am = get_approval_manager()
+                am = self._get_approval_manager()
                 approval_id = am.create_pending_approval(
                     task_id=task_id,
                     session_id=session_id,
@@ -603,7 +657,7 @@ class ToolCallingLayer:
                 logger.warning(f"[ToolCallingLayer] Failed to create durable pending approval: {am_err}")
 
             try:
-                from core.confirmation_manager import get_confirmation_manager
+                from interaction.pending.confirmation_manager import get_confirmation_manager
                 cm = get_confirmation_manager()
                 pending_obj = cm.register_confirmation(
                     goal_id=task_id,
@@ -625,6 +679,31 @@ class ToolCallingLayer:
             except Exception as conf_err:
                 logger.warning(f"[ToolCallingLayer] Failed to register pending confirmation: {conf_err}")
 
+            res_data: Dict[str, Any] = {
+                "confirmation_prompt": prompt,
+                "parameters": clean_params,
+                "approval_id": approval_id,
+                "confirmation_id": conf_id,
+                "canonical_resource_id": eff_res,
+                "canonical_arg_digest": arg_digest,
+                "risk_level": risk_lvl,
+            }
+            res_meta: Dict[str, Any] = {
+                "approval_id": approval_id,
+                "confirmation_id": conf_id,
+                "parent_task_id": parent_task_id,
+                "step_id": step_id,
+                "plan_id": plan_id,
+                "plan_version": plan_version,
+                "canonical_resource_id": eff_res,
+                "canonical_arg_digest": arg_digest,
+                "risk_level": risk_lvl,
+            }
+            identity_meta = self._extract_preserved_identity_metadata(clean_params, validated_args)
+            if identity_meta:
+                res_data.update(identity_meta)
+                res_meta.update(identity_meta)
+
             res = ActionResult(
                 success=False,
                 action=action.canonical_name,
@@ -638,26 +717,8 @@ class ToolCallingLayer:
                 verification_status="CONFIRMATION_REQUIRED",
                 error_type="ConfirmationRequiredError",
                 error_code="CONFIRMATION_REQUIRED",
-                data={
-                    "confirmation_prompt": prompt,
-                    "parameters": clean_params,
-                    "approval_id": approval_id,
-                    "confirmation_id": conf_id,
-                    "canonical_resource_id": eff_res,
-                    "canonical_arg_digest": arg_digest,
-                    "risk_level": risk_lvl,
-                },
-                metadata={
-                    "approval_id": approval_id,
-                    "confirmation_id": conf_id,
-                    "parent_task_id": parent_task_id,
-                    "step_id": step_id,
-                    "plan_id": plan_id,
-                    "plan_version": plan_version,
-                    "canonical_resource_id": eff_res,
-                    "canonical_arg_digest": arg_digest,
-                    "risk_level": risk_lvl,
-                },
+                data=res_data,
+                metadata=res_meta,
             )
             return res
 
@@ -729,13 +790,11 @@ class ToolCallingLayer:
                 is_sensitive = tool.is_sensitive(validated_args)
                 if is_sensitive:
                     from security.approval_manager import (
-                        get_approval_manager,
                         canonicalize_arguments,
                         compute_payload_sha256,
                     )
-                    from security.capability import get_capability_signer
 
-                    signer = getattr(tool, "signer", None) or get_capability_signer()
+                    signer = getattr(tool, "signer", None) or self._get_capability_signer()
                     clean_params = {
                         k: v for k, v in validated_args.items()
                         if not str(k).startswith("_") and k not in ("capability", "attempt_id")
@@ -782,8 +841,8 @@ class ToolCallingLayer:
                     else:
                         # Authoritative ApprovalManager claim -> CapabilitySigner -> TaskStateStore audit path
                         try:
-                            from core.confirmation_manager import get_confirmation_manager
-                            from core.task_state_store import TaskStateStore
+                            from interaction.pending.confirmation_manager import get_confirmation_manager
+                            from persistence.task_state_store import TaskStateStore
                             import uuid
 
                             ctx_meta = dict(getattr(context, "metadata", {}) or {}) if context else {}
@@ -795,7 +854,7 @@ class ToolCallingLayer:
                             plan_version = str(merged_meta.get("plan_version") or "")
                             session_id = str((context.session_id if context else None) or merged_meta.get("session_id") or "")
 
-                            am = get_approval_manager()
+                            am = self._get_approval_manager()
                             audit_ledger = getattr(am, "audit_ledger", None)
                             if audit_ledger is None:
                                 raise RuntimeError(
@@ -846,7 +905,7 @@ class ToolCallingLayer:
                                 )
 
                             proc_id = signer.process_instance_id
-                            store = TaskStateStore.get_instance()
+                            store = self._get_task_store()
                             lease_id = f"lease-{uuid.uuid4().hex[:8]}"
 
                             attempt_id = store.create_execution_attempt(
@@ -927,7 +986,7 @@ class ToolCallingLayer:
                             )
                             if attempt_id and store:
                                 try:
-                                    curr_am = get_approval_manager()
+                                    curr_am = self._get_approval_manager()
                                     store.finalize_execution_and_approval(
                                         attempt_id=attempt_id,
                                         task_id=effective_owner,
@@ -969,6 +1028,11 @@ class ToolCallingLayer:
                         return res
 
                 raw_result = None
+                if is_sensitive and task_ctx is not None and not getattr(task_ctx, "capability_signer", None):
+                    try:
+                        setattr(task_ctx, "capability_signer", signer)
+                    except Exception:
+                        pass
                 try:
                     raw_result = tool.execute(
                         params=validated_args,
@@ -988,8 +1052,7 @@ class ToolCallingLayer:
                     fin_outcome = "OUTCOME_UNKNOWN" if uncertain else "FAILED"
                     if attempt_id and approval_id and store and invoking_persisted:
                         try:
-                            from security.approval_manager import get_approval_manager
-                            curr_am = get_approval_manager()
+                            curr_am = self._get_approval_manager()
                             store.finalize_execution_and_approval(
                                 attempt_id=attempt_id,
                                 task_id=effective_owner,
@@ -1029,8 +1092,7 @@ class ToolCallingLayer:
                                 outcome = "FAILED"
                             err_t = raw_result.error_type if (raw_result and not raw_result.success) else None
                             err_m = raw_result.error if (raw_result and not raw_result.success) else None
-                            from security.approval_manager import get_approval_manager
-                            curr_am = get_approval_manager()
+                            curr_am = self._get_approval_manager()
                             store.finalize_execution_and_approval(
                                 attempt_id=attempt_id,
                                 task_id=effective_owner,
@@ -1041,7 +1103,7 @@ class ToolCallingLayer:
                                 process_instance_id=proc_id,
                                 audit_ledger=getattr(curr_am, "audit_ledger", None),
                             )
-                            from core.confirmation_manager import get_confirmation_manager
+                            from interaction.pending.confirmation_manager import get_confirmation_manager
                             get_confirmation_manager().consume_confirmed(effective_owner, tool.name)
                         except Exception as final_err:
                             logger.error(f"[ToolCallingLayer] Finalization error for attempt '{attempt_id}': {final_err}")
@@ -1133,11 +1195,71 @@ class ToolCallingLayer:
             clean.get("path")
             or clean.get("file_path")
             or clean.get("source_path")
+            or clean.get("group_jid")
             or clean.get("target")
             or clean.get("contact")
             or clean.get("contact_name")
+            or clean.get("phone")
             or tool.name
         )
+
+    @staticmethod
+    def _extract_preserved_identity_metadata(
+        clean_params: Dict[str, Any],
+        raw_params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Preserves authoritative non-secret target/group identity attributes across confirmation gates."""
+        raw = raw_params if isinstance(raw_params, dict) else {}
+        resolved = raw.get("_resolved_identity") or raw.get("pre_resolved_identity")
+        extracted: Dict[str, Any] = {}
+
+        raw_name = getattr(resolved, "name", None) if resolved else None
+        contact_name = (
+            clean_params.get("contact_name")
+            or clean_params.get("contact")
+            or (raw_name if isinstance(raw_name, str) else None)
+        )
+        if isinstance(contact_name, str) and contact_name:
+            extracted["contact_name"] = contact_name
+
+        raw_dn = getattr(resolved, "display_name", None) if resolved else None
+        display_name = (
+            clean_params.get("display_name")
+            or (raw_dn if isinstance(raw_dn, str) else None)
+            or contact_name
+        )
+        if isinstance(display_name, str) and display_name:
+            extracted["display_name"] = display_name
+
+        raw_rt = getattr(resolved, "recipient_type", None) if resolved else None
+        rec_type = clean_params.get("recipient_type") or (raw_rt if isinstance(raw_rt, str) else None)
+        raw_ig = getattr(resolved, "is_group", False) if resolved else False
+        is_grp = bool(
+            (isinstance(clean_params.get("is_group"), bool) and clean_params.get("is_group"))
+            or (isinstance(rec_type, str) and str(rec_type).upper().strip() == "GROUP")
+            or (isinstance(raw_ig, bool) and raw_ig)
+            or (isinstance(raw_rt, str) and str(raw_rt).upper().strip() == "GROUP")
+        )
+        if is_grp:
+            extracted["is_group"] = True
+            extracted["recipient_type"] = "GROUP"
+        elif isinstance(rec_type, str) and rec_type:
+            extracted["recipient_type"] = rec_type
+            if isinstance(clean_params.get("is_group"), bool):
+                extracted["is_group"] = clean_params["is_group"]
+
+        raw_gj = getattr(resolved, "group_jid", None) if resolved else None
+        group_jid = clean_params.get("group_jid") or (raw_gj if isinstance(raw_gj, str) else None)
+        if isinstance(group_jid, str) and group_jid:
+            extracted["group_jid"] = group_jid
+
+        p_count = clean_params.get("participant_count")
+        if p_count is None and resolved is not None:
+            p_count = getattr(resolved, "participant_count", None)
+        if isinstance(p_count, int) and not isinstance(p_count, bool):
+            extracted["participant_count"] = p_count
+
+        return extracted
 
     def _has_valid_durable_approval(
         self,
@@ -1161,12 +1283,11 @@ class ToolCallingLayer:
         eff_res = self._derive_canonical_resource_id(tool, clean_params)
         try:
             from security.approval_manager import (
-                get_approval_manager,
                 canonicalize_arguments,
                 compute_payload_sha256,
             )
             arg_digest = compute_payload_sha256(canonicalize_arguments(clean_params))
-            am = get_approval_manager()
+            am = self._get_approval_manager()
             explicit_id = merged_meta.get("approval_id")
             if explicit_id:
                 rec = am.get_approval(explicit_id)
@@ -1236,7 +1357,7 @@ class ToolCallingLayer:
         is_confirmed = False
         task_id = (context.task_id if context else None) or (action.task_id if action else None)
         try:
-            from core.confirmation_manager import get_confirmation_manager
+            from interaction.pending.confirmation_manager import get_confirmation_manager
             cm = get_confirmation_manager()
             if task_id:
                 if cm.is_action_confirmed(task_id, tool.name, args):
@@ -1250,9 +1371,19 @@ class ToolCallingLayer:
         if not is_confirmed and context is not None and getattr(context, "capability", None) is not None:
             is_confirmed = True
 
-        # 1. Authoritative check via PermissionManager
+        # 1. Authoritative check via PermissionManager (propagate caller/context provenance cleanly)
         try:
-            perm_res = self.permission_manager._evaluate_risk(tool.name, args)
+            eval_args = dict(args or {})
+            for src_key in ("input_source", "source"):
+                cand = ctx_meta.get(src_key) or action_meta.get(src_key)
+                if cand and str(cand).strip().upper() in {"TOOL", "TOOL_OUTPUT", "WEB", "WEB_CONTENT", "DOCUMENT", "ASSISTANT", "UNTRUSTED", "EXTERNAL"}:
+                    eval_args["input_source"] = cand
+                    break
+            if not eval_args.get("input_source"):
+                ctx_src = ctx_meta.get("input_source") or ctx_meta.get("source") or action_meta.get("input_source") or action_meta.get("source")
+                if ctx_src:
+                    eval_args["input_source"] = ctx_src
+            perm_res = self.permission_manager._evaluate_risk(tool.name, eval_args)
             if not perm_res.is_allowed:
                 return {
                     "allowed": False,
@@ -1346,6 +1477,12 @@ def get_tool_calling_layer() -> ToolCallingLayer:
     return _DEFAULT_CALLING_LAYER
 
 
+def set_tool_calling_layer(calling_layer: Optional[ToolCallingLayer]) -> None:
+    """Binds or clears the process-wide ToolCallingLayer singleton (used by bootstrap)."""
+    global _DEFAULT_CALLING_LAYER
+    _DEFAULT_CALLING_LAYER = calling_layer
+
+
 def reset_tool_calling_layer() -> None:
     """Resets the process-wide ToolCallingLayer singleton."""
     global _DEFAULT_CALLING_LAYER
@@ -1355,5 +1492,6 @@ def reset_tool_calling_layer() -> None:
 __all__ = [
     "ToolCallingLayer",
     "get_tool_calling_layer",
+    "set_tool_calling_layer",
     "reset_tool_calling_layer",
 ]

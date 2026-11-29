@@ -15,13 +15,12 @@ import time
 import pytest
 from unittest.mock import MagicMock, patch
 
-from core.unified_input_pipeline import get_unified_pipeline
-from core.orchestrator import get_orchestrator, OrchestrationDecisionType
-from core.task_scheduler import get_task_scheduler
+from interaction.input_pipeline import get_unified_pipeline
+from orchestration.orchestrator import get_orchestrator
 from services.audio.audio_input_runtime import get_audio_input_runtime
-from services.voice.conversation_session import get_conversation_session, ConversationSessionState
-from core.event_bus import get_event_bus
-from core.events import emit_event, get_system_state
+from interaction.voice.session import get_conversation_session, ConversationSessionState
+from events.bus import get_event_bus
+from events.state import emit_event, get_system_state
 
 
 def test_full_r1_runtime_smoke_cycle():
@@ -29,7 +28,7 @@ def test_full_r1_runtime_smoke_cycle():
     # 1. Startup & Subsystem initializations
     pipeline = get_unified_pipeline()
     orchestrator = get_orchestrator()
-    scheduler = get_task_scheduler()
+    scheduler = orchestrator.get_scheduler()
     session = get_conversation_session()
     audio_runtime = get_audio_input_runtime()
 
@@ -58,10 +57,19 @@ def test_full_r1_runtime_smoke_cycle():
     bus.subscribe("SESSION_STATE_CHANGED", lambda ev, data: observed_system_states.append(data.get("state") if isinstance(data, dict) else data))
 
     # 4. Text command submission & Deterministic routing
-    with patch("providers.llm.gateway.generate_chat") as mock_llm:
+    with patch("providers.llm.gateway.generate_chat") as mock_llm, \
+         patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
+         patch("capabilities.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=1234), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, "Songs", {"track": "Songs"})), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_playlist", return_value=(True, "Songs", {"playlist": "Songs"})), \
+         patch("capabilities.spotify.tools.verify_spotify_playback", return_value=(True, "VERIFIED", "Songs")):
         req_id = pipeline.submit(source="TEXT", text="open spotify and play songs")
         # Ensure zero LLM reasoning on deterministic path
         mock_llm.assert_not_called()
+
+        deadline = time.time() + 3.0
+        while not observed_agent_states and time.time() < deadline:
+            time.sleep(0.05)
 
     assert req_id is not None
     assert req_id.startswith("req_")

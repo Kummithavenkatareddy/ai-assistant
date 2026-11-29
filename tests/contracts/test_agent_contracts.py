@@ -13,13 +13,13 @@ from contracts.agents.executor import IExecutionAgent
 from contracts.agents.verifier import IVerifier
 from contracts.action_result import ActionResult, VerificationStatus
 
-from core.planner.task_graph_planner import TaskGraphPlanner
-from execution.agents.execution_agent import ExecutionAgent
-from execution.agents.verifier_agent import VerifierAgent
+from orchestration.planning.graph_builder import TaskGraphPlanner
+from agents.execution_agent import ExecutionAgent
+from agents.verifier_agent import VerifierAgent
 
-from core.task_graph.task import Task
-from core.task_graph.task_graph import TaskGraph
-from core.session.context import SessionContext, TurnContext, TaskContext
+from orchestration.task_graph.task import Task
+from orchestration.task_graph.task_graph import TaskGraph
+from interaction.sessions.context import SessionContext, TurnContext, TaskContext
 from core.cancellation.token import CancellationToken, CancellationError
 
 

@@ -13,19 +13,19 @@ Verifies:
 - Group H: End-to-End Scenarios (Scenarios 1 through 6).
 """
 
+import gc
 import os
 import time
 import uuid
-import tempfile
 import pytest
 from unittest.mock import MagicMock, patch
 
-from core.task_state_store import TaskStateStore, get_task_state_store
-from core.orchestrator import Orchestrator, get_orchestrator, _contract_to_task_graph
-from core.scheduler.scheduler import DeterministicScheduler
-from core.task_graph.task import Task
-from core.task_graph.task_graph import TaskGraph
-from core.task_graph.states import TaskStatus
+from persistence.task_state_store import TaskStateStore, get_task_state_store
+from orchestration.orchestrator import Orchestrator, get_orchestrator, _contract_to_task_graph
+from orchestration.scheduling.scheduler import DeterministicScheduler
+from orchestration.task_graph.task import Task
+from orchestration.task_graph.task_graph import TaskGraph
+from orchestration.task_graph.states import TaskStatus
 from contracts.task_state import (
     CanonicalTaskState,
     TaskStateEnum,
@@ -49,19 +49,16 @@ from contracts.agents.verification import (
 )
 from contracts.action_result import ActionResult
 from core.system_events.event_types import SystemEventType
-from core.resources.resource_manager import ResourceManager
+from execution.resources.resource_manager import ResourceManager
 from core.cancellation.token import CancellationToken, CancellationTokenSource
 
 
 @pytest.fixture
-def isolated_env():
+def isolated_env(tmp_path, monkeypatch):
     """Provides an isolated SQLite database and DeterministicScheduler for each test."""
-    orig_env = os.environ.get("SAM_DATABASE_PATH")
     orig_instance = TaskStateStore._instance
-
-    td = tempfile.TemporaryDirectory()
-    db_path = os.path.join(td.name, "test_orchestrator.db")
-    os.environ["SAM_DATABASE_PATH"] = db_path
+    db_path = str(tmp_path / "test_orchestrator.db")
+    monkeypatch.setenv("SAM_DATABASE_PATH", db_path)
 
     # Force re-instantiation of TaskStateStore with isolated DB
     store = TaskStateStore(db_path=db_path)
@@ -70,22 +67,79 @@ def isolated_env():
     scheduler = DeterministicScheduler(max_workers=2)
     orchestrator = Orchestrator(scheduler=scheduler, task_store=store)
 
+    def _seed_durable_parent(task_id: str, goal: str, status: str, *, with_plan: bool = False, tool_name: str = "safe.op"):
+        req = OrchestrationRequest(task_id=task_id, goal=goal, session_id="default_session")
+        store.save_canonical_task(CanonicalTaskState(task_id=task_id, goal=goal, session_id="default_session", status=status))
+        store.persist_lifecycle_event(task_id, "REQUEST_ACCEPTED", req.model_dump(mode="json"))
+        if with_plan:
+            plan_id = f"plan_{task_id}_v1"
+            step_tid = f"{task_id}:v1:step_1"
+            store.save_task_plan(
+                plan_id=plan_id,
+                task_id=task_id,
+                version=1,
+                plan_data={
+                    "tasks": [
+                        {
+                            "task_id": step_tid,
+                            "parent_task_id": task_id,
+                            "step_id": "step_1",
+                            "goal": goal,
+                            "tool_name": tool_name,
+                            "tool_arguments": {},
+                            "input_context": {
+                                "parent_task_id": task_id,
+                                "plan_id": plan_id,
+                                "plan_version": "1",
+                                "step_id": "step_1",
+                            },
+                            "required_resources": [],
+                            "timeout": 10.0,
+                            "dependencies": [],
+                        }
+                    ]
+                },
+                status="VALIDATED",
+            )
+            return step_tid
+        return task_id
+
+    def _bind_graph_identity(graph: TaskGraph, parent_id: str) -> None:
+        plan_id = f"plan_{graph.graph_id}"
+        store.create_canonical_task_once(
+            CanonicalTaskState(task_id=parent_id, goal="Test parent", session_id="default_session", status=TaskStateEnum.RUNNING.value)
+        )
+        store.save_task_plan(plan_id, parent_id, 1, {"graph_id": graph.graph_id, "tasks": []})
+        for idx, t in enumerate(graph.get_all_tasks(), 1):
+            t.parent_task_id = parent_id
+            t.step_id = t.step_id or f"step_{idx}_{t.task_id}"
+            t.input_context = {
+                **(t.input_context or {}),
+                "parent_task_id": parent_id,
+                "plan_id": plan_id,
+                "plan_version": "1",
+                "step_id": t.step_id,
+            }
+
     yield {
         "store": store,
         "scheduler": scheduler,
         "orchestrator": orchestrator,
         "db_path": db_path,
+        "seed_durable_parent": _seed_durable_parent,
+        "bind_graph_identity": _bind_graph_identity,
     }
 
     try:
         scheduler.shutdown(wait=True)
     finally:
         TaskStateStore.set_instance(orig_instance)
-        if orig_env is not None:
-            os.environ["SAM_DATABASE_PATH"] = orig_env
-        else:
-            os.environ.pop("SAM_DATABASE_PATH", None)
-        td.cleanup()
+        try:
+            from persistence.database import reset_in_memory_connections
+            reset_in_memory_connections()
+        except Exception:
+            pass
+        gc.collect()
 
 
 # ===========================================================================
@@ -206,40 +260,41 @@ class TestDurableQueueAndRestartReconstruction:
     """Verifies crash consistency and state reconstruction rules."""
 
     def test_queued_task_survives_restart_and_is_reconstructed(self, isolated_env):
+        from pydantic_ai.models.test import TestModel
+        from agents.planner_agent import PydanticAIPlannerAgent
+
         store = isolated_env["store"]
         orchestrator = isolated_env["orchestrator"]
-
-        # Persist a canonical task in QUEUED state
-        t = CanonicalTaskState(
-            task_id="task_rec_queued",
-            goal="Open Calculator",
-            status=TaskStateEnum.QUEUED.value,
+        isolated_env["seed_durable_parent"]("task_rec_queued", "Open Calculator", TaskStateEnum.QUEUED.value)
+        orchestrator._planner_agent = PydanticAIPlannerAgent(
+            model=TestModel(custom_output_args={
+                "plan_id": "plan_rec_queued",
+                "task_id": "task_rec_queued",
+                "goal": "Open Calculator",
+                "steps": [{"step_id": "step_1", "goal": "Open calc", "tool_name": "desktop.open_app", "tool_args": {"app_name": "calc"}, "dependencies": [], "expected_postconditions": ["calc open"]}],
+            })
         )
-        store.save_canonical_task(t)
 
         # Trigger recovery
         recovery = orchestrator.recover_durable_queue()
         assert recovery["recovered_count"] >= 1
         found = next((x for x in recovery["tasks"] if x["task_id"] == "task_rec_queued"), None)
         assert found is not None
-        assert found["status"] == "QUEUED"
+        assert found["action"] == "PLANNING_RESUMED"
 
     def test_interrupted_pre_invocation_attempt_resets_safely(self, isolated_env):
         store = isolated_env["store"]
         orchestrator = isolated_env["orchestrator"]
 
-        t = CanonicalTaskState(
-            task_id="task_rec_pre_inv",
-            goal="Write File",
-            status=TaskStateEnum.RUNNING.value,
+        step_tid = isolated_env["seed_durable_parent"](
+            "task_rec_pre_inv", "Write File", TaskStateEnum.RUNNING.value, with_plan=True, tool_name="files.write"
         )
-        store.save_canonical_task(t)
 
-        # Create an attempt in PREPARING status
+        # Create an attempt in PREPARING status (never reached INVOKING)
         store.create_execution_attempt(
             attempt_id="att_pre_1",
-            task_id="task_rec_pre_inv",
-            tool_name="file.write",
+            task_id=step_tid,
+            tool_name="files.write",
             operation="write",
             canonical_resource_id="file:///test.txt",
             canonical_arg_digest="digest_123",
@@ -250,25 +305,21 @@ class TestDurableQueueAndRestartReconstruction:
         recovery = orchestrator.recover_durable_queue()
         found = next((x for x in recovery["tasks"] if x["task_id"] == "task_rec_pre_inv"), None)
         assert found is not None
-        assert found["action"] == "RESET_PRE_INVOCATION"
-        assert found["status"] == "QUEUED"
+        assert found["action"] == "PLAN_RESUMED"
 
     def test_interrupted_post_invocation_attempt_strictly_preserves_outcome_unknown(self, isolated_env):
         """CRITICAL INVARIANT: Interrupted after external invocation is preserved as OUTCOME_UNKNOWN without blind retry."""
         store = isolated_env["store"]
         orchestrator = isolated_env["orchestrator"]
 
-        t = CanonicalTaskState(
-            task_id="task_rec_post_inv",
-            goal="Send Email via External API",
-            status=TaskStateEnum.RUNNING.value,
+        step_tid = isolated_env["seed_durable_parent"](
+            "task_rec_post_inv", "Send Email via External API", TaskStateEnum.RUNNING.value, with_plan=True, tool_name="email.send"
         )
-        store.save_canonical_task(t)
 
         # Create an attempt in INVOKING status (post-external invocation)
         store.create_execution_attempt(
             attempt_id="att_post_1",
-            task_id="task_rec_post_inv",
+            task_id=step_tid,
             tool_name="email.send",
             operation="send",
             canonical_resource_id="mailto:user@example.com",
@@ -282,11 +333,10 @@ class TestDurableQueueAndRestartReconstruction:
         found = next((x for x in recovery["tasks"] if x["task_id"] == "task_rec_post_inv"), None)
         assert found is not None
         assert found["action"] == "PRESERVED_OUTCOME_UNKNOWN"
-        assert found["status"] == "WAITING_FOR_USER"
 
-        # Verify DB state was updated to WAITING_FOR_USER (not blindly retried)
+        # Verify DB state preserved OUTCOME_UNKNOWN (not blindly retried)
         loaded = store.get_canonical_task("task_rec_post_inv")
-        assert loaded.status == TaskStateEnum.WAITING_FOR_USER.value
+        assert loaded.status == TaskStateEnum.OUTCOME_UNKNOWN.value
 
     def test_recovery_is_idempotent_on_repeated_invocations(self, isolated_env):
         orchestrator = isolated_env["orchestrator"]
@@ -359,7 +409,7 @@ class TestAgentCommunicationAndContracts:
             outcome=FinalTaskOutcome.OUTCOME_UNKNOWN,
             summary="Uncertain",
         )
-        assert res_unknown.canonical_task_state == TaskStateEnum.FAILED
+        assert res_unknown.canonical_task_state == TaskStateEnum.OUTCOME_UNKNOWN
         assert res_unknown.is_terminal is True
 
         res_waiting = FinalTaskResult(
@@ -399,23 +449,29 @@ class TestSchedulingAndConcurrency:
         graph.add_task(t1)
         graph.add_task(t2)
         graph.add_dependency(dependent_id="t2", prerequisite_id="t1")
+        isolated_env["bind_graph_identity"](graph, "parent_dep_order")
 
-        # Mock tool calling layer to track execution order
-        from contracts.schemas import PermissionLevel
-        mock_tool = MagicMock()
-        mock_tool.permission_level = PermissionLevel.READ_ONLY
+        from contracts.schemas import PermissionLevel, ToolSchema
+        from execution.tools.base import BaseTool
+        from execution.tools.registry import ToolRegistry
 
-        mock_tcl = MagicMock()
-        def mock_execute(req, **kwargs):
-            execution_order.append(req.tool_name)
-            return ActionResult(success=True, output=f"Executed {req.tool_name}")
-        mock_tcl.execute_call.side_effect = mock_execute
-        mock_tcl.resolve_tool_and_operation.return_value = (mock_tool, None, None, None, None)
-        scheduler.tool_calling_layer = mock_tcl
+        class _StepTool(BaseTool):
+            def __init__(self, name: str):
+                super().__init__(name=name, description=name, input_schema=ToolSchema(name=name, description=name, parameters={}), permission_level=PermissionLevel.READ_ONLY)
+            def _do_execute(self, params, context=None, cancellation_token=None):
+                execution_order.append(self.name)
+                return ActionResult(success=True, verified=True, output=f"Executed {self.name}")
 
-        res = scheduler.execute_graph(graph, timeout=5.0)
-        assert res.is_success is True
-        assert execution_order == ["step_one", "step_two"]
+        reg = ToolRegistry()
+        reg.register(_StepTool("step_one"))
+        reg.register(_StepTool("step_two"))
+        from execution.tools.calling_layer import ToolCallingLayer
+        scheduler.tool_calling_layer = ToolCallingLayer(registry=reg)
+
+        with patch.object(scheduler, "_verify_assigned_step", side_effect=lambda task, res: ActionResult(success=True, verified=True, verification_status="VERIFIED", output=res.output)):
+            res = scheduler.execute_graph(graph, timeout=5.0)
+            assert res.is_success is True
+            assert execution_order == ["step_one", "step_two"]
 
     def test_exclusive_resource_contention(self, isolated_env):
         scheduler = isolated_env["scheduler"]
@@ -435,6 +491,7 @@ class TestSchedulingAndConcurrency:
         )
         graph.add_task(t1)
         graph.add_task(t2)
+        isolated_env["bind_graph_identity"](graph, "parent_res_contention")
 
         concurrent_count = 0
         max_concurrent = 0
@@ -451,15 +508,16 @@ class TestSchedulingAndConcurrency:
                 max_concurrent = concurrent_count
             time.sleep(0.05)
             concurrent_count -= 1
-            return ActionResult(success=True, output="Done")
+            return ActionResult(success=True, verified=True, output="Done")
         mock_tcl.execute_call.side_effect = mock_execute
         mock_tcl.resolve_tool_and_operation.return_value = (mock_tool, None, None, None, None)
         scheduler.tool_calling_layer = mock_tcl
 
-        res = scheduler.execute_graph(graph, timeout=5.0)
-        assert res.is_success is True
-        # Exclusive resource DESKTOP_INPUT means tasks cannot run concurrently
-        assert max_concurrent == 1
+        with patch.object(scheduler, "_verify_assigned_step", side_effect=lambda task, res: ActionResult(success=True, verified=True, verification_status="VERIFIED", output=res.output)):
+            res = scheduler.execute_graph(graph, timeout=5.0)
+            assert res.is_success is True
+            # Exclusive resource DESKTOP_INPUT means tasks cannot run concurrently
+            assert max_concurrent == 1
 
 
 # ===========================================================================
@@ -470,8 +528,19 @@ class TestRetryAndReplanning:
     """Verifies deterministic retry policies and versioned replanning."""
 
     def test_versioned_replanning_creates_new_plan_version(self, isolated_env):
+        from pydantic_ai.models.test import TestModel
+        from agents.planner_agent import PydanticAIPlannerAgent
+
         orchestrator = isolated_env["orchestrator"]
         store = isolated_env["store"]
+        orchestrator._planner_agent = PydanticAIPlannerAgent(
+            model=TestModel(custom_output_args={
+                "plan_id": "plan_task_replan_1_v2",
+                "task_id": "task_replan_1",
+                "goal": "Open Spotify and play music",
+                "steps": [{"step_id": "step_1", "goal": "Open Spotify", "tool_name": "desktop.open_app", "tool_args": {"app_name": "spotify"}, "dependencies": [], "expected_postconditions": ["spotify running"]}],
+            })
+        )
 
         task = CanonicalTaskState(
             task_id="task_replan_1",
@@ -544,24 +613,30 @@ class TestApprovalIntegration:
             confirmation_state="PENDING",
         )
         graph.add_task(t_sens)
+        isolated_env["bind_graph_identity"](graph, "parent_approval_confirm")
 
         from contracts.schemas import PermissionLevel
         mock_tool = MagicMock()
         mock_tool.permission_level = PermissionLevel.READ_ONLY
 
         mock_tcl = MagicMock()
-        mock_tcl.execute_call.side_effect = lambda req, **kwargs: ActionResult(success=True, output="Deleted")
+        mock_tcl.execute_call.side_effect = lambda req, **kwargs: ActionResult(success=True, verified=True, output="Deleted")
         mock_tcl.resolve_tool_and_operation.return_value = (mock_tool, None, None, None, None)
         scheduler.tool_calling_layer = mock_tcl
 
-        scheduler.submit_graph(graph)
-        time.sleep(0.1)
-        assert t_sens.status == TaskStatus.WAITING_FOR_CONFIRMATION
+        with patch.object(scheduler, "_verify_assigned_step", side_effect=lambda task, res: ActionResult(success=True, verified=True, verification_status="VERIFIED", output=res.output)):
+            scheduler.submit_graph(graph)
+            deadline = time.time() + 2.0
+            while t_sens.status != TaskStatus.WAITING_FOR_CONFIRMATION and time.time() < deadline:
+                time.sleep(0.02)
+            assert t_sens.status == TaskStatus.WAITING_FOR_CONFIRMATION
 
-        # User confirms
-        assert scheduler.confirm_task("t_sensitive_2") is True
-        time.sleep(0.2)
-        assert t_sens.status == TaskStatus.COMPLETED
+            # User confirms
+            assert scheduler.confirm_task("t_sensitive_2") is True
+            deadline = time.time() + 2.0
+            while t_sens.status != TaskStatus.COMPLETED and time.time() < deadline:
+                time.sleep(0.02)
+            assert t_sens.status == TaskStatus.COMPLETED
 
 
 # ===========================================================================
@@ -589,8 +664,19 @@ class TestCancellationAndModification:
         assert loaded.status == TaskStateEnum.CANCELLED.value
 
     def test_task_modification_updates_parameters_and_triggers_replanning(self, isolated_env):
+        from pydantic_ai.models.test import TestModel
+        from agents.planner_agent import PydanticAIPlannerAgent
+
         orchestrator = isolated_env["orchestrator"]
         store = isolated_env["store"]
+        orchestrator._planner_agent = PydanticAIPlannerAgent(
+            model=TestModel(custom_output_args={
+                "plan_id": "plan_mod_v2",
+                "task_id": "task_mod_test",
+                "goal": "Send email",
+                "steps": [{"step_id": "step_1", "goal": "Send email to new@example.com", "tool_name": "desktop.open_app", "tool_args": {"app_name": "mail"}, "dependencies": [], "expected_postconditions": ["sent"]}],
+            })
+        )
 
         t = CanonicalTaskState(
             task_id="task_mod_test",
@@ -630,7 +716,7 @@ class TestEndToEndScenarios:
 
     def test_scenario_1_general_conversation(self, isolated_env):
         """Scenario 1: User asks knowledge question -> CHAT selected, no task record created."""
-        from execution.agents.main_agent import get_main_agent, MainAgentContext
+        from agents.main_agent import get_main_agent, MainAgentContext
         from contracts.agents.intent import IntentType
 
         main_agent = get_main_agent()
@@ -658,24 +744,26 @@ class TestEndToEndScenarios:
         mock_tool.permission_level = PermissionLevel.READ_ONLY
 
         mock_tcl = MagicMock()
-        mock_tcl.execute_call.side_effect = lambda req, **kwargs: ActionResult(success=True, output="App opened")
+        mock_tcl.execute_call.side_effect = lambda req, **kwargs: ActionResult(success=True, verified=True, output="App opened")
         mock_tcl.resolve_tool_and_operation.return_value = (mock_tool, None, None, None, None)
-        orchestrator.get_scheduler().tool_calling_layer = mock_tcl
+        sched = orchestrator.get_scheduler()
+        sched.tool_calling_layer = mock_tcl
 
-        # Submit with wait_for_completion=True
-        final_result = orchestrator.submit_task(
-            request="Open Spotify",
-            session_id="sess_scen2",
-            wait_for_completion=True,
-            timeout=5.0,
-        )
-        assert isinstance(final_result, FinalTaskResult)
-        assert final_result.outcome == FinalTaskOutcome.COMPLETED
-        assert final_result.is_terminal is True
+        with patch.object(sched, "_verify_assigned_step", side_effect=lambda task, res: ActionResult(success=True, verified=True, verification_status="VERIFIED", output=res.output)):
+            # Submit with wait_for_completion=True
+            final_result = orchestrator.submit_task(
+                request="Open Spotify",
+                session_id="sess_scen2",
+                wait_for_completion=True,
+                timeout=5.0,
+            )
+            assert isinstance(final_result, FinalTaskResult)
+            assert final_result.outcome == FinalTaskOutcome.COMPLETED
+            assert final_result.is_terminal is True
 
-        # Canonical task state in DB is COMPLETED
-        canonical = store.get_canonical_task(final_result.task_id)
-        assert canonical.status == TaskStateEnum.COMPLETED.value
+            # Canonical task state in DB is COMPLETED
+            canonical = store.get_canonical_task(final_result.task_id)
+            assert canonical.status == TaskStateEnum.COMPLETED.value
 
     def test_scenario_3_sensitive_external_action_approval_flow(self, isolated_env):
         """Scenario 3: Sensitive action blocked until valid approval, then executed."""
@@ -691,43 +779,46 @@ class TestEndToEndScenarios:
         )
         graph = TaskGraph(graph_id="g_scen3")
         graph.add_task(t_sensitive)
+        isolated_env["bind_graph_identity"](graph, "parent_scen3")
 
         from contracts.schemas import PermissionLevel
         mock_tool = MagicMock()
         mock_tool.permission_level = PermissionLevel.READ_ONLY
 
         mock_tcl = MagicMock()
-        mock_tcl.execute_call.side_effect = lambda req, **kwargs: ActionResult(success=True, output="Message sent")
+        mock_tcl.execute_call.side_effect = lambda req, **kwargs: ActionResult(success=True, verified=True, output="Message sent")
         mock_tcl.resolve_tool_and_operation.return_value = (mock_tool, None, None, None, None)
         scheduler.tool_calling_layer = mock_tcl
 
-        # Dispatch graph
-        scheduler.submit_graph(graph)
-        time.sleep(0.1)
+        with patch.object(scheduler, "_verify_assigned_step", side_effect=lambda task, res: ActionResult(success=True, verified=True, verification_status="VERIFIED", output=res.output)):
+            # Dispatch graph
+            scheduler.submit_graph(graph)
+            deadline = time.time() + 2.0
+            while t_sensitive.status != TaskStatus.WAITING_FOR_CONFIRMATION and time.time() < deadline:
+                time.sleep(0.02)
 
-        # Execution blocked waiting for confirmation
-        assert t_sensitive.status == TaskStatus.WAITING_FOR_CONFIRMATION
+            # Execution blocked waiting for confirmation
+            assert t_sensitive.status == TaskStatus.WAITING_FOR_CONFIRMATION
 
-        # User grants confirmation
-        scheduler.confirm_task("task_scen3")
-        time.sleep(0.2)
-        assert t_sensitive.status == TaskStatus.COMPLETED
+            # User grants confirmation
+            scheduler.confirm_task("task_scen3")
+            deadline = time.time() + 2.0
+            while t_sensitive.status != TaskStatus.COMPLETED and time.time() < deadline:
+                time.sleep(0.02)
+            assert t_sensitive.status == TaskStatus.COMPLETED
 
     def test_scenario_4_interrupted_execution_recovery(self, isolated_env):
         """Scenario 4: Backend crashes after external dispatch -> recovered as uncertain, NO blind replay."""
         store = isolated_env["store"]
         orchestrator = isolated_env["orchestrator"]
 
-        task = CanonicalTaskState(
-            task_id="task_scen4",
-            goal="Dispatch external webhook",
-            status=TaskStateEnum.RUNNING.value,
+        step_tid = isolated_env["seed_durable_parent"](
+            "task_scen4", "Dispatch external webhook", TaskStateEnum.RUNNING.value, with_plan=True, tool_name="webhook.dispatch"
         )
-        store.save_canonical_task(task)
 
         # Record attempt that reached external invocation boundary
         store.create_execution_attempt(
-            task_id="task_scen4",
+            task_id=step_tid,
             tool_name="webhook.dispatch",
             operation="dispatch",
             canonical_resource_id="https://api.external.com",
@@ -746,7 +837,7 @@ class TestEndToEndScenarios:
 
         # Invariant: Never automatically replayed
         loaded = store.get_canonical_task("task_scen4")
-        assert loaded.status == TaskStateEnum.WAITING_FOR_USER.value
+        assert loaded.status == TaskStateEnum.OUTCOME_UNKNOWN.value
 
     def test_scenario_5_multiple_independent_tasks_isolation(self, isolated_env):
         """Scenario 5: One task waiting for approval does not block unrelated safe work."""
@@ -770,39 +861,55 @@ class TestEndToEndScenarios:
             permission_level="SAFE",
         )
         g2.add_task(t_safe)
+        isolated_env["bind_graph_identity"](g1, "parent_scen5_blocked")
+        isolated_env["bind_graph_identity"](g2, "parent_scen5_safe")
 
         from contracts.schemas import PermissionLevel
         mock_tool = MagicMock()
         mock_tool.permission_level = PermissionLevel.READ_ONLY
 
         mock_tcl = MagicMock()
-        mock_tcl.execute_call.side_effect = lambda req, **kwargs: ActionResult(success=True, output="Time: 12:00")
+        mock_tcl.execute_call.side_effect = lambda req, **kwargs: ActionResult(success=True, verified=True, output="Time: 12:00")
         mock_tcl.resolve_tool_and_operation.return_value = (mock_tool, None, None, None, None)
         scheduler.tool_calling_layer = mock_tcl
 
-        # Submit both graphs
-        scheduler.submit_graph(g1)
-        scheduler.submit_graph(g2)
-        time.sleep(0.2)
+        with patch.object(scheduler, "_verify_assigned_step", side_effect=lambda task, res: ActionResult(success=True, verified=True, verification_status="VERIFIED", output=res.output)):
+            # Submit both graphs
+            scheduler.submit_graph(g1)
+            scheduler.submit_graph(g2)
+            deadline = time.time() + 2.0
+            while t_safe.status != TaskStatus.COMPLETED and time.time() < deadline:
+                time.sleep(0.02)
 
-        # Blocked task waits
-        assert t_blocked.status == TaskStatus.WAITING_FOR_CONFIRMATION
-        # Safe task completes without waiting for t_blocked
-        assert t_safe.status == TaskStatus.COMPLETED
+            # Blocked task waits
+            assert t_blocked.status == TaskStatus.WAITING_FOR_CONFIRMATION
+            # Safe task completes without waiting for t_blocked
+            assert t_safe.status == TaskStatus.COMPLETED
 
     def test_scenario_6_restart_recovery_multi_task(self, isolated_env):
         """Scenario 6: Mixed batch of queued, planning, executing, verifying, completed tasks recover correctly."""
+        from pydantic_ai.models.test import TestModel
+        from agents.planner_agent import PydanticAIPlannerAgent
+
         store = isolated_env["store"]
         orchestrator = isolated_env["orchestrator"]
+        orchestrator._planner_agent = PydanticAIPlannerAgent(
+            model=TestModel(custom_output_args={
+                "plan_id": "plan_multi",
+                "task_id": "m_queued",
+                "goal": "G1",
+                "steps": [{"step_id": "step_1", "goal": "Run op", "tool_name": "desktop.open_app", "tool_args": {"app_name": "calc"}, "dependencies": [], "expected_postconditions": ["ok"]}],
+            })
+        )
 
         # 1. Queued task
-        store.save_canonical_task(CanonicalTaskState(task_id="m_queued", goal="G1", status=TaskStateEnum.QUEUED.value))
+        isolated_env["seed_durable_parent"]("m_queued", "G1", TaskStateEnum.QUEUED.value)
         # 2. Planning task
-        store.save_canonical_task(CanonicalTaskState(task_id="m_plan", goal="G2", status=TaskStateEnum.PLANNING.value))
+        isolated_env["seed_durable_parent"]("m_plan", "G2", TaskStateEnum.PLANNING.value)
         # 3. Running task with pre-invocation attempt
-        store.save_canonical_task(CanonicalTaskState(task_id="m_run_pre", goal="G3", status=TaskStateEnum.RUNNING.value))
+        m3_step = isolated_env["seed_durable_parent"]("m_run_pre", "G3", TaskStateEnum.RUNNING.value, with_plan=True)
         store.create_execution_attempt(
-            task_id="m_run_pre",
+            task_id=m3_step,
             tool_name="tool",
             operation="op",
             canonical_resource_id="res",
@@ -812,9 +919,9 @@ class TestEndToEndScenarios:
             process_instance_id="proc",
         )
         # 4. Running task with post-invocation attempt
-        store.save_canonical_task(CanonicalTaskState(task_id="m_run_post", goal="G4", status=TaskStateEnum.RUNNING.value))
+        m4_step = isolated_env["seed_durable_parent"]("m_run_post", "G4", TaskStateEnum.RUNNING.value, with_plan=True)
         store.create_execution_attempt(
-            task_id="m_run_post",
+            task_id=m4_step,
             tool_name="tool",
             operation="op",
             canonical_resource_id="res",
@@ -830,16 +937,9 @@ class TestEndToEndScenarios:
         recovery = orchestrator.recover_durable_queue()
         rec_map = {x["task_id"]: x for x in recovery["tasks"]}
 
-        assert rec_map["m_queued"]["status"] == "QUEUED"
-        assert rec_map["m_plan"]["action"] == "RESUMED_PLANNING"
-        assert rec_map["m_run_pre"]["action"] == "RESET_PRE_INVOCATION"
-        assert rec_map["m_run_post"]["action"] == "PRESERVED_OUTCOME_UNKNOWN"
-        # Completed task was never touched
-        assert "m_comp" not in rec_map
-
-        assert rec_map["m_queued"]["status"] == "QUEUED"
-        assert rec_map["m_plan"]["action"] == "RESUMED_PLANNING"
-        assert rec_map["m_run_pre"]["action"] == "RESET_PRE_INVOCATION"
+        assert rec_map["m_queued"]["action"] == "PLANNING_RESUMED"
+        assert rec_map["m_plan"]["action"] == "PLANNING_RESUMED"
+        assert rec_map["m_run_pre"]["action"] == "PLAN_RESUMED"
         assert rec_map["m_run_post"]["action"] == "PRESERVED_OUTCOME_UNKNOWN"
         # Completed task was never touched
         assert "m_comp" not in rec_map

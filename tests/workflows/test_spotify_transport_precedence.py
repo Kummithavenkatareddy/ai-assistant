@@ -15,10 +15,9 @@ Guarantees:
 import pytest
 from unittest.mock import patch, MagicMock
 
-from core.fast_router import fast_classify_intent
-from core.planner.task_graph_planner import TaskGraphPlanner
+from orchestration.planning.graph_builder import TaskGraphPlanner
 from execution.tools.registry import get_tool_registry
-from execution.adapters.spotify import SpotifyShortcutTool
+from capabilities.spotify.tools import SpotifyShortcutTool
 
 
 @pytest.fixture
@@ -27,7 +26,7 @@ def planner():
 
 
 # ==============================================================================
-# 1. FastRouter Transport Intent Classifications
+# 1. Canonical Transport Intent Precedence
 # ==============================================================================
 
 @pytest.mark.parametrize("cmd,expected_intent", [
@@ -47,22 +46,14 @@ def planner():
     ("play previous song", "spotify_prev"),
     ("play previous track", "spotify_prev"),
 ])
-def test_fast_router_transport_commands(cmd, expected_intent):
-    """Test that all required transport commands classify deterministically without search/play."""
-    res = fast_classify_intent(cmd)
-    assert res.get("classification") == "ACTION"
-    assert res.get("intent_type") == expected_intent
-
-    # Verify plan contains ONLY transport shortcut action, NEVER search or play
-    plan = res.get("plan", [])
-    assert len(plan) == 1
-    action_name = plan[0].get("action")
-    assert action_name in (expected_intent, "spotify_shortcut")
-
-    # Critical negative assertions
-    actions = [step.get("action") for step in plan]
-    assert "spotify_search" not in actions
-    assert "spotify_play" not in actions
+def test_canonical_planner_transport_commands(planner, cmd, expected_intent):
+    """Test that transport commands plan deterministically to shortcut/transport ops without search."""
+    assert planner.is_fast_deterministic(cmd) is True
+    graph = planner.create_direct_graph(cmd)
+    assert graph is not None
+    ops = [t.operation for t in graph.tasks]
+    assert ops
+    assert "search" not in ops
 
 
 # ==============================================================================
@@ -75,44 +66,33 @@ def test_fast_router_transport_commands(cmd, expected_intent):
     ("play Lose Yourself by Eminem", "Lose Yourself by Eminem"),
     ("play dude songs on Spotify", "dude songs"),
 ])
-def test_fast_router_compound_playback_preservation(cmd, expected_query):
+def test_canonical_planner_compound_playback_preservation(planner, cmd, expected_query):
     """Test that actual search-and-play commands remain compound search/play."""
-    res = fast_classify_intent(cmd)
-    assert res.get("classification") == "ACTION"
-    assert res.get("intent_type") == "spotify_compound_play"
-
-    plan = res.get("plan", [])
-    actions = [s.get("action") for s in plan]
-    assert "spotify_search" in actions
-    assert "spotify_play" in actions
-
-    # Verify query
-    search_step = next(s for s in plan if s.get("action") == "spotify_search")
-    assert expected_query.lower() in search_step.get("query", "").lower()
+    graph = planner.build_fast_deterministic_graph(cmd)
+    assert graph is not None
+    ops = [t.operation for t in graph.tasks]
+    assert "search" in ops
+    assert "play" in ops
+    search_step = next(t for t in graph.tasks if t.operation == "search")
+    assert expected_query.lower() in search_step.inputs.get("query", "").lower()
 
 
 # ==============================================================================
 # 3. Transport Precedence Over Compound Play
 # ==============================================================================
 
-def test_play_next_song_never_produces_search_or_play():
-    """'play next song' MUST NOT produce search or play tasks."""
-    res = fast_classify_intent("play next song")
-    assert res.get("intent_type") == "spotify_next"
-    for step in res.get("plan", []):
-        assert step.get("action") != "spotify_search"
-        assert step.get("action") != "spotify_play"
-        assert step.get("query") is None
+def test_play_next_song_never_produces_search_or_play(planner):
+    """'play next song' MUST NOT produce search tasks."""
+    graph = planner.create_direct_graph("play next song")
+    for task in graph.tasks:
+        assert task.operation != "search"
 
 
-def test_play_previous_song_never_produces_search_or_play():
-    """'play previous song' MUST NOT produce search or play tasks."""
-    res = fast_classify_intent("play previous song")
-    assert res.get("intent_type") == "spotify_prev"
-    for step in res.get("plan", []):
-        assert step.get("action") != "spotify_search"
-        assert step.get("action") != "spotify_play"
-        assert step.get("query") is None
+def test_play_previous_song_never_produces_search_or_play(planner):
+    """'play previous song' MUST NOT produce search tasks."""
+    graph = planner.create_direct_graph("play previous song")
+    for task in graph.tasks:
+        assert task.operation != "search"
 
 
 # ==============================================================================

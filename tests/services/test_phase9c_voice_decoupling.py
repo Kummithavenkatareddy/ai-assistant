@@ -15,12 +15,12 @@ import numpy as np
 import pytest
 
 from contracts.task_state import CanonicalTaskState
-from core.session.manager import get_session_manager, reset_session_manager
-from core.task_state_store import TaskStateStore
-from pipelines.voice.tts_runtime import TTSRuntime
+from interaction.sessions.manager import get_session_manager, reset_session_manager
+from persistence.task_state_store import TaskStateStore
+from interaction.voice.tts import TTSRuntime
 from server.ws import WebSocketConnectionManager
 from services.interrupt_router import InterruptRouter
-from services.voice.conversation_session import ConversationSession, ConversationSessionState
+from interaction.voice.session import ConversationSession, ConversationSessionState
 
 
 @pytest.fixture
@@ -32,11 +32,7 @@ def isolated_voice_env(tmp_path, monkeypatch):
 
     mock_orch = MagicMock()
     mock_orch.cancel_task.return_value = True
-    monkeypatch.setattr("core.orchestrator.get_orchestrator", lambda: mock_orch)
-    monkeypatch.setattr(
-        "core.executive_agent.get_executive_agent",
-        MagicMock(side_effect=AssertionError("ExecutiveAgent.cancel_active_goal must NOT be called")),
-    )
+    monkeypatch.setattr("orchestration.orchestrator.get_orchestrator", lambda: mock_orch)
     yield store, mock_orch
     reset_session_manager()
 
@@ -55,7 +51,7 @@ def test_wp6_barge_in_stops_speech_without_cancelling_single_or_multiple_tasks(i
     session.start()
     session._set_state(ConversationSessionState.SPEAKING)
 
-    with patch("services.voice.speak.interrupt_speech") as mock_interrupt:
+    with patch("interaction.voice.speak.interrupt_speech") as mock_interrupt:
         # First barge-in
         session.trigger_barge_in()
         # Repeated barge-in while not speaking / transitioning
@@ -123,13 +119,36 @@ def test_wp6_interrupted_tts_aborts_stale_ws_chunk_stream():
         # Aborted partway through rather than emitting all 5 chunks + TTS_AUDIO_END
         assert len(calls) < 7
 
-    # Also verify TTSRuntime increments stream generation & sets stop event on stop()
+    # Also verify TTSRuntime increments stream generation & invokes registered egress cancel callback on stop()
+    from interaction.voice.tts import register_audio_egress_handler, clear_audio_egress_handler
     with patch.object(TTSRuntime, "_worker_loop", lambda self: None):
         rt = TTSRuntime()
         gen0 = rt._stream_generation
         rt._active_request_id = "TTS-101"
-        with patch("server.ws.ws_manager.cancel_tts_audio_sync") as mock_ws_cancel:
+        mock_ws_cancel = MagicMock()
+        register_audio_egress_handler(
+            has_clients=lambda: True,
+            send_audio=lambda **kw: True,
+            cancel_audio=mock_ws_cancel,
+        )
+        try:
             rt.stop()
             mock_ws_cancel.assert_called_once_with("TTS-101")
+        finally:
+            clear_audio_egress_handler()
         assert rt._stop_event.is_set() is True
         assert gen0 in rt._interrupted_generations
+
+
+def test_cold_audio_output_import_without_circular_import_error():
+    """Importing services.audio.audio_output before interaction.voice succeeds cleanly."""
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-c", "from services.audio.audio_output import AudioOutput; assert AudioOutput is not None"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"Circular import regression:\n{proc.stderr}"

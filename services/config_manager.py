@@ -22,14 +22,21 @@ import json
 import os
 import threading
 from typing import Any, Dict, List, Optional, Tuple
+import weakref
 
+from contracts.timeouts import set_user_response_timeout_resolver
 from logs.logger import logger
 
 
 class ConfigManager:
     """Manages loading, validating, and persisting configuration files."""
 
-    def __init__(self, config_dir: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        config_dir: Optional[str] = None,
+        *,
+        register_global_timeout_resolver: bool = True,
+    ) -> None:
         target_dir = config_dir or os.environ.get("SAM_CONFIG_DIR")
         if not target_dir and os.environ.get("SAM_DATA_DIR"):
             target_dir = os.path.join(os.environ["SAM_DATA_DIR"], "config")
@@ -59,6 +66,28 @@ class ConfigManager:
         self.models_config: Dict[str, Any] = self._load(self.models_config_path)
         self.schema: Dict[str, Any] = self._load(self.schema_path)
         self.apps: Dict[str, Any] = self._load(self.apps_path)
+        if register_global_timeout_resolver:
+            self.register_timeout_resolver()
+
+    def get_user_response_timeout_seconds(self) -> Optional[float]:
+        """Returns configured tasks.user_response_timeout_seconds if present and numeric."""
+        with self._lock:
+            val = (self.settings or {}).get("tasks", {}).get("user_response_timeout_seconds")
+            if val is None:
+                return None
+            return float(val)
+
+    def register_timeout_resolver(self) -> None:
+        """Registers a weak reference resolver with contracts.timeouts without creating a reverse dependency."""
+        self_ref = weakref.ref(self)
+
+        def _resolve() -> Optional[float]:
+            inst = self_ref()
+            if inst is None:
+                return None
+            return inst.get_user_response_timeout_seconds()
+
+        set_user_response_timeout_resolver(_resolve)
 
     def _load(self, path: str) -> Dict[str, Any]:
         if not os.path.exists(path):
@@ -498,3 +527,10 @@ def get_config_manager(config_dir: str = "config") -> ConfigManager:
             if _global_config_manager is None:
                 _global_config_manager = ConfigManager(config_dir=config_dir)
     return _global_config_manager
+
+
+def set_config_manager(manager: Optional[ConfigManager]) -> None:
+    """Binds or clears the singleton ConfigManager (used by bootstrap & test isolation)."""
+    global _global_config_manager
+    with _cm_lock:
+        _global_config_manager = manager

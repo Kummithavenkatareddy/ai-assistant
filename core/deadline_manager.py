@@ -266,14 +266,14 @@ class DeadlineManager:
         """
         task_id = task_state.task_id
         if store is None:
-            from core.task_state_store import get_task_state_store
+            from persistence.task_state_store import get_task_state_store
             store = get_task_state_store()
 
         logger.info(f"[USER_WAIT] expired task_id={task_id} reason='{reason}'")
 
         # Clean up in PendingInteractionManager
         try:
-            from core.pending_interaction import get_pending_interaction_manager
+            from interaction.pending.pending_interaction import get_pending_interaction_manager
             pim = get_pending_interaction_manager()
             pim.cancel(session_id=task_state.session_id, task_id=task_id, reason=reason)
         except Exception as e:
@@ -296,14 +296,14 @@ class DeadlineManager:
 
             # Release resource locks if any
             try:
-                from core.resources.resource_manager import ResourceManager
+                from execution.resources.resource_manager import ResourceManager
                 ResourceManager.get_instance().release_for_task(task_id)
             except Exception:
                 pass
 
             # Emit state change events
             try:
-                from core.events import emit_event
+                from events.state import emit_event
                 emit_event("TASK_EXPIRED", {
                     "task_id": task_id,
                     "session_id": task_state.session_id,
@@ -316,12 +316,12 @@ class DeadlineManager:
             # Emit user-facing notification
             exp_notification = f"Task '{task_state.goal or task_id}' was cancelled because no response was received."
             try:
-                from core.user_event_stream import emit_user_event
+                from events.user_stream import emit_user_event
                 emit_user_event("SAM_RESPONSE", exp_notification)
             except Exception:
                 pass
             try:
-                from core.event_bus import get_event_bus
+                from events.bus import get_event_bus
                 get_event_bus().publish("assistant_response", {
                     "role": "sam",
                     "content": exp_notification,

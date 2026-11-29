@@ -2,7 +2,7 @@ import re
 import threading
 from typing import Optional
 from logs.logger import logger
-from services.voice.speak import interrupt_speech
+from interaction.voice.speak import interrupt_speech
 
 
 INTERRUPT_PATTERNS = [
@@ -56,7 +56,7 @@ class InterruptRouter:
         # 2. Invalidate current conversational generation only (not background tasks)
         if session_id:
             try:
-                from core.session.manager import get_session_manager
+                from interaction.sessions.manager import get_session_manager
                 sess = get_session_manager().get_session(session_id)
                 if sess:
                     sess.invalidate_generation(reason="Speech interrupt")
@@ -66,7 +66,7 @@ class InterruptRouter:
         # 3. Only cancel an explicitly identified background task via canonical Orchestrator
         if target_task_id:
             try:
-                from core.orchestrator import get_orchestrator
+                from orchestration.orchestrator import get_orchestrator
                 get_orchestrator().cancel_task(
                     target_task_id,
                     reason="Explicit interrupt task cancellation",
@@ -77,7 +77,7 @@ class InterruptRouter:
 
         # 4. Emit IDLE state to UI
         try:
-            from core.events import emit_event
+            from events.state import emit_event
             emit_event("IDLE")
         except Exception as e:
             logger.warning(f"[InterruptRouter] Failed to emit IDLE event: {e}")

@@ -1,0 +1,50 @@
+source_or_target,action,canonical_location,key_symbols,compatibility_shim_or_notes
+interaction/__init__.py,CREATED,interaction/__init__.py,"UnifiedInputPipeline, SessionManager, ContextManager, ContextAssembler, PendingInteractionManager, ConfirmationManager, Layer1IntentRouter, ConversationManager",Canonical interaction package root
+interaction/input_pipeline.py,CREATED,interaction/input_pipeline.py,"UnifiedInputPipeline, PipelineRoutingRecord, get_unified_pipeline, set_unified_pipeline, reset_unified_pipeline",Relocated from core/unified_input_pipeline.py
+interaction/conversation/__init__.py,CREATED,interaction/conversation/__init__.py,"ConversationManager, get_conversation_manager, reset_conversation_manager",Canonical conversation package
+interaction/conversation/manager.py,CREATED,interaction/conversation/manager.py,"ConversationManager, get_conversation_manager, reset_conversation_manager",Relocated from core/conversation_manager.py
+interaction/context/__init__.py,CREATED,interaction/context/__init__.py,"ContextManager, ContextAssembler, ContextPolicy, PolicyConfig, ContextPackage, format_context_for_llm",Canonical context package
+interaction/context/types.py,CREATED,interaction/context/types.py,"ContextPackage, UserInputComponent, FactItem, ToolDefinition, MemoryItem, ShortTermContextComponent, OutputFormatComponent",Relocated from core/context/types.py
+interaction/context/policies.py,CREATED,interaction/context/policies.py,"ContextPolicy, PolicyConfig",Relocated from core/context/policies.py
+interaction/context/manager.py,CREATED,interaction/context/manager.py,"ContextManager, get_context_manager, set_context_manager, reset_context_manager, build_gemini_prompt_context",Relocated from core/context/manager.py; registers Gemini context callback
+interaction/context/adapter.py,CREATED,interaction/context/adapter.py,format_context_for_llm,Relocated from core/context/adapter.py
+interaction/context/assembler.py,CREATED,interaction/context/assembler.py,"ContextAssembler, _scope_element_id",Relocated from core/context_assembler.py (9-layer DecisionContext)
+interaction/sessions/__init__.py,CREATED,interaction/sessions/__init__.py,"SessionContext, TurnContext, TaskContext, SessionManager, get_session_manager, set_session_manager, reset_session_manager, StateDomain, CANONICAL_OWNERS",Canonical sessions package
+interaction/sessions/context.py,CREATED,interaction/sessions/context.py,"SessionContext, TurnContext, TaskContext, TaskExecutionContext, AgentReasoningContext",Relocated from core/session/context.py
+interaction/sessions/contracts.py,CREATED,interaction/sessions/contracts.py,"StateDomain, CANONICAL_OWNERS, get_canonical_owner",Relocated from core/session/contracts.py with updated canonical owners
+interaction/sessions/manager.py,CREATED,interaction/sessions/manager.py,"SessionManager, get_session_manager, set_session_manager, reset_session_manager",Relocated from core/session/manager.py
+interaction/routing/__init__.py,CREATED,interaction/routing/__init__.py,"InteractionType, InteractionDecision, Layer1IntentRouter, LayaIntentClassifier, PendingInteractionResolver, TaskOwnershipResolver",Canonical routing package
+interaction/routing/types.py,CREATED,interaction/routing/types.py,"InteractionType, InteractionDecision",Relocated from core/interaction/types.py
+interaction/routing/layer1_router.py,CREATED,interaction/routing/layer1_router.py,"Layer1IntentRouter, get_layer1_intent_router, reset_layer1_intent_router, normalize_addressing",Relocated from core/interaction/router.py
+interaction/routing/laya_classifier.py,CREATED,interaction/routing/laya_classifier.py,"LayaIntentClassifier, LayaDecisionResult, get_laya_classifier, get_laya_intent_classifier, reset_laya_classifier",Relocated from core/interaction/laya_classifier.py
+interaction/routing/pending_resolver.py,CREATED,interaction/routing/pending_resolver.py,"PendingInteractionResolver, get_pending_interaction_resolver, reset_pending_interaction_resolver",Relocated from core/interaction/pending_interaction_resolver.py
+interaction/routing/task_ownership.py,CREATED,interaction/routing/task_ownership.py,"OwnershipDecision, OwnershipResolutionResult, TaskOwnershipResolver, get_task_ownership_resolver",Relocated from core/task_ownership_resolver.py
+interaction/pending/__init__.py,CREATED,interaction/pending/__init__.py,"PendingInteraction, PendingInteractionManager, ConfirmationManager, PendingConfirmation",Canonical pending clarification & UI confirmation package
+interaction/pending/pending_interaction.py,CREATED,interaction/pending/pending_interaction.py,"PendingInteraction, PendingInteractionManager, get_pending_interaction_manager, reset_pending_interaction_manager",Relocated from core/pending_interaction.py
+interaction/pending/confirmation_manager.py,CREATED,interaction/pending/confirmation_manager.py,"ConfirmationManager, PendingConfirmation, get_confirmation_manager, reset_confirmation_manager, is_confirmation_token",Relocated from core/confirmation_manager.py
+interaction/voice/__init__.py,CREATED,interaction/voice/__init__.py,"ConversationSession, TurnManager, VoiceSessionManager, TTSRuntime, register_audio_egress_handler, speak, listen, reset_voice_singletons",Canonical voice coordination package
+interaction/voice/session.py,CREATED,interaction/voice/session.py,"ConversationSession, ConversationSessionState, get_conversation_session, reset_conversation_session",Relocated from services/voice/conversation_session.py with Phase 9A lock release fix
+interaction/voice/turn_manager.py,CREATED,interaction/voice/turn_manager.py,"TurnManager, VoiceSessionManager, VoiceSessionState, get_voice_session_manager, reset_voice_session_manager",Relocated from services/voice/voice_session_manager.py
+interaction/voice/tts.py,CREATED,interaction/voice/tts.py,"TTSRuntime, get_tts_runtime, reset_tts_runtime, register_audio_egress_handler, clear_audio_egress_handler",Relocated from pipelines/voice/tts_runtime.py; decoupled from server.ws
+interaction/voice/{events,runtime_state,quality_gate,speech_gate,speech_input,speak,listen,base_pipeline,pipeline,pipeline_factory,streaming_stt,local_conversation_runtime}.py,CREATED,interaction/voice/*,"VoiceInputEvent, TTSState, SpeechInputState, IntentionalSpeechGate, TranscriptQualityGate, speak, listen, VoicePipeline",Relocated from services/voice/* & pipelines/voice/*
+core/{unified_input_pipeline,conversation_manager,context_assembler,task_ownership_resolver,pending_interaction,confirmation_manager}.py,SHIMMED,interaction.*,"Zero-logic re-exports + __getattr__",Compatibility shims pending 9R-C9 retirement
+core/{context,session,interaction}/*.py,SHIMMED,interaction.{context,sessions,routing}.*,"Zero-logic re-exports + __getattr__",Compatibility shims pending 9R-C9 retirement
+services/voice/*.py & pipelines/voice/*.py,SHIMMED,interaction.voice.*,"Zero-logic re-exports + __getattr__",Compatibility shims pending 9R-C9 retirement
+core/conversation_task_router.py,FROZEN_ZERO_PROD,interaction/{input_pipeline,pending,routing},"ConversationTaskRouter (tests only)",0 production callers; blocked only by 13 legacy test files + 1 smoke script
+events/bus.py,HARDENED,events/bus.py,"EventBus.MAX_TOPICS=256, non_blocking delivery, shutdown publish guard",Phase 9R-C6 follow-up
+events/telemetry.py,HARDENED,events/telemetry.py,"max_metrics=128, max_counters=128, _scrub_inline_secrets, telemetry_scope",Phase 9R-C6 follow-up
+events/state.py,HARDENED,events/state.py,"RuntimeState, runtime_state_scope",Multi-runtime isolated event state
+memory/layered_memory_manager.py,CLEANED,memory/layered_memory_manager.py,LayeredMemoryManager,Deleted dead _DEFAULT_DB_PATH hardcoded database/memory.db
+memory/episodic_memory.py,DECOUPLED,memory/episodic_memory.py,"EpisodicMemoryManager, register_active_project_resolver, reset_episodic_memory_manager",Severed services.assistant_manager & services.proactive_suggestion_engine imports
+memory/__init__.py,UPDATED,memory/__init__.py,reset_memory_singletons,Unified memory singleton teardown helper
+orchestration/planning/graph_builder.py,DECOUPLED,orchestration/planning/graph_builder.py,TaskGraphPlanner._plan_with_llm,Replaced providers.llm.gemini_client with providers.llm.gateway.generate_chat
+providers/llm/gemini_client.py,DECOUPLED,providers/llm/gemini_client.py,"ask_gemini, register_gemini_context_builder",Removed upward services/core/interaction imports
+providers/llm/{adapters,ollama_provider}.py,HARDENED,providers/llm/{adapters,ollama_provider}.py,"OpenAICompatibleAdapter._session, OllamaProvider._session, .close()",Pooled HTTP sessions with explicit close
+services/greeting_engine.py,CLEANED,services/greeting_engine.py,GreetingEngine,Removed unused core.llm_providers.ollama_client import
+bootstrap/{composition,lifecycle}.py,UPDATED,bootstrap/{composition,lifecycle}.py,"AppRuntime.{session_manager,context_manager,context_assembler,runtime_state,telemetry}, shutdown()",Explicit runtime ownership & ordered teardown
+server/ws.py,HARDENED,server/ws.py,"WebSocketConnectionManager (non_blocking subscriber, _register_audio_egress, bound session approval)",Registered audio egress callback cleanly
+frontend/src/hooks/useTaskActivity.ts,FIXED,frontend/src/hooks/useTaskActivity.ts,useTaskActivity,Handled INITIAL_SNAPSHOT alongside INITIAL_STATE
+tests/architecture/test_architecture_rules.py,UPDATED,tests/architecture/test_architecture_rules.py,test_dependency_direction_phase9r_c7_boundaries,Enforces 9R-C7 package/shim/cycle boundaries
+tests/interaction/test_phase9r_c7_interaction_and_context.py,CREATED,tests/interaction/test_phase9r_c7_interaction_and_context.py,"7 behavioral tests",Verifies C6 follow-ups, context separation, and non-blocking ConversationSession lock
+tests/memory/test_phase9r_c7_memory_and_provider_lifecycle.py,CREATED,tests/memory/test_phase9r_c7_memory_and_provider_lifecycle.py,"6 behavioral tests",Verifies memory decoupling, provider sessions, bootstrap rebuild, and runner isolation
+scratch/run_probe_9rc7.py,CREATED,scratch/run_probe_9rc7.py,"50-scenario offline harness",Cumulative scenarios 01-50 all passing with PROD_DB_TOUCHES=0

@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, patch
 
 from contracts.agents.intent import IntentDecisionContract, IntentType
 from core.cancellation.token import CancellationToken, CancellationError
-from execution.agents.main_agent import MainAgent, MainAgentContext
+from agents.main_agent import MainAgent, MainAgentContext
 from providers.llm.pydantic_ai_adapter import SamGatewayModel
 from pydantic_ai.models.test import TestModel
 

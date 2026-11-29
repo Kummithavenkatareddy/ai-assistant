@@ -11,7 +11,7 @@ import logging
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 import uuid
 
 from security.audit_ledger import SecurityAuditLedger
@@ -121,6 +121,25 @@ def compute_payload_sha256(canonical_args_json: str) -> str:
     return hashlib.sha256(canonical_args_json.encode("utf-8")).hexdigest()
 
 
+_TOOL_DEFAULTS_LOCK = threading.RLock()
+_TOOL_DEFAULTS_RESOLVER: Optional[Callable[[str], Dict[str, Any]]] = None
+
+
+def register_tool_defaults_resolver(
+    resolver: Optional[Callable[[str], Dict[str, Any]]],
+) -> None:
+    """Register a runtime-supplied callable returning default parameter values for a tool name."""
+    global _TOOL_DEFAULTS_RESOLVER
+    with _TOOL_DEFAULTS_LOCK:
+        _TOOL_DEFAULTS_RESOLVER = resolver
+
+
+def get_tool_defaults_resolver() -> Optional[Callable[[str], Dict[str, Any]]]:
+    """Return the registered tool parameter defaults resolver, if any."""
+    with _TOOL_DEFAULTS_LOCK:
+        return _TOOL_DEFAULTS_RESOLVER
+
+
 # ---------------------------------------------------------------------------
 # ApprovalManager
 # ---------------------------------------------------------------------------
@@ -142,13 +161,26 @@ class ApprovalManager:
         db_path: str,
         process_instance_id: str,
         audit_ledger: Optional[SecurityAuditLedger] = None,
+        tool_defaults_resolver: Optional[Callable[[str], Dict[str, Any]]] = None,
     ):
-        self.db_path = db_path
+        from persistence.database import resolve_task_database_path, ensure_parent_dir
+        self.db_path = resolve_task_database_path(db_path)
+        ensure_parent_dir(self.db_path)
         self.process_instance_id = process_instance_id
         self.audit_ledger = audit_ledger or SecurityAuditLedger()
+        self._tool_defaults_resolver = tool_defaults_resolver
         self._ensure_phase9d_columns()
 
+    def set_tool_defaults_resolver(
+        self,
+        resolver: Optional[Callable[[str], Dict[str, Any]]],
+    ) -> None:
+        """Bind a runtime-local parameter defaults resolver without mutating process globals."""
+        self._tool_defaults_resolver = resolver
+
     def _get_connection(self) -> sqlite3.Connection:
+        from persistence.database import assert_safe_database_path
+        assert_safe_database_path(self.db_path, logical_name="approval")
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
@@ -514,15 +546,12 @@ class ApprovalManager:
                     # Normalize omitted optional schema defaults (e.g., recursive=False) deterministically
                     normalized_with_defaults = dict(clean_approved_args)
                     try:
-                        from execution.tools.registry import get_tool_registry
-                        reg_tool = get_tool_registry().get(row_tool_name)
-                        if reg_tool is None:
-                            from execution.tools.builtins import create_default_tool_registry
-                            reg_tool = create_default_tool_registry().get(row_tool_name)
-                        if reg_tool and getattr(reg_tool, "input_schema", None):
-                            for p_name, p_def in (reg_tool.input_schema.parameters or {}).items():
-                                if p_name not in normalized_with_defaults and p_def.default is not None:
-                                    normalized_with_defaults[p_name] = p_def.default
+                        resolver = self._tool_defaults_resolver or get_tool_defaults_resolver()
+                        if resolver is not None:
+                            defaults_map = resolver(row_tool_name) or {}
+                            for p_name, p_def_val in defaults_map.items():
+                                if p_name not in normalized_with_defaults and p_def_val is not None:
+                                    normalized_with_defaults[p_name] = p_def_val
                     except Exception:
                         pass
                     norm_digest = compute_payload_sha256(canonicalize_arguments(normalized_with_defaults))
@@ -1039,34 +1068,13 @@ class ApprovalManager:
                 conn.close()
 
     def _ensure_phase9d_columns(self) -> None:
-        """Backward-compatible migration ensuring Phase 9D binding columns exist on trusted_approvals."""
+        """Ensure approval tables and Phase 9D binding columns via canonical persistence migrations."""
+        from persistence.database import get_sqlite_lock
+        from persistence.migrations import ensure_task_approval_schema
+
         conn = self._get_connection()
         try:
-            cur = conn.execute("PRAGMA table_info(trusted_approvals)")
-            cols = {row[1] if not isinstance(row, sqlite3.Row) else row["name"] for row in cur.fetchall()}
-            if not cols:
-                return
-            needed = {
-                "parent_task_id": "TEXT NOT NULL DEFAULT ''",
-                "step_id": "TEXT NOT NULL DEFAULT ''",
-                "plan_id": "TEXT NOT NULL DEFAULT ''",
-                "plan_version": "TEXT NOT NULL DEFAULT ''",
-                "attempt_id": "TEXT NOT NULL DEFAULT ''",
-                "request_id": "TEXT NOT NULL DEFAULT ''",
-                "confirmation_id": "TEXT NOT NULL DEFAULT ''",
-                "resolved_by": "TEXT",
-                "resolved_at_utc": "REAL",
-                "reason": "TEXT NOT NULL DEFAULT ''",
-            }
-            changed = False
-            for col_name, col_def in needed.items():
-                if col_name not in cols:
-                    conn.execute(f"ALTER TABLE trusted_approvals ADD COLUMN {col_name} {col_def}")
-                    changed = True
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_ta_parent ON trusted_approvals(parent_task_id)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_ta_session ON trusted_approvals(session_id)")
-            if changed:
-                conn.commit()
+            ensure_task_approval_schema(conn, lock=get_sqlite_lock(self.db_path, owner_key="approval"))
         finally:
             conn.close()
 
@@ -1258,8 +1266,6 @@ class ApprovalManager:
         finally:
             conn.close()
 
-            conn.close()
-
     def rebind_approved_approval_for_recovery(self, approval_id: str) -> bool:
         """
         Safely rebinds an unclaimed, unexpired APPROVED record from a dead process
@@ -1409,8 +1415,8 @@ def get_approval_manager(
         with _APPROVAL_MANAGER_LOCK:
             if _CANONICAL_APPROVAL_MANAGER is None:
                 from security.capability import get_capability_signer
-                from core.task_state_store import get_canonical_database_path
-                effective_db_path = db_path or get_canonical_database_path()
+                from persistence.database import resolve_task_database_path
+                effective_db_path = resolve_task_database_path(db_path)
                 proc_id = process_instance_id or get_capability_signer().process_instance_id
                 _CANONICAL_APPROVAL_MANAGER = ApprovalManager(
                     db_path=effective_db_path,
@@ -1447,6 +1453,8 @@ __all__ = [
     "SecurityViolationError",
     "canonicalize_arguments",
     "compute_payload_sha256",
+    "register_tool_defaults_resolver",
+    "get_tool_defaults_resolver",
     "get_approval_manager",
     "reset_approval_manager",
 ]

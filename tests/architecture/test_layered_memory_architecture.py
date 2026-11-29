@@ -16,7 +16,7 @@ import os
 import time
 import pytest
 from contracts.task_state import CanonicalTaskState, TaskStateEnum
-from core.task_state_store import TaskStateStore
+from persistence.task_state_store import TaskStateStore
 from memory.memory_layers import (
     MemoryLayerType,
     MemoryLayerSpec,

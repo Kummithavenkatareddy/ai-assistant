@@ -35,9 +35,9 @@ from pydantic_ai.models.test import TestModel
 
 from contracts.agents.planning import PlanProposalContract, StepPlanContract
 from contracts.schemas import PermissionLevel, ToolSchema, ToolParameter
-from contracts.tool import BaseTool
-from core.planner.validator import PlanValidator, PlanValidationError
-from execution.agents.planner_agent import PydanticAIPlannerAgent, PlannerContext
+from execution.tools.base import BaseTool
+from orchestration.planning.validator import PlanValidator, PlanValidationError
+from agents.planner_agent import PydanticAIPlannerAgent, PlannerContext
 from execution.tools.registry import ToolRegistry
 
 

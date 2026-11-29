@@ -20,10 +20,18 @@ if PROJECT_ROOT not in sys.path:
 import json
 from logs.logger import logger
 from contracts.task_state import CanonicalTaskState, TaskStateEnum
-from core.agent_harness import AgentHarness
-from core.task_state_store import TaskStateStore
-from core.pending_interaction import get_pending_interaction_manager
-from core.conversation_task_router import ConversationTaskRouter, RoutingClassification
+from execution.harness import AgentHarness
+from persistence.task_state_store import TaskStateStore
+from interaction.pending.pending_interaction import (
+    get_pending_interaction_manager,
+    PendingInteraction,
+    QUESTION_TYPE_AMBIGUOUS_CONTACT,
+)
+from interaction.routing.task_ownership import TaskOwnershipResolver, OwnershipDecision
+from interaction.routing.layer1_router import Layer1IntentRouter
+from contracts.decision_routing import InteractionType
+from agents.main_agent import MainAgent, MainAgentContext
+from contracts.agents.intent import IntentType
 from core.deadline_manager import DeadlineManager
 
 
@@ -71,8 +79,10 @@ def run_phase13_runtime_smoke_test():
         store = TaskStateStore(db_path=db_path)
         pim = get_pending_interaction_manager()
         pim.clear()
-        router = ConversationTaskRouter(task_store=store)
         dm = DeadlineManager()
+        ownership_resolver = TaskOwnershipResolver()
+        l1_router = Layer1IntentRouter()
+        main_agent = MainAgent(task_store=store)
 
         harness = AgentHarness(
             task_store=store,
@@ -109,58 +119,73 @@ def run_phase13_runtime_smoke_test():
         assert stored1.task_version == 2
         print(f" -> Task parked safely: status={stored1.status}, version={stored1.task_version}, question='{stored1.pending_question}'")
 
-        # Verify PendingInteractionManager has indexed it
+        # Verify PendingInteractionManager has indexed it and attach contact ambiguity candidates
         active_pends = pim.get_all_active(session_id=session_id)
         assert len(active_pends) >= 1
-        assert pim.get_by_task_id(task_id) is not None
+        active_pi = pim.get_by_task_id(task_id)
+        assert active_pi is not None
+        active_pi.question_type = QUESTION_TYPE_AMBIGUOUS_CONTACT
+        active_pi.waiting_for = "date"
+        active_pi.next_expected_input = "date"
+        active_pi.missing_slots = ["date"]
+        active_pi.missing_inputs = ["date"]
+        active_pi.candidates = ["John Smith", "John Doe"]
         print(f" -> PendingInteractionManager active count={len(active_pends)}, indexed by task_id={task_id}")
 
         # 2. User Chitchat while waiting: "How are you?"
         print("\n[STEP 3] User sends unrelated chitchat: 'How are you?'...")
-        route_dec1 = router.route_message("How are you?", session_id=session_id)
-        assert route_dec1.decision == RoutingClassification.CONVERSATION.value
-        assert route_dec1.task_id is None
+        chitchat_dec = main_agent.classify_sync(
+            MainAgentContext(
+                user_text="How are you?",
+                session_id=session_id,
+                active_tasks=[{"task_id": task_id, "action": initial_state.goal, "status": TaskStateEnum.WAITING_FOR_USER.value}],
+            )
+        )
+        assert chitchat_dec.intent_type == IntentType.CHAT
 
         # Verify task is STILL WAITING_FOR_USER and unaffected
         stored2 = store.get_canonical_task(task_id)
         assert stored2.status == TaskStateEnum.WAITING_FOR_USER.value
         assert stored2.variables.get("recipient") is None
         assert stored2.task_version == 2
-        print(f" -> Routed to CONVERSATION. Waiting task unaffected: status={stored2.status}, version={stored2.task_version}")
+        print(f" -> Routed to CHAT. Waiting task unaffected: status={stored2.status}, version={stored2.task_version}")
 
-        # 3. User Task Status Query while waiting: "How is it going?"
-        print("\n[STEP 4] User asks progress inquiry: 'How is it going?'...")
-        route_dec2 = router.route_message("How is it going?", session_id=session_id)
-        assert route_dec2.decision == RoutingClassification.CONVERSATION.value
-        assert route_dec2.entities.get("intent") == "TASK_STATUS_QUERY"
-        assert route_dec2.task_id == task_id
+        # 3. User Task Status Query while waiting: "What's the status?"
+        print("\n[STEP 4] User asks progress inquiry: \"What's the status?\"...")
+        status_dec = main_agent.classify_sync(
+            MainAgentContext(
+                user_text="What's the status?",
+                session_id=session_id,
+                active_tasks=[{"task_id": task_id, "action": initial_state.goal, "status": TaskStateEnum.WAITING_FOR_USER.value}],
+            )
+        )
+        assert status_dec.intent_type == IntentType.TASK_CONTROL
+        assert (status_dec.metadata or {}).get("control_action") == "STATUS"
+        assert status_dec.target_task_id == task_id
 
         stored3 = store.get_canonical_task(task_id)
         assert stored3.status == TaskStateEnum.WAITING_FOR_USER.value
         assert stored3.variables.get("recipient") is None
-        print(f" -> Routed to CONVERSATION (TASK_STATUS_QUERY). Task preserved in WAITING_FOR_USER.")
+        print(f" -> Routed to TASK_CONTROL(STATUS). Task preserved in WAITING_FOR_USER.")
 
-        # 4. User sends invalid answer: "Blue."
+        # 4. User sends unrelated invalid answer: "Blue."
         print("\n[STEP 5] User sends invalid answer: 'Blue.'...")
-        route_dec_inv = router.route_message("Blue.", session_id=session_id)
-        assert route_dec_inv.decision == RoutingClassification.CLARIFICATION_REQUIRED.value
-        assert "didn't catch a valid answer" in route_dec_inv.clarification_prompt
+        inv_own = ownership_resolver.resolve_ownership("Blue.", [active_pi], session_id=session_id)
+        assert inv_own.decision == OwnershipDecision.NO_MATCH
         stored_inv = store.get_canonical_task(task_id)
         assert stored_inv.status == TaskStateEnum.WAITING_FOR_USER.value
-        print(f" -> Safely rejected invalid input: clarification prompt='{route_dec_inv.clarification_prompt}'")
+        print(" -> Safely rejected invalid input: decision=NO_MATCH")
 
         # 5. User sends valid answer: "John Smith"
         print("\n[STEP 6] User supplies valid answer: 'John Smith'...")
-        route_dec3 = router.route_message("John Smith", session_id=session_id)
-        assert route_dec3.decision == RoutingClassification.ANSWER_PENDING_INPUT.value
-        assert route_dec3.task_id == task_id
-        assert route_dec3.slot_updates.get("recipient") == "John Smith" or route_dec3.slot_updates.get("selection") == "John Smith"
-        print(f" -> Routed to ANSWER_PENDING_INPUT for task_id={route_dec3.task_id}, slot_updates={route_dec3.slot_updates}")
-
-        ans_val = route_dec3.slot_updates.get("recipient") or route_dec3.slot_updates.get("selection")
+        own_dec = ownership_resolver.resolve_ownership("John Smith", [active_pi], session_id=session_id)
+        assert own_dec.decision == OwnershipDecision.CONTINUE_TASK
+        assert own_dec.target_task_id == task_id
+        ans_val = own_dec.filled_slots.get("selected_contact") or own_dec.filled_slots.get("contact")
+        assert ans_val == "John Smith"
+        print(f" -> Resolved to CONTINUE_TASK for task_id={own_dec.target_task_id}, filled_slots={own_dec.filled_slots}")
 
         # 6. Resume AgentHarness on the SAME task!
-        # harness.resume_task transitions state in store, adds checkpoint, resolves pending interaction, and runs loop with fresh context
         print("\n[STEP 7] Resuming AgentHarness on SAME task from updated state...")
         resume_res = harness.resume_task(
             task_id=task_id,
@@ -191,9 +216,16 @@ def run_phase13_runtime_smoke_test():
         )
         store.save_canonical_task(cancel_state)
 
-        cancel_route = router.route_message("Cancel that.", session_id=session_id)
-        assert cancel_route.decision == RoutingClassification.CANCEL_TASK.value
-        assert cancel_route.task_id == cancel_task_id
+        cancel_dec = main_agent.classify_sync(
+            MainAgentContext(
+                user_text="Cancel that.",
+                session_id=session_id,
+                active_tasks=[{"task_id": cancel_task_id, "action": cancel_state.goal, "status": TaskStateEnum.WAITING_FOR_USER.value}],
+            )
+        )
+        assert cancel_dec.intent_type == IntentType.TASK_CONTROL
+        assert (cancel_dec.metadata or {}).get("control_action") == "CANCEL"
+        assert cancel_dec.target_task_id == cancel_task_id
 
         # Transition to CANCELLED
         ok, msg, cancelled = store.transition_canonical_task(

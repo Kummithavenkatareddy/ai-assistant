@@ -17,15 +17,13 @@ import pytest
 import time
 from unittest.mock import patch, MagicMock
 
-from core.goal import Goal, GoalStatus
-from core.task_state_store import get_task_state_store
-from core.executive_agent import ExecutiveAgent, get_executive_agent
+from persistence.task_state_store import TaskStateStore
 from core.slot_types import SlotType, parse_contact
-from core.pending_interaction import PendingInteraction
-from core.task_ownership_resolver import get_task_ownership_resolver, OwnershipDecision
-from execution.adapters.whatsapp import WhatsAppSendMessageTool
-from execution.drivers.spotify.matcher import classify_spotify_query, SpotifyQueryType, compute_match_score, parse_query_intent
-from execution.verification.spotify import verify_spotify_playback
+from interaction.pending.pending_interaction import PendingInteraction
+from interaction.routing.task_ownership import get_task_ownership_resolver, OwnershipDecision
+from capabilities.whatsapp.tools import WhatsAppSendMessageTool
+from capabilities.spotify.matcher import classify_spotify_query, SpotifyQueryType, compute_match_score, parse_query_intent
+from capabilities.spotify.verification import verify_spotify_playback
 from memory.episodic_memory import safe_parse_json_dict, EpisodicMemoryManager
 from contracts.action_result import ActionResult
 
@@ -94,7 +92,7 @@ def test_whatsapp_contact_selection():
     )
     resolver = get_task_ownership_resolver()
 
-    with patch("execution.drivers.whatsapp.contacts_db.get_db") as mock_get_db:
+    with patch("capabilities.whatsapp.contacts_db.get_db") as mock_get_db:
         mock_db = MagicMock()
         mock_cand = MagicMock()
         mock_cand.name = "Suhas Naik"
@@ -144,147 +142,98 @@ def test_whatsapp_message_slot():
 # ===========================================================================
 # TEST 4 — WhatsApp Successful Late Callback
 # ===========================================================================
-def test_whatsapp_successful_late_callback():
+# TEST 4 — Canonical TaskStateStore Successful Late Callback Ownership
+# ===========================================================================
+def test_whatsapp_successful_late_callback(tmp_path):
     """
     Execution:
-      foreground timeout
-          ↓
-      detached callback
-          ↓
-      message verified
+      foreground timeout -> detached tail callback ownership handoff -> verified completion
     Expected:
-      - Final goal state: COMPLETED
-      - One user-facing success result
-      - NO stale failure response
+      - Final task status: COMPLETED
+      - One winning atomic terminal transition
+      - Late stale failure from foreground is rejected
     """
-    agent = ExecutiveAgent()
-    goal = Goal(goal_text="send message to Suhas Naik saying good night")
-    agent.goals[goal.goal_id] = goal
+    store = TaskStateStore(db_path=str(tmp_path / "hardening_t4.db"))
+    task_id = "task_wa_late_cb_1"
+    store.record_task_created(task_id=task_id, workflow_id="whatsapp_send")
+    store.start_execution("exec_fg_1", task_id, execution_owner="FOREGROUND")
+    assert store.transition_execution_owner(task_id, "FOREGROUND", "DETACHED_TAIL_CALLBACK")
 
-    # Hand off to detached tail callback
-    agent._transition_goal_state(goal, GoalStatus.ACTION_IN_PROGRESS, reason="Foreground timeout handoff")
-    goal.execution_owner = "DETACHED_TAIL_CALLBACK"
-    assert goal.execution_owner == "DETACHED_TAIL_CALLBACK"
-    assert goal.status == "ACTION_IN_PROGRESS"
-
-    # Simulate tail callback verifying delivery
-    emitted_tts = []
-    
-    # Detached completion transition
-    transitioned = agent._transition_goal_state(
-        goal,
-        GoalStatus.COMPLETED,
-        reason="Verified WhatsApp delivery via tail callback"
+    won_complete, auth_status = store.try_atomic_terminal_transition(
+        task_id,
+        "COMPLETED",
+        execution_owner="DETACHED_TAIL_CALLBACK",
+        reason="Verified WhatsApp delivery via tail callback",
     )
-    assert transitioned is True
-    assert goal.status == "COMPLETED"
+    assert won_complete is True
+    assert auth_status == "COMPLETED"
 
-    # Check atomic terminal report flag
-    with goal.lock:
-        if not goal.terminal_reported:
-            goal.terminal_reported = True
-            emitted_tts.append("I've sent your WhatsApp message to Suhas Naik.")
-
-    assert len(emitted_tts) == 1
-    assert "sent" in emitted_tts[0].lower()
-
-    # Late stale failure attempt from old foreground path
-    stale_trans = agent._transition_goal_state(
-        goal,
-        GoalStatus.FAILED,
-        reason="Stale foreground timeout failure"
+    won_stale_fail, auth_status_after = store.try_atomic_terminal_transition(
+        task_id,
+        "FAILED",
+        reason="Stale foreground timeout failure",
     )
-    assert stale_trans is False  # Cannot transition COMPLETED -> FAILED
-    assert goal.status == "COMPLETED"
-
-    # Even if foreground attempts to speak, terminal_reported prevents it
-    with goal.lock:
-        if not goal.terminal_reported:
-            emitted_tts.append("Sorry, the action failed: timed out.")
-
-    # Emitted TTS must remain strictly 1 (no stale failure spoken)
-    assert len(emitted_tts) == 1
+    assert won_stale_fail is False
+    assert auth_status_after == "COMPLETED"
 
 
 # ===========================================================================
 # TEST 5 — Duplicate Callback
 # ===========================================================================
-def test_duplicate_callback():
+def test_duplicate_callback(tmp_path):
     """
-    Send the same completion callback twice.
+    Send the same completion transition twice.
     Expected:
-      - Only one terminal transition
-      - Only one user-facing completion
+      - Only one atomic terminal transition wins
     """
-    agent = ExecutiveAgent()
-    goal = Goal(goal_text="send message to Suhas Naik")
-    agent.goals[goal.goal_id] = goal
-    goal.status = "RUNNING"
+    store = TaskStateStore(db_path=str(tmp_path / "hardening_t5.db"))
+    task_id = "task_wa_dup_cb_1"
+    store.record_task_created(task_id=task_id, workflow_id="whatsapp_send")
 
-    emitted_responses = []
-
-    def handle_completion_callback():
-        trans = agent._transition_goal_state(goal, GoalStatus.COMPLETED, reason="Callback")
-        if trans:
-            with goal.lock:
-                if not goal.terminal_reported:
-                    goal.terminal_reported = True
-                    emitted_responses.append("Message delivered successfully.")
-
-    # First callback
-    handle_completion_callback()
-    assert goal.status == "COMPLETED"
-    assert len(emitted_responses) == 1
-
-    # Second (duplicate) callback
-    handle_completion_callback()
-    assert goal.status == "COMPLETED"
-    # Should still only be 1 user response
-    assert len(emitted_responses) == 1
+    won1, status1 = store.try_atomic_terminal_transition(task_id, "COMPLETED", reason="Callback 1")
+    won2, status2 = store.try_atomic_terminal_transition(task_id, "COMPLETED", reason="Callback 2")
+    assert won1 is True
+    assert status1 == "COMPLETED"
+    assert won2 is False
+    assert status2 == "COMPLETED"
 
 
 # ===========================================================================
 # TEST 6 — Late Failure After Completion
 # ===========================================================================
-def test_late_failure_after_completion():
+def test_late_failure_after_completion(tmp_path):
     """
-    Task already COMPLETED.
-    Send stale failure event.
-    Expected:
-      - Task remains COMPLETED
-      - No failure response
+    Task already COMPLETED; stale failure transition is rejected.
     """
-    agent = ExecutiveAgent()
-    goal = Goal(goal_text="whatsapp message")
-    agent.goals[goal.goal_id] = goal
-    agent._transition_goal_state(goal, GoalStatus.COMPLETED, reason="Initial success")
-    goal.terminal_reported = True
+    store = TaskStateStore(db_path=str(tmp_path / "hardening_t6.db"))
+    task_id = "task_wa_late_fail_1"
+    store.record_task_created(task_id=task_id, workflow_id="whatsapp_send")
 
-    # Send stale failure
-    trans = agent._transition_goal_state(goal, GoalStatus.FAILED, reason="Stale timeout callback")
-    assert trans is False
-    assert goal.status == "COMPLETED"
+    won, _ = store.try_atomic_terminal_transition(task_id, "COMPLETED", reason="Initial success")
+    assert won is True
+
+    stale_fail_won, final_status = store.try_atomic_terminal_transition(task_id, "FAILED", reason="Stale timeout callback")
+    assert stale_fail_won is False
+    assert final_status == "COMPLETED"
 
 
 # ===========================================================================
 # TEST 7 — Late Success After Failure
 # ===========================================================================
-def test_late_success_after_failure():
+def test_late_success_after_failure(tmp_path):
     """
-    Task already FAILED.
-    Send stale success event.
-    Expected:
-      - Task remains FAILED (must not silently resurrect without explicit recovery)
+    Task already FAILED; stale success transition is rejected.
     """
-    agent = ExecutiveAgent()
-    goal = Goal(goal_text="whatsapp message")
-    agent.goals[goal.goal_id] = goal
-    agent._transition_goal_state(goal, GoalStatus.FAILED, reason="Initial failure")
+    store = TaskStateStore(db_path=str(tmp_path / "hardening_t7.db"))
+    task_id = "task_wa_late_succ_1"
+    store.record_task_created(task_id=task_id, workflow_id="whatsapp_send")
 
-    # Send stale success without explicit recovery
-    trans = agent._transition_goal_state(goal, GoalStatus.COMPLETED, reason="Stale success callback")
-    assert trans is False
-    assert goal.status == "FAILED"
+    won, _ = store.try_atomic_terminal_transition(task_id, "FAILED", reason="Initial failure")
+    assert won is True
+
+    stale_succ_won, final_status = store.try_atomic_terminal_transition(task_id, "COMPLETED", reason="Stale success callback")
+    assert stale_succ_won is False
+    assert final_status == "FAILED"
 
 
 # ===========================================================================
@@ -341,7 +290,7 @@ def test_spotify_verification_failure():
       - Verification fails (False)
       - Task does NOT become successful
     """
-    with patch("execution.verification.spotify.get_spotify_song", return_value="None"):
+    with patch("capabilities.spotify.verification.get_spotify_song", return_value="None"):
         is_verified, status_reason, playing = verify_spotify_playback(expected_track="Songs", timeout=0.1)
         assert is_verified is False
         assert status_reason == "UNAVAILABLE"

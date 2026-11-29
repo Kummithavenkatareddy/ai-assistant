@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 
 from contracts.action_result import ActionResult, ExecutionStatus
 from contracts.schemas import PermissionLevel, ToolSchema
-from contracts.tool import BaseTool
+from execution.tools.base import BaseTool
 from security.capability import (
     CapabilitySigner,
     ExecutionCapability,
@@ -39,11 +39,11 @@ from security.approval_manager import (
     get_approval_manager,
     reset_approval_manager,
 )
-from core.task_state_store import TaskStateStore
-from core.confirmation_manager import ConfirmationManager, get_confirmation_manager
-from execution.adapters.files import FileDeleteTool, FileWriteTool, FileListTool
-from execution.adapters.terminal import TerminalExecuteTool
-from execution.adapters.whatsapp import WhatsAppSendMessageTool
+from persistence.task_state_store import TaskStateStore
+from interaction.pending.confirmation_manager import ConfirmationManager, get_confirmation_manager
+from capabilities.filesystem.tools import FileDeleteTool, FileWriteTool, FileListTool
+from capabilities.terminal.tools import TerminalExecuteTool
+from capabilities.whatsapp.tools import WhatsAppSendMessageTool
 
 
 @pytest.fixture

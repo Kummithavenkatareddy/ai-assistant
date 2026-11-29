@@ -40,7 +40,7 @@ def validate_whatsapp_contact(
 
     clean_contact = contact.strip().strip("\"'").strip()
 
-    from core.confirmation_manager import is_confirmation_token, CONFIRMATION_TOKENS
+    from interaction.pending.confirmation_manager import is_confirmation_token, CONFIRMATION_TOKENS
     if is_confirmation_token(clean_contact) or clean_contact.lower() in CONFIRMATION_TOKENS:
         logger.warning(f"[WhatsAppIntentParser] Confirmation token '{clean_contact}' rejected as WhatsApp contact.")
         return "", "INVALID_RECIPIENT_CONFIRMATION_TOKEN"
@@ -60,7 +60,7 @@ def validate_whatsapp_contact(
 
         # Legitimate contact name check in ContactDB
         try:
-            from execution.drivers.whatsapp.contacts_db import get_db
+            from capabilities.whatsapp.contacts_db import get_db
             db = get_db()
             db_contacts = db.find_candidates(clean_contact)
             if any(c.name.lower() == lower_c for c in db_contacts):
@@ -364,7 +364,7 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
                 words = contact.split()
                 if len(words) > 2:
                     try:
-                        from execution.drivers.whatsapp.contacts_db import get_db
+                        from capabilities.whatsapp.contacts_db import get_db
                         db = get_db()
                         for split_idx in range(len(words) - 1, 0, -1):
                             cand_name = " ".join(words[:split_idx])
