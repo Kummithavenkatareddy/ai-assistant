@@ -118,9 +118,23 @@ class SamWakeWordEngine(WakeWordEngine):
             config = settings.get("wake_words", {})
             
         self.config = config
-        from services.audio.audio_utils import AudioDeviceManager
+        from services.audio.audio_utils import AudioDeviceManager, AudioInputDevice
         if audio_device is None:
-            self.audio_device = AudioDeviceManager.get_input_device(caller="SamWakeWordEngine", purpose="wake_detection")
+            try:
+                from services.audio.audio_input_runtime import get_audio_input_runtime
+                air_mode = get_audio_input_runtime().mode
+            except Exception:
+                air_mode = "CLIENT_INGRESS"
+            if air_mode == "CLIENT_INGRESS":
+                self.audio_device = AudioInputDevice(
+                    name="Frontend Microphone (Client Ingress)",
+                    hostapi="ClientIngress",
+                    device_index=-1,
+                    samplerate=16000,
+                    channels=1,
+                )
+            else:
+                self.audio_device = AudioDeviceManager.get_input_device(caller="SamWakeWordEngine", purpose="wake_detection")
         else:
             self.audio_device = audio_device
 
@@ -331,6 +345,18 @@ class SamWakeWordEngine(WakeWordEngine):
     def is_awake(self) -> bool:
         return self._is_active
 
+    def reset_scores(self) -> None:
+        """Resets scores without wiping preprocessor feature buffers."""
+        self._is_active = False
+        if self.custom_detector is not None and hasattr(self.custom_detector, "reset_scores"):
+            self.custom_detector.reset_scores()
+
+    def reset(self, clear_preprocessor: bool = False) -> None:
+        """Resets wake word engine state."""
+        self._is_active = False
+        if self.custom_detector is not None and hasattr(self.custom_detector, "reset"):
+            self.custom_detector.reset(clear_preprocessor=clear_preprocessor)
+
     def process_audio(self, audio_data: np.ndarray) -> Optional[str]:
         """Processes audio array for neural inference if active, with fallback keyword support."""
         if self.custom_detector is not None and self.custom_detector.is_running:
@@ -539,7 +565,7 @@ class SamWakeWordEngine(WakeWordEngine):
                         logger.debug("[VOICE] AUDIO_FRAME_RECEIVED")
 
                     self._total_frames += 1
-                    from core.events import increment_audio_frames
+                    from events.state import increment_audio_frames
                     increment_audio_frames()
 
                     # Convert to 16kHz mono int16 array in memory

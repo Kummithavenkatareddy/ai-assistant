@@ -10,7 +10,7 @@ import threading
 from typing import Optional, Tuple
 import numpy as np
 from logs.logger import logger
-from services.voice.runtime_state import AudioDeviceStatus
+from interaction.voice.runtime_state import AudioDeviceStatus
 
 from services.audio.pyaudio_compat import pyaudio
 
@@ -285,11 +285,14 @@ class AudioOutput:
             return False
 
         duration_sec = total_frames / float(sample_rate) if sample_rate > 0 else 0.0
-        capture_path = "debug_p020_exact_production_pcm.wav"
-        if not os.path.exists(capture_path):
+        if os.environ.get("SAM_DEBUG_AUDIO_DUMP", "").strip() == "1":
             try:
-                from scipy.io import wavfile
-                wavfile.write(capture_path, input_sample_rate, np.asarray(original_pcm))
+                from interaction.voice.tts import resolve_audio_debug_dir, write_debug_wav
+                out_dir = resolve_audio_debug_dir()
+                out_dir.mkdir(parents=True, exist_ok=True)
+                safe_corr = "".join(c for c in str(correlation) if c.isalnum() or c in ("-", "_")) or "output"
+                capture_path = out_dir / f"debug_p020_{safe_corr}_{int(time.time() * 1000)}.wav"
+                write_debug_wav(capture_path, input_sample_rate, np.asarray(original_pcm))
                 logger.debug(f"[AUDIO][{correlation}][PCM_CAPTURE] path={capture_path}")
             except Exception as exc:
                 logger.error(f"[AUDIO][{correlation}][PCM_CAPTURE_ERROR] {type(exc).__name__}: {exc}")

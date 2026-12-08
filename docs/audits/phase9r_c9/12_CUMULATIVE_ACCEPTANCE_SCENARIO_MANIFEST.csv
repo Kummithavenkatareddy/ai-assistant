@@ -1,0 +1,25 @@
+scenario_id,title,domain,evidence_level,status,details
+ACC-01,Composition root builds isolated AppRuntime,bootstrap,IN_MEMORY_E2E,PASSED,tools=29
+ACC-02,All 29 builtin tools registered cleanly,capabilities,CONTRACT_TEST,PASSED,count=29
+ACC-03,Two isolated runtimes share DB path cleanly before staggered shutdown,bootstrap,LOCAL_DB_E2E,PASSED,dual_runtime_ok
+ACC-04,BaseTool enforces execution/security boundary (fail-closed ToolContract.verify),security,STATIC_IMPORT,PASSED,fail-closed verify()
+ACC-05,Forged approval/verification metadata stripped at input pipeline,security,CONTRACT_TEST,PASSED,stripped_keys_guard_active
+ACC-06,Terminal verifier fails closed when exit_code missing or nonzero,capabilities.terminal,UNIT_TEST,PASSED,fail_closed_and_exit_0_verified
+ACC-07,Terminal execute tool attaches deterministic exit_code & completed flag,capabilities.terminal,UNIT_TEST,PASSED,exit_code=0_attached
+ACC-08,WhatsApp verifier rejects destination provenance mismatch,capabilities.whatsapp,UNIT_TEST,PASSED,destination_mismatch_rejected
+ACC-09,WhatsApp group send rejects contradictory pre_resolved_identity,capabilities.whatsapp,SECURITY_TEST,PASSED,contradiction_rejected
+ACC-10,Schema migrations apply idempotently on isolated SQLite DB,persistence,LOCAL_DB_E2E,PASSED,db=C:\Users\kvred\AppData\Local\Temp\tmphzx_u1xz\acc_runtime_2.db ok
+ACC-11,UnifiedInputPipeline records session-scoped routing decision & clears cleanly,interaction,IN_MEMORY_E2E,PASSED,session_scoped_routing_ok
+ACC-12,PendingInteractionResolver handles yes/no confirmation without generic answer slot,interaction,UNIT_TEST,PASSED,confirmed_without_generic_answer
+ACC-13,TaskOwnershipResolver filters terminal COMPLETED/FAILED tasks,interaction,UNIT_TEST,PASSED,terminal_filtered
+ACC-14,EventBus overflow detection propagates SYNC_REQUIRED via WebSocketConnectionManager,events,IN_MEMORY_E2E,PASSED,sync_required_emitted
+ACC-15,BoundedAgentCallRunner enforces bounded concurrency limit,agents,UNIT_TEST,PASSED,bounded_capacity_enforced
+ACC-16,Agents panel projection derives solely from DeterministicScheduler & TaskStateStore,events,LOCAL_DB_E2E,PASSED,workers=4
+ACC-17,Zero compatibility shims or retired dormant files exist on disk,architecture,STATIC_IMPORT,PASSED,zero_retired_shims
+ACC-18,All sam-backend.spec hidden_imports resolve cleanly,packaging,STATIC_IMPORT,PASSED,resolved=251
+ACC-19,build_sidecar.py contains no undefined source_exe NameError,packaging,STATIC_IMPORT,PASSED,build_sidecar_clean
+ACC-20,Isolated rt1 shutdown leaves rt2 DB & runtime functional,bootstrap,LOCAL_DB_E2E,PASSED,peer_db_preserved
+ACC-21,"Frontend Vitest unit test suite (11 files, 61 tests) & TypeScript/Vite production build",frontend,UNIT_AND_BUILD,PASSED,11 test files / 61 passed; tsc && vite build succeeded (1621 modules)
+ACC-22,Clean-source snapshot isolation boot & 29-tool registration check,packaging,SUBPROCESS_BOOT,PASSED,FINAL_SNAPSHOT_COPIED=576 RC=0 STDOUT=SNAPSHOT_BOOT_OK 29
+ACC-23,PyInstaller sidecar compilation & Tauri native NSIS bundle,packaging,NOT_RUN,BLOCKED_MISSING_TOOLCHAIN,PyInstaller not installed in virtualenv; cargo check blocked on missing src-tauri/binaries/sam-backend
+ACC-24,Live hardware / OpenVINO / live WhatsApp / Chrome / Spotify / live LLM E2E,live_hardware_and_apps,NOT_RUN,EXCLUDED_BY_OFFLINE_GUARD,Marked hardware / live_app / live_llm / benchmark; excluded by offline TESTING=1 gate

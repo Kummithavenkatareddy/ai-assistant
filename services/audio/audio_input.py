@@ -12,7 +12,7 @@ from typing import Optional, Callable, Tuple, List
 import numpy as np
 from logs.logger import logger
 from services.audio.audio_lock import acquire_microphone, audio_device_lock
-from services.voice.runtime_state import AudioDeviceStatus
+from interaction.voice.runtime_state import AudioDeviceStatus
 
 from services.audio.pyaudio_compat import pyaudio
 
@@ -37,8 +37,8 @@ class AudioInput:
     def _get_bus(self):
         if self._event_bus is None:
             try:
-                from ui.events.event_bus import get_ui_event_bus
-                self._event_bus = get_ui_event_bus()
+                from events.bus import get_event_bus
+                self._event_bus = get_event_bus()
             except Exception:
                 pass
         return self._event_bus

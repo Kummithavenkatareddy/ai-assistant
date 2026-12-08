@@ -17,7 +17,7 @@ from typing import Optional, Dict, Any
 import numpy as np
 
 from logs.logger import logger
-from pipelines.voice.voice_pipeline import VoicePipeline
+from interaction.voice.base_pipeline import VoicePipeline
 
 
 class LocalVoicePipeline(VoicePipeline):
@@ -52,7 +52,7 @@ class LocalVoicePipeline(VoicePipeline):
 
     def _get_input_pipeline(self):
         if self._input_pipeline is None:
-            from core.unified_input_pipeline import get_unified_pipeline
+            from interaction.input_pipeline import get_unified_pipeline
             self._input_pipeline = get_unified_pipeline()
         return self._input_pipeline
 
@@ -118,7 +118,7 @@ class LocalVoicePipeline(VoicePipeline):
             # Lazy-init local components if not injected
             if self._vsm is None:
                 try:
-                    from services.voice.voice_session_manager import get_voice_session_manager
+                    from interaction.voice.turn_manager import get_voice_session_manager
                     self._vsm = get_voice_session_manager()
                 except Exception as exc:
                     logger.warning(f"[LocalVoicePipeline] VoiceSessionManager init warning: {exc}")
@@ -155,10 +155,10 @@ class LocalVoicePipeline(VoicePipeline):
             logger.info("[LocalVoicePipeline] Stopped.")
 
     def interrupt(self) -> None:
-        """Interrupts local TTS output immediately."""
+        """Interrupts local TTS output immediately without re-entering speak.interrupt_speech."""
         try:
-            from pipelines.voice.tts_runtime import interrupt_speech
-            interrupt_speech()
+            from services.tts_service import get_tts_service
+            get_tts_service().interrupt(source="local_voice_pipeline")
         except Exception as exc:
             logger.debug(f"[LocalVoicePipeline] interrupt error: {exc}")
 

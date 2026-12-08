@@ -4,13 +4,13 @@ Planner Agent Interface for Sam V2.
 
 from __future__ import annotations
 from abc import ABC, abstractmethod
-from typing import Optional, List, Dict, Any, TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from core.session.context import TurnContext
-    from core.task_graph.task import Task
-    from core.task_graph.task_graph import TaskGraph
-    from core.cancellation.token import CancellationToken
+from typing import Optional, List, Dict, Any
+from contracts.protocols import (
+    CancellationTokenProtocol,
+    TaskGraphProtocol,
+    TaskProtocol,
+    TurnContextProtocol,
+)
 
 
 class IPlanner(ABC):
@@ -27,10 +27,10 @@ class IPlanner(ABC):
     def create_plan(
         self,
         goal: str,
-        turn_context: TurnContext,
+        turn_context: TurnContextProtocol,
         available_tools: List[str],
-        cancellation_token: Optional[CancellationToken] = None,
-    ) -> TaskGraph:
+        cancellation_token: Optional[CancellationTokenProtocol] = None,
+    ) -> TaskGraphProtocol:
         """
         Synthesize a valid TaskGraph (DAG) of discrete tasks required to achieve the goal.
         """
@@ -39,12 +39,12 @@ class IPlanner(ABC):
     @abstractmethod
     def replan(
         self,
-        failed_task: Task,
+        failed_task: TaskProtocol,
         error_message: str,
-        current_graph: TaskGraph,
-        turn_context: TurnContext,
-        cancellation_token: Optional[CancellationToken] = None,
-    ) -> TaskGraph:
+        current_graph: TaskGraphProtocol,
+        turn_context: TurnContextProtocol,
+        cancellation_token: Optional[CancellationTokenProtocol] = None,
+    ) -> TaskGraphProtocol:
         """
         Produce a revised or patched TaskGraph to recover from a task failure.
         """

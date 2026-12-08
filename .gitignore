@@ -18,6 +18,7 @@ dist/
 .pytest_cache/
 .coverage
 htmlcov/
+scratch/
 
 # Logs
 logs/*
@@ -39,9 +40,17 @@ debug_calls.txt
 
 # Databases
 database/*.db
+database/*.db-wal
+database/*.db-shm
+database/*.db-journal
 database/*.sqlite
 *.db
 *.sqlite
+
+# Tracked runtime profile remediation & ephemeral audit scratch artifacts
+scratch/chrome_profile/
+docs/audits/**/scratch/
+docs/audits/**/scratch_*
 
 # Data files
 data/
@@ -55,3 +64,24 @@ tools/wakeword_training/negative/*.wav
 tools/wakeword_training/background/*.wav
 tools/wakeword_training/validation/*.wav
 tools/wakeword_training/**/*.pkl
+
+# Frontend & Node
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.vite/
+**/.vite/
+*.local
+
+# Tauri & Rust
+src-tauri/target/
+**/target/
+src-tauri/binaries/
+**/binaries/
+
+# SAM Staging & Trash
+.sam_trash/
+**/.sam_trash/
+.sam_tmp_*
+.sam_bak_*

@@ -1,13 +1,29 @@
 import threading
 from typing import Optional
-from services.voice.speak import speak
-from services.voice.listen import listen, listen_quick, last_metrics
+from interaction.voice.speak import speak
+from interaction.voice.listen import listen, listen_quick, last_metrics
 from services.tts_service import get_tts_service
 
 class SpeechService:
     """Wrapper for STT and TTS functions."""
     
-    def speak(self, text: str, completed_event: Optional[threading.Event] = None) -> None:
+    def speak(
+        self,
+        text: str,
+        completed_event: Optional[threading.Event] = None,
+        request_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        response_generation: Optional[int] = None,
+    ) -> None:
+        if request_id is not None or session_id is not None or response_generation is not None:
+            speak(
+                text,
+                completed_event,
+                request_id=request_id,
+                session_id=session_id,
+                response_generation=response_generation,
+            )
+            return
         speak(text, completed_event)
         
     def interrupt(self) -> None:

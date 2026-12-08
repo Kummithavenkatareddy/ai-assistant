@@ -1,0 +1,71 @@
+services\action_executor.py:582:            res = coordinator.execute_action(act)
+services\action_executor.py:891:        res = coordinator.execute_action(action)
+services\action_executor.py:917:        res = coordinator.execute_action(action)
+execution\agents\execution_agent.py:695:            raw_result = eff_calling.execute_call(tool_call_req, context=task_ctx)
+execution\tools\calling_layer.py:155:            return self.execute_call(
+execution\tools\calling_layer.py:161:            return self.execute_action(
+execution\tools\calling_layer.py:166:        return self.execute_call(
+execution\tools\calling_layer.py:172:    def execute_call(
+execution\tools\calling_layer.py:205:        res = self.execute_action(
+core\conversation_task_router.py:818:                        self._store.transition_canonical_task(
+core\conversation_task_router.py:860:                            self._store.transition_canonical_task(
+core\conversation_task_router.py:940:                                        self._store.save_canonical_task(t_obj)
+core\agent_harness.py:435:            self.task_store.transition_canonical_task(
+core\agent_harness.py:471:                self.task_store.transition_canonical_task(
+core\agent_harness.py:680:                    self.task_store.transition_canonical_task(
+core\agent_harness.py:837:                self.task_store.save_canonical_task(task_state)
+core\agent_harness.py:845:                self.task_store.transition_canonical_task(
+core\agent_harness.py:981:                res = executor.execute_action(
+core\agent_harness.py:1142:                self.task_store.save_canonical_task(fresh)
+core\agent_harness.py:1143:            self.task_store.transition_canonical_task(
+core\agent_harness.py:1151:                self.task_store.save_canonical_task(post)
+core\agent_harness.py:1170:            self.task_store.transition_canonical_task(
+core\agent_harness.py:1185:            self.task_store.transition_canonical_task(
+core\agent_harness.py:1253:        self.task_store.transition_canonical_task(
+core\executive_agent.py:198:                        store.transition_canonical_task(
+execution\adapters\desktop.py:76:        res = coordinator.execute_action(action)
+execution\adapters\desktop.py:164:        return coordinator.execute_action(action)
+execution\adapters\desktop.py:210:        return coordinator.execute_action(action)
+execution\drivers\desktop\vision.py:152:                res = get_automation_engine().execute_action(auto_action)
+execution\drivers\desktop\vision.py:173:                res = get_automation_engine().execute_action(auto_action)
+execution\drivers\desktop\vision.py:193:                res = get_automation_engine().execute_action(auto_action)
+core\orchestrator.py:409:        store.save_canonical_task(canonical_task)
+core\orchestrator.py:417:        store.transition_canonical_task(
+core\orchestrator.py:435:            store.transition_canonical_task(
+core\orchestrator.py:472:        store.transition_canonical_task(
+core\orchestrator.py:540:        store.transition_canonical_task(
+core\orchestrator.py:618:                    store.transition_canonical_task(tid, target_state=TaskStateEnum.FAILED.value, reason=str(pe))
+core\orchestrator.py:629:                    store.transition_canonical_task(
+core\orchestrator.py:721:            res = store.transition_canonical_task(
+core\orchestrator.py:742:        modified = store.modify_canonical_task(
+core\orchestrator.py:1656:                    active_store.transition_canonical_task(
+core\orchestrator.py:1685:                    active_store.transition_canonical_task(
+core\orchestrator.py:1792:                        active_store.modify_canonical_task(
+core\unified_input_pipeline.py:262:                    get_task_state_store().transition_canonical_task(
+core\task_scheduler.py:407:                store.save_canonical_task(can_task)
+core\task_scheduler.py:560:                        state_store.transition_canonical_task(task_id=task_id, to_state="CANCELLED", reason=reason)
+core\task_scheduler.py:1440:                    store.save_canonical_task(fresh)
+core\task_scheduler.py:1459:                        store.save_canonical_task(fresh)
+core\task_scheduler.py:1502:                        store.save_canonical_task(fresh)
+core\task_scheduler.py:1581:                    store.save_canonical_task(fresh)
+core\task_scheduler.py:1615:            store.save_canonical_task(can_task)
+core\task_scheduler.py:1617:            store.transition_canonical_task(task.task_id, to_state=TaskStateEnum.RUNNING.value, reason="Execution started by TaskScheduler")
+core\task_scheduler.py:1660:        store.save_canonical_task(can_task)
+core\task_scheduler.py:1805:                store.transition_canonical_task(task.task_id, to_state=TaskStateEnum.CANCELLED.value, reason="Task cancelled")
+core\task_scheduler.py:1811:                store.transition_canonical_task(task.task_id, to_state=TaskStateEnum.FAILED.value, reason=task.error or "Harness execution failed")
+core\task_state_store.py:684:    def save_canonical_task(self, state: CanonicalTaskState) -> bool:
+core\task_state_store.py:798:    def transition_canonical_task(
+core\task_state_store.py:823:            raise ValueError("to_state or target_state must be provided to transition_canonical_task")
+core\task_state_store.py:982:        return self.transition_canonical_task(
+core\task_state_store.py:1021:        return self.transition_canonical_task(
+core\task_state_store.py:1040:        return self.transition_canonical_task(
+core\task_state_store.py:1089:        return self.transition_canonical_task(
+core\task_state_store.py:1109:            if self.save_canonical_task(task):
+core\task_state_store.py:1126:            if self.save_canonical_task(task):
+core\task_state_store.py:1180:    def modify_canonical_task(
+core\task_state_store.py:1211:            if self.save_canonical_task(task):
+core\task_state_store.py:1240:                    ok, _, _ = self.transition_canonical_task(
+core\task_state_store.py:1318:    save_task_state = save_canonical_task
+core\task_state_store.py:1320:    transition_task_state = transition_canonical_task
+core\scheduler\scheduler.py:582:                    res = self.tool_calling_layer.execute_call(req, context=task_ctx)
+core\task_graph\task.py:140:                TaskStateStore.get_instance().transition_canonical_task(

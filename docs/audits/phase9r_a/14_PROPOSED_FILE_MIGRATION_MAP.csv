@@ -1,0 +1,900 @@
+current_path,current_purpose,recommended_action,proposed_destination_path,canonical_replacement,risk_level,confidence,reason
+.env.example,ROOT / general,KEEP,.env.example,,LOW,HIGH,Canonical file in appropriate layer/location
+.gitignore,ROOT / general,KEEP,.gitignore,,LOW,HIGH,Canonical file in appropriate layer/location
+ARCHITECTURE.md,ROOT / documentation,DELETE_CANDIDATE,,docs/architecture.md,LOW,HIGH,Outdated root doc referencing removed PySide6 UI
+DECISIONS.md,ROOT / documentation,KEEP,DECISIONS.md,,LOW,HIGH,Canonical file in appropriate layer/location
+MIGRATION_MASTER_PLAN.md,ROOT / documentation,ARCHIVE_CANDIDATE,docs/historical/MIGRATION_MASTER_PLAN.md,,LOW,HIGH,Move historical root report into docs/historical/
+MIGRATION_PROGRESS.md,ROOT / documentation,ARCHIVE_CANDIDATE,docs/historical/MIGRATION_PROGRESS.md,,LOW,HIGH,Move historical root report into docs/historical/
+README.md,ROOT / documentation,KEEP,README.md,,LOW,HIGH,Canonical file in appropriate layer/location
+SAM_FRONTEND_OWNED_AUDIO_ARCHITECTURE_DELIVERY_REPORT.md,ROOT / voice_pipeline,ARCHIVE_CANDIDATE,docs/historical/SAM_FRONTEND_OWNED_AUDIO_ARCHITECTURE_DELIVERY_REPORT.md,,LOW,HIGH,Move historical root report into docs/historical/
+SAM_INTERACTIVE_PARTICLE_BACKGROUND_DELIVERY_REPORT.md,ROOT / documentation,ARCHIVE_CANDIDATE,docs/historical/SAM_INTERACTIVE_PARTICLE_BACKGROUND_DELIVERY_REPORT.md,,LOW,HIGH,Move historical root report into docs/historical/
+SAM_ORCHESTRATION_PHASE_8_DELIVERY_REPORT.md,ROOT / orchestration,ARCHIVE_CANDIDATE,docs/historical/SAM_ORCHESTRATION_PHASE_8_DELIVERY_REPORT.md,,LOW,HIGH,Move historical root report into docs/historical/
+SAM_ORCHESTRATION_PHASE_8_INTEGRATION_AUDIT.md,ROOT / orchestration,ARCHIVE_CANDIDATE,docs/historical/SAM_ORCHESTRATION_PHASE_8_INTEGRATION_AUDIT.md,,LOW,HIGH,Move historical root report into docs/historical/
+SAM_ORCHESTRATION_PHASE_9_ENTRY_AUDIT.md,ROOT / orchestration,ARCHIVE_CANDIDATE,docs/historical/SAM_ORCHESTRATION_PHASE_9_ENTRY_AUDIT.md,,LOW,HIGH,Move historical root report into docs/historical/
+SAM_ORCHESTRATION_PHASE_9_ORB_DELIVERY_REPORT.md,ROOT / orchestration,ARCHIVE_CANDIDATE,docs/historical/SAM_ORCHESTRATION_PHASE_9_ORB_DELIVERY_REPORT.md,,LOW,HIGH,Move historical root report into docs/historical/
+SECURITY_ARCHITECTURE.md,ROOT / security,MOVE,docs/SECURITY_ARCHITECTURE.md,,LOW,HIGH,Move security architecture doc into docs/
+TESTING_REPORT.md,ROOT / testing,ARCHIVE_CANDIDATE,docs/historical/TESTING_REPORT.md,,LOW,HIGH,Move historical root report into docs/historical/
+app-icon.png,ROOT / general,KEEP,app-icon.png,,LOW,HIGH,Canonical file in appropriate layer/location
+assets/icon.ico,ROOT / general,KEEP,assets/icon.ico,,LOW,HIGH,Canonical file in appropriate layer/location
+build.py,ROOT / general,KEEP,build.py,,LOW,HIGH,Canonical file in appropriate layer/location
+build_packaging/build_sidecar.py,BUILD / general,KEEP,build_packaging/build_sidecar.py,,LOW,HIGH,Canonical file in appropriate layer/location
+build_packaging/sam-backend.spec,BUILD / general,KEEP,build_packaging/sam-backend.spec,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/__init__.py,CAPABILITY_LAYER / general,KEEP,capabilities/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/__init__.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/adapters/__init__.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/adapters/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/adapters/base.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/adapters/base.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/adapters/registry.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/adapters/registry.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/adapters/youtube.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/adapters/youtube.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/automation_session.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/automation_session.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/base.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/base.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/capability.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/capability.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/context_builder.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/context_builder.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/date_normalizer.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/date_normalizer.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/decision_engine.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/decision_engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/discovery.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/discovery.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/generic/__init__.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/generic/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/generic/generic_navigation.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/generic/generic_navigation.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/generic/generic_search.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/generic/generic_search.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/generic_engine.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/generic_engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/intent.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/intent.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/navigation_lifecycle.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/navigation_lifecycle.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/observation_provider.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/observation_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/recovery.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/recovery.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/registry.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/registry.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/result.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/result.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/search/__init__.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/search/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/search/adapters/__init__.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/search/adapters/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/search/adapters/abhibus_adapter.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/search/adapters/abhibus_adapter.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/search/adapters/amazon_adapter.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/search/adapters/amazon_adapter.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/search/adapters/bookmyshow_adapter.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/search/adapters/bookmyshow_adapter.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/search/adapters/google_adapter.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/search/adapters/google_adapter.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/search/adapters/hotstar_adapter.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/search/adapters/hotstar_adapter.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/search/adapters/prime_video_adapter.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/search/adapters/prime_video_adapter.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/search/adapters/youtube_adapter.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/search/adapters/youtube_adapter.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/search/website_adapter.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/search/website_adapter.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/search/website_search_controller.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/search/website_search_controller.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/semantic_resolver.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/semantic_resolver.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/session.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/session.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/state.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/state.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/task_manager.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/task_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/url_normalizer.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/url_normalizer.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/validator.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/validator.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/browser/website_resolver.py,CAPABILITY_LAYER / browser_automation,KEEP,capabilities/browser/website_resolver.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/spotify/__init__.py,CAPABILITY_LAYER / spotify_playback,KEEP,capabilities/spotify/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/spotify/capability.py,CAPABILITY_LAYER / spotify_playback,KEEP,capabilities/spotify/capability.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/whatsapp/__init__.py,CAPABILITY_LAYER / whatsapp_messaging,KEEP,capabilities/whatsapp/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/whatsapp/capability.py,CAPABILITY_LAYER / whatsapp_messaging,KEEP,capabilities/whatsapp/capability.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/whatsapp/contact_index.py,CAPABILITY_LAYER / whatsapp_messaging,KEEP,capabilities/whatsapp/contact_index.py,,LOW,HIGH,Canonical file in appropriate layer/location
+capabilities/whatsapp/message_formatter.py,CAPABILITY_LAYER / whatsapp_messaging,KEEP,capabilities/whatsapp/message_formatter.py,,LOW,HIGH,Canonical file in appropriate layer/location
+config/apps.json,CONFIGURATION / configuration,KEEP,config/apps.json,,LOW,HIGH,Canonical file in appropriate layer/location
+config/automation.yaml,CONFIGURATION / configuration,KEEP,config/automation.yaml,,LOW,HIGH,Canonical file in appropriate layer/location
+config/config_schema.json,CONFIGURATION / configuration,KEEP,config/config_schema.json,,LOW,HIGH,Canonical file in appropriate layer/location
+config/models_config.json,CONFIGURATION / configuration,KEEP,config/models_config.json,,LOW,HIGH,Canonical file in appropriate layer/location
+config/settings.json,CONFIGURATION / configuration,KEEP,config/settings.json,,LOW,HIGH,Canonical file in appropriate layer/location
+config/settings.py,CONFIGURATION / configuration,KEEP,config/settings.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/__init__.py,CONTRACTS / contracts,KEEP,contracts/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/action_result.py,CONTRACTS / contracts,KEEP,contracts/action_result.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/action_schema.py,CONTRACTS / contracts,KEEP,contracts/action_schema.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/agents/__init__.py,CONTRACTS / agent_framework,KEEP,contracts/agents/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/agents/base.py,CONTRACTS / agent_framework,KEEP,contracts/agents/base.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/agents/coordinator.py,CONTRACTS / orchestration,KEEP,contracts/agents/coordinator.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/agents/execution.py,CONTRACTS / agent_framework,KEEP,contracts/agents/execution.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/agents/executor.py,CONTRACTS / agent_framework,KEEP,contracts/agents/executor.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/agents/intent.py,CONTRACTS / agent_framework,KEEP,contracts/agents/intent.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/agents/orchestration.py,CONTRACTS / orchestration,KEEP,contracts/agents/orchestration.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/agents/planner.py,CONTRACTS / agent_framework,KEEP,contracts/agents/planner.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/agents/planning.py,CONTRACTS / agent_framework,KEEP,contracts/agents/planning.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/agents/verification.py,CONTRACTS / agent_framework,KEEP,contracts/agents/verification.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/agents/verifier.py,CONTRACTS / agent_framework,KEEP,contracts/agents/verifier.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/browser.py,CONTRACTS / browser_automation,KEEP,contracts/browser.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/context.py,CONTRACTS / contracts,KEEP,contracts/context.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/decision_routing.py,CONTRACTS / contracts,KEEP,contracts/decision_routing.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/execution_identity.py,CONTRACTS / contracts,KEEP,contracts/execution_identity.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/schemas.py,CONTRACTS / contracts,KEEP,contracts/schemas.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/task_graph.py,CONTRACTS / task_management,KEEP,contracts/task_graph.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/task_state.py,CONTRACTS / task_management,KEEP,contracts/task_state.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/timeouts.py,CONTRACTS / contracts,KEEP,contracts/timeouts.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/tool.py,CONTRACTS / contracts,KEEP,contracts/tool.py,,LOW,HIGH,Canonical file in appropriate layer/location
+contracts/vision.py,CONTRACTS / contracts,KEEP,contracts/vision.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/__init__.py,ORCHESTRATION_CORE / general,KEEP,core/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/agent_harness.py,ORCHESTRATION_CORE / agent_framework,MOVE,core/harness/agent_harness.py,,MEDIUM,HIGH,Replace legacy SamHarness with canonical AgentHarness under core/harness/
+core/agent_pool.py,ORCHESTRATION_CORE / general,KEEP,core/agent_pool.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/app_intelligence.py,ORCHESTRATION_CORE / general,KEEP,core/app_intelligence.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/app_resolver.py,ORCHESTRATION_CORE / general,KEEP,core/app_resolver.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/cancellation/__init__.py,ORCHESTRATION_CORE / general,KEEP,core/cancellation/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/cancellation/token.py,ORCHESTRATION_CORE / general,KEEP,core/cancellation/token.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/canonical_task.py,ORCHESTRATION_CORE / task_management,KEEP,core/canonical_task.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/capability_registry.py,ORCHESTRATION_CORE / security,KEEP,core/capability_registry.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/confirmation_manager.py,ORCHESTRATION_CORE / general,KEEP,core/confirmation_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/context/__init__.py,ORCHESTRATION_CORE / general,KEEP,core/context/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/context/adapter.py,ORCHESTRATION_CORE / general,KEEP,core/context/adapter.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/context/manager.py,ORCHESTRATION_CORE / general,KEEP,core/context/manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/context/policies.py,ORCHESTRATION_CORE / general,KEEP,core/context/policies.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/context/types.py,ORCHESTRATION_CORE / general,KEEP,core/context/types.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/context_assembler.py,ORCHESTRATION_CORE / general,KEEP,core/context_assembler.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/conversation_manager.py,ORCHESTRATION_CORE / general,KEEP,core/conversation_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/conversation_task_router.py,ORCHESTRATION_CORE / task_management,MOVE,core/orchestration/conversation_router.py,,MEDIUM,HIGH,Move under core/orchestration/
+core/coordinator/__init__.py,ORCHESTRATION_CORE / orchestration,KEEP,core/coordinator/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/coordinator/coordinator.py,ORCHESTRATION_CORE / orchestration,KEEP,core/coordinator/coordinator.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/coordinator/interfaces.py,ORCHESTRATION_CORE / orchestration,KEEP,core/coordinator/interfaces.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/coordinator/results.py,ORCHESTRATION_CORE / orchestration,KEEP,core/coordinator/results.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/coordinator/router.py,ORCHESTRATION_CORE / orchestration,KEEP,core/coordinator/router.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/deadline_manager.py,ORCHESTRATION_CORE / general,KEEP,core/deadline_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/desktop_context_manager.py,ORCHESTRATION_CORE / general,KEEP,core/desktop_context_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/event_bus.py,ORCHESTRATION_CORE / general,MERGE,core/events/event_bus.py,core/events/event_bus.py,MEDIUM,HIGH,Unify dual event systems into single EventBus
+core/events.py,ORCHESTRATION_CORE / general,MERGE,core/events/event_bus.py,core/events/event_bus.py,MEDIUM,HIGH,Unify dual event systems into single EventBus
+core/exceptions.py,ORCHESTRATION_CORE / general,KEEP,core/exceptions.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/execution_failure.py,ORCHESTRATION_CORE / general,KEEP,core/execution_failure.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/executive_agent.py,ORCHESTRATION_CORE / agent_framework,DELETE_CANDIDATE,,core/orchestrator.py,MEDIUM,HIGH,"Legacy 3,317 LOC orchestrator; unblock confirmation_manager.py + orchestrator labels first"
+core/fast_router.py,ORCHESTRATION_CORE / general,DELETE_CANDIDATE,,core/coordinator/router.py,MEDIUM,HIGH,Pre-V2 fast router; verify if still called by core/orchestrator.py before removal
+core/goal.py,ORCHESTRATION_CORE / general,KEEP,core/goal.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/hardware_inspector.py,ORCHESTRATION_CORE / general,KEEP,core/hardware_inspector.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/harness/__init__.py,ORCHESTRATION_CORE / agent_framework,DELETE_CANDIDATE,,core/agent_harness.py,MEDIUM,HIGH,Legacy harness package init
+core/harness/harness.py,ORCHESTRATION_CORE / agent_framework,DELETE_CANDIDATE,,core/agent_harness.py,MEDIUM,HIGH,Legacy 284 LOC SamHarness superseded by AgentHarness
+core/integration/__init__.py,ORCHESTRATION_CORE / general,KEEP,core/integration/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/integration/controlled_adapters.py,ORCHESTRATION_CORE / general,KEEP,core/integration/controlled_adapters.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/integration/production_adapter.py,ORCHESTRATION_CORE / general,KEEP,core/integration/production_adapter.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/integration/runtime.py,ORCHESTRATION_CORE / general,KEEP,core/integration/runtime.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/intent_result.py,ORCHESTRATION_CORE / general,KEEP,core/intent_result.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/intent_router.py,ORCHESTRATION_CORE / general,DELETE_CANDIDATE,,execution/agents/main_agent.py,MEDIUM,HIGH,Legacy V1 intent router superseded by MainAgent/UnifiedInputPipeline
+core/interaction/__init__.py,ORCHESTRATION_CORE / general,KEEP,core/interaction/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/interaction/laya_classifier.py,ORCHESTRATION_CORE / general,KEEP,core/interaction/laya_classifier.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/interaction/pending_interaction_resolver.py,ORCHESTRATION_CORE / general,KEEP,core/interaction/pending_interaction_resolver.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/interaction/router.py,ORCHESTRATION_CORE / general,KEEP,core/interaction/router.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/interaction/types.py,ORCHESTRATION_CORE / general,KEEP,core/interaction/types.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/interfaces/assistant_interface.py,ORCHESTRATION_CORE / general,KEEP,core/interfaces/assistant_interface.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/latency_instrumentation.py,ORCHESTRATION_CORE / general,KEEP,core/latency_instrumentation.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/lifecycle_manager.py,ORCHESTRATION_CORE / general,KEEP,core/lifecycle_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/llm_providers/ollama_client.py,ORCHESTRATION_CORE / general,REVIEW_REQUIRED,providers/llm/ollama_provider.py,providers/llm/ollama_provider.py,LOW,MEDIUM,Check for duplication with providers/llm/ollama_provider.py
+core/llm_router.py,ORCHESTRATION_CORE / general,DELETE_CANDIDATE,,providers/llm/gateway.py,MEDIUM,HIGH,Legacy LLM router; still imported at top of services/assistant_manager.py
+core/local_model_engine.py,ORCHESTRATION_CORE / general,KEEP,core/local_model_engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/models.py,ORCHESTRATION_CORE / general,KEEP,core/models.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/multi_level_decision_router.py,ORCHESTRATION_CORE / general,DELETE_CANDIDATE,,execution/agents/main_agent.py,MEDIUM,HIGH,"Pre-V2 multi-level decision router (1,350 LOC); verify runtime reachability"
+core/orchestrator.py,ORCHESTRATION_CORE / orchestration,MOVE,core/orchestration/orchestrator.py,,HIGH,HIGH,"Move and split 2,916 LOC central Orchestrator into core/orchestration/"
+core/pending_interaction.py,ORCHESTRATION_CORE / general,KEEP,core/pending_interaction.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/planner/__init__.py,ORCHESTRATION_CORE / agent_framework,KEEP,core/planner/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/planner/interfaces.py,ORCHESTRATION_CORE / agent_framework,KEEP,core/planner/interfaces.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/planner/planner.py,ORCHESTRATION_CORE / agent_framework,KEEP,core/planner/planner.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/planner/schemas.py,ORCHESTRATION_CORE / agent_framework,KEEP,core/planner/schemas.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/planner/task_graph_planner.py,ORCHESTRATION_CORE / agent_framework,KEEP,core/planner/task_graph_planner.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/planner/validator.py,ORCHESTRATION_CORE / agent_framework,KEEP,core/planner/validator.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/proactive_engine.py,ORCHESTRATION_CORE / general,KEEP,core/proactive_engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/prompt_builder.py,ORCHESTRATION_CORE / general,KEEP,core/prompt_builder.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/request_context.py,ORCHESTRATION_CORE / general,KEEP,core/request_context.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/resources/__init__.py,ORCHESTRATION_CORE / general,KEEP,core/resources/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/resources/desktop_focus.py,ORCHESTRATION_CORE / general,KEEP,core/resources/desktop_focus.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/resources/errors.py,ORCHESTRATION_CORE / general,KEEP,core/resources/errors.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/resources/lock_manager.py,ORCHESTRATION_CORE / general,KEEP,core/resources/lock_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/resources/resource.py,ORCHESTRATION_CORE / general,KEEP,core/resources/resource.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/resources/resource_manager.py,ORCHESTRATION_CORE / general,KEEP,core/resources/resource_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/runtime_mode.py,ORCHESTRATION_CORE / general,KEEP,core/runtime_mode.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/scheduler/__init__.py,ORCHESTRATION_CORE / task_scheduling,MOVE,core/scheduling/__init__.py,,MEDIUM,HIGH,Standardize package naming under core/scheduling/
+core/scheduler/interfaces.py,ORCHESTRATION_CORE / task_scheduling,MOVE,core/scheduling/interfaces.py,,MEDIUM,HIGH,Standardize package naming under core/scheduling/
+core/scheduler/models.py,ORCHESTRATION_CORE / task_scheduling,MOVE,core/scheduling/models.py,,MEDIUM,HIGH,Standardize package naming under core/scheduling/
+core/scheduler/scheduler.py,ORCHESTRATION_CORE / task_scheduling,MOVE,core/scheduling/scheduler.py,,MEDIUM,HIGH,Standardize package naming under core/scheduling/
+core/session/__init__.py,ORCHESTRATION_CORE / general,KEEP,core/session/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/session/context.py,ORCHESTRATION_CORE / general,KEEP,core/session/context.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/session/contracts.py,ORCHESTRATION_CORE / contracts,KEEP,core/session/contracts.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/session/manager.py,ORCHESTRATION_CORE / general,KEEP,core/session/manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/skills/__init__.py,ORCHESTRATION_CORE / general,KEEP,core/skills/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/skills/policy_engine.py,ORCHESTRATION_CORE / general,KEEP,core/skills/policy_engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/skills/registry.py,ORCHESTRATION_CORE / general,KEEP,core/skills/registry.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/skills/schema.py,ORCHESTRATION_CORE / general,KEEP,core/skills/schema.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/slot_types.py,ORCHESTRATION_CORE / general,KEEP,core/slot_types.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/system_events/__init__.py,ORCHESTRATION_CORE / general,KEEP,core/system_events/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/system_events/event.py,ORCHESTRATION_CORE / general,KEEP,core/system_events/event.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/system_events/event_types.py,ORCHESTRATION_CORE / general,KEEP,core/system_events/event_types.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/system_events/metadata.py,ORCHESTRATION_CORE / general,KEEP,core/system_events/metadata.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/task_context.py,ORCHESTRATION_CORE / task_management,KEEP,core/task_context.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/task_context_index.py,ORCHESTRATION_CORE / task_management,KEEP,core/task_context_index.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/task_graph/__init__.py,ORCHESTRATION_CORE / task_management,KEEP,core/task_graph/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/task_graph/engine.py,ORCHESTRATION_CORE / task_management,KEEP,core/task_graph/engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/task_graph/errors.py,ORCHESTRATION_CORE / task_management,KEEP,core/task_graph/errors.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/task_graph/states.py,ORCHESTRATION_CORE / task_management,KEEP,core/task_graph/states.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/task_graph/task.py,ORCHESTRATION_CORE / task_management,KEEP,core/task_graph/task.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/task_graph/task_graph.py,ORCHESTRATION_CORE / task_management,KEEP,core/task_graph/task_graph.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/task_graph/validator.py,ORCHESTRATION_CORE / task_management,KEEP,core/task_graph/validator.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/task_lifecycle.py,ORCHESTRATION_CORE / task_management,KEEP,core/task_lifecycle.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/task_ownership_resolver.py,ORCHESTRATION_CORE / task_management,KEEP,core/task_ownership_resolver.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/task_scheduler.py,ORCHESTRATION_CORE / task_scheduling,DELETE_CANDIDATE,,core/scheduler/scheduler.py,MEDIUM,HIGH,"Legacy 1,931 LOC scheduler; delete after harness & tests migrate"
+core/task_state_store.py,ORCHESTRATION_CORE / task_management,MOVE,core/persistence/task_state_store.py,,HIGH,HIGH,"Isolate canonical persistence store (2,582 LOC) in core/persistence/"
+core/unified_input_pipeline.py,ORCHESTRATION_CORE / general,MOVE,core/orchestration/input_pipeline.py,,MEDIUM,HIGH,Consolidate orchestration entry under core/orchestration/
+core/user_event_stream.py,ORCHESTRATION_CORE / general,KEEP,core/user_event_stream.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/vision_interfaces.py,ORCHESTRATION_CORE / vision_ui,KEEP,core/vision_interfaces.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/vision_manager.py,ORCHESTRATION_CORE / vision_ui,KEEP,core/vision_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+core/workflow_context.py,ORCHESTRATION_CORE / general,DELETE_CANDIDATE,,core/session/context.py,MEDIUM,HIGH,Legacy workflow context
+core/workflow_engine.py,ORCHESTRATION_CORE / general,DELETE_CANDIDATE,,core/scheduler/scheduler.py,MEDIUM,HIGH,Legacy V1 workflow engine
+core/workflow_planner.py,ORCHESTRATION_CORE / agent_framework,DELETE_CANDIDATE,,core/planner/planner.py,MEDIUM,HIGH,Legacy V1 workflow planner
+core/workflow_state_machine.py,ORCHESTRATION_CORE / general,KEEP,core/workflow_state_machine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/PRD.md,DOCUMENTATION / documentation,KEEP,docs/PRD.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/architecture.md,DOCUMENTATION / documentation,KEEP,docs/architecture.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/audits/phase9a/PHASE_9A_CORE_FRAMEWORK_AUDIT.md,DOCUMENTATION / documentation,KEEP,docs/audits/phase9a/PHASE_9A_CORE_FRAMEWORK_AUDIT.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/audits/phase9a/PHASE_9A_EXECUTIVE_SUMMARY.md,DOCUMENTATION / documentation,KEEP,docs/audits/phase9a/PHASE_9A_EXECUTIVE_SUMMARY.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/audits/phase9a/PHASE_9A_GAP_REGISTER.md,DOCUMENTATION / documentation,KEEP,docs/audits/phase9a/PHASE_9A_GAP_REGISTER.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/audits/phase9a/PHASE_9A_IMPLEMENTATION_ROADMAP.md,DOCUMENTATION / documentation,KEEP,docs/audits/phase9a/PHASE_9A_IMPLEMENTATION_ROADMAP.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/audits/phase9a/PHASE_9A_PRODUCTION_CALL_PATHS.md,DOCUMENTATION / documentation,KEEP,docs/audits/phase9a/PHASE_9A_PRODUCTION_CALL_PATHS.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/audits/phase9a/PHASE_9A_TEST_BASELINE.md,DOCUMENTATION / testing,KEEP,docs/audits/phase9a/PHASE_9A_TEST_BASELINE.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/configuration.md,DOCUMENTATION / configuration,KEEP,docs/configuration.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/design.md,DOCUMENTATION / documentation,KEEP,docs/design.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9b/PHASE_9B_EXECUTIVE_SUMMARY.md,DOCUMENTATION / documentation,KEEP,docs/implementation/phase9b/PHASE_9B_EXECUTIVE_SUMMARY.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9b/PHASE_9B_IMPLEMENTATION_REPORT.md,DOCUMENTATION / documentation,KEEP,docs/implementation/phase9b/PHASE_9B_IMPLEMENTATION_REPORT.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9b/PHASE_9B_SECURITY_VALIDATION.md,DOCUMENTATION / security,KEEP,docs/implementation/phase9b/PHASE_9B_SECURITY_VALIDATION.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9b/PHASE_9B_TEST_REPORT.md,DOCUMENTATION / testing,KEEP,docs/implementation/phase9b/PHASE_9B_TEST_REPORT.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9c/PHASE_9C_AUTHORITY_CONVERGENCE.md,DOCUMENTATION / documentation,KEEP,docs/implementation/phase9c/PHASE_9C_AUTHORITY_CONVERGENCE.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9c/PHASE_9C_CANCELLATION_VALIDATION.md,DOCUMENTATION / documentation,KEEP,docs/implementation/phase9c/PHASE_9C_CANCELLATION_VALIDATION.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9c/PHASE_9C_EXECUTIVE_SUMMARY.md,DOCUMENTATION / documentation,KEEP,docs/implementation/phase9c/PHASE_9C_EXECUTIVE_SUMMARY.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9c/PHASE_9C_IMPLEMENTATION_REPORT.md,DOCUMENTATION / documentation,KEEP,docs/implementation/phase9c/PHASE_9C_IMPLEMENTATION_REPORT.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9c/PHASE_9C_SECURITY_VALIDATION.md,DOCUMENTATION / security,KEEP,docs/implementation/phase9c/PHASE_9C_SECURITY_VALIDATION.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9c/PHASE_9C_TEST_REPORT.md,DOCUMENTATION / testing,KEEP,docs/implementation/phase9c/PHASE_9C_TEST_REPORT.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9d/PHASE_9D_APPROVAL_LIFECYCLE.md,DOCUMENTATION / security,KEEP,docs/implementation/phase9d/PHASE_9D_APPROVAL_LIFECYCLE.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9d/PHASE_9D_EXECUTIVE_SUMMARY.md,DOCUMENTATION / documentation,KEEP,docs/implementation/phase9d/PHASE_9D_EXECUTIVE_SUMMARY.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9d/PHASE_9D_IMPLEMENTATION_REPORT.md,DOCUMENTATION / documentation,KEEP,docs/implementation/phase9d/PHASE_9D_IMPLEMENTATION_REPORT.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9d/PHASE_9D_RECOVERY_VALIDATION.md,DOCUMENTATION / documentation,KEEP,docs/implementation/phase9d/PHASE_9D_RECOVERY_VALIDATION.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9d/PHASE_9D_SECURITY_VALIDATION.md,DOCUMENTATION / security,KEEP,docs/implementation/phase9d/PHASE_9D_SECURITY_VALIDATION.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/implementation/phase9d/PHASE_9D_TEST_REPORT.md,DOCUMENTATION / testing,KEEP,docs/implementation/phase9d/PHASE_9D_TEST_REPORT.md,,LOW,HIGH,Canonical file in appropriate layer/location
+docs/rules.md,DOCUMENTATION / documentation,KEEP,docs/rules.md,,LOW,HIGH,Canonical file in appropriate layer/location
+execution/__init__.py,EXECUTION_LAYER / general,KEEP,execution/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+execution/adapters/__init__.py,EXECUTION_LAYER / general,KEEP,execution/adapters/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+execution/adapters/antigravity.py,EXECUTION_LAYER / general,KEEP,execution/adapters/antigravity.py,,LOW,HIGH,Canonical file in appropriate layer/location
+execution/adapters/browser.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/adapter.py,capabilities/browser/,MEDIUM,HIGH,Merge browser adapter into self-contained capabilities/browser/
+execution/adapters/desktop.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/desktop.py,capabilities/desktop/,LOW,HIGH,Consolidate desktop/terminal adapters into capabilities/desktop/
+execution/adapters/files.py,EXECUTION_LAYER / general,MOVE,capabilities/filesystem/files.py,capabilities/filesystem/,LOW,HIGH,Consolidate filesystem capability under capabilities/filesystem/
+execution/adapters/safe_writer.py,EXECUTION_LAYER / general,MOVE,capabilities/filesystem/safe_writer.py,capabilities/filesystem/,LOW,HIGH,Consolidate filesystem capability under capabilities/filesystem/
+execution/adapters/spotify.py,EXECUTION_LAYER / spotify_playback,MERGE,capabilities/spotify/adapter.py,capabilities/spotify/,LOW,HIGH,Merge Spotify adapter into capabilities/spotify/
+execution/adapters/terminal.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/terminal.py,capabilities/desktop/,LOW,HIGH,Consolidate desktop/terminal adapters into capabilities/desktop/
+execution/adapters/vscode.py,EXECUTION_LAYER / general,KEEP,execution/adapters/vscode.py,,LOW,HIGH,Canonical file in appropriate layer/location
+execution/adapters/weather.py,EXECUTION_LAYER / general,KEEP,execution/adapters/weather.py,,LOW,HIGH,Canonical file in appropriate layer/location
+execution/adapters/whatsapp.py,EXECUTION_LAYER / whatsapp_messaging,MERGE,capabilities/whatsapp/adapter.py,capabilities/whatsapp/,MEDIUM,HIGH,Merge WhatsApp adapter into capabilities/whatsapp/
+execution/agents/__init__.py,EXECUTION_LAYER / agent_framework,MOVE,agents/__init__.py,,MEDIUM,HIGH,Promote canonical PydanticAI agents to top-level agents/
+execution/agents/execution_agent.py,EXECUTION_LAYER / agent_framework,MOVE,agents/execution_agent.py,,MEDIUM,HIGH,Promote canonical PydanticAI agents to top-level agents/
+execution/agents/main_agent.py,EXECUTION_LAYER / agent_framework,MOVE,agents/main_agent.py,,MEDIUM,HIGH,Promote canonical PydanticAI agents to top-level agents/
+execution/agents/planner_agent.py,EXECUTION_LAYER / agent_framework,MOVE,agents/planner_agent.py,,MEDIUM,HIGH,Promote canonical PydanticAI agents to top-level agents/
+execution/agents/verifier_agent.py,EXECUTION_LAYER / agent_framework,MOVE,agents/verifier_agent.py,,MEDIUM,HIGH,Promote canonical PydanticAI agents to top-level agents/
+execution/drivers/__init__.py,EXECUTION_LAYER / general,KEEP,execution/drivers/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+execution/drivers/browser/__init__.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/__init__.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/automation_controller.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/automation_controller.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/automation_manager.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/automation_manager.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/chrome/__init__.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/chrome/__init__.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/chrome/chrome_controller.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/chrome/chrome_controller.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/chrome/chrome_navigation_controller.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/chrome/chrome_navigation_controller.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/chrome/chrome_process_manager.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/chrome/chrome_process_manager.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/chrome/chrome_profile_manager.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/chrome/chrome_profile_manager.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/chrome/chrome_state.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/chrome/chrome_state.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/chrome/chrome_window_manager.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/chrome/chrome_window_manager.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/chrome_cdp_manager.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/chrome_cdp_manager.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/chrome_profile.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/chrome_profile.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/chrome_session.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/chrome_session.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/chrome_window.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/chrome_window.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/controller.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/controller.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/deduplication.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/deduplication.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/dom_analyzer.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/dom_analyzer.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/dom_overlay.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/dom_overlay.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/interaction_manager.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/interaction_manager.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/navigation_manager.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/navigation_manager.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/browser/result_extractor.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/driver/result_extractor.py,capabilities/browser/,MEDIUM,HIGH,Merge browser driver into capabilities/browser/driver/
+execution/drivers/desktop/__init__.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/__init__.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/app_actions.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/app_actions.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/engine.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/engine.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/keyboard.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/keyboard.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/mouse.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/mouse.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/native.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/native.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/queue.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/queue.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/rollback.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/rollback.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/router.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/router.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/safety.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/safety.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/terminal_actions.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/terminal_actions.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/uia.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/uia.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/validator.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/validator.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/vision.py,EXECUTION_LAYER / vision_ui,MERGE,capabilities/desktop/driver/vision.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/whatsapp.py,EXECUTION_LAYER / whatsapp_messaging,MERGE,capabilities/desktop/driver/whatsapp.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/desktop/window.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/driver/window.py,capabilities/desktop/,MEDIUM,HIGH,Consolidate desktop driver under capabilities/desktop/driver/
+execution/drivers/spotify/__init__.py,EXECUTION_LAYER / spotify_playback,MERGE,capabilities/spotify/driver/__init__.py,capabilities/spotify/,LOW,HIGH,Merge Spotify driver into capabilities/spotify/driver/
+execution/drivers/spotify/controller.py,EXECUTION_LAYER / spotify_playback,MERGE,capabilities/spotify/driver/controller.py,capabilities/spotify/,LOW,HIGH,Merge Spotify driver into capabilities/spotify/driver/
+execution/drivers/spotify/driver.py,EXECUTION_LAYER / spotify_playback,MERGE,capabilities/spotify/driver/driver.py,capabilities/spotify/,LOW,HIGH,Merge Spotify driver into capabilities/spotify/driver/
+execution/drivers/spotify/matcher.py,EXECUTION_LAYER / spotify_playback,MERGE,capabilities/spotify/driver/matcher.py,capabilities/spotify/,LOW,HIGH,Merge Spotify driver into capabilities/spotify/driver/
+execution/drivers/spotify/shortcuts.py,EXECUTION_LAYER / spotify_playback,MERGE,capabilities/spotify/driver/shortcuts.py,capabilities/spotify/,LOW,HIGH,Merge Spotify driver into capabilities/spotify/driver/
+execution/drivers/whatsapp/__init__.py,EXECUTION_LAYER / whatsapp_messaging,MERGE,capabilities/whatsapp/driver/__init__.py,capabilities/whatsapp/,MEDIUM,HIGH,Merge WhatsApp driver into capabilities/whatsapp/driver/
+execution/drivers/whatsapp/contact_resolver.py,EXECUTION_LAYER / whatsapp_messaging,MERGE,capabilities/whatsapp/driver/contact_resolver.py,capabilities/whatsapp/,MEDIUM,HIGH,Merge WhatsApp driver into capabilities/whatsapp/driver/
+execution/drivers/whatsapp/contacts_db.py,EXECUTION_LAYER / whatsapp_messaging,MERGE,capabilities/whatsapp/driver/contacts_db.py,capabilities/whatsapp/,MEDIUM,HIGH,Merge WhatsApp driver into capabilities/whatsapp/driver/
+execution/drivers/whatsapp/driver.py,EXECUTION_LAYER / whatsapp_messaging,MERGE,capabilities/whatsapp/driver/driver.py,capabilities/whatsapp/,MEDIUM,HIGH,Merge WhatsApp driver into capabilities/whatsapp/driver/
+execution/drivers/whatsapp/sender.py,EXECUTION_LAYER / whatsapp_messaging,MERGE,capabilities/whatsapp/driver/sender.py,capabilities/whatsapp/,MEDIUM,HIGH,Merge WhatsApp driver into capabilities/whatsapp/driver/
+execution/security/path_sanitizer.py,EXECUTION_LAYER / security,MOVE,security/path_sanitizer.py,,LOW,HIGH,Consolidate all security enforcement in security/
+execution/tools/__init__.py,EXECUTION_LAYER / general,MOVE,tools/__init__.py,,MEDIUM,HIGH,Promote ToolCallingLayer & ToolRegistry to top-level tools/
+execution/tools/builtins.py,EXECUTION_LAYER / general,MOVE,tools/builtins.py,,MEDIUM,HIGH,Promote ToolCallingLayer & ToolRegistry to top-level tools/
+execution/tools/calling_layer.py,EXECUTION_LAYER / general,MOVE,tools/calling_layer.py,,MEDIUM,HIGH,Promote ToolCallingLayer & ToolRegistry to top-level tools/
+execution/tools/registry.py,EXECUTION_LAYER / general,MOVE,tools/registry.py,,MEDIUM,HIGH,Promote ToolCallingLayer & ToolRegistry to top-level tools/
+execution/tools/request.py,EXECUTION_LAYER / general,MOVE,tools/request.py,,MEDIUM,HIGH,Promote ToolCallingLayer & ToolRegistry to top-level tools/
+execution/verification/__init__.py,EXECUTION_LAYER / general,KEEP,execution/verification/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+execution/verification/base.py,EXECUTION_LAYER / general,KEEP,execution/verification/base.py,,LOW,HIGH,Canonical file in appropriate layer/location
+execution/verification/browser.py,EXECUTION_LAYER / browser_automation,MERGE,capabilities/browser/verification.py,capabilities/browser/,LOW,HIGH,Move browser verifier into capabilities/browser/
+execution/verification/browser_manager.py,EXECUTION_LAYER / browser_automation,KEEP,execution/verification/browser_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+execution/verification/desktop.py,EXECUTION_LAYER / general,MERGE,capabilities/desktop/verification.py,capabilities/desktop/,LOW,HIGH,Move desktop verifier into capabilities/desktop/
+execution/verification/filesystem.py,EXECUTION_LAYER / general,MOVE,capabilities/filesystem/filesystem.py,capabilities/filesystem/,LOW,HIGH,Consolidate filesystem capability under capabilities/filesystem/
+execution/verification/registry.py,EXECUTION_LAYER / general,KEEP,execution/verification/registry.py,,LOW,HIGH,Canonical file in appropriate layer/location
+execution/verification/spotify.py,EXECUTION_LAYER / spotify_playback,MERGE,capabilities/spotify/verification.py,capabilities/spotify/,LOW,HIGH,Move Spotify verifier into capabilities/spotify/
+execution/verification/whatsapp.py,EXECUTION_LAYER / whatsapp_messaging,MERGE,capabilities/whatsapp/verification.py,capabilities/whatsapp/,LOW,HIGH,Move WhatsApp verifier into capabilities/whatsapp/
+frontend/index.html,FRONTEND / frontend,KEEP,frontend/index.html,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/package-lock.json,FRONTEND / frontend,KEEP,frontend/package-lock.json,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/package.json,FRONTEND / frontend,KEEP,frontend/package.json,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/postcss.config.js,FRONTEND / configuration,KEEP,frontend/postcss.config.js,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/App.tsx,FRONTEND / frontend,REFACTOR,frontend/src/App.tsx,,HIGH,HIGH,Split 905 LOC God React component into focused shell/panel components
+frontend/src/components/agents/AgentsView.tsx,FRONTEND / agent_framework,KEEP,frontend/src/components/agents/AgentsView.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/approvals/ApprovalCard.tsx,FRONTEND / security,KEEP,frontend/src/components/approvals/ApprovalCard.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/approvals/__tests__/ApprovalCard.test.tsx,FRONTEND / security,KEEP,frontend/src/components/approvals/__tests__/ApprovalCard.test.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/common/Header.tsx,FRONTEND / frontend,KEEP,frontend/src/components/common/Header.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/conversation/MessageList.tsx,FRONTEND / frontend,KEEP,frontend/src/components/conversation/MessageList.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/conversation/PromptInput.tsx,FRONTEND / frontend,KEEP,frontend/src/components/conversation/PromptInput.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/diagnostics/SystemDiagnostics.tsx,FRONTEND / frontend,KEEP,frontend/src/components/diagnostics/SystemDiagnostics.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/files/FilesView.tsx,FRONTEND / frontend,KEEP,frontend/src/components/files/FilesView.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/settings/SettingsView.tsx,FRONTEND / configuration,KEEP,frontend/src/components/settings/SettingsView.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/tasks/TaskDetailModal.tsx,FRONTEND / task_management,KEEP,frontend/src/components/tasks/TaskDetailModal.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/tasks/TaskList.tsx,FRONTEND / task_management,KEEP,frontend/src/components/tasks/TaskList.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/tasks/__tests__/TaskList.test.tsx,FRONTEND / task_management,KEEP,frontend/src/components/tasks/__tests__/TaskList.test.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/timeline/ActivityTimeline.tsx,FRONTEND / frontend,KEEP,frontend/src/components/timeline/ActivityTimeline.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/visual/ParticleBackground.tsx,FRONTEND / frontend,KEEP,frontend/src/components/visual/ParticleBackground.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/visual/__tests__/ParticleBackground.test.tsx,FRONTEND / testing,KEEP,frontend/src/components/visual/__tests__/ParticleBackground.test.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/voice/OperationalOrb.test.tsx,FRONTEND / voice_pipeline,KEEP,frontend/src/components/voice/OperationalOrb.test.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/voice/OperationalOrb.tsx,FRONTEND / voice_pipeline,KEEP,frontend/src/components/voice/OperationalOrb.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/voice/VoiceOrb.tsx,FRONTEND / voice_pipeline,KEEP,frontend/src/components/voice/VoiceOrb.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/components/voice/VoiceStateLabel.tsx,FRONTEND / voice_pipeline,KEEP,frontend/src/components/voice/VoiceStateLabel.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/hooks/useTaskActivity.test.tsx,FRONTEND / task_management,KEEP,frontend/src/hooks/useTaskActivity.test.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/hooks/useTaskActivity.ts,FRONTEND / task_management,KEEP,frontend/src/hooks/useTaskActivity.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/hooks/useWebSocket.ts,FRONTEND / api_server,KEEP,frontend/src/hooks/useWebSocket.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/main.tsx,FRONTEND / frontend,KEEP,frontend/src/main.tsx,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/services/api.ts,FRONTEND / frontend,KEEP,frontend/src/services/api.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/services/audio/AudioInputManager.ts,FRONTEND / voice_pipeline,KEEP,frontend/src/services/audio/AudioInputManager.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/services/audio/AudioPlaybackManager.ts,FRONTEND / voice_pipeline,KEEP,frontend/src/services/audio/AudioPlaybackManager.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/services/audio/AudioWorkletCode.ts,FRONTEND / voice_pipeline,KEEP,frontend/src/services/audio/AudioWorkletCode.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/services/audio/__tests__/AudioInputManager.test.ts,FRONTEND / voice_pipeline,KEEP,frontend/src/services/audio/__tests__/AudioInputManager.test.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/services/audio/__tests__/AudioPlaybackManager.test.ts,FRONTEND / voice_pipeline,KEEP,frontend/src/services/audio/__tests__/AudioPlaybackManager.test.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/services/audio/__tests__/audioProtocol.test.ts,FRONTEND / voice_pipeline,KEEP,frontend/src/services/audio/__tests__/audioProtocol.test.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/services/audio/audioProtocol.ts,FRONTEND / voice_pipeline,KEEP,frontend/src/services/audio/audioProtocol.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/services/tauriBridge.ts,FRONTEND / frontend,KEEP,frontend/src/services/tauriBridge.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/services/websocketService.ts,FRONTEND / api_server,KEEP,frontend/src/services/websocketService.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/state/orbPresentation.test.ts,FRONTEND / testing,KEEP,frontend/src/state/orbPresentation.test.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/state/orbPresentation.ts,FRONTEND / frontend,KEEP,frontend/src/state/orbPresentation.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/styles/globals.css,FRONTEND / frontend,KEEP,frontend/src/styles/globals.css,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/types/approvals.ts,FRONTEND / security,KEEP,frontend/src/types/approvals.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/types/events.ts,FRONTEND / frontend,KEEP,frontend/src/types/events.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/types/tasks.ts,FRONTEND / task_management,KEEP,frontend/src/types/tasks.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/utils/formatters.ts,FRONTEND / frontend,KEEP,frontend/src/utils/formatters.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/src/vite-env.d.ts,FRONTEND / frontend,KEEP,frontend/src/vite-env.d.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/tailwind.config.js,FRONTEND / configuration,KEEP,frontend/tailwind.config.js,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/tsconfig.json,FRONTEND / configuration,KEEP,frontend/tsconfig.json,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/tsconfig.node.json,FRONTEND / configuration,KEEP,frontend/tsconfig.node.json,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/vite.config.ts,FRONTEND / configuration,KEEP,frontend/vite.config.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+frontend/vitest.config.ts,FRONTEND / configuration,KEEP,frontend/vitest.config.ts,,LOW,HIGH,Canonical file in appropriate layer/location
+infrastructure/__init__.py,INFRASTRUCTURE / general,DELETE_CANDIDATE,,,LOW,HIGH,Empty namespace package with no modules
+logs/logger.py,LOGGING / general,KEEP,logs/logger.py,,LOW,HIGH,Canonical file in appropriate layer/location
+main.py,ROOT / general,KEEP,main.py,,LOW,HIGH,Canonical file in appropriate layer/location
+memory/__init__.py,MEMORY_LAYER / memory,MOVE,services/memory/__init__.py,,MEDIUM,MEDIUM,Optional: align memory under services/memory/ or keep top-level memory/
+memory/embeddings/embedding_provider.py,MEMORY_LAYER / memory,MOVE,services/memory/embeddings/embedding_provider.py,,MEDIUM,MEDIUM,Optional: align memory under services/memory/ or keep top-level memory/
+memory/episodic_memory.py,MEMORY_LAYER / memory,MOVE,services/memory/episodic_memory.py,,MEDIUM,MEDIUM,Optional: align memory under services/memory/ or keep top-level memory/
+memory/layered_memory_manager.py,MEMORY_LAYER / memory,MOVE,services/memory/layered_memory_manager.py,,MEDIUM,MEDIUM,Optional: align memory under services/memory/ or keep top-level memory/
+memory/memory_layers.py,MEMORY_LAYER / memory,MOVE,services/memory/memory_layers.py,,MEDIUM,MEDIUM,Optional: align memory under services/memory/ or keep top-level memory/
+memory/memory_manager.py,MEMORY_LAYER / memory,MOVE,services/memory/memory_manager.py,,MEDIUM,MEDIUM,Optional: align memory under services/memory/ or keep top-level memory/
+memory/models.py,MEMORY_LAYER / memory,MOVE,services/memory/models.py,,MEDIUM,MEDIUM,Optional: align memory under services/memory/ or keep top-level memory/
+memory/policy/memory_policy.py,MEMORY_LAYER / memory,MOVE,services/memory/policy/memory_policy.py,,MEDIUM,MEDIUM,Optional: align memory under services/memory/ or keep top-level memory/
+memory/retrieval/hybrid_retriever.py,MEMORY_LAYER / memory,MOVE,services/memory/retrieval/hybrid_retriever.py,,MEDIUM,MEDIUM,Optional: align memory under services/memory/ or keep top-level memory/
+memory/retrieval/vector_store.py,MEMORY_LAYER / memory,MOVE,services/memory/retrieval/vector_store.py,,MEDIUM,MEDIUM,Optional: align memory under services/memory/ or keep top-level memory/
+memory/service/memory_service.py,MEMORY_LAYER / memory,MOVE,services/memory/service/memory_service.py,,MEDIUM,MEDIUM,Optional: align memory under services/memory/ or keep top-level memory/
+memory/storage/sqlite_store.py,MEMORY_LAYER / memory,MOVE,services/memory/storage/sqlite_store.py,,MEDIUM,MEDIUM,Optional: align memory under services/memory/ or keep top-level memory/
+orchestration/__init__.py,ORCHESTRATION_SUPPORT / orchestration,KEEP,orchestration/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+orchestration/aggregator.py,ORCHESTRATION_SUPPORT / orchestration,KEEP,orchestration/aggregator.py,,LOW,HIGH,Canonical file in appropriate layer/location
+orchestration/fast_path/__init__.py,ORCHESTRATION_SUPPORT / orchestration,KEEP,orchestration/fast_path/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+orchestration/fast_path/rule_engine.py,ORCHESTRATION_SUPPORT / orchestration,KEEP,orchestration/fast_path/rule_engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+orchestration/fast_path/whatsapp_normalizer.py,ORCHESTRATION_SUPPORT / whatsapp_messaging,KEEP,orchestration/fast_path/whatsapp_normalizer.py,,LOW,HIGH,Canonical file in appropriate layer/location
+orchestration/fast_path/whatsapp_parser.py,ORCHESTRATION_SUPPORT / whatsapp_messaging,KEEP,orchestration/fast_path/whatsapp_parser.py,,LOW,HIGH,Canonical file in appropriate layer/location
+orchestration/planning/__init__.py,ORCHESTRATION_SUPPORT / orchestration,KEEP,orchestration/planning/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+orchestration/planning/browser_planner.py,ORCHESTRATION_SUPPORT / browser_automation,KEEP,orchestration/planning/browser_planner.py,,LOW,HIGH,Canonical file in appropriate layer/location
+pipelines/__init__.py,PIPELINE_LAYER / general,KEEP,pipelines/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+pipelines/voice/__init__.py,PIPELINE_LAYER / voice_pipeline,KEEP,pipelines/voice/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+pipelines/voice/intentional_speech_gate.py,PIPELINE_LAYER / voice_pipeline,KEEP,pipelines/voice/intentional_speech_gate.py,,LOW,HIGH,Canonical file in appropriate layer/location
+pipelines/voice/pipeline.py,PIPELINE_LAYER / voice_pipeline,KEEP,pipelines/voice/pipeline.py,,LOW,HIGH,Canonical file in appropriate layer/location
+pipelines/voice/pipeline_factory.py,PIPELINE_LAYER / voice_pipeline,KEEP,pipelines/voice/pipeline_factory.py,,LOW,HIGH,Canonical file in appropriate layer/location
+pipelines/voice/quality_gate.py,PIPELINE_LAYER / voice_pipeline,KEEP,pipelines/voice/quality_gate.py,,LOW,HIGH,Canonical file in appropriate layer/location
+pipelines/voice/speech_input_runtime.py,PIPELINE_LAYER / voice_pipeline,KEEP,pipelines/voice/speech_input_runtime.py,,LOW,HIGH,Canonical file in appropriate layer/location
+pipelines/voice/streaming_stt_session.py,PIPELINE_LAYER / voice_pipeline,KEEP,pipelines/voice/streaming_stt_session.py,,LOW,HIGH,Canonical file in appropriate layer/location
+pipelines/voice/tts_runtime.py,PIPELINE_LAYER / voice_pipeline,KEEP,pipelines/voice/tts_runtime.py,,LOW,HIGH,Canonical file in appropriate layer/location
+pipelines/voice/voice_pipeline.py,PIPELINE_LAYER / voice_pipeline,KEEP,pipelines/voice/voice_pipeline.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/__init__.py,PROVIDER_LAYER / general,KEEP,providers/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/__init__.py,PROVIDER_LAYER / general,KEEP,providers/llm/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/adapters.py,PROVIDER_LAYER / general,KEEP,providers/llm/adapters.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/base.py,PROVIDER_LAYER / general,KEEP,providers/llm/base.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/factory.py,PROVIDER_LAYER / general,KEEP,providers/llm/factory.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/gateway.py,PROVIDER_LAYER / general,KEEP,providers/llm/gateway.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/gemini_client.py,PROVIDER_LAYER / general,KEEP,providers/llm/gemini_client.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/gemini_provider.py,PROVIDER_LAYER / general,KEEP,providers/llm/gemini_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/local_conversation_provider.py,PROVIDER_LAYER / general,KEEP,providers/llm/local_conversation_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/local_provider.py,PROVIDER_LAYER / general,KEEP,providers/llm/local_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/ollama_provider.py,PROVIDER_LAYER / general,KEEP,providers/llm/ollama_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/openai_provider.py,PROVIDER_LAYER / general,KEEP,providers/llm/openai_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/openrouter_provider.py,PROVIDER_LAYER / general,KEEP,providers/llm/openrouter_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/pydantic_ai_adapter.py,PROVIDER_LAYER / general,KEEP,providers/llm/pydantic_ai_adapter.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/llm/xai_provider.py,PROVIDER_LAYER / general,KEEP,providers/llm/xai_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/stt/__init__.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/stt/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/stt/faster_whisper.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/stt/faster_whisper.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/stt/openvino_whisper.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/stt/openvino_whisper.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/stt/streaming_stt.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/stt/streaming_stt.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/stt/stt_provider.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/stt/stt_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/tts/__init__.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/tts/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/tts/kokoro_tts.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/tts/kokoro_tts.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/vision/__init__.py,PROVIDER_LAYER / vision_ui,KEEP,providers/vision/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/vision/base_provider.py,PROVIDER_LAYER / vision_ui,KEEP,providers/vision/base_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/vision/gemini_provider.py,PROVIDER_LAYER / vision_ui,KEEP,providers/vision/gemini_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/vision/ollama_provider.py,PROVIDER_LAYER / vision_ui,KEEP,providers/vision/ollama_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/voice/__init__.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/voice/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/voice/cloud_voice.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/voice/cloud_voice.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/voice/local_voice.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/voice/local_voice.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/voice/sarvam_voice.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/voice/sarvam_voice.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/wakeword/__init__.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/wakeword/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/wakeword/base.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/wakeword/base.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/wakeword/detector.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/wakeword/detector.py,,LOW,HIGH,Canonical file in appropriate layer/location
+providers/wakeword/openwakeword_provider.py,PROVIDER_LAYER / voice_pipeline,KEEP,providers/wakeword/openwakeword_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+pytest.ini,ROOT / testing,KEEP,pytest.ini,,LOW,HIGH,Canonical file in appropriate layer/location
+requirements.txt,ROOT / general,KEEP,requirements.txt,,LOW,HIGH,Canonical file in appropriate layer/location
+scratch/phase8/baseline-collection-errors.txt,SCRATCH_ARTIFACT / general,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase8/benchmark.json,SCRATCH_ARTIFACT / general,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase8/broad-failing-nodes.txt,SCRATCH_ARTIFACT / general,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase8/phase9-callers.txt,SCRATCH_ARTIFACT / general,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/edit_lifecycle.py,SCRATCH_ARTIFACT / general,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/edit_planner.py,SCRATCH_ARTIFACT / agent_framework,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/edit_recovery.py,SCRATCH_ARTIFACT / general,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/orb-reduced-motion.png,SCRATCH_ARTIFACT / general,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig0/Calculator.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig0/calls.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig0/config/apps.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig0/config/config_schema.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig0/config/models_config.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig0/config/settings.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig0/ready,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig0/result.json,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig1/Calculator.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig1/calls.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig1/config/apps.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig1/config/config_schema.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig1/config/models_config.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig1/config/settings.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig1/ready,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig1/result.json,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig2/config/apps.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig2/config/config_schema.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig2/config/models_config.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig2/config/settings.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig2/ready,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig2/result.json,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig3/Calculator.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig3/calls.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig3/config/apps.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig3/config/config_schema.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig3/config/models_config.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig3/config/settings.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig3/ready,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig3/result.json,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig4/Calculator.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig4/calls.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig4/config/apps.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig4/config/config_schema.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig4/config/models_config.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig4/config/settings.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig4/ready,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig4/result.json,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig5/Calculator.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig5/calls.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig5/config/apps.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig5/config/config_schema.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig5/config/models_config.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig5/config/settings.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig5/ready,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_orig5/result.json,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-final/test_backend_kill_restart_origcurrent,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig0/Calculator.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig0/calls.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig0/config/apps.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig0/config/config_schema.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig0/config/models_config.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig0/config/settings.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig0/ready,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig0/result.json,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig1/config/apps.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig1/config/config_schema.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig1/config/models_config.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig1/config/settings.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig1/ready,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig1/result.json,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig2/Calculator.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig2/calls.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig2/config/apps.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig2/config/config_schema.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig2/config/models_config.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig2/config/settings.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig2/ready,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig2/result.json,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig3/Calculator.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig3/calls.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig3/config/apps.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig3/config/config_schema.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig3/config/models_config.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig3/config/settings.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig3/ready,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_orig3/result.json,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-fixed/test_backend_kill_restart_origcurrent,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-probe/test_backend_kill_restart_orig0/Calculator.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-probe/test_backend_kill_restart_orig0/calls.txt,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-probe/test_backend_kill_restart_orig0/config/apps.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-probe/test_backend_kill_restart_orig0/config/config_schema.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-probe/test_backend_kill_restart_orig0/config/models_config.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-probe/test_backend_kill_restart_orig0/config/settings.json,SCRATCH_ARTIFACT / configuration,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-probe/test_backend_kill_restart_orig0/ready,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-probe/test_backend_kill_restart_orig0/result.json,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-probe/test_backend_kill_restart_orig1/ready,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-probe/test_backend_kill_restart_orig1/result.json,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/recovery-probe/test_backend_kill_restart_origcurrent,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/phase9/state-and-dispatch-callers.txt,SCRATCH_ARTIFACT / general,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/run_chrome_cdp.py,SCRATCH_ARTIFACT / general,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/run_production_smoke_test.py,SCRATCH_ARTIFACT / testing,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/smoke_test_real_browser.py,SCRATCH_ARTIFACT / browser_automation,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scratch/test_browser_open_smoke.py,SCRATCH_ARTIFACT / browser_automation,ARCHIVE_CANDIDATE,,,LOW,HIGH,Scratch/historical phase artifact; archive outside active source tree
+scripts/benchmark_phase8.py,DEVELOPMENT_TOOLING / general,REVIEW_REQUIRED,scripts/benchmark_phase8.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/benchmark_whisper_openvino.py,DEVELOPMENT_TOOLING / general,REVIEW_REQUIRED,scripts/benchmark_whisper_openvino.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/diagnose_openvino_npu.py,DEVELOPMENT_TOOLING / general,REVIEW_REQUIRED,scripts/diagnose_openvino_npu.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/openvino_hardware_smoke_test.py,DEVELOPMENT_TOOLING / testing,REVIEW_REQUIRED,scripts/openvino_hardware_smoke_test.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/phase_c_compound_smoke_test.py,DEVELOPMENT_TOOLING / testing,REVIEW_REQUIRED,scripts/phase_c_compound_smoke_test.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/physical_phase3_validation.py,DEVELOPMENT_TOOLING / general,REVIEW_REQUIRED,scripts/physical_phase3_validation.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/runtime_hardening_smoke_test.py,DEVELOPMENT_TOOLING / testing,REVIEW_REQUIRED,scripts/runtime_hardening_smoke_test.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/smoke_test_deterministic_g2.py,DEVELOPMENT_TOOLING / testing,REVIEW_REQUIRED,scripts/smoke_test_deterministic_g2.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/smoke_test_g1_bounded_conversation.py,DEVELOPMENT_TOOLING / testing,REVIEW_REQUIRED,scripts/smoke_test_g1_bounded_conversation.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/smoke_test_g2_canonical_open_app.py,DEVELOPMENT_TOOLING / testing,REVIEW_REQUIRED,scripts/smoke_test_g2_canonical_open_app.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/smoke_test_g5_runtime.py,DEVELOPMENT_TOOLING / testing,REVIEW_REQUIRED,scripts/smoke_test_g5_runtime.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/smoke_test_g6_waiting_timeout.py,DEVELOPMENT_TOOLING / testing,REVIEW_REQUIRED,scripts/smoke_test_g6_waiting_timeout.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/smoke_test_hardware_spotify_real.py,DEVELOPMENT_TOOLING / spotify_playback,REVIEW_REQUIRED,scripts/smoke_test_hardware_spotify_real.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/smoke_test_native_apps.py,DEVELOPMENT_TOOLING / testing,REVIEW_REQUIRED,scripts/smoke_test_native_apps.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/smoke_test_production_main_pipeline.py,DEVELOPMENT_TOOLING / testing,REVIEW_REQUIRED,scripts/smoke_test_production_main_pipeline.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/smoke_test_reliability_phase.py,DEVELOPMENT_TOOLING / testing,REVIEW_REQUIRED,scripts/smoke_test_reliability_phase.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/smoke_test_waiting_for_user_phase13.py,DEVELOPMENT_TOOLING / testing,REVIEW_REQUIRED,scripts/smoke_test_waiting_for_user_phase13.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/start_chrome_cdp.bat,DEVELOPMENT_TOOLING / general,REVIEW_REQUIRED,scripts/start_chrome_cdp.bat,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/start_chrome_cdp.py,DEVELOPMENT_TOOLING / general,REVIEW_REQUIRED,scripts/start_chrome_cdp.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/validate_execution_routing_runtime.py,DEVELOPMENT_TOOLING / general,REVIEW_REQUIRED,scripts/validate_execution_routing_runtime.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/validate_openvino_npu_cache.py,DEVELOPMENT_TOOLING / general,REVIEW_REQUIRED,scripts/validate_openvino_npu_cache.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/validate_phase_a_runtime.py,DEVELOPMENT_TOOLING / general,REVIEW_REQUIRED,scripts/validate_phase_a_runtime.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/validate_task_ownership_runtime.py,DEVELOPMENT_TOOLING / task_management,REVIEW_REQUIRED,scripts/validate_task_ownership_runtime.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/verify_execution_flow_smoke.py,DEVELOPMENT_TOOLING / general,REVIEW_REQUIRED,scripts/verify_execution_flow_smoke.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/verify_real_hardware_result_types.py,DEVELOPMENT_TOOLING / general,REVIEW_REQUIRED,scripts/verify_real_hardware_result_types.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/verify_real_hardware_transport.py,DEVELOPMENT_TOOLING / general,REVIEW_REQUIRED,scripts/verify_real_hardware_transport.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+scripts/verify_spotify_acceptance_real.py,DEVELOPMENT_TOOLING / spotify_playback,REVIEW_REQUIRED,scripts/verify_spotify_acceptance_real.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+security/__init__.py,SECURITY_LAYER / security,KEEP,security/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+security/approval_manager.py,SECURITY_LAYER / security,KEEP,security/approval_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+security/audit_ledger.py,SECURITY_LAYER / security,KEEP,security/audit_ledger.py,,LOW,HIGH,Canonical file in appropriate layer/location
+security/capability.py,SECURITY_LAYER / security,KEEP,security/capability.py,,LOW,HIGH,Canonical file in appropriate layer/location
+security/filesystem_policy.py,SECURITY_LAYER / security,KEEP,security/filesystem_policy.py,,LOW,HIGH,Canonical file in appropriate layer/location
+security/log_redaction.py,SECURITY_LAYER / security,KEEP,security/log_redaction.py,,LOW,HIGH,Canonical file in appropriate layer/location
+security/permission_manager.py,SECURITY_LAYER / security,REVIEW_REQUIRED,security/permission_manager.py,security/approval_manager.py,MEDIUM,MEDIUM,Legacy PermissionManager used by ActionExecutor; reconcile with ApprovalManager
+server/__init__.py,API_LAYER / api_server,KEEP,server/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+server/app.py,API_LAYER / api_server,KEEP,server/app.py,,LOW,HIGH,Canonical file in appropriate layer/location
+server/audio_ingress.py,API_LAYER / voice_pipeline,KEEP,server/audio_ingress.py,,LOW,HIGH,Canonical file in appropriate layer/location
+server/auth.py,API_LAYER / api_server,KEEP,server/auth.py,,LOW,HIGH,Canonical file in appropriate layer/location
+server/lifecycle.py,API_LAYER / api_server,KEEP,server/lifecycle.py,,LOW,HIGH,Canonical file in appropriate layer/location
+server/router.py,API_LAYER / api_server,KEEP,server/router.py,,LOW,HIGH,Canonical file in appropriate layer/location
+server/schemas.py,API_LAYER / api_server,KEEP,server/schemas.py,,LOW,HIGH,Canonical file in appropriate layer/location
+server/task_presentation.py,API_LAYER / task_management,KEEP,server/task_presentation.py,,LOW,HIGH,Canonical file in appropriate layer/location
+server/ws.py,API_LAYER / api_server,KEEP,server/ws.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/__init__.py,SERVICE_LAYER / general,KEEP,services/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/action_executor.py,SERVICE_LAYER / general,REVIEW_REQUIRED,,execution/tools/calling_layer.py,MEDIUM,HIGH,Legacy V1 ActionExecutor instantiated by AssistantManager.__init__ (L25); overlaps ToolCallingLayer
+services/assistant_manager.py,SERVICE_LAYER / general,REFACTOR,services/startup/assistant_startup.py,,HIGH,HIGH,"Split 1,013 LOC God class into startup coordinator + voice services"
+services/audio/__init__.py,SERVICE_LAYER / voice_pipeline,KEEP,services/audio/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/audio/audio_input.py,SERVICE_LAYER / voice_pipeline,KEEP,services/audio/audio_input.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/audio/audio_input_runtime.py,SERVICE_LAYER / voice_pipeline,KEEP,services/audio/audio_input_runtime.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/audio/audio_lock.py,SERVICE_LAYER / voice_pipeline,KEEP,services/audio/audio_lock.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/audio/audio_output.py,SERVICE_LAYER / voice_pipeline,KEEP,services/audio/audio_output.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/audio/audio_protocol.py,SERVICE_LAYER / voice_pipeline,KEEP,services/audio/audio_protocol.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/audio/audio_runtime.py,SERVICE_LAYER / voice_pipeline,KEEP,services/audio/audio_runtime.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/audio/audio_utils.py,SERVICE_LAYER / voice_pipeline,KEEP,services/audio/audio_utils.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/audio/input_event.py,SERVICE_LAYER / voice_pipeline,KEEP,services/audio/input_event.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/audio/pyaudio_compat.py,SERVICE_LAYER / voice_pipeline,KEEP,services/audio/pyaudio_compat.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/audio/speech_worker.py,SERVICE_LAYER / voice_pipeline,KEEP,services/audio/speech_worker.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/audio/vad.py,SERVICE_LAYER / voice_pipeline,KEEP,services/audio/vad.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/config_manager.py,SERVICE_LAYER / configuration,KEEP,services/config_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/context_collector.py,SERVICE_LAYER / general,KEEP,services/context_collector.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/greeting_engine.py,SERVICE_LAYER / general,KEEP,services/greeting_engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/interrupt_router.py,SERVICE_LAYER / general,KEEP,services/interrupt_router.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/proactive_suggestion_engine.py,SERVICE_LAYER / general,KEEP,services/proactive_suggestion_engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/project_tracker.py,SERVICE_LAYER / general,KEEP,services/project_tracker.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/screen_capture_service.py,SERVICE_LAYER / vision_ui,KEEP,services/screen_capture_service.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/session_summary_engine.py,SERVICE_LAYER / general,KEEP,services/session_summary_engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/speech_service.py,SERVICE_LAYER / general,KEEP,services/speech_service.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/tts_service.py,SERVICE_LAYER / voice_pipeline,KEEP,services/tts_service.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/vision/__init__.py,SERVICE_LAYER / vision_ui,KEEP,services/vision/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/vision/ambiguity_resolver.py,SERVICE_LAYER / vision_ui,KEEP,services/vision/ambiguity_resolver.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/vision/coordinate_mapper.py,SERVICE_LAYER / vision_ui,KEEP,services/vision/coordinate_mapper.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/vision/object_cache.py,SERVICE_LAYER / vision_ui,KEEP,services/vision/object_cache.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/vision/ranking_engine.py,SERVICE_LAYER / vision_ui,KEEP,services/vision/ranking_engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/vision/scene_tracker.py,SERVICE_LAYER / vision_ui,KEEP,services/vision/scene_tracker.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/vision/screen_capture.py,SERVICE_LAYER / vision_ui,KEEP,services/vision/screen_capture.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/vision/spatial_reasoner.py,SERVICE_LAYER / vision_ui,KEEP,services/vision/spatial_reasoner.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/vision/ui_grounding.py,SERVICE_LAYER / vision_ui,KEEP,services/vision/ui_grounding.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/vision/vision_actions.py,SERVICE_LAYER / vision_ui,KEEP,services/vision/vision_actions.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/voice/__init__.py,SERVICE_LAYER / voice_pipeline,KEEP,services/voice/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/voice/conversation_session.py,SERVICE_LAYER / voice_pipeline,KEEP,services/voice/conversation_session.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/voice/events.py,SERVICE_LAYER / voice_pipeline,KEEP,services/voice/events.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/voice/listen.py,SERVICE_LAYER / voice_pipeline,KEEP,services/voice/listen.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/voice/local_conversation_runtime.py,SERVICE_LAYER / voice_pipeline,KEEP,services/voice/local_conversation_runtime.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/voice/runtime_state.py,SERVICE_LAYER / voice_pipeline,KEEP,services/voice/runtime_state.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/voice/speak.py,SERVICE_LAYER / voice_pipeline,KEEP,services/voice/speak.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/voice/voice_session_manager.py,SERVICE_LAYER / voice_pipeline,KEEP,services/voice/voice_session_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/wake_word_service.py,SERVICE_LAYER / voice_pipeline,KEEP,services/wake_word_service.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/wakeword/__init__.py,SERVICE_LAYER / voice_pipeline,KEEP,services/wakeword/__init__.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/wakeword/diagnostics.py,SERVICE_LAYER / voice_pipeline,KEEP,services/wakeword/diagnostics.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/wakeword/engine.py,SERVICE_LAYER / voice_pipeline,KEEP,services/wakeword/engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/wakeword/speaker_verifier.py,SERVICE_LAYER / voice_pipeline,KEEP,services/wakeword/speaker_verifier.py,,LOW,HIGH,Canonical file in appropriate layer/location
+services/wakeword/supervisor.py,SERVICE_LAYER / voice_pipeline,KEEP,services/wakeword/supervisor.py,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/Cargo.lock,FRONTEND_NATIVE / frontend,KEEP,src-tauri/Cargo.lock,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/Cargo.toml,FRONTEND_NATIVE / frontend,KEEP,src-tauri/Cargo.toml,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/build.rs,FRONTEND_NATIVE / frontend,KEEP,src-tauri/build.rs,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/capabilities/default.json,FRONTEND_NATIVE / frontend,KEEP,src-tauri/capabilities/default.json,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/gen/schemas/acl-manifests.json,FRONTEND_NATIVE / frontend,KEEP,src-tauri/gen/schemas/acl-manifests.json,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/gen/schemas/capabilities.json,FRONTEND_NATIVE / frontend,KEEP,src-tauri/gen/schemas/capabilities.json,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/gen/schemas/desktop-schema.json,FRONTEND_NATIVE / frontend,KEEP,src-tauri/gen/schemas/desktop-schema.json,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/gen/schemas/windows-schema.json,FRONTEND_NATIVE / frontend,KEEP,src-tauri/gen/schemas/windows-schema.json,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/128x128.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/128x128.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/128x128@2x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/128x128@2x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/32x32.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/32x32.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/64x64.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/64x64.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/Square107x107Logo.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/Square107x107Logo.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/Square142x142Logo.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/Square142x142Logo.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/Square150x150Logo.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/Square150x150Logo.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/Square284x284Logo.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/Square284x284Logo.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/Square30x30Logo.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/Square30x30Logo.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/Square310x310Logo.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/Square310x310Logo.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/Square44x44Logo.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/Square44x44Logo.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/Square71x71Logo.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/Square71x71Logo.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/Square89x89Logo.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/Square89x89Logo.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/StoreLogo.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/StoreLogo.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-hdpi/ic_launcher.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-hdpi/ic_launcher.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-hdpi/ic_launcher_foreground.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-hdpi/ic_launcher_foreground.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-hdpi/ic_launcher_round.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-hdpi/ic_launcher_round.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-mdpi/ic_launcher.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-mdpi/ic_launcher.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-mdpi/ic_launcher_foreground.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-mdpi/ic_launcher_foreground.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-mdpi/ic_launcher_round.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-mdpi/ic_launcher_round.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-xhdpi/ic_launcher.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-xhdpi/ic_launcher.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-xhdpi/ic_launcher_foreground.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-xhdpi/ic_launcher_foreground.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-xhdpi/ic_launcher_round.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-xhdpi/ic_launcher_round.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-xxhdpi/ic_launcher.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-xxhdpi/ic_launcher.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-xxhdpi/ic_launcher_foreground.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-xxhdpi/ic_launcher_foreground.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-xxhdpi/ic_launcher_round.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-xxhdpi/ic_launcher_round.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher_foreground.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher_foreground.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher_round.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher_round.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/icon.icns,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/icon.icns,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/icon.ico,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/icon.ico,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/icon.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/icon.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-20x20@1x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-20x20@1x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-20x20@2x-1.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-20x20@2x-1.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-20x20@2x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-20x20@2x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-20x20@3x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-20x20@3x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-29x29@1x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-29x29@1x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-29x29@2x-1.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-29x29@2x-1.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-29x29@2x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-29x29@2x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-29x29@3x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-29x29@3x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-40x40@1x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-40x40@1x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-40x40@2x-1.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-40x40@2x-1.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-40x40@2x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-40x40@2x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-40x40@3x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-40x40@3x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-512@2x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-512@2x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-60x60@2x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-60x60@2x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-60x60@3x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-60x60@3x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-76x76@1x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-76x76@1x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-76x76@2x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-76x76@2x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/icons/ios/AppIcon-83.5x83.5@2x.png,FRONTEND_NATIVE / frontend,KEEP,src-tauri/icons/ios/AppIcon-83.5x83.5@2x.png,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/src/backend.rs,FRONTEND_NATIVE / frontend,KEEP,src-tauri/src/backend.rs,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/src/commands/dialog.rs,FRONTEND_NATIVE / frontend,KEEP,src-tauri/src/commands/dialog.rs,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/src/commands/mod.rs,FRONTEND_NATIVE / frontend,KEEP,src-tauri/src/commands/mod.rs,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/src/lib.rs,FRONTEND_NATIVE / frontend,KEEP,src-tauri/src/lib.rs,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/src/main.rs,FRONTEND_NATIVE / frontend,KEEP,src-tauri/src/main.rs,,LOW,HIGH,Canonical file in appropriate layer/location
+src-tauri/tauri.conf.json,FRONTEND_NATIVE / frontend,KEEP,src-tauri/tauri.conf.json,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_agent_harness.py,TEST / agent_framework,KEEP,tests/architecture/test_agent_harness.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_architecture_rules.py,TEST / testing,KEEP,tests/architecture/test_architecture_rules.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_canonical_task_state.py,TEST / task_management,KEEP,tests/architecture/test_canonical_task_state.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_context_and_prompt_builder.py,TEST / testing,KEEP,tests/architecture/test_context_and_prompt_builder.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_contract_integrity.py,TEST / contracts,KEEP,tests/architecture/test_contract_integrity.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_control_plane_fixes.py,TEST / testing,KEEP,tests/architecture/test_control_plane_fixes.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_conversation_task_arbitration.py,TEST / task_management,KEEP,tests/architecture/test_conversation_task_arbitration.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_conversation_task_router.py,TEST / task_management,KEEP,tests/architecture/test_conversation_task_router.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_deterministic_app_execution.py,TEST / testing,KEEP,tests/architecture/test_deterministic_app_execution.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_executive_agent_boundary.py,TEST / agent_framework,KEEP,tests/architecture/test_executive_agent_boundary.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_g1_bounded_conversation_context.py,TEST / testing,KEEP,tests/architecture/test_g1_bounded_conversation_context.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_g5_mock_browser_removal.py,TEST / browser_automation,KEEP,tests/architecture/test_g5_mock_browser_removal.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_g6_waiting_for_user_timeout.py,TEST / testing,KEEP,tests/architecture/test_g6_waiting_for_user_timeout.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_hardened_browser_execution.py,TEST / browser_automation,KEEP,tests/architecture/test_hardened_browser_execution.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_hardened_tool_execution.py,TEST / testing,KEEP,tests/architecture/test_hardened_tool_execution.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_layered_memory_architecture.py,TEST / memory,KEEP,tests/architecture/test_layered_memory_architecture.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_long_running_tasks.py,TEST / task_management,KEEP,tests/architecture/test_long_running_tasks.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_memory_architecture.py,TEST / memory,KEEP,tests/architecture/test_memory_architecture.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_multi_level_decision_routing.py,TEST / testing,KEEP,tests/architecture/test_multi_level_decision_routing.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_production_integration_spotify_whatsapp.py,TEST / whatsapp_messaging,KEEP,tests/architecture/test_production_integration_spotify_whatsapp.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_spotify_driver_boundary.py,TEST / spotify_playback,KEEP,tests/architecture/test_spotify_driver_boundary.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_unified_execution_authority.py,TEST / testing,KEEP,tests/architecture/test_unified_execution_authority.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/architecture/test_waiting_for_user_hardening.py,TEST / testing,KEEP,tests/architecture/test_waiting_for_user_hardening.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/capabilities/test_capability_registry.py,TEST / security,KEEP,tests/capabilities/test_capability_registry.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/conftest.py,TEST / testing,KEEP,tests/conftest.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/contracts/test_action_result.py,TEST / contracts,KEEP,tests/contracts/test_action_result.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/contracts/test_agent_contracts.py,TEST / contracts,KEEP,tests/contracts/test_agent_contracts.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/contracts/test_phase9b_dependencies_and_contracts.py,TEST / contracts,KEEP,tests/contracts/test_phase9b_dependencies_and_contracts.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/contracts/test_phase9b_state_contracts.py,TEST / contracts,KEEP,tests/contracts/test_phase9b_state_contracts.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/contracts/test_task_state_invariants.py,TEST / task_management,KEEP,tests/contracts/test_task_state_invariants.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/contracts/test_tool_contracts.py,TEST / contracts,KEEP,tests/contracts/test_tool_contracts.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/contracts/test_versioned_agent_contracts.py,TEST / contracts,KEEP,tests/contracts/test_versioned_agent_contracts.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_agent_pool_architecture.py,TEST / testing,KEEP,tests/core/test_agent_pool_architecture.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_coordinator_and_delegation.py,TEST / orchestration,KEEP,tests/core/test_coordinator_and_delegation.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_declarative_skills_and_policies.py,TEST / testing,KEEP,tests/core/test_declarative_skills_and_policies.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_deterministic_routing.py,TEST / testing,KEEP,tests/core/test_deterministic_routing.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_lifecycle_manager.py,TEST / testing,KEEP,tests/core/test_lifecycle_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_orchestrator.py,TEST / orchestration,KEEP,tests/core/test_orchestrator.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_phase1a_canonical_session.py,TEST / testing,KEEP,tests/core/test_phase1a_canonical_session.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_phase2a5_context_engineering.py,TEST / testing,KEEP,tests/core/test_phase2a5_context_engineering.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_phase2a_layer1_intent_router.py,TEST / testing,KEEP,tests/core/test_phase2a_layer1_intent_router.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_phase2c_canonical_routing.py,TEST / testing,KEEP,tests/core/test_phase2c_canonical_routing.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_phase2d_local_conversation_model.py,TEST / testing,KEEP,tests/core/test_phase2d_local_conversation_model.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_phase3_2_laya_intent_engine.py,TEST / testing,KEEP,tests/core/test_phase3_2_laya_intent_engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_phase3_2_reliability_hardening.py,TEST / testing,KEEP,tests/core/test_phase3_2_reliability_hardening.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_phase3_barge_in.py,TEST / testing,KEEP,tests/core/test_phase3_barge_in.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_r2_session_context_hardening.py,TEST / testing,KEEP,tests/core/test_r2_session_context_hardening.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_session_manager.py,TEST / testing,KEEP,tests/core/test_session_manager.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_task_context.py,TEST / task_management,KEEP,tests/core/test_task_context.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_task_scheduler.py,TEST / task_scheduling,KEEP,tests/core/test_task_scheduler.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/core/test_task_state_store_ownership.py,TEST / task_management,KEEP,tests/core/test_task_state_store_ownership.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/database/test_database_isolation.py,TEST / testing,KEEP,tests/database/test_database_isolation.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/e2e/test_agent_activity_task_ux.py,TEST / task_management,KEEP,tests/e2e/test_agent_activity_task_ux.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/e2e/test_desktop_native_e2e.py,TEST / testing,KEEP,tests/e2e/test_desktop_native_e2e.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/e2e/test_migrated_system_e2e.py,TEST / testing,KEEP,tests/e2e/test_migrated_system_e2e.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_authoritative_dom_first_browser.py,TEST / browser_automation,KEEP,tests/execution/test_authoritative_dom_first_browser.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_browser_decision_loop.py,TEST / browser_automation,KEEP,tests/execution/test_browser_decision_loop.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_browser_session_ownership.py,TEST / browser_automation,KEEP,tests/execution/test_browser_session_ownership.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_bus_search_authoritative.py,TEST / testing,KEEP,tests/execution/test_bus_search_authoritative.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_context_aware_browser_automation.py,TEST / browser_automation,KEEP,tests/execution/test_context_aware_browser_automation.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_desktop_drivers.py,TEST / testing,KEEP,tests/execution/test_desktop_drivers.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_executor_agent.py,TEST / testing,KEEP,tests/execution/test_executor_agent.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_generic_browser_automation.py,TEST / browser_automation,KEEP,tests/execution/test_generic_browser_automation.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_hardened_browser_architecture.py,TEST / browser_automation,KEEP,tests/execution/test_hardened_browser_architecture.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_orb_projection.py,TEST / testing,KEEP,tests/execution/test_orb_projection.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_orchestrator_phase7.py,TEST / orchestration,KEEP,tests/execution/test_orchestrator_phase7.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_orchestrator_verification_gate.py,TEST / orchestration,KEEP,tests/execution/test_orchestrator_verification_gate.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_permissions_shadow_mode.py,TEST / security,KEEP,tests/execution/test_permissions_shadow_mode.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_phase8_http_integration.py,TEST / testing,KEEP,tests/execution/test_phase8_http_integration.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_phase8_process_recovery.py,TEST / testing,KEEP,tests/execution/test_phase8_process_recovery.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_phase8_reliability.py,TEST / testing,KEEP,tests/execution/test_phase8_reliability.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_phase9_execution_chain.py,TEST / testing,KEEP,tests/execution/test_phase9_execution_chain.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_phase9_lifecycle.py,TEST / testing,KEEP,tests/execution/test_phase9_lifecycle.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_phase9_recovery.py,TEST / testing,KEEP,tests/execution/test_phase9_recovery.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_phase9_routing.py,TEST / testing,KEEP,tests/execution/test_phase9_routing.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_phase9c_convergence_and_cancellation.py,TEST / testing,KEEP,tests/execution/test_phase9c_convergence_and_cancellation.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_phase9d_approval_lifecycle.py,TEST / security,KEEP,tests/execution/test_phase9d_approval_lifecycle.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_platform_discovery.py,TEST / testing,KEEP,tests/execution/test_platform_discovery.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_production_browser_routing.py,TEST / browser_automation,KEEP,tests/execution/test_production_browser_routing.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_recovery_invalid_admission.py,TEST / testing,KEEP,tests/execution/test_recovery_invalid_admission.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_safe_execution_boundary.py,TEST / testing,KEEP,tests/execution/test_safe_execution_boundary.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_verifier_agent_phase6.py,TEST / testing,KEEP,tests/execution/test_verifier_agent_phase6.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_verifier_hardening.py,TEST / testing,KEEP,tests/execution/test_verifier_hardening.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/execution/test_whatsapp_resolution_remediation.py,TEST / whatsapp_messaging,KEEP,tests/execution/test_whatsapp_resolution_remediation.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/hardening/test_ambiguous_contact_resumption.py,TEST / testing,KEEP,tests/hardening/test_ambiguous_contact_resumption.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/hardening/test_g7_failure_classification.py,TEST / testing,KEEP,tests/hardening/test_g7_failure_classification.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/hardening/test_g8_memory_context_bounds.py,TEST / memory,KEEP,tests/hardening/test_g8_memory_context_bounds.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/hardening/test_oct13_defect_regressions.py,TEST / testing,KEEP,tests/hardening/test_oct13_defect_regressions.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/hardening/test_orchestration_hardening.py,TEST / orchestration,KEEP,tests/hardening/test_orchestration_hardening.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/hardening/test_pending_interaction_routing.py,TEST / testing,KEEP,tests/hardening/test_pending_interaction_routing.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/hardening/test_runtime_hardening.py,TEST / testing,KEEP,tests/hardening/test_runtime_hardening.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/hardening/test_spotify_selection_contract.py,TEST / spotify_playback,KEEP,tests/hardening/test_spotify_selection_contract.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/hardening/test_whatsapp_confirmation_resumption.py,TEST / whatsapp_messaging,KEEP,tests/hardening/test_whatsapp_confirmation_resumption.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/hardening/test_whatsapp_recipient_resolver.py,TEST / whatsapp_messaging,KEEP,tests/hardening/test_whatsapp_recipient_resolver.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/laya_intent_smoke.py,TEST / testing,KEEP,tests/laya_intent_smoke.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/memory/benchmarks/benchmark_vector_retrieval.py,TEST / memory,KEEP,tests/memory/benchmarks/benchmark_vector_retrieval.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/memory/embeddings/test_embedding_provider.py,TEST / memory,KEEP,tests/memory/embeddings/test_embedding_provider.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/memory/integration/test_memory_failure_injection.py,TEST / memory,KEEP,tests/memory/integration/test_memory_failure_injection.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/memory/integration/test_memory_scenarios.py,TEST / memory,KEEP,tests/memory/integration/test_memory_scenarios.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/memory/integration/test_memory_service.py,TEST / memory,KEEP,tests/memory/integration/test_memory_service.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/memory/policy/test_memory_policy.py,TEST / memory,KEEP,tests/memory/policy/test_memory_policy.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/memory/retrieval/test_hybrid_retriever.py,TEST / memory,KEEP,tests/memory/retrieval/test_hybrid_retriever.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/memory/retrieval/test_retrieval_quality.py,TEST / memory,KEEP,tests/memory/retrieval/test_retrieval_quality.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/memory/retrieval/test_vector_store.py,TEST / memory,KEEP,tests/memory/retrieval/test_vector_store.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/memory/storage/test_sqlite_store.py,TEST / memory,KEEP,tests/memory/storage/test_sqlite_store.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/offline_laya_smoke.py,TEST / testing,KEEP,tests/offline_laya_smoke.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/orchestration/test_clarification.py,TEST / orchestration,KEEP,tests/orchestration/test_clarification.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/orchestration/test_deterministic_latency.py,TEST / orchestration,KEEP,tests/orchestration/test_deterministic_latency.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/orchestration/test_fast_router.py,TEST / orchestration,KEEP,tests/orchestration/test_fast_router.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/orchestration/test_llm_router.py,TEST / orchestration,KEEP,tests/orchestration/test_llm_router.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/orchestration/test_phase_c_orchestration.py,TEST / orchestration,KEEP,tests/orchestration/test_phase_c_orchestration.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/orchestration/test_rule_engine.py,TEST / orchestration,KEEP,tests/orchestration/test_rule_engine.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/packaging/test_production_packaging.py,TEST / testing,KEEP,tests/packaging/test_production_packaging.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/pipelines/test_unified_input_pipeline.py,TEST / testing,KEEP,tests/pipelines/test_unified_input_pipeline.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/planning/test_planner_boundary_enforcement.py,TEST / agent_framework,KEEP,tests/planning/test_planner_boundary_enforcement.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/planning/test_planner_reliability.py,TEST / agent_framework,KEEP,tests/planning/test_planner_reliability.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/planning/test_pydantic_ai_planner.py,TEST / agent_framework,KEEP,tests/planning/test_pydantic_ai_planner.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/providers/test_llm_gateway.py,TEST / testing,KEEP,tests/providers/test_llm_gateway.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/providers/test_llm_gateway_failover.py,TEST / testing,KEEP,tests/providers/test_llm_gateway_failover.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/providers/test_openwakeword_stabilization.py,TEST / voice_pipeline,KEEP,tests/providers/test_openwakeword_stabilization.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/routing/test_main_agent_chat_fast_path.py,TEST / testing,KEEP,tests/routing/test_main_agent_chat_fast_path.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/routing/test_main_agent_intent.py,TEST / testing,KEEP,tests/routing/test_main_agent_intent.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/routing/test_main_agent_reliability.py,TEST / testing,KEEP,tests/routing/test_main_agent_reliability.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/routing/test_main_agent_task_control.py,TEST / task_management,KEEP,tests/routing/test_main_agent_task_control.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/routing/test_main_agent_voice_text_parity.py,TEST / voice_pipeline,KEEP,tests/routing/test_main_agent_voice_text_parity.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/runtime/test_e2e_scenarios.py,TEST / testing,KEEP,tests/runtime/test_e2e_scenarios.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/runtime/test_r1_runtime_smoke.py,TEST / testing,KEEP,tests/runtime/test_r1_runtime_smoke.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/runtime/test_runtime_startup.py,TEST / testing,KEEP,tests/runtime/test_runtime_startup.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/runtime/test_server_fresh_startup.py,TEST / api_server,KEEP,tests/runtime/test_server_fresh_startup.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/runtime/test_server_readiness.py,TEST / api_server,KEEP,tests/runtime/test_server_readiness.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/security/test_filesystem_permission_enforcement.py,TEST / security,KEEP,tests/security/test_filesystem_permission_enforcement.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/security/test_human_in_the_loop_approvals.py,TEST / security,KEEP,tests/security/test_human_in_the_loop_approvals.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/security/test_phase9b_fail_closed_execution.py,TEST / security,KEEP,tests/security/test_phase9b_fail_closed_execution.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/security/test_phase9b_input_trust_and_privacy.py,TEST / security,KEEP,tests/security/test_phase9b_input_trust_and_privacy.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/security/test_phase9c_security_verification.py,TEST / security,KEEP,tests/security/test_phase9c_security_verification.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/security/test_sandbox_and_filesystem.py,TEST / security,KEEP,tests/security/test_sandbox_and_filesystem.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/security/test_sanitization_and_safety.py,TEST / security,KEEP,tests/security/test_sanitization_and_safety.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/security/test_trusted_approvals_slice1.py,TEST / security,KEEP,tests/security/test_trusted_approvals_slice1.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/security/test_trusted_approvals_slice2.py,TEST / security,KEEP,tests/security/test_trusted_approvals_slice2.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/security/test_trusted_approvals_subphase_b.py,TEST / security,KEEP,tests/security/test_trusted_approvals_subphase_b.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/server/test_audio_ingress.py,TEST / voice_pipeline,KEEP,tests/server/test_audio_ingress.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/server/test_authoritative_endpoints.py,TEST / api_server,KEEP,tests/server/test_authoritative_endpoints.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/server/test_fastapi_server.py,TEST / api_server,KEEP,tests/server/test_fastapi_server.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/server/test_task_ux_endpoints.py,TEST / task_management,KEEP,tests/server/test_task_ux_endpoints.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/server/test_websocket_bridge.py,TEST / api_server,KEEP,tests/server/test_websocket_bridge.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/server/test_websocket_stabilization.py,TEST / api_server,KEEP,tests/server/test_websocket_stabilization.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/services/test_audio_hardware_ownership.py,TEST / voice_pipeline,KEEP,tests/services/test_audio_hardware_ownership.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/services/test_audio_service.py,TEST / voice_pipeline,KEEP,tests/services/test_audio_service.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/services/test_frontend_audio_architecture.py,TEST / voice_pipeline,KEEP,tests/services/test_frontend_audio_architecture.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/services/test_phase9c_voice_decoupling.py,TEST / voice_pipeline,KEEP,tests/services/test_phase9c_voice_decoupling.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/services/test_stt_large_v3.py,TEST / voice_pipeline,KEEP,tests/services/test_stt_large_v3.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/services/test_vision_service.py,TEST / vision_ui,KEEP,tests/services/test_vision_service.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/services/test_voice_foundation.py,TEST / voice_pipeline,KEEP,tests/services/test_voice_foundation.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/services/test_voice_session.py,TEST / voice_pipeline,KEEP,tests/services/test_voice_session.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/services/test_wake_diagnostics.py,TEST / testing,KEEP,tests/services/test_wake_diagnostics.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/stt/test_openvino_cache.py,TEST / voice_pipeline,KEEP,tests/stt/test_openvino_cache.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/stt/test_openvino_stt.py,TEST / voice_pipeline,KEEP,tests/stt/test_openvino_stt.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/stt/test_stt_startup_resolution.py,TEST / voice_pipeline,KEEP,tests/stt/test_stt_startup_resolution.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/test_canonical_date_normalization.py,TEST / testing,KEEP,tests/test_canonical_date_normalization.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/test_pydantic_ai_poc.py,TEST / testing,KEEP,tests/test_pydantic_ai_poc.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/whatsapp/test_whatsapp_desktop_fixes.py,TEST / whatsapp_messaging,KEEP,tests/whatsapp/test_whatsapp_desktop_fixes.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/workflows/test_browser_workflow.py,TEST / browser_automation,KEEP,tests/workflows/test_browser_workflow.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/workflows/test_orchestration_reliability.py,TEST / orchestration,KEEP,tests/workflows/test_orchestration_reliability.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/workflows/test_search_routing.py,TEST / testing,KEEP,tests/workflows/test_search_routing.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/workflows/test_spotify_engineering_fix.py,TEST / spotify_playback,KEEP,tests/workflows/test_spotify_engineering_fix.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/workflows/test_spotify_result_type_handling.py,TEST / spotify_playback,KEEP,tests/workflows/test_spotify_result_type_handling.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/workflows/test_spotify_song_matching_verification.py,TEST / spotify_playback,KEEP,tests/workflows/test_spotify_song_matching_verification.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/workflows/test_spotify_transport_precedence.py,TEST / spotify_playback,KEEP,tests/workflows/test_spotify_transport_precedence.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/workflows/test_spotify_workflow.py,TEST / spotify_playback,KEEP,tests/workflows/test_spotify_workflow.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/workflows/test_whatsapp_confirmation_integrity.py,TEST / whatsapp_messaging,KEEP,tests/workflows/test_whatsapp_confirmation_integrity.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tests/workflows/test_whatsapp_workflow.py,TEST / whatsapp_messaging,KEEP,tests/workflows/test_whatsapp_workflow.py,,LOW,HIGH,Canonical file in appropriate layer/location
+tools/test_voice_hardware_smoke.py,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/test_voice_hardware_smoke.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_testing/.gitignore,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_testing/.gitignore,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_testing/README.md,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_testing/README.md,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_testing/audio_capture.py,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_testing/audio_capture.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_testing/config.py,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_testing/config.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_testing/evaluator.py,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_testing/evaluator.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_testing/recordings/.gitkeep,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_testing/recordings/.gitkeep,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_testing/requirements.txt,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_testing/requirements.txt,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_testing/result_logger.py,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_testing/result_logger.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_testing/results/.gitkeep,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_testing/results/.gitkeep,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_testing/run_test.py,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_testing/run_test.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_testing/wakeword_model.py,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_testing/wakeword_model.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_training/README.md,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_training/README.md,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_training/background/.gitkeep,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_training/background/.gitkeep,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_training/config/hey_sam.yml,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_training/config/hey_sam.yml,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_training/negative/.gitkeep,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_training/negative/.gitkeep,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_training/positive/.gitkeep,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_training/positive/.gitkeep,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_training/scripts/evaluate_wakeword.py,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_training/scripts/evaluate_wakeword.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_training/scripts/record_samples.py,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_training/scripts/record_samples.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_training/scripts/train_verifier.py,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_training/scripts/train_verifier.py,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+tools/wakeword_training/validation/.gitkeep,DEVELOPMENT_TOOLING / voice_pipeline,REVIEW_REQUIRED,tools/wakeword_training/validation/.gitkeep,,LOW,MEDIUM,Verify whether smoke/diagnostic script targets legacy or canonical V2 components
+workflows/__init__.py,WORKFLOW_LAYER / general,REVIEW_REQUIRED,workflows/__init__.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/
+workflows/base/__init__.py,WORKFLOW_LAYER / general,REVIEW_REQUIRED,workflows/base/__init__.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/
+workflows/base/compiler.py,WORKFLOW_LAYER / general,REVIEW_REQUIRED,workflows/base/compiler.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/
+workflows/base/state_machine.py,WORKFLOW_LAYER / general,REVIEW_REQUIRED,workflows/base/state_machine.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/
+workflows/browser/__init__.py,WORKFLOW_LAYER / browser_automation,REVIEW_REQUIRED,workflows/browser/__init__.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/
+workflows/browser/workflow.py,WORKFLOW_LAYER / browser_automation,REVIEW_REQUIRED,workflows/browser/workflow.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/
+workflows/cross_app/__init__.py,WORKFLOW_LAYER / general,REVIEW_REQUIRED,workflows/cross_app/__init__.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/
+workflows/cross_app/bindings.py,WORKFLOW_LAYER / general,REVIEW_REQUIRED,workflows/cross_app/bindings.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/
+workflows/cross_app/compiler.py,WORKFLOW_LAYER / general,REVIEW_REQUIRED,workflows/cross_app/compiler.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/
+workflows/cross_app/workflow.py,WORKFLOW_LAYER / general,REVIEW_REQUIRED,workflows/cross_app/workflow.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/
+workflows/spotify/__init__.py,WORKFLOW_LAYER / spotify_playback,REVIEW_REQUIRED,workflows/spotify/__init__.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/
+workflows/spotify/workflow.py,WORKFLOW_LAYER / spotify_playback,REVIEW_REQUIRED,workflows/spotify/workflow.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/
+workflows/whatsapp/__init__.py,WORKFLOW_LAYER / whatsapp_messaging,REVIEW_REQUIRED,workflows/whatsapp/__init__.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/
+workflows/whatsapp/langgraph_workflow.py,WORKFLOW_LAYER / whatsapp_messaging,DELETE_CANDIDATE,,workflows/whatsapp/workflow.py,LOW,HIGH,Uses un-declared langgraph dependency; gated off by default
+workflows/whatsapp/workflow.py,WORKFLOW_LAYER / whatsapp_messaging,REVIEW_REQUIRED,workflows/whatsapp/workflow.py,,MEDIUM,MEDIUM,Verify workflow state machine consolidation vs capabilities/ and core/orchestration/

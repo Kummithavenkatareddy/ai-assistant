@@ -47,18 +47,11 @@ class MemoryVectorStore:
         embedding_provider: Optional[BaseEmbeddingProvider] = None,
         db_path: Optional[str] = None,
     ) -> None:
-        if persist_directory is None and db_path is not None:
-            if os.path.isdir(db_path):
-                persist_directory = db_path
-            else:
-                persist_directory = os.path.join(os.path.dirname(db_path), "chroma")
-
-        if persist_directory is None:
-            persist_directory = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-                "database", "chroma"
-            )
-        self.persist_directory = persist_directory
+        from persistence.database import resolve_vector_store_directory
+        self.persist_directory = resolve_vector_store_directory(
+            explicit_dir=persist_directory,
+            db_path=db_path,
+        )
         os.makedirs(self.persist_directory, exist_ok=True)
         self._provider = embedding_provider or get_embedding_provider()
         self._lock = threading.RLock()
@@ -73,10 +66,18 @@ class MemoryVectorStore:
         embedding_provider: Optional[BaseEmbeddingProvider] = None,
         db_path: Optional[str] = None,
     ) -> "MemoryVectorStore":
+        from persistence.database import resolve_vector_store_directory
+        target_dir = resolve_vector_store_directory(explicit_dir=persist_directory, db_path=db_path)
         with cls._lock:
-            if cls._instance is None:
-                cls._instance = cls(persist_directory, embedding_provider, db_path=db_path)
+            if cls._instance is None or (persist_directory is None and db_path is None and cls._instance.persist_directory != target_dir):
+                cls._instance = cls(target_dir, embedding_provider, db_path=None)
             return cls._instance
+
+    @classmethod
+    def reset_instance(cls) -> None:
+        """Resets singleton for test isolation."""
+        with cls._lock:
+            cls._instance = None
 
     def _bootstrap(self) -> None:
         """Initializes the Chroma persistent client and memory collection."""

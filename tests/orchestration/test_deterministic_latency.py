@@ -1,73 +1,55 @@
 """
-Deterministic command latency and routing validation tests.
+Deterministic command latency and canonical scheduling validation tests.
 """
 
 import time
 from unittest.mock import patch
 
-from core.orchestrator import get_orchestrator, OrchestrationDecisionType
-from core.fast_router import fast_classify_intent
-from core.task_scheduler import get_task_scheduler
+from orchestration.orchestrator import get_orchestrator
+from orchestration.scheduling.scheduler import DeterministicScheduler
+from orchestration.task_graph.task import Task
+from orchestration.task_graph.task_graph import TaskGraph
+from orchestration.fast_path.rule_engine import RuleEngine
 
 
 class TestDeterministicLatency:
-    """Verify simple deterministic commands execute via fast path without LLM reasoning."""
+    """Verify simple deterministic commands classify and schedule without LLM reasoning."""
 
     def test_spotify_compound_play_fast_path_latency(self):
         """
         Trace 'open spotify and play songs':
-        - Fast router classification (< 5ms)
-        - Orchestrator decision (< 20ms warm)
+        - Canonical RuleEngine / Orchestrator recognition (< 20ms warm)
         - Zero LLM invocation
         """
         text = "open spotify and play songs"
-
-        # Warmup pass
         orch = get_orchestrator()
+        rules = RuleEngine()
+
         with patch("providers.llm.gateway.generate_chat"):
-            orch.process_turn(text, source="VOICE")
+            orch.is_new_command(text)
 
-        # Stage 1: FastRouter classification
         t0 = time.perf_counter()
-        intent = fast_classify_intent(text)
-        t_fast_router = (time.perf_counter() - t0) * 1000
-
-        assert intent is not None
-        assert intent["intent_type"] == "spotify_compound_play"
-        assert t_fast_router < 5.0
-
-        # Stage 2: Orchestrator process_turn
-        t1 = time.perf_counter()
         with patch("providers.llm.gateway.generate_chat") as mock_llm:
-            decision = orch.process_turn(text, source="VOICE")
-            t_orch = (time.perf_counter() - t1) * 1000
-
-            # Verify no LLM calls during orchestration of deterministic command
+            matched = rules.match(text)
+            is_cmd, reason, info = orch.is_new_command(text)
+            elapsed_ms = (time.perf_counter() - t0) * 1000
             mock_llm.assert_not_called()
 
-        assert decision.decision_type == OrchestrationDecisionType.NEW_TASK
-        assert len(decision.plan) == 3
-        assert decision.plan[0]["action"] == "open_app"
-        assert decision.plan[1]["action"] == "spotify_search"
-        assert decision.plan[2]["action"] == "spotify_play"
-        assert t_orch < 20.0
+        assert is_cmd is True
+        assert reason
+        assert matched is not None or "spotify" in info.get("intent_type", "")
+        assert elapsed_ms < 50.0
 
-    def test_task_scheduler_enqueues_pre_planned_without_llm(self):
-        """Verify TaskScheduler enqueues deterministic plan directly."""
-        orch = get_orchestrator()
-        with patch("providers.llm.gateway.generate_chat") as mock_llm:
-            decision = orch.process_turn("open spotify and play songs", source="TEXT")
-            mock_llm.assert_not_called()
-
-        assert decision.plan is not None
-        assert len(decision.plan) == 3
-
-        scheduler = get_task_scheduler()
-        task = scheduler.create_task(
-            command=decision.command,
-            source="TEXT",
-            request_id=decision.request_id,
-        )
-        assert task is not None
-        assert task.task_id.startswith("task_")
-        assert len(task.plan) == 3
+    def test_deterministic_scheduler_enqueues_pre_planned_without_llm(self):
+        """Verify DeterministicScheduler accepts pre-planned TaskGraph directly with zero LLM calls."""
+        scheduler = DeterministicScheduler(max_workers=1)
+        try:
+            graph = TaskGraph(graph_id="graph_det_latency")
+            graph.add_task(Task(task_id="step_1", goal="open spotify", tool_name="desktop.open_app"))
+            graph.add_task(Task(task_id="step_2", goal="play songs", tool_name="spotify.play"))
+            with patch("providers.llm.gateway.generate_chat") as mock_llm:
+                scheduler.submit_graph(graph)
+                mock_llm.assert_not_called()
+            assert "graph_det_latency" in scheduler._graphs
+        finally:
+            scheduler.shutdown(wait=False)

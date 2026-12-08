@@ -40,6 +40,11 @@ def validate_whatsapp_contact(
 
     clean_contact = contact.strip().strip("\"'").strip()
 
+    from interaction.pending.confirmation_manager import is_confirmation_token, CONFIRMATION_TOKENS
+    if is_confirmation_token(clean_contact) or clean_contact.lower() in CONFIRMATION_TOKENS:
+        logger.warning(f"[WhatsAppIntentParser] Confirmation token '{clean_contact}' rejected as WhatsApp contact.")
+        return "", "INVALID_RECIPIENT_CONFIRMATION_TOKEN"
+
     # If contact contains multiple people or conjunctions like "rishi and rahul"
     if re.search(r'\b(?:and|or)\b', clean_contact, re.IGNORECASE) and not clean_contact.lower().startswith("all"):
         logger.warning(f"[WhatsAppIntentParser] Ambiguous contact arguments detected: '{clean_contact}'")
@@ -55,7 +60,7 @@ def validate_whatsapp_contact(
 
         # Legitimate contact name check in ContactDB
         try:
-            from execution.drivers.whatsapp.contacts_db import get_db
+            from capabilities.whatsapp.contacts_db import get_db
             db = get_db()
             db_contacts = db.find_candidates(clean_contact)
             if any(c.name.lower() == lower_c for c in db_contacts):
@@ -123,26 +128,145 @@ def normalize_message_text(msg: str) -> str:
     return text
 
 
-def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
+def parse_whatsapp_read_intent(text: str) -> Optional[Dict[str, Any]]:
     """
-    Deterministically parses a WhatsApp send utterance into structured action arguments.
+    Deterministically parses a WhatsApp read utterance.
 
     Supports:
-    - "send Lingesaa a message saying I'll reach home in ten minutes"
-    - "send a message to Lingesaa that I'll reach home in ten minutes"
-    - "message Lingesaa saying I'll reach home in ten minutes"
-    - "tell Lingesaa I'll reach home in ten minutes"
-    - "send Lingesaa this message: I'll reach home in ten minutes"
-    - "send message to rishi that this is test message"
-    - "send message to Suhas Naik saying that I'm late"
-    - "send message to Suhas Naik"
-    - "send a message to Harshith saying I'm late"
-    - "send message to Rahul Kumar saying hello"
+    - "what did Rahul last message me?"
+    - "what did Rahul message me last?"
+    - "what did Suhas send me last?"
+    - "what was Rahul's last message?"
+    - "what is Rahul's latest message?"
+    - "what are the latest messages in Project Team?"
+    - "what are the recent messages in Project Team?"
+    - "read my last messages from Rahul"
+    - "read the latest messages in Project Team"
+    - "read Rahul's last message"
+    - "read messages from Rahul"
+    """
+    if not text or not isinstance(text, str):
+        return None
 
-    Returns:
-        dict: {"action": "whatsapp_send", "contact": str, "message": str, "recipient_type": str}
-        or {"action": "whatsapp_send", "error": "AMBIGUOUS_ACTION_ARGUMENTS", "status": "AMBIGUOUS_ACTION_ARGUMENTS"}
-        or None if text is not a WhatsApp send command.
+    clean = text.strip().rstrip(".!?")
+    clean = re.sub(
+        r'^(?:hey\s+sam\s+)?(?:can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|would\s+you(?:\s+please)?|will\s+you(?:\s+please)?|please)\s+',
+        '',
+        clean,
+        flags=re.IGNORECASE
+    ).strip()
+
+    read_patterns = [
+        # "what did <contact> (last message me|message me last|send me last|last send me)"
+        r"^what\s+did\s+(?P<contact>.+?)\s+(?:last\s+message(?:\s+me)?|message(?:\s+me)?\s+last|send(?:\s+me)?\s+last|last\s+send(?:\s+me)?)$",
+        # "what (was|is) <contact>'s (last|latest|recent) message(s) (to me)?"
+        r"^what\s+(?:was|is)\s+(?P<contact>.+?)['’]s\s+(?:last|latest|recent)\s+messages?(?:\s+to\s+me)?$",
+        # "what are the latest/last/recent messages in/from <contact>"
+        r"^what\s+are\s+(?:the\s+)?(?:latest|last|recent)\s+messages?\s+(?:in|from)\s+(?P<contact>.+)$",
+        # "read my/the (last|latest|recent) messages? from/in <contact>"
+        r"^read\s+(?:(?:my|the)\s+)?(?:last|latest|recent)\s+messages?\s+(?:from|in)\s+(?P<contact>.+)$",
+        # "read <contact>'s (last|latest|recent) message(s)"
+        r"^read\s+(?P<contact>.+?)['’]s\s+(?:last|latest|recent)\s+messages?$",
+        # "read messages from/in <contact>"
+        r"^read\s+messages?\s+(?:from|in)\s+(?P<contact>.+)$",
+        # "read <contact>'s messages"
+        r"^read\s+(?P<contact>.+?)['’]s\s+messages?$",
+    ]
+
+    for pat in read_patterns:
+        m = re.match(pat, clean, re.IGNORECASE)
+        if m:
+            contact = m.group("contact").strip()
+            norm_contact, err = validate_whatsapp_contact(contact, raw_text=clean)
+            if err == "AMBIGUOUS_ACTION_ARGUMENTS":
+                return {
+                    "action": "whatsapp_read",
+                    "error": "AMBIGUOUS_ACTION_ARGUMENTS",
+                    "status": "AMBIGUOUS_ACTION_ARGUMENTS",
+                    "contact": contact,
+                }
+            is_group = "group" in norm_contact.lower() or "team" in norm_contact.lower()
+            return {
+                "action": "whatsapp_read",
+                "contact": norm_contact,
+                "limit": 5,
+                "recipient_type": "GROUP" if is_group else "CONTACT",
+                "is_group": is_group,
+            }
+
+    return None
+
+
+def parse_whatsapp_reply_intent(text: str) -> Optional[Dict[str, Any]]:
+    """
+    Deterministically parses a WhatsApp reply utterance.
+
+    Supports:
+    - "read Rahul's last message and reply appropriately"
+    - "read the latest messages in Project Team and reply appropriately"
+    - "read last message from Rahul and reply saying I'll call him later"
+    - "reply to Rahul saying I'll call him later"
+    """
+    if not text or not isinstance(text, str):
+        return None
+
+    clean = text.strip().rstrip(".!?")
+    clean = re.sub(
+        r'^(?:hey\s+sam\s+)?(?:can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|would\s+you(?:\s+please)?|will\s+you(?:\s+please)?|please)\s+',
+        '',
+        clean,
+        flags=re.IGNORECASE
+    ).strip()
+
+    # 1. "read <contact>'s (last|latest|recent) message(s) and reply (appropriately)"
+    m1 = re.match(
+        r"^read\s+(?P<contact>.+?)['’]s\s+(?:last|latest|recent)\s+messages?\s+and\s+reply(?:\s+appropriately)?(?:\s+saying\s+(?P<msg>.+))?$",
+        clean,
+        re.IGNORECASE
+    )
+    if m1:
+        contact = m1.group("contact").strip()
+        custom_msg = m1.group("msg").strip() if m1.group("msg") else ""
+        norm_contact, _ = validate_whatsapp_contact(contact, raw_text=clean)
+        is_group = "group" in norm_contact.lower() or "team" in norm_contact.lower()
+        return {
+            "action": "whatsapp_reply",
+            "contact": norm_contact,
+            "message": custom_msg or "Got your message, will follow up soon.",
+            "need_read": True,
+            "auto_reply": not bool(custom_msg),
+            "recipient_type": "GROUP" if is_group else "CONTACT",
+            "is_group": is_group,
+        }
+
+    # 2. "read (the) (latest/last/recent) messages in/from <contact> and reply (appropriately)"
+    m2 = re.match(
+        r"^read\s+(?:the\s+)?(?:latest|last|recent)\s+messages?\s+(?:in|from)\s+(?P<contact>.+?)\s+and\s+reply(?:\s+appropriately)?(?:\s+saying\s+(?P<msg>.+))?$",
+        clean,
+        re.IGNORECASE
+    )
+    if m2:
+        contact = m2.group("contact").strip()
+        custom_msg = m2.group("msg").strip() if m2.group("msg") else ""
+        norm_contact, _ = validate_whatsapp_contact(contact, raw_text=clean)
+        is_group = "group" in norm_contact.lower() or "team" in norm_contact.lower()
+        return {
+            "action": "whatsapp_reply",
+            "contact": norm_contact,
+            "message": custom_msg or "Got the updates, will follow up soon.",
+            "need_read": True,
+            "auto_reply": not bool(custom_msg),
+            "recipient_type": "GROUP" if is_group else "CONTACT",
+            "is_group": is_group,
+        }
+
+    return None
+
+
+def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
+    """
+    Deterministically parses a WhatsApp utterance into structured action arguments.
+    Supports send, read, and reply workflows.
     """
     if not text or not isinstance(text, str):
         return None
@@ -156,6 +280,16 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
     ).strip()
     lower = clean.lower()
 
+    # 1. Check AI reply intent first
+    reply_parsed = parse_whatsapp_reply_intent(clean)
+    if reply_parsed:
+        return reply_parsed
+
+    # 2. Check read intent
+    read_parsed = parse_whatsapp_read_intent(clean)
+    if read_parsed:
+        return read_parsed
+
     # Quick filter: must contain send/message/tell/whatsapp/reply
     send_keywords = ("send", "message", "tell", "whatsapp", "reply")
     if not any(kw in lower for kw in send_keywords):
@@ -164,6 +298,10 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
     SEP = r"(?:saying(?:\s+that)?|and\s+say(?:ing)?(?:\s+that)?|and\s+tell\s+(?:him|her|them)(?:\s+that)?|to\s+say(?:\s+that)?|(?:to\s+)?that|with|:|,\s*)"
 
     patterns = [
+        # Quoted message before recipient: send "I'll reach home in 10 minutes" to Rahul
+        r'^send\s+["\u201c\u201d\'](?P<msg>.+?)["\u201c\u201d\']\s+to\s+(?P<contact>.+)$',
+        # Quoted message after recipient: send Rahul: "I'll reach home in 20 minutes"
+        r'^send\s+(?!(?:this|that|the|a)\b)(?P<contact>[^"\u201c\u201d\':]+?)\s*:?\s*["\u201c\u201d\'](?P<msg>.+?)["\u201c\u201d\']$',
         # 1. "send (a) (whatsapp) message to <contact> <SEP> <msg>" (supports multi-word contact)
         rf"^send\s+(?:a\s+)?(?:whatsapp\s+)?message\s+to\s+(?P<contact>.+?)\s+{SEP}\s*(?P<msg>.+)$",
         # 1b. "send (this|a) message to all (my) contacts / everyone / broadcast"
@@ -196,22 +334,37 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
         r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+(?P<msg>.+?)\s+(?:on|via|through)\s+whatsapp$",
         # 15. "send <contact> a (whatsapp) message" (waiting for message slot)
         r"^send\s+(?!(?:this|that|the|a)\b)(?P<contact>.+?)\s+(?:a\s+|this\s+|the\s+)?(?:whatsapp\s+)?message$",
+        # 16. "send (a) (whatsapp) message <SEP> <msg>" (missing contact)
+        rf"^send\s+(?:a\s+)?(?:whatsapp\s+)?message\s+{SEP}\s*(?P<msg>.+)$",
+        # 17. "send <msg> message" or "send message <msg>"
+        r"^send\s+(?:a\s+)?message\s+(?P<msg>good\s+morning|good\s+night|good\s+evening|good\s+afternoon|hello|hi|hey|congratulations|happy\s+birthday)$",
+        # 18. "send <msg>" where msg is greeting / text without recipient (e.g., 'send good night', 'send "good night"')
+        r"^send\s+(?P<msg>good\s+morning|good\s+night|good\s+evening|good\s+afternoon|happy\s+birthday|hello|hi|hey|[\"'].+[\"'])$",
     ]
 
     for pat in patterns:
         m = re.match(pat, clean, re.IGNORECASE)
         if m:
-            contact = m.group("contact").strip()
+            contact = m.group("contact").strip() if "contact" in m.groupdict() and m.group("contact") else ""
             raw_msg = (m.group("msg").strip()) if "msg" in m.groupdict() and m.group("msg") else ""
+
+            if not contact and raw_msg:
+                norm_msg = normalize_message_text(raw_msg)
+                return {
+                    "action": "whatsapp_send",
+                    "contact": "",
+                    "message": norm_msg,
+                    "recipient_type": "PERSON",
+                    "is_group": False,
+                    "missing_slots": ["contact"],
+                }
 
             # When there was no separator, check if contact has message words trailing
             if not raw_msg and contact:
-                # Check if contact is multiple words and ends with message words
                 words = contact.split()
                 if len(words) > 2:
-                    # Check known contacts first
                     try:
-                        from execution.drivers.whatsapp.contacts_db import get_db
+                        from capabilities.whatsapp.contacts_db import get_db
                         db = get_db()
                         for split_idx in range(len(words) - 1, 0, -1):
                             cand_name = " ".join(words[:split_idx])
@@ -244,14 +397,14 @@ def parse_whatsapp_intent(text: str) -> Optional[Dict[str, Any]]:
 
             is_bulk = norm_contact.lower() in ("all", "all contacts", "all my contacts", "everyone", "broadcast")
             is_phone = (norm_contact.startswith("+") and norm_contact[1:].isdigit()) or (norm_contact.isdigit() and len(norm_contact) >= 10)
-            is_group = "group" in norm_contact.lower()
+            is_group = "group" in norm_contact.lower() or "team" in norm_contact.lower() or "family" in norm_contact.lower()
             
             if is_group:
                 recipient_type = "GROUP"
             elif is_phone:
                 recipient_type = "PHONE_NUMBER"
             else:
-                recipient_type = "NAME"
+                recipient_type = "CONTACT"
                 
             plan_item = {
                 "action": "whatsapp_send",

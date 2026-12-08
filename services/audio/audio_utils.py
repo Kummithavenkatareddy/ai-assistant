@@ -6,6 +6,73 @@ import numpy as np
 import scipy.signal
 from logs.logger import logger
 
+VIRTUAL_AUDIO_DEVICE_KEYWORDS = (
+    "virtual",
+    "audiorelay",
+    "vb-audio",
+    "vb-cable",
+    "cable output",
+    "cable input",
+    "voicemeeter",
+    "blackhole",
+    "soundflower",
+    "loopback",
+    "stereo mix",
+    "wave out",
+)
+
+
+def is_virtual_audio_device_name(name: str) -> bool:
+    """Return True if a Windows/OS audio device name matches known virtual/loopback drivers."""
+    clean = (name or "").lower().replace("\x00", "").replace("\ufffd", "").strip()
+    if not clean:
+        return False
+    return any(tok in clean for tok in VIRTUAL_AUDIO_DEVICE_KEYWORDS)
+
+
+def compute_pcm_signal_stats(
+    samples: np.ndarray,
+    *,
+    sample_rate: int = 16000,
+    channels: int = 1,
+) -> Dict[str, Any]:
+    """Compute bounded, privacy-safe signal integrity statistics without retaining audio."""
+    arr = np.asarray(samples)
+    count = int(arr.size)
+    dtype_str = str(arr.dtype)
+    if count == 0:
+        return {
+            "sample_count": 0,
+            "sample_rate": int(sample_rate),
+            "channels": int(channels),
+            "dtype": dtype_str,
+            "rms": 0.0,
+            "peak": 0.0,
+            "nonzero_ratio": 0.0,
+            "clipping_ratio": 0.0,
+        }
+    if np.issubdtype(arr.dtype, np.integer):
+        f = arr.astype(np.float32) / 32768.0
+        clipped = np.count_nonzero((arr >= 32767) | (arr <= -32768))
+        nonzero = np.count_nonzero(arr)
+    else:
+        f = arr.astype(np.float32)
+        clipped = np.count_nonzero(np.abs(f) >= 0.999)
+        nonzero = np.count_nonzero(np.abs(f) > 1e-6)
+    rms = float(np.sqrt(np.mean(f * f)))
+    peak = float(np.max(np.abs(f)))
+    return {
+        "sample_count": count,
+        "sample_rate": int(sample_rate),
+        "channels": int(channels),
+        "dtype": dtype_str,
+        "rms": round(rms, 6),
+        "peak": round(peak, 6),
+        "nonzero_ratio": round(float(nonzero) / count, 4),
+        "clipping_ratio": round(float(clipped) / count, 4),
+    }
+
+
 def convert_to_mono(audio: np.ndarray) -> np.ndarray:
     """Converts multi-channel audio to mono by averaging channels."""
     if audio.ndim > 1:
@@ -246,11 +313,12 @@ class AudioDeviceManager:
                 except Exception as e:
                     logger.warning(f"[AudioDeviceManager] Failed to read configured input_device_index: {e}")
 
-                # 2. Scan all input devices and bucket them by priority
-                wasapi_mic = None
-                dsound_mic = None
-                mme_mic = None
-                any_valid_input = None
+                # 2. Scan all input devices and prefer physical microphones strictly over virtual drivers
+                phys_wasapi_mic = None
+                phys_dsound_mic = None
+                phys_mme_mic = None
+                phys_any = None
+                virt_fallback = None
 
                 device_count = pa.get_device_count()
                 for i in range(device_count):
@@ -274,26 +342,32 @@ class AudioDeviceManager:
                         }
 
                         clean_name = name.lower().replace('\x00', '').replace('\ufffd', '')
-                        if 'speaker' in clean_name or 'output' in clean_name or 'loopback' in clean_name or 'mapper' in clean_name:
+                        if 'speaker' in clean_name or 'output' in clean_name or 'loopback' in clean_name or 'mapper' in clean_name or 'primary sound capture' in clean_name:
                             continue
 
-                        is_mic = any(k in clean_name for k in ("microphone", "mic", "smart sound", "intel"))
+                        is_virtual = is_virtual_audio_device_name(name)
+                        is_mic = any(k in clean_name for k in ("microphone", "mic", "smart sound", "intel", "array", "headset", "usb"))
+
+                        if is_virtual:
+                            if virt_fallback is None:
+                                virt_fallback = dev_dict
+                            continue
 
                         if is_mic:
-                            if 'wasapi' in host_api.lower() and wasapi_mic is None:
-                                wasapi_mic = dev_dict
-                            elif 'directsound' in host_api.lower() and dsound_mic is None:
-                                dsound_mic = dev_dict
-                            elif 'mme' in host_api.lower() and mme_mic is None:
-                                mme_mic = dev_dict
+                            if 'wasapi' in host_api.lower() and phys_wasapi_mic is None:
+                                phys_wasapi_mic = dev_dict
+                            elif 'directsound' in host_api.lower() and phys_dsound_mic is None:
+                                phys_dsound_mic = dev_dict
+                            elif 'mme' in host_api.lower() and phys_mme_mic is None:
+                                phys_mme_mic = dev_dict
 
-                        if any_valid_input is None:
-                            any_valid_input = dev_dict
+                        if phys_any is None:
+                            phys_any = dev_dict
                     except Exception:
                         continue
 
-                # Choose highest quality physical microphone device (WASAPI preferred)
-                chosen = wasapi_mic or dsound_mic or mme_mic or any_valid_input
+                # Choose physical microphone strictly before virtual fallback
+                chosen = phys_wasapi_mic or phys_dsound_mic or phys_mme_mic or phys_any or virt_fallback
 
                 if chosen is None:
                     try:
@@ -378,12 +452,15 @@ class AudioDeviceManager:
                 except Exception:
                     continue
 
-            # Prioritize candidates
+            # Prioritize non-virtual physical microphones first
             def _sort_key(c):
                 n = c["name"].lower()
                 api = c["api"].lower()
-                is_mic = any(k in n for k in ("microphone", "mic", "smart sound", "intel"))
+                is_virt = is_virtual_audio_device_name(c["name"])
+                is_mic = any(k in n for k in ("microphone", "mic", "smart sound", "intel", "array", "headset"))
                 score = 0
+                if not is_virt:
+                    score += 50
                 if is_mic:
                     score += 10
                 if "wasapi" in api:

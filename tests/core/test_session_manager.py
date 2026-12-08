@@ -2,7 +2,7 @@
 Unit tests for core/conversation_manager.py and session tracking.
 """
 
-from core.conversation_manager import get_conversation_manager
+from interaction.conversation.manager import get_conversation_manager
 
 
 def test_conversation_manager_initialization():

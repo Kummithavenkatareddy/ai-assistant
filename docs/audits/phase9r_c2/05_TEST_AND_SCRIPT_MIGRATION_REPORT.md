@@ -1,0 +1,30 @@
+# SAM Phase 9R-C2 — Test & Script Migration Report
+
+## 1. Script Disposition (`scripts/`)
+
+- **Retired (`15` scripts deleted, `2,624` LOC):**
+  `phase_c_compound_smoke_test.py`, `runtime_hardening_smoke_test.py`, `smoke_test_deterministic_g2.py`, `smoke_test_g2_canonical_open_app.py`, `smoke_test_g6_waiting_timeout.py`, `smoke_test_hardware_spotify_real.py`, `smoke_test_native_apps.py`, `smoke_test_production_main_pipeline.py`, `smoke_test_reliability_phase.py`, `validate_execution_routing_runtime.py`, `validate_phase_a_runtime.py`, `validate_task_ownership_runtime.py`, `verify_execution_flow_smoke.py`, `verify_real_hardware_transport.py`, `verify_spotify_acceptance_real.py`.
+- **Preserved Canonical (`1` smoke script checked & retained):**
+  `scripts/smoke_test_waiting_for_user_phase13.py` (targets `AgentHarness`, `TaskStateStore`, `PendingInteractionManager`, `ConversationTaskRouter`, and `DeadlineManager`; 0 legacy imports).
+
+## 2. Test Hygiene & Fixture Isolation (`9R-C2.0`)
+
+- [tests/conftest.py](file:///c:/Users/kvred/projects/ai-assistant/tests/conftest.py): Added `_cleanup_test_singletons()` teardown to `isolate_env` resetting `core.orchestrator`, `core.task_state_store`, `core.pending_interaction`, `core.confirmation_manager`, `core.session.manager`, `security.approval_manager`, `security.capability`, and `persistence.database` connections + `gc.collect()`. Eliminated order-dependent singleton bleed across `test_main_agent_task_control.py` and sibling suites.
+- [tests/execution/test_orchestrator_phase7.py](file:///c:/Users/kvred/projects/ai-assistant/tests/execution/test_orchestrator_phase7.py): Replaced `tempfile.TemporaryDirectory()` with pytest `tmp_path` + `monkeypatch` + `reset_in_memory_connections()` + `gc.collect()`, resolving both Windows `WinError 32` teardown errors.
+
+## 3. Migrated Test Suites (`9R-C2.1` – `9R-C2.3`)
+
+Every behavioral test suite importing retired symbols was audited individually and migrated onto canonical APIs whenever non-obsolete behavioral assertions existed:
+
+| Category | Migrated Test Suites & Canonical Target APIs |
+|---|---|
+| **Architecture & Guardrails** | `test_architecture_rules.py` (0 allowlist entries, `RETIRED_LEGACY_FILES` expanded, SCC ceiling lowered to `105` / `1391` edges); `test_contract_integrity.py` (singleton identity checks without `ExecutiveAgent`/`TaskScheduler`); `test_memory_architecture.py` (0 active legacy imports); `test_deterministic_app_execution.py` (`test_h` structural `AgentHarness` check preserved); `test_control_plane_fixes.py` (17 canonical normalization, capability & Spotify readiness tests preserved); `test_g6_waiting_for_user_timeout.py`, `test_spotify_driver_boundary.py` (`SpotifyDriver`/`GoalResult`), `test_unified_execution_authority.py` (`Task` + `VerificationRegistry`), `test_multi_level_decision_routing.py` (`contracts.decision_routing`, `security.log_redaction`), `test_production_integration_spotify_whatsapp.py` (`RuleEngine`, `parse_whatsapp_intent`, `TaskOwnershipResolver`), `test_conversation_task_arbitration.py` (`ConversationTaskRouter` + `TaskStateStore` + `Orchestrator.is_new_command` / `cancel_task_detailed`). |
+| **Core & Routing** | `test_orchestrator.py`, `test_task_scheduler.py` (`ResourceManager.acquire/release` + `CancellationToken`), `test_agent_pool_architecture.py` (`AgentPool` + `core.task_graph.states.TaskStatus`), `test_deterministic_routing.py` (`TaskLifecycleEvent`, `OrchestrationPolicy`, `make_lifecycle_payload`), `test_r2_session_context_hardening.py` (8 scenarios migrated onto `Orchestrator.is_new_command`, `evaluate_task_ownership`, `record_retryable_task`), `test_phase2a_layer1_intent_router.py`, `test_phase2a5_context_engineering.py`, `test_phase2c_canonical_routing.py`, `test_phase2d_local_conversation_model.py`, `test_phase3_barge_in.py`, `test_phase3_2_reliability_hardening.py`, `test_main_agent_chat_fast_path.py`. |
+| **Orchestration & Execution** | `test_coordinator_and_delegation.py`, `test_llm_router.py` (`FAST_ACTION_PATTERNS` + `RuleEngine`), `test_fast_router.py` (`normalize_addressing` + `RuleEngine`), `test_deterministic_latency.py`, `test_phase_c_orchestration.py` (canonical `TaskGraph` DAG & `TaskResultAggregator` tests preserved; `ExecutiveAgent`/`TaskScheduler` cases retired), `test_phase8_http_integration.py`, `test_phase9_routing.py`, `test_phase9c_convergence_and_cancellation.py`, `test_generic_browser_automation.py` (`ResourceManager.acquire/release`), `test_hardened_browser_architecture.py`, `test_e2e_scenarios.py`, `test_migrated_system_e2e.py`, `test_r1_runtime_smoke.py`, `test_runtime_startup.py`. |
+| **Hardening & Workflows** | `test_pending_interaction_routing.py` (`PendingInteractionManager` + `TaskOwnershipResolver`), `test_orchestration_hardening.py` (Tests 4-7 migrated to `TaskStateStore.try_atomic_terminal_transition`), `test_oct13_defect_regressions.py` (`ConfirmationManager` + `ApprovalManager` + `PendingInteractionManager`), `test_runtime_hardening.py` (13 STT/Spotify/WhatsApp/RuleEngine tests), `test_spotify_selection_contract.py` (`RuleEngine` + Spotify driver/verifier), `test_whatsapp_confirmation_resumption.py` (`test_2`, `test_3`, `test_6`, `test_8`, `test_9`, `test_10`), `test_orchestration_reliability.py`, `test_spotify_engineering_fix.py`, `test_spotify_transport_precedence.py`, `test_spotify_workflow.py`, `test_search_routing.py`, `test_whatsapp_workflow.py`, `test_whatsapp_confirmation_integrity.py`. |
+| **Security, Server, Services** | `test_human_in_the_loop_approvals.py`, `test_phase9b_input_trust_and_privacy.py`, `test_resource_manager_reproducibility_9rc1.py`, `test_task_ux_endpoints.py`, `test_phase9c_voice_decoupling.py`, `test_stt_large_v3.py`, `test_voice_foundation.py`. |
+
+## 4. Retired Obsolete Tests (`2` files, `614` LOC)
+
+- `tests/architecture/test_executive_agent_boundary.py`: 100% bound to retired `ExecutiveAgent`, `TaskScheduler.AuthoritativeResourceLock`, `FastRouter`, and `process_turn()`.
+- `tests/hardening/test_ambiguous_contact_resumption.py`: 100% bound to retired `ExecutiveAgent.execute_step` / `_start_goal_execution`.

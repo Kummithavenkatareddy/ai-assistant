@@ -330,14 +330,8 @@ def get_voice_pipeline() -> str:
 
 def get_llm_provider() -> str:
     """
-    Returns authoritative active LLM provider ('OPENROUTER', 'GEMINI', or 'LOCAL').
-    Defaults strictly to 'LOCAL'.
+    Returns authoritative active LLM provider ('OPENROUTER', 'GEMINI', 'XAI', 'OPENAI', or 'LOCAL').
     Completely independent of voice provider selection.
-    Evaluates:
-      1. SAM_LLM_PROVIDER env var
-      2. SAM_LLM_MODE env var
-      3. SAM_LLM_ENGINE env var
-      4. settings.json llm.provider / llm.mode / llm.engine
     """
     val = os.getenv("SAM_LLM_PROVIDER")
     if not val:
@@ -346,23 +340,52 @@ def get_llm_provider() -> str:
         val = os.getenv("SAM_LLM_ENGINE")
     if not val:
         llm_cfg = load_settings().get("llm", {})
-        val = llm_cfg.get("provider") or llm_cfg.get("mode") or llm_cfg.get("engine", "LOCAL")
+        val = llm_cfg.get("provider") or llm_cfg.get("mode") or llm_cfg.get("engine", "CLOUD")
 
-    val_str = str(val).strip().upper()
-    if val_str in ("OPENROUTER", "GEMINI", "OPENAI", "LOCAL", "LOCAL_1", "LOCAL_2", "CLOUD"):
-        return val_str
+    val_str = str(val or "CLOUD").strip().upper()
+    if val_str in ("OPENROUTER", "GEMINI", "XAI", "GROK", "OPENAI", "LOCAL", "LOCAL_1", "LOCAL_2", "CLOUD"):
+        return "XAI" if val_str == "GROK" else val_str
     return "OPENROUTER"
 
 
 def get_llm_mode() -> str:
-    """Returns 'LOCAL' or 'CLOUD' for backward compatibility."""
-    prov = get_llm_provider()
-    return "LOCAL" if prov == "LOCAL" else "CLOUD"
+    """
+    Returns the active LLM operational mode policy:
+      - 'CLOUD' (default): OpenRouter/Gemini/xAI/etc. Strictly NO local models.
+      - 'LOCAL_FIRST': Local Qwen first, cloud fallback.
+      - 'CLOUD_FIRST': Cloud providers first, local only as explicit fallback.
+    Default remains CLOUD.
+    """
+    raw = os.getenv("SAM_LLM_MODE")
+    if not raw:
+        raw = os.getenv("SAM_LLM_PROVIDER")
+    if not raw:
+        raw = os.getenv("SAM_LLM_ENGINE")
+    if not raw:
+        llm_cfg = load_settings().get("llm", {})
+        raw = llm_cfg.get("mode") or llm_cfg.get("provider") or llm_cfg.get("engine", "CLOUD")
+
+    val_str = str(raw or "CLOUD").strip().upper()
+    if val_str in ("CLOUD", "LOCAL_FIRST", "CLOUD_FIRST"):
+        return val_str
+    if val_str in ("LOCAL", "LOCAL_1", "LOCAL_2", "OFFLINE"):
+        return "LOCAL_FIRST"
+    return "CLOUD"
 
 
 def get_llm_engine() -> str:
     """Backward-compatible alias for get_llm_mode."""
     return get_llm_mode()
+
+
+def get_xai_api_key() -> str:
+    """Returns the xAI/Grok API key from environment or settings."""
+    return os.getenv("XAI_API_KEY", "").strip().strip("'\"")
+
+
+def get_xai_model() -> str:
+    """Returns the configured xAI/Grok model. Defaults to 'grok-2-latest'."""
+    return os.getenv("XAI_MODEL", "").strip().strip("'\"") or "grok-2-latest"
 
 
 def is_gemini_real_api_allowed() -> bool:
@@ -472,7 +495,7 @@ def get_wakeword_verifier_path() -> str:
 def get_wakeword_threshold() -> float:
     """
     Returns the activation score threshold for the base wake-word ONNX model.
-    Default: 0.5.
+    Default: 0.38 (calibrated from empirical score distributions: noise <= 0.145, legitimate speech >= 0.391).
     """
     env_val = os.getenv("SAM_WAKEWORD_THRESHOLD")
     if env_val is not None:
@@ -481,7 +504,7 @@ def get_wakeword_threshold() -> float:
         except ValueError:
             pass
     ww_cfg = load_settings().get("wake_words", {})
-    return float(ww_cfg.get("wake_threshold", 0.5))
+    return float(ww_cfg.get("wake_threshold", 0.38))
 
 
 def get_wakeword_verifier_threshold() -> float:
@@ -629,6 +652,44 @@ def is_proactive_startup_inference_allowed() -> bool:
     """
     cfg = load_settings().get("proactive", {})
     return bool(cfg.get("allow_startup_inference", False))
+
+
+# ── Local Conversational Model (Phase 2D - Qwen3-4B-Instruct-2507) ──────────
+
+def get_local_conversation_model_name() -> str:
+    """Returns canonical model name for the local conversational layer."""
+    return os.getenv("LOCAL_CONVERSATION_MODEL", "Qwen3-4B-Instruct-2507")
+
+
+def get_local_conversation_model_repo() -> str:
+    """Returns Hugging Face repo ID for downloading OpenVINO INT4 model artifacts."""
+    return os.getenv(
+        "LOCAL_CONVERSATION_MODEL_REPO",
+        "anubhav200/Qwen3-4B-Instruct-2507-openvino-int4",
+    )
+
+
+def get_local_conversation_model_path() -> str:
+    """Returns the local filesystem path where the OpenVINO model is stored."""
+    default_path = os.path.join(
+        BASE_DIR, "models", "conversation", "qwen3-4b-instruct-2507-int4-ov"
+    )
+    return os.getenv("LOCAL_CONVERSATION_MODEL_PATH", default_path)
+
+
+def get_local_conversation_device() -> str:
+    """
+    Returns the target inference device for the local conversational model.
+    Defaults to GPU (Intel Arc) if available, with automatic fallback.
+    """
+    env_dev = os.getenv("LOCAL_CONVERSATION_DEVICE")
+    if env_dev:
+        return env_dev.strip().upper()
+    hw = detect_stt_hardware()
+    if hw.get("has_gpu"):
+        return "GPU"
+    return "CPU"
+
 
 
 

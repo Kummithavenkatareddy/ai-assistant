@@ -12,10 +12,10 @@ import urllib.parse
 from typing import List, Optional
 from logs.logger import logger
 
-from core.models import ActionResult
+from contracts.action_result import ActionResult
 from capabilities.browser.intent import BrowserIntent, BrowserAction
 from capabilities.browser.session import BrowserSession
-from execution.verification.browser import BrowserVerifier, wait_until
+from capabilities.browser.verification import BrowserVerifier, wait_until
 from capabilities.browser.result import create_browser_success, create_browser_failure, BrowserErrorType
 from capabilities.browser.website_resolver import get_canonical_url
 from capabilities.browser.registry import BrowserCapability

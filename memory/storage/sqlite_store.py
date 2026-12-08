@@ -27,29 +27,41 @@ class AuthoritativeMemoryStore:
     _lock = threading.Lock()
 
     def __init__(self, db_path: Optional[str] = None) -> None:
-        if db_path is None:
-            db_path = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-                "database", "memory.db"
-            )
-        self.db_path = db_path
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        from persistence.database import resolve_memory_database_path, ensure_parent_dir
+        self.db_path = resolve_memory_database_path(db_path)
+        ensure_parent_dir(self.db_path)
         self._db_lock = threading.RLock()
         self._bootstrap()
 
     @classmethod
     def get_instance(cls, db_path: Optional[str] = None) -> "AuthoritativeMemoryStore":
+        from persistence.database import resolve_memory_database_path
+        target_path = resolve_memory_database_path(db_path)
         with cls._lock:
-            if cls._instance is None:
-                cls._instance = cls(db_path)
+            if cls._instance is None or (db_path is None and cls._instance.db_path != target_path):
+                cls._instance = cls(target_path)
             return cls._instance
+
+    @classmethod
+    def reset_instance(cls, target_db_path: Optional[str] = None) -> None:
+        """Resets singleton for test isolation (optionally scoped to target_db_path)."""
+        with cls._lock:
+            if cls._instance is not None and target_db_path is not None:
+                cur_path = getattr(cls._instance, "db_path", None)
+                if cur_path and os.path.abspath(str(cur_path)) != os.path.abspath(str(target_db_path)):
+                    return
+            cls._instance = None
 
     @contextmanager
     def _conn(self):
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=30000")
+        from persistence.database import open_sqlite_connection
+        conn, should_close = open_sqlite_connection(
+            self.db_path,
+            timeout=30.0,
+            foreign_keys=False,
+            wal_mode=True,
+            owner_key=f"authoritative_memory:{self.db_path}",
+        )
         try:
             yield conn
             conn.commit()
@@ -57,86 +69,54 @@ class AuthoritativeMemoryStore:
             conn.rollback()
             raise
         finally:
-            conn.close()
+            if should_close:
+                conn.close()
 
     def _bootstrap(self) -> None:
-        """Bootstraps authoritative persistent memory tables."""
+        """Bootstraps authoritative persistent memory tables via canonical migrations."""
+        from persistence.migrations import ensure_authoritative_memory_schema
+
         with self._db_lock:
             with self._conn() as conn:
-                conn.executescript("""
-                    CREATE TABLE IF NOT EXISTS persistent_memories (
-                        memory_id         TEXT PRIMARY KEY,
-                        memory_type       TEXT NOT NULL,
-                        key               TEXT NOT NULL DEFAULT '',
-                        value             TEXT NOT NULL,
-                        content           TEXT NOT NULL,
-                        entity_id         TEXT,
-                        user_id           TEXT NOT NULL DEFAULT 'default_user',
-                        source            TEXT NOT NULL DEFAULT 'USER_EXPLICIT',
-                        confidence        REAL NOT NULL DEFAULT 1.0,
-                        importance        REAL NOT NULL DEFAULT 5.0,
-                        created_at        REAL NOT NULL,
-                        updated_at        REAL NOT NULL,
-                        last_accessed_at  REAL NOT NULL,
-                        access_count      INTEGER NOT NULL DEFAULT 0,
-                        status            TEXT NOT NULL DEFAULT 'ACTIVE',
-                        version           INTEGER NOT NULL DEFAULT 1,
-                        embedding_version TEXT NOT NULL DEFAULT '1.0.0',
-                        sensitivity       TEXT NOT NULL DEFAULT 'INTERNAL',
-                        superseded_by     TEXT,
-                        metadata          TEXT NOT NULL DEFAULT '{}'
-                    );
-
-                    CREATE INDEX IF NOT EXISTS idx_pm_type_status
-                        ON persistent_memories(memory_type, status);
-                    CREATE INDEX IF NOT EXISTS idx_pm_key
-                        ON persistent_memories(key, status);
-                    CREATE INDEX IF NOT EXISTS idx_pm_user
-                        ON persistent_memories(user_id, status);
-                    CREATE INDEX IF NOT EXISTS idx_pm_updated
-                        ON persistent_memories(updated_at DESC);
-
-                    CREATE TABLE IF NOT EXISTS memory_tombstones (
-                        memory_id  TEXT PRIMARY KEY,
-                        deleted_at REAL NOT NULL,
-                        reason     TEXT NOT NULL DEFAULT 'USER_FORGET'
-                    );
-                """)
+                ensure_authoritative_memory_schema(conn, lock=self._db_lock)
                 logger.info(f"[MemoryStore] Authoritative DB ready at {self.db_path}")
+
+    def _insert_with_conn(self, conn, item: MemoryItem) -> None:
+        conn.execute("""
+            INSERT INTO persistent_memories (
+                memory_id, memory_type, key, value, content, entity_id, user_id,
+                source, confidence, importance, created_at, updated_at, last_accessed_at,
+                access_count, status, version, embedding_version, sensitivity,
+                superseded_by, metadata
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            item.memory_id,
+            item.memory_type.value,
+            item.key,
+            item.value,
+            item.content,
+            item.entity_id,
+            item.user_id,
+            item.source,
+            item.confidence,
+            item.importance,
+            item.created_at,
+            item.updated_at,
+            item.last_accessed_at,
+            item.access_count,
+            item.status.value,
+            item.version,
+            item.embedding_version,
+            item.sensitivity.value,
+            item.superseded_by,
+            json.dumps(item.metadata),
+        ))
 
     def insert(self, item: MemoryItem) -> MemoryItem:
         """Inserts a new memory item into SQLite."""
         with self._db_lock:
             with self._conn() as conn:
-                conn.execute("""
-                    INSERT INTO persistent_memories (
-                        memory_id, memory_type, key, value, content, entity_id, user_id,
-                        source, confidence, importance, created_at, updated_at, last_accessed_at,
-                        access_count, status, version, embedding_version, sensitivity,
-                        superseded_by, metadata
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    item.memory_id,
-                    item.memory_type.value,
-                    item.key,
-                    item.value,
-                    item.content,
-                    item.entity_id,
-                    item.user_id,
-                    item.source,
-                    item.confidence,
-                    item.importance,
-                    item.created_at,
-                    item.updated_at,
-                    item.last_accessed_at,
-                    item.access_count,
-                    item.status.value,
-                    item.version,
-                    item.embedding_version,
-                    item.sensitivity.value,
-                    item.superseded_by,
-                    json.dumps(item.metadata),
-                ))
+                self._insert_with_conn(conn, item)
             logger.info(f"[MemoryStore] Inserted memory_id={item.memory_id} type={item.memory_type.value} key={item.key!r}")
             return item
 
@@ -277,6 +257,44 @@ class AuthoritativeMemoryStore:
                 """, (new_memory_id, time.time(), old_memory_id))
             logger.info(f"[MemoryStore] Marked memory_id={old_memory_id} SUPERSEDED by {new_memory_id}")
             return True
+
+    def replace_superseded_atomic(self, old_memory_id: str, new_item: MemoryItem) -> MemoryItem:
+        """Atomically supersedes an active memory record and inserts its replacement in one SQLite transaction."""
+        now = time.time()
+        with self._db_lock:
+            with self._conn() as conn:
+                cur = conn.execute(
+                    "SELECT memory_id, key, user_id, status FROM persistent_memories WHERE memory_id = ?",
+                    (old_memory_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise ValueError(f"Expected active memory '{old_memory_id}' not found")
+                if str(row["status"]) != MemoryStatus.ACTIVE.value:
+                    raise ValueError(f"Expected memory '{old_memory_id}' is not ACTIVE (status={row['status']})")
+                if str(row["user_id"]) != new_item.user_id or str(row["key"]) != new_item.key:
+                    raise ValueError(
+                        f"Cross-category or cross-user supersession blocked: "
+                        f"old=({row['user_id']}, {row['key']!r}) != new=({new_item.user_id}, {new_item.key!r})"
+                    )
+                upd = conn.execute(
+                    """
+                    UPDATE persistent_memories SET
+                        status = 'SUPERSEDED',
+                        superseded_by = ?,
+                        updated_at = ?
+                    WHERE memory_id = ? AND status = 'ACTIVE'
+                    """,
+                    (new_item.memory_id, now, old_memory_id),
+                )
+                if upd.rowcount != 1:
+                    raise RuntimeError(f"Failed atomic supersede transition for '{old_memory_id}'")
+                self._insert_with_conn(conn, new_item)
+            logger.info(
+                f"[MemoryStore] Atomically superseded memory_id={old_memory_id} "
+                f"with {new_item.memory_id} key={new_item.key!r}"
+            )
+            return new_item
 
     def delete(self, memory_id: str, hard: bool = False) -> bool:
         """Deletes a memory item (soft-delete by default, recording tombstone)."""

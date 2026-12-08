@@ -5,8 +5,7 @@ import threading
 from datetime import datetime
 from typing import Optional, Dict, Any
 from logs.logger import logger
-from core.events import emit_event
-from core.goal import GoalStatus
+from events.state import emit_event
 
 class ProactiveEngine:
     """sam's Attention System. Continuously monitors system context and decides if/when to speak proactively."""
@@ -75,7 +74,7 @@ class ProactiveEngine:
 
     def can_interrupt_urgent(self) -> bool:
         """Determines if sam is allowed to interrupt the user for an urgent system alert (bypasses global cooldown)."""
-        from core.events import get_system_state, get_vad_active
+        from events.state import get_system_state, get_vad_active
         from core.request_context import is_foreground_active
 
         # 0. Foreground user request/action is currently running
@@ -99,31 +98,25 @@ class ProactiveEngine:
             logger.debug(f"[ProactiveEngine] cannot interrupt: state={get_system_state()}")
             return False
             
-        # 4. ExecutiveAgent is planning, executing, or waiting for user/confirmation
+        # 4. Canonical Orchestrator / TaskStateStore has active or waiting tasks
         try:
-            from core.executive_agent import get_executive_agent
-            agent = get_executive_agent()
-            exec_status = str(getattr(agent, "goal_status", "")).upper()
-            if exec_status in ("PLANNING", "RUNNING", "EXECUTING", "WAITING", "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED"):
-                logger.debug(f"[ProactiveEngine] cannot interrupt: ExecutiveAgent status='{exec_status}'.")
-                return False
-            if hasattr(agent, "_lock") and hasattr(agent, "goals") and isinstance(agent.goals, dict):
-                with agent._lock:
-                    for g in agent.goals.values():
-                        g_status = getattr(g, "status", "")
-                        g_status_str = g_status.value if hasattr(g_status, "value") else str(g_status)
-                        if g_status_str.upper() in (
-                            "PLANNING", "RUNNING", "EXECUTING", "WAITING",
-                            "WAITING_FOR_USER", "WAITING_CONFIRMATION", "PAUSED"
-                        ):
-                            logger.debug(f"[ProactiveEngine] cannot interrupt: active/waiting goal {getattr(g, 'goal_id', '')[:8]} with status '{g_status_str}'.")
-                            return False
+            from persistence.task_state_store import get_task_state_store
+            active_canonical = get_task_state_store().get_nonterminal_canonical_tasks()
+            for ct in active_canonical:
+                ct_status = str(getattr(ct, "status", "")).upper()
+                if ct_status in (
+                    "QUEUED", "PLANNING", "RUNNING", "EXECUTING", "VERIFYING",
+                    "RECOVERING", "WAITING", "WAITING_FOR_USER", "WAITING_FOR_RESOURCE",
+                    "WAITING_CONFIRMATION", "WAITING_FOR_CONFIRMATION", "PAUSED"
+                ):
+                    logger.debug(f"[ProactiveEngine] cannot interrupt: active canonical task {ct.task_id[:8]} status='{ct_status}'.")
+                    return False
         except Exception:
             pass
 
         # 4b. ConfirmationManager has pending confirmation
         try:
-            from core.confirmation_manager import get_confirmation_manager
+            from interaction.pending.confirmation_manager import get_confirmation_manager
             if get_confirmation_manager().has_pending():
                 logger.debug("[ProactiveEngine] cannot interrupt: Confirmation is pending.")
                 return False
@@ -288,7 +281,7 @@ class ProactiveEngine:
 
         history_str = ""
         try:
-            from core.conversation_manager import get_conversation_manager
+            from interaction.conversation.manager import get_conversation_manager
             conv_mgr = get_conversation_manager()
             hist = []
             for msg in conv_mgr.messages[-6:]:

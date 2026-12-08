@@ -13,11 +13,11 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any, Set, Tuple
 
 from logs.logger import logger
-from core.capability_registry import (
-    CapabilityRegistry,
+from contracts.capability import (
     ApplicationRegistrationType,
     CapabilityActionSpec,
 )
+from capabilities.registry import CapabilityRegistry
 
 
 class WorkflowCompilationStatus(str, Enum):

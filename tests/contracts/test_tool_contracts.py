@@ -3,7 +3,8 @@ Unit tests for contracts/tool.py and contracts/schemas.py.
 """
 
 import pytest
-from contracts.tool import BaseTool
+from execution.tools.base import BaseTool
+from contracts.tool import ToolContract, BaseToolContract
 from contracts.schemas import ToolSchema, ToolParameter, PermissionLevel, IdempotencyMode, RetryPolicy
 from contracts.action_result import ActionResult
 

@@ -3,8 +3,8 @@ Unit tests for core/unified_input_pipeline.py and pipelines/voice/intentional_sp
 """
 
 from unittest.mock import MagicMock, patch
-from core.unified_input_pipeline import get_unified_pipeline
-from pipelines.voice.intentional_speech_gate import IntentionalSpeechGate
+from interaction.input_pipeline import get_unified_pipeline
+from interaction.voice.speech_gate import IntentionalSpeechGate
 
 
 def test_intentional_speech_gate_empty_rejection():

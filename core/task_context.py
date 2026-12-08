@@ -9,7 +9,7 @@ while maintaining complete backwards-compatibility with existing Goal and Pendin
 IMPORTANT ARCHITECTURAL BOUNDARY:
 This model represents the ORCHESTRATION / CONVERSATIONAL SLOT & OWNERSHIP context
 (multi-turn conversation slots, missing inputs, user prompts, task ownership).
-It is distinct from `core.session.context.TaskExecutionContext` (used for tool execution).
+It is distinct from `interaction.sessions.context.TaskExecutionContext` (used for tool execution).
 """
 
 import time
@@ -295,7 +295,7 @@ class TaskContext:
 
     def to_pending_interaction(self) -> Any:
         """Converts TaskContext back to a PendingInteraction."""
-        from core.pending_interaction import PendingInteraction
+        from interaction.pending.pending_interaction import PendingInteraction
         return PendingInteraction(
             goal_id=self.goal_id or self.task_id or "unknown_goal",
             task_id=self.task_id,

@@ -1,0 +1,938 @@
+ai-assistant/
+|-- agents/
+|   |-- __init__.py
+|   |-- _concurrency.py
+|   |-- execution_agent.py
+|   |-- main_agent.py
+|   |-- planner_agent.py
+|   `-- verifier_agent.py
+|-- assets/
+|   `-- icon.ico
+|-- bootstrap/
+|   |-- __init__.py
+|   |-- capabilities.py
+|   |-- composition.py
+|   `-- lifecycle.py
+|-- build_packaging/
+|   |-- build_sidecar.py
+|   `-- sam-backend.spec
+|-- capabilities/
+|   |-- antigravity/
+|   |   |-- __init__.py
+|   |   |-- capability.py
+|   |   `-- tools.py
+|   |-- browser/
+|   |   |-- adapters/
+|   |   |-- drivers/
+|   |   |-- generic/
+|   |   |-- search/
+|   |   |-- __init__.py
+|   |   |-- automation_session.py
+|   |   |-- base.py
+|   |   |-- capability.py
+|   |   |-- context_builder.py
+|   |   |-- date_normalizer.py
+|   |   |-- decision_engine.py
+|   |   |-- discovery.py
+|   |   |-- generic_engine.py
+|   |   |-- intent.py
+|   |   |-- navigation_lifecycle.py
+|   |   |-- observation_provider.py
+|   |   |-- recovery.py
+|   |   |-- registry.py
+|   |   |-- result.py
+|   |   |-- semantic_resolver.py
+|   |   |-- session.py
+|   |   |-- state.py
+|   |   |-- task_manager.py
+|   |   |-- task_planner.py
+|   |   |-- tools.py
+|   |   |-- url_normalizer.py
+|   |   |-- validator.py
+|   |   |-- verification.py
+|   |   |-- verification_manager.py
+|   |   |-- website_resolver.py
+|   |   `-- workflow.py
+|   |-- desktop/
+|   |   |-- __init__.py
+|   |   |-- app_actions.py
+|   |   |-- capability.py
+|   |   |-- engine.py
+|   |   |-- keyboard.py
+|   |   |-- mouse.py
+|   |   |-- native.py
+|   |   |-- queue.py
+|   |   |-- rollback.py
+|   |   |-- router.py
+|   |   |-- safety.py
+|   |   |-- tools.py
+|   |   |-- uia.py
+|   |   |-- validator.py
+|   |   |-- verification.py
+|   |   |-- vision.py
+|   |   |-- whatsapp.py
+|   |   `-- window.py
+|   |-- filesystem/
+|   |   |-- __init__.py
+|   |   |-- capability.py
+|   |   |-- path_sanitizer.py
+|   |   |-- safe_writer.py
+|   |   |-- tools.py
+|   |   `-- verification.py
+|   |-- spotify/
+|   |   |-- __init__.py
+|   |   |-- capability.py
+|   |   |-- controller.py
+|   |   |-- driver.py
+|   |   |-- matcher.py
+|   |   |-- shortcuts.py
+|   |   |-- tools.py
+|   |   |-- verification.py
+|   |   `-- workflow.py
+|   |-- terminal/
+|   |   |-- __init__.py
+|   |   |-- capability.py
+|   |   |-- driver.py
+|   |   |-- tools.py
+|   |   `-- verification.py
+|   |-- utilities/
+|   |   |-- __init__.py
+|   |   |-- capability.py
+|   |   `-- weather.py
+|   |-- vscode/
+|   |   |-- __init__.py
+|   |   |-- capability.py
+|   |   `-- tools.py
+|   |-- whatsapp/
+|   |   |-- __init__.py
+|   |   |-- capability.py
+|   |   |-- chat_verification.py
+|   |   |-- contact_index.py
+|   |   |-- contact_resolver.py
+|   |   |-- contacts_db.py
+|   |   |-- driver.py
+|   |   |-- message_formatter.py
+|   |   |-- sender.py
+|   |   |-- tools.py
+|   |   |-- verification.py
+|   |   `-- workflow.py
+|   |-- __init__.py
+|   `-- registry.py
+|-- config/
+|   |-- apps.json
+|   |-- automation.yaml
+|   |-- config_schema.json
+|   |-- models_config.json
+|   |-- settings.json
+|   `-- settings.py
+|-- contracts/
+|   |-- agents/
+|   |   |-- __init__.py
+|   |   |-- base.py
+|   |   |-- execution.py
+|   |   |-- executor.py
+|   |   |-- intent.py
+|   |   |-- orchestration.py
+|   |   |-- planner.py
+|   |   |-- planning.py
+|   |   |-- verification.py
+|   |   `-- verifier.py
+|   |-- __init__.py
+|   |-- action_result.py
+|   |-- action_schema.py
+|   |-- browser.py
+|   |-- capability.py
+|   |-- context.py
+|   |-- decision_routing.py
+|   |-- events.py
+|   |-- execution_identity.py
+|   |-- goal.py
+|   |-- planner.py
+|   |-- protocols.py
+|   |-- schemas.py
+|   |-- task_graph.py
+|   |-- task_state.py
+|   |-- timeouts.py
+|   |-- tool.py
+|   `-- vision.py
+|-- core/
+|   |-- cancellation/
+|   |   |-- __init__.py
+|   |   `-- token.py
+|   |-- skills/
+|   |   |-- __init__.py
+|   |   |-- policy_engine.py
+|   |   |-- registry.py
+|   |   `-- schema.py
+|   |-- system_events/
+|   |   |-- __init__.py
+|   |   |-- event.py
+|   |   |-- event_types.py
+|   |   `-- metadata.py
+|   |-- __init__.py
+|   |-- app_resolver.py
+|   |-- canonical_task.py
+|   |-- deadline_manager.py
+|   |-- desktop_context_manager.py
+|   |-- exceptions.py
+|   |-- intent_result.py
+|   |-- latency_instrumentation.py
+|   |-- lifecycle_manager.py
+|   |-- local_model_engine.py
+|   |-- proactive_engine.py
+|   |-- prompt_builder.py
+|   |-- request_context.py
+|   |-- runtime_mode.py
+|   |-- slot_types.py
+|   |-- task_context.py
+|   |-- task_context_index.py
+|   |-- vision_interfaces.py
+|   `-- vision_manager.py
+|-- database/
+|   |-- contacts.db
+|   `-- memory.db
+|-- docs/
+|   |-- audits/
+|   |   |-- historical/
+|   |   |-- phase9a/
+|   |   |-- phase9r_a/
+|   |   |-- phase9r_b/
+|   |   |-- phase9r_c0/
+|   |   |-- phase9r_c1/
+|   |   |-- phase9r_c2/
+|   |   |-- phase9r_c2r/
+|   |   |-- phase9r_c3/
+|   |   |-- phase9r_c4/
+|   |   |-- phase9r_c5/
+|   |   |-- phase9r_c6/
+|   |   |-- phase9r_c7/
+|   |   |-- phase9r_c8/
+|   |   |-- phase9r_c9/
+|   |   |-- phase9r_checkpoint/
+|   |   |-- phase9r_d/
+|   |   `-- phase9r_fc/
+|   |-- implementation/
+|   |   |-- phase9b/
+|   |   |-- phase9c/
+|   |   `-- phase9d/
+|   |-- architecture.md
+|   |-- configuration.md
+|   |-- design.md
+|   |-- PRD.md
+|   `-- rules.md
+|-- events/
+|   |-- projections/
+|   |   |-- __init__.py
+|   |   |-- agents.py
+|   |   |-- runtime.py
+|   |   `-- tasks.py
+|   |-- __init__.py
+|   |-- bus.py
+|   |-- state.py
+|   |-- telemetry.py
+|   `-- user_stream.py
+|-- execution/
+|   |-- resources/
+|   |   |-- __init__.py
+|   |   |-- desktop_focus.py
+|   |   |-- errors.py
+|   |   |-- lock_manager.py
+|   |   |-- resource.py
+|   |   `-- resource_manager.py
+|   |-- tools/
+|   |   |-- __init__.py
+|   |   |-- base.py
+|   |   |-- calling_layer.py
+|   |   `-- registry.py
+|   |-- verification/
+|   |   |-- __init__.py
+|   |   |-- base.py
+|   |   `-- registry.py
+|   |-- __init__.py
+|   `-- harness.py
+|-- frontend/
+|   |-- dist/
+|   |   |-- assets/
+|   |   `-- index.html
+|   |-- src/
+|   |   |-- components/
+|   |   |-- hooks/
+|   |   |-- services/
+|   |   |-- state/
+|   |   |-- styles/
+|   |   |-- types/
+|   |   |-- utils/
+|   |   |-- App.tsx
+|   |   |-- main.tsx
+|   |   `-- vite-env.d.ts
+|   |-- index.html
+|   |-- package-lock.json
+|   |-- package.json
+|   |-- postcss.config.js
+|   |-- tailwind.config.js
+|   |-- tsconfig.json
+|   |-- tsconfig.node.json
+|   |-- vite.config.ts
+|   `-- vitest.config.ts
+|-- interaction/
+|   |-- context/
+|   |   |-- __init__.py
+|   |   |-- adapter.py
+|   |   |-- assembler.py
+|   |   |-- manager.py
+|   |   |-- policies.py
+|   |   `-- types.py
+|   |-- pending/
+|   |   |-- __init__.py
+|   |   |-- confirmation_manager.py
+|   |   `-- pending_interaction.py
+|   |-- routing/
+|   |   |-- __init__.py
+|   |   |-- laya_classifier.py
+|   |   |-- layer1_router.py
+|   |   |-- pending_resolver.py
+|   |   `-- task_ownership.py
+|   |-- sessions/
+|   |   |-- __init__.py
+|   |   |-- context.py
+|   |   |-- contracts.py
+|   |   `-- manager.py
+|   |-- voice/
+|   |   |-- __init__.py
+|   |   |-- base_pipeline.py
+|   |   |-- events.py
+|   |   |-- listen.py
+|   |   |-- local_conversation_runtime.py
+|   |   |-- pipeline.py
+|   |   |-- pipeline_factory.py
+|   |   |-- quality_gate.py
+|   |   |-- runtime_state.py
+|   |   |-- session.py
+|   |   |-- speak.py
+|   |   |-- speech_gate.py
+|   |   |-- speech_input.py
+|   |   |-- streaming_stt.py
+|   |   |-- tts.py
+|   |   `-- turn_manager.py
+|   |-- __init__.py
+|   `-- input_pipeline.py
+|-- logs/
+|   |-- logger.py
+|   |-- proactive_learning.json
+|   |-- sam.log
+|   |-- sam.log.1
+|   |-- sam.log.2
+|   |-- sam.log.3
+|   |-- sam.log.4
+|   `-- sam.log.5
+|-- memory/
+|   |-- embeddings/
+|   |   `-- embedding_provider.py
+|   |-- policy/
+|   |   `-- memory_policy.py
+|   |-- retrieval/
+|   |   |-- hybrid_retriever.py
+|   |   `-- vector_store.py
+|   |-- service/
+|   |   `-- memory_service.py
+|   |-- storage/
+|   |   `-- sqlite_store.py
+|   |-- __init__.py
+|   |-- episodic_memory.py
+|   |-- layered_memory_manager.py
+|   |-- memory_layers.py
+|   |-- memory_manager.py
+|   `-- models.py
+|-- models/
+|   |-- resource_manager/
+|   |   |-- __init__.py
+|   |   |-- interfaces.py
+|   |   |-- manager.py
+|   |   |-- policies.py
+|   |   |-- providers.py
+|   |   |-- requests.py
+|   |   `-- results.py
+|   `-- __init__.py
+|-- orchestration/
+|   |-- cancellation/
+|   |   `-- __init__.py
+|   |-- fast_path/
+|   |   |-- __init__.py
+|   |   |-- rule_engine.py
+|   |   |-- whatsapp_normalizer.py
+|   |   `-- whatsapp_parser.py
+|   |-- lifecycle/
+|   |   |-- __init__.py
+|   |   |-- approval_resumption.py
+|   |   |-- cancellation_coordinator.py
+|   |   |-- context_controller.py
+|   |   `-- outcome_evaluator.py
+|   |-- planning/
+|   |   |-- __init__.py
+|   |   |-- graph_builder.py
+|   |   |-- interfaces.py
+|   |   |-- planner.py
+|   |   `-- validator.py
+|   |-- recovery/
+|   |   |-- __init__.py
+|   |   `-- durable_recovery.py
+|   |-- scheduling/
+|   |   |-- __init__.py
+|   |   |-- interfaces.py
+|   |   |-- models.py
+|   |   `-- scheduler.py
+|   |-- task_graph/
+|   |   |-- __init__.py
+|   |   |-- engine.py
+|   |   |-- errors.py
+|   |   |-- states.py
+|   |   |-- task.py
+|   |   |-- task_graph.py
+|   |   `-- validator.py
+|   |-- __init__.py
+|   |-- aggregator.py
+|   |-- decision_models.py
+|   |-- goal.py
+|   `-- orchestrator.py
+|-- persistence/
+|   |-- migrations/
+|   |   |-- __init__.py
+|   |   |-- runner.py
+|   |   |-- v001_task_approval_schema.py
+|   |   |-- v002_contacts_schema.py
+|   |   `-- v003_memory_schema.py
+|   |-- __init__.py
+|   |-- database.py
+|   `-- task_state_store.py
+|-- providers/
+|   |-- llm/
+|   |   |-- __init__.py
+|   |   |-- adapters.py
+|   |   |-- base.py
+|   |   |-- factory.py
+|   |   |-- gateway.py
+|   |   |-- gemini_client.py
+|   |   |-- gemini_provider.py
+|   |   |-- local_conversation_provider.py
+|   |   |-- local_provider.py
+|   |   |-- ollama_provider.py
+|   |   |-- openai_provider.py
+|   |   |-- openrouter_provider.py
+|   |   |-- pydantic_ai_adapter.py
+|   |   `-- xai_provider.py
+|   |-- resource_manager/
+|   |   |-- __init__.py
+|   |   |-- interfaces.py
+|   |   |-- manager.py
+|   |   |-- policies.py
+|   |   |-- providers.py
+|   |   |-- requests.py
+|   |   `-- results.py
+|   |-- vision/
+|   |   |-- __init__.py
+|   |   |-- base_provider.py
+|   |   |-- gemini_provider.py
+|   |   `-- ollama_provider.py
+|   |-- voice/
+|   |   |-- __init__.py
+|   |   |-- cloud_voice.py
+|   |   |-- local_voice.py
+|   |   `-- sarvam_voice.py
+|   `-- __init__.py
+|-- scratch/
+|   |-- phase8/
+|   |   |-- data/
+|   |   |-- baseline-build.log
+|   |   |-- baseline-collection-errors.txt
+|   |   |-- baseline-collection.log
+|   |   |-- baseline-focused.db
+|   |   |-- baseline-focused.log
+|   |   |-- baseline-frontend-tests.log
+|   |   |-- baseline-pytest.log
+|   |   |-- baseline-rust.log
+|   |   |-- benchmark-stderr.log
+|   |   |-- benchmark.json
+|   |   |-- broad-failing-nodes.txt
+|   |   |-- final-build.log
+|   |   |-- final-focused.db
+|   |   |-- final-focused.log
+|   |   |-- final-frontend-tests.log
+|   |   |-- final-full.log
+|   |   |-- final-regression.log
+|   |   |-- final-whatsapp.log
+|   |   |-- full-final.db
+|   |   |-- http.log
+|   |   |-- import-diagnostic.log
+|   |   |-- phase9-callers.txt
+|   |   |-- regression-final.log
+|   |   `-- regression.log
+|   |-- phase9/
+|   |   |-- recovery-final/
+|   |   |-- recovery-fixed/
+|   |   |-- recovery-probe/
+|   |   |-- baseline.db
+|   |   |-- baseline.log
+|   |   |-- edit_lifecycle.py
+|   |   |-- edit_planner.py
+|   |   |-- edit_recovery.py
+|   |   |-- gate-a.log
+|   |   |-- gate-b.log
+|   |   |-- gate-c.db
+|   |   |-- gate-c.log
+|   |   |-- gate-d-final.log
+|   |   |-- gate-d-fixed.log
+|   |   |-- gate-d-probe.log
+|   |   |-- gate-d.log
+|   |   |-- orb-reduced-motion.png
+|   |   |-- recheck.db
+|   |   |-- recheck.log
+|   |   `-- state-and-dispatch-callers.txt
+|   |-- tmp_fresh_import_c8/
+|   |   `-- logs/
+|   |-- acceptance_9rc9_results.json
+|   |-- acceptance_9rd_results.json
+|   |-- c9_ast_shim_audit.py
+|   |-- c9_build_compat_register.py
+|   |-- c9_compat_scan.py
+|   |-- c9_inspect_shim_targets.py
+|   |-- c9_measure_sccs.py
+|   |-- c9_migrate_shims.py
+|   |-- c9_scan_test_patches.py
+|   |-- c9_transitional_audit.py
+|   |-- c9_update_csvs.py
+|   |-- c9_verify_snapshot.py
+|   |-- c9_wave0_setup.py
+|   |-- c9_wave4_audit.py
+|   |-- check_spec_imports.py
+|   |-- checkpoint_inspect_result.json
+|   |-- checkpoint_manifest_inspect.py
+|   |-- collect_baseline_9rc9.txt
+|   |-- collect_final_9rc9.txt
+|   |-- collect_final_9rd.txt
+|   |-- compat_ast_9rc9.json
+|   |-- compat_register_9rc9.json
+|   |-- compat_scan_9rc9.json
+|   |-- fe_build_9rd.txt
+|   |-- fe_test_9rd.txt
+|   |-- git_diff_stat_9rc9.txt
+|   |-- git_final_diag.txt
+|   |-- git_status_final_9rc9.txt
+|   |-- metrics_9rc5.json
+|   |-- metrics_9rc6.json
+|   |-- metrics_9rc7.json
+|   |-- metrics_9rc8.json
+|   |-- metrics_9rc9.json
+|   |-- migration_ledger_9rc9.json
+|   |-- probe_9rc5_results.json
+|   |-- probe_9rc6_results.json
+|   |-- probe_9rc7_results.json
+|   |-- probe_9rc8_results.json
+|   |-- pytest_9rc3_full.xml
+|   |-- pytest_9rc4_full.xml
+|   |-- pytest_9rc5_baseline.xml
+|   |-- pytest_9rc5_full.xml
+|   |-- pytest_9rc6_full.xml
+|   |-- pytest_9rc7_baseline.xml
+|   |-- pytest_9rc7_full.xml
+|   |-- pytest_9rc8_baseline.xml
+|   |-- pytest_9rc8_full.xml
+|   |-- pytest_9rc9_baseline.xml
+|   |-- pytest_9rc9_full.xml
+|   |-- pytest_9rd_final.xml
+|   |-- pytest_9rfc_final.xml
+|   |-- rd_ast_edges.json
+|   |-- rd_ast_edges.py
+|   |-- rd_build_manifest.py
+|   |-- rd_capabilities_inventory.json
+|   |-- rd_final_git_diag.json
+|   |-- rd_git_manifest_audit.json
+|   |-- rd_inspect_manifest.py
+|   |-- rd_inventory_tools.py
+|   |-- rd_pre_db_hash.json
+|   |-- rd_reconcile.json
+|   |-- rd_reconcile.py
+|   |-- rd_stage_add_paths.txt
+|   |-- rd_stage_rm_paths.txt
+|   |-- rd_verify_snapshot.py
+|   |-- rd_wave0_diag.json
+|   |-- rd_wave0_diag.py
+|   |-- rd_write_csvs.py
+|   |-- repo_inventory_9rc9.json
+|   |-- rfc_baseline_inventory.json
+|   |-- rfc_baseline_inventory.py
+|   |-- rfc_consumer_audit.json
+|   |-- rfc_consumer_audit.py
+|   |-- rfc_create_backup.py
+|   |-- rfc_dir_counts.json
+|   |-- rfc_exec_batch1_4.py
+|   |-- rfc_exec_batch5_6.py
+|   |-- rfc_final_inventory.py
+|   |-- rfc_final_metrics.json
+|   |-- rfc_print_consumers.py
+|   |-- run_chrome_cdp.py
+|   |-- run_probe_9rc3.py
+|   |-- run_probe_9rc4.py
+|   |-- run_probe_9rc5.py
+|   |-- run_probe_9rc6.py
+|   |-- run_probe_9rc7.py
+|   |-- run_probe_9rc8.py
+|   |-- run_production_smoke_test.py
+|   |-- smoke_test_real_browser.py
+|   |-- test_browser_open_smoke.py
+|   |-- transitional_audit_9rc9.json
+|   `-- write_checkpoint_proposal.py
+|-- scripts/
+|   |-- benchmark_phase8.py
+|   |-- benchmark_whisper_openvino.py
+|   |-- diagnose_openvino_npu.py
+|   |-- openvino_hardware_smoke_test.py
+|   |-- physical_phase3_validation.py
+|   |-- run_acceptance_9rc9.py
+|   |-- run_acceptance_9rd.py
+|   |-- smoke_test_g1_bounded_conversation.py
+|   |-- smoke_test_g5_runtime.py
+|   |-- smoke_test_waiting_for_user_phase13.py
+|   |-- start_chrome_cdp.bat
+|   |-- start_chrome_cdp.py
+|   |-- validate_openvino_npu_cache.py
+|   `-- verify_real_hardware_result_types.py
+|-- security/
+|   |-- __init__.py
+|   |-- approval_manager.py
+|   |-- audit_ledger.py
+|   |-- capability.py
+|   |-- filesystem_policy.py
+|   |-- log_redaction.py
+|   |-- permission_manager.py
+|   `-- terminal_policy.py
+|-- server/
+|   |-- __init__.py
+|   |-- app.py
+|   |-- audio_ingress.py
+|   |-- auth.py
+|   |-- lifecycle.py
+|   |-- router.py
+|   |-- schemas.py
+|   |-- task_presentation.py
+|   `-- ws.py
+|-- services/
+|   |-- audio/
+|   |   |-- __init__.py
+|   |   |-- audio_input.py
+|   |   |-- audio_input_runtime.py
+|   |   |-- audio_lock.py
+|   |   |-- audio_output.py
+|   |   |-- audio_protocol.py
+|   |   |-- audio_runtime.py
+|   |   |-- audio_utils.py
+|   |   |-- input_event.py
+|   |   |-- pyaudio_compat.py
+|   |   `-- vad.py
+|   |-- vision/
+|   |   |-- __init__.py
+|   |   |-- ambiguity_resolver.py
+|   |   |-- coordinate_mapper.py
+|   |   |-- object_cache.py
+|   |   |-- ranking_engine.py
+|   |   |-- scene_tracker.py
+|   |   |-- screen_capture.py
+|   |   |-- spatial_reasoner.py
+|   |   `-- ui_grounding.py
+|   |-- __init__.py
+|   |-- assistant_manager.py
+|   |-- config_manager.py
+|   |-- context_collector.py
+|   |-- interrupt_router.py
+|   |-- proactive_suggestion_engine.py
+|   |-- project_tracker.py
+|   |-- screen_capture_service.py
+|   |-- session_summary_engine.py
+|   |-- speech_service.py
+|   |-- tts_service.py
+|   `-- wake_word_service.py
+|-- src-tauri/
+|   |-- binaries/
+|   |-- capabilities/
+|   |   `-- default.json
+|   |-- gen/
+|   |   `-- schemas/
+|   |-- icons/
+|   |   |-- android/
+|   |   |-- ios/
+|   |   |-- 128x128.png
+|   |   |-- 128x128@2x.png
+|   |   |-- 32x32.png
+|   |   |-- 64x64.png
+|   |   |-- icon.icns
+|   |   |-- icon.ico
+|   |   |-- icon.png
+|   |   |-- Square107x107Logo.png
+|   |   |-- Square142x142Logo.png
+|   |   |-- Square150x150Logo.png
+|   |   |-- Square284x284Logo.png
+|   |   |-- Square30x30Logo.png
+|   |   |-- Square310x310Logo.png
+|   |   |-- Square44x44Logo.png
+|   |   |-- Square71x71Logo.png
+|   |   |-- Square89x89Logo.png
+|   |   `-- StoreLogo.png
+|   |-- src/
+|   |   |-- commands/
+|   |   |-- backend.rs
+|   |   |-- lib.rs
+|   |   `-- main.rs
+|   |-- build.rs
+|   |-- Cargo.lock
+|   |-- Cargo.toml
+|   `-- tauri.conf.json
+|-- tests/
+|   |-- agents/
+|   |   `-- test_phase9r_c4_agents_and_concurrency.py
+|   |-- architecture/
+|   |   |-- test_agent_harness.py
+|   |   |-- test_architecture_rules.py
+|   |   |-- test_canonical_task_state.py
+|   |   |-- test_context_and_prompt_builder.py
+|   |   |-- test_contract_integrity.py
+|   |   |-- test_control_plane_fixes.py
+|   |   |-- test_conversation_task_arbitration.py
+|   |   |-- test_deterministic_app_execution.py
+|   |   |-- test_g1_bounded_conversation_context.py
+|   |   |-- test_g5_mock_browser_removal.py
+|   |   |-- test_g6_waiting_for_user_timeout.py
+|   |   |-- test_hardened_browser_execution.py
+|   |   |-- test_hardened_tool_execution.py
+|   |   |-- test_layered_memory_architecture.py
+|   |   |-- test_long_running_tasks.py
+|   |   |-- test_memory_architecture.py
+|   |   |-- test_multi_level_decision_routing.py
+|   |   |-- test_production_integration_spotify_whatsapp.py
+|   |   |-- test_spotify_driver_boundary.py
+|   |   |-- test_unified_execution_authority.py
+|   |   `-- test_waiting_for_user_hardening.py
+|   |-- capabilities/
+|   |   |-- test_capability_registry.py
+|   |   `-- test_phase9r_c8_capabilities.py
+|   |-- contracts/
+|   |   |-- test_action_result.py
+|   |   |-- test_agent_contracts.py
+|   |   |-- test_phase9b_dependencies_and_contracts.py
+|   |   |-- test_phase9b_state_contracts.py
+|   |   |-- test_phase9r_c3_contract_neutrality.py
+|   |   |-- test_task_state_invariants.py
+|   |   |-- test_tool_contracts.py
+|   |   `-- test_versioned_agent_contracts.py
+|   |-- core/
+|   |   |-- test_coordinator_and_delegation.py
+|   |   |-- test_declarative_skills_and_policies.py
+|   |   |-- test_deterministic_routing.py
+|   |   |-- test_lifecycle_manager.py
+|   |   |-- test_orchestrator.py
+|   |   |-- test_phase1a_canonical_session.py
+|   |   |-- test_phase2a5_context_engineering.py
+|   |   |-- test_phase2a_layer1_intent_router.py
+|   |   |-- test_phase2c_canonical_routing.py
+|   |   |-- test_phase2d_local_conversation_model.py
+|   |   |-- test_phase3_2_laya_intent_engine.py
+|   |   |-- test_phase3_2_reliability_hardening.py
+|   |   |-- test_phase3_barge_in.py
+|   |   |-- test_r2_session_context_hardening.py
+|   |   |-- test_session_manager.py
+|   |   |-- test_task_context.py
+|   |   |-- test_task_scheduler.py
+|   |   `-- test_task_state_store_ownership.py
+|   |-- database/
+|   |   |-- test_database_isolation.py
+|   |   |-- test_persistence_isolation_9rc0.py
+|   |   |-- test_persistence_isolation_9rc1.py
+|   |   `-- test_phase9r_c5_migrations.py
+|   |-- e2e/
+|   |   |-- test_agent_activity_task_ux.py
+|   |   |-- test_desktop_native_e2e.py
+|   |   `-- test_migrated_system_e2e.py
+|   |-- events/
+|   |   |-- test_phase9r_c6_event_architecture.py
+|   |   `-- test_phase9r_c8_followups.py
+|   |-- execution/
+|   |   |-- test_authoritative_dom_first_browser.py
+|   |   |-- test_browser_decision_loop.py
+|   |   |-- test_browser_session_ownership.py
+|   |   |-- test_bus_search_authoritative.py
+|   |   |-- test_context_aware_browser_automation.py
+|   |   |-- test_desktop_drivers.py
+|   |   |-- test_executor_agent.py
+|   |   |-- test_generic_browser_automation.py
+|   |   |-- test_hardened_browser_architecture.py
+|   |   |-- test_orb_projection.py
+|   |   |-- test_orchestrator_phase7.py
+|   |   |-- test_orchestrator_verification_gate.py
+|   |   |-- test_permissions_shadow_mode.py
+|   |   |-- test_phase8_http_integration.py
+|   |   |-- test_phase8_process_recovery.py
+|   |   |-- test_phase8_reliability.py
+|   |   |-- test_phase9_execution_chain.py
+|   |   |-- test_phase9_lifecycle.py
+|   |   |-- test_phase9_recovery.py
+|   |   |-- test_phase9_routing.py
+|   |   |-- test_phase9c_convergence_and_cancellation.py
+|   |   |-- test_phase9d_approval_lifecycle.py
+|   |   |-- test_phase9r_c5_basetool_template.py
+|   |   |-- test_platform_discovery.py
+|   |   |-- test_production_browser_routing.py
+|   |   |-- test_recovery_invalid_admission.py
+|   |   |-- test_safe_execution_boundary.py
+|   |   |-- test_verifier_agent_phase6.py
+|   |   |-- test_verifier_hardening.py
+|   |   `-- test_whatsapp_resolution_remediation.py
+|   |-- hardening/
+|   |   |-- test_g7_failure_classification.py
+|   |   |-- test_g8_memory_context_bounds.py
+|   |   |-- test_oct13_defect_regressions.py
+|   |   |-- test_orchestration_hardening.py
+|   |   |-- test_pending_interaction_routing.py
+|   |   |-- test_phase9r_c2r_hardening.py
+|   |   |-- test_runtime_hardening.py
+|   |   |-- test_spotify_selection_contract.py
+|   |   |-- test_whatsapp_confirmation_resumption.py
+|   |   `-- test_whatsapp_recipient_resolver.py
+|   |-- interaction/
+|   |   |-- test_canonical_input_routing.py
+|   |   `-- test_phase9r_c7_interaction_and_context.py
+|   |-- memory/
+|   |   |-- benchmarks/
+|   |   |-- embeddings/
+|   |   |-- integration/
+|   |   |-- policy/
+|   |   |-- retrieval/
+|   |   |-- storage/
+|   |   |-- test_memory_schema_conflict_9rc1.py
+|   |   |-- test_phase9r_c5_memory_migration.py
+|   |   `-- test_phase9r_c7_memory_and_provider_lifecycle.py
+|   |-- orchestration/
+|   |   |-- test_clarification.py
+|   |   |-- test_deterministic_latency.py
+|   |   |-- test_fast_router.py
+|   |   |-- test_llm_router.py
+|   |   |-- test_phase9r_c4_planning_and_orchestration.py
+|   |   |-- test_phase_c_orchestration.py
+|   |   |-- test_rule_engine.py
+|   |   `-- test_worker_projection.py
+|   |-- packaging/
+|   |   `-- test_production_packaging.py
+|   |-- pipelines/
+|   |   `-- test_unified_input_pipeline.py
+|   |-- planning/
+|   |   |-- test_planner_boundary_enforcement.py
+|   |   |-- test_planner_reliability.py
+|   |   `-- test_pydantic_ai_planner.py
+|   |-- providers/
+|   |   |-- test_llm_gateway.py
+|   |   |-- test_llm_gateway_failover.py
+|   |   |-- test_openwakeword_stabilization.py
+|   |   `-- test_resource_manager_reproducibility_9rc1.py
+|   |-- routing/
+|   |   |-- test_main_agent_chat_fast_path.py
+|   |   |-- test_main_agent_intent.py
+|   |   |-- test_main_agent_reliability.py
+|   |   |-- test_main_agent_task_control.py
+|   |   `-- test_main_agent_voice_text_parity.py
+|   |-- runtime/
+|   |   |-- test_e2e_scenarios.py
+|   |   |-- test_phase9r_c3_bootstrap.py
+|   |   |-- test_phase9r_c4_runtime_ownership.py
+|   |   |-- test_phase9r_c5_lifecycle_and_context.py
+|   |   |-- test_phase9r_c6_followup_conditions.py
+|   |   |-- test_r1_runtime_smoke.py
+|   |   |-- test_runtime_startup.py
+|   |   |-- test_server_fresh_startup.py
+|   |   `-- test_server_readiness.py
+|   |-- security/
+|   |   |-- test_filesystem_permission_enforcement.py
+|   |   |-- test_human_in_the_loop_approvals.py
+|   |   |-- test_permission_boundary_9rc0.py
+|   |   |-- test_phase9b_fail_closed_execution.py
+|   |   |-- test_phase9b_input_trust_and_privacy.py
+|   |   |-- test_phase9c_security_verification.py
+|   |   |-- test_phase9r_c3_whatsapp_group_jid.py
+|   |   |-- test_phase9r_c4_trusted_lifecycle.py
+|   |   |-- test_phase9r_c5_security_boundary.py
+|   |   |-- test_phase9r_c9_followups.py
+|   |   |-- test_recipient_provenance_9rc1.py
+|   |   |-- test_sandbox_and_filesystem.py
+|   |   |-- test_sanitization_and_safety.py
+|   |   |-- test_trusted_approvals_slice1.py
+|   |   |-- test_trusted_approvals_slice2.py
+|   |   `-- test_trusted_approvals_subphase_b.py
+|   |-- server/
+|   |   |-- test_audio_ingress.py
+|   |   |-- test_authoritative_endpoints.py
+|   |   |-- test_fastapi_server.py
+|   |   |-- test_task_ux_endpoints.py
+|   |   |-- test_websocket_bridge.py
+|   |   `-- test_websocket_stabilization.py
+|   |-- services/
+|   |   |-- test_audio_hardware_ownership.py
+|   |   |-- test_audio_service.py
+|   |   |-- test_frontend_audio_architecture.py
+|   |   |-- test_phase9c_voice_decoupling.py
+|   |   |-- test_stt_large_v3.py
+|   |   |-- test_tts_debug_audio_control.py
+|   |   |-- test_vision_service.py
+|   |   |-- test_voice_foundation.py
+|   |   |-- test_voice_session.py
+|   |   `-- test_wake_diagnostics.py
+|   |-- whatsapp/
+|   |   `-- test_whatsapp_desktop_fixes.py
+|   |-- workflows/
+|   |   |-- test_browser_workflow.py
+|   |   |-- test_orchestration_reliability.py
+|   |   |-- test_search_routing.py
+|   |   |-- test_spotify_engineering_fix.py
+|   |   |-- test_spotify_result_type_handling.py
+|   |   |-- test_spotify_song_matching_verification.py
+|   |   |-- test_spotify_transport_precedence.py
+|   |   |-- test_spotify_workflow.py
+|   |   |-- test_whatsapp_confirmation_integrity.py
+|   |   `-- test_whatsapp_workflow.py
+|   |-- conftest.py
+|   |-- laya_intent_smoke.py
+|   |-- offline_laya_smoke.py
+|   |-- test_canonical_date_normalization.py
+|   `-- test_pydantic_ai_poc.py
+|-- tools/
+|   |-- wakeword_testing/
+|   |   |-- recordings/
+|   |   |-- results/
+|   |   |-- .gitignore
+|   |   |-- audio_capture.py
+|   |   |-- config.py
+|   |   |-- evaluator.py
+|   |   |-- README.md
+|   |   |-- requirements.txt
+|   |   |-- result_logger.py
+|   |   |-- run_test.py
+|   |   `-- wakeword_model.py
+|   |-- wakeword_training/
+|   |   |-- background/
+|   |   |-- config/
+|   |   |-- negative/
+|   |   |-- positive/
+|   |   |-- scripts/
+|   |   |-- validation/
+|   |   `-- README.md
+|   `-- test_voice_hardware_smoke.py
+|-- workflows/
+|   |-- base/
+|   |   |-- __init__.py
+|   |   |-- compiler.py
+|   |   `-- state_machine.py
+|   `-- __init__.py
+|-- .env
+|-- .env.example
+|-- .gitignore
+|-- AGENTS.md
+|-- ARCHITECTURE.md
+|-- main.py
+|-- pytest.ini
+|-- README.md
+`-- requirements.txt

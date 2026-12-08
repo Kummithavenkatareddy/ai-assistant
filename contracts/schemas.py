@@ -34,6 +34,12 @@ class RetryPolicy:
     max_delay_seconds: float = 5.0
     retryable_error_types: List[str] = field(default_factory=lambda: ["TimeoutError", "NetworkError", "ResourceBusyError"])
 
+    def should_retry(self, result: Any) -> bool:
+        """Returns True if the result represents a retriable failure."""
+        success = getattr(result, "success", True)
+        error = getattr(result, "error", None)
+        return not success and error not in ("blocked", "permission_denied")
+
 
 @dataclass
 class ToolParameter:

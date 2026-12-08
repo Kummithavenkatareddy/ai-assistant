@@ -436,7 +436,7 @@ class VisionManager:
         Legacy compatibility method — matches the old VisionManager.capture_and_analyze() signature.
         Returns the same dict format as before so ActionExecutor doesn't break.
         """
-        from core.events import emit_chain_event
+        from events.state import emit_chain_event
 
         if capture_type == "region" and bbox:
             scene = self.describe_region(bbox, question)

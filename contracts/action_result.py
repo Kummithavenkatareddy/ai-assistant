@@ -16,6 +16,7 @@ class ExecutionStatus(str, Enum):
     CANCELLED = "CANCELLED"
     SKIPPED = "SKIPPED"
     WAITING_FOR_CONFIRMATION = "WAITING_FOR_CONFIRMATION"
+    OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
 
 
 class VerificationStatus(str, Enum):
@@ -78,13 +79,14 @@ class ActionResult(dict):
         err_type = error_type or error or (failure_reason if not success else None)
         msg = message or output or failure_reason or verification or ""
         meta = metadata if metadata is not None else (data if data is not None else {})
+        data_payload = data if data is not None else (metadata if metadata is not None else {})
         resolved_attempt = attempt_number if attempt_number is not None else (retry_count + 1 if retry_count >= 0 else 1)
 
         super().__init__(
             success=success,
             action=action or tool_name or "",
             message=msg,
-            data=meta,
+            data=data_payload,
             duration_ms=duration_ms,
             verified=verified,
             verification_status=verif_status,
@@ -108,7 +110,7 @@ class ActionResult(dict):
             execution_time=round(duration_ms / 1000.0, 3),
             metadata=meta,
             output=output or msg,
-            error=err_type,
+            error=error or failure_reason or err_type,
         )
         for k, v in kwargs.items():
             self[k] = v
@@ -154,6 +156,10 @@ class ActionResult(dict):
     @property
     def is_failure(self) -> bool:
         return not self.is_success
+
+    @property
+    def is_outcome_unknown(self) -> bool:
+        return self.get("execution_status") == ExecutionStatus.OUTCOME_UNKNOWN.value or self.get("status") == ExecutionStatus.OUTCOME_UNKNOWN.value
 
     @property
     def is_cancelled(self) -> bool:
@@ -237,6 +243,7 @@ class ActionResult(dict):
             action=action,
             message=err_msg,
             failure_reason=err_msg,
+            error=err_msg,
             error_type=error_type or "EXECUTION_ERROR",
             duration_ms=duration_ms,
             task_id=task_id,
@@ -276,7 +283,68 @@ class ActionResult(dict):
         )
 
 
+    @classmethod
+    def outcome_unknown(
+        cls,
+        action: str = "",
+        message: str = "Execution outcome could not be determined with certainty.",
+        data: Optional[Dict[str, Any]] = None,
+        duration_ms: float = 0.0,
+        task_id: Optional[str] = None,
+        output: Optional[str] = None,
+        error_type: Optional[str] = "OUTCOME_UNKNOWN",
+        **kwargs: Any,
+    ) -> "ActionResult":
+        """Special constructor for ambiguous outcomes where side effect may have occurred."""
+        msg = output if output is not None else message
+        return cls(
+            success=False,
+            action=action,
+            message=msg,
+            data=data or {},
+            duration_ms=duration_ms,
+            task_id=task_id,
+            verified=False,
+            verification_status=VerificationStatus.UNAVAILABLE.value,
+            execution_status=ExecutionStatus.OUTCOME_UNKNOWN.value,
+            status=ExecutionStatus.OUTCOME_UNKNOWN.value,
+            output=msg,
+            error=msg,
+            error_type=error_type,
+            **kwargs,
+        )
+
+    @classmethod
+    def requires_approval(
+        cls,
+        action: str,
+        message: str = "Execution requires trusted human approval",
+        approval_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+        data: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> "ActionResult":
+        """Special constructor when an action requires trusted human confirmation before execution."""
+        meta = dict(data or {})
+        if approval_id:
+            meta["approval_id"] = approval_id
+        return cls(
+            success=False,
+            action=action,
+            message=message,
+            data=meta,
+            task_id=task_id,
+            verified=False,
+            verification_status=VerificationStatus.UNAVAILABLE.value,
+            execution_status=ExecutionStatus.WAITING_FOR_CONFIRMATION.value,
+            status=ExecutionStatus.WAITING_FOR_CONFIRMATION.value,
+            error=message,
+            error_type="REQUIRES_APPROVAL",
+            **kwargs,
+        )
+
 __all__ = [
+
     "ActionResult",
     "ExecutionStatus",
     "VerificationStatus",

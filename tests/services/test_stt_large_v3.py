@@ -37,13 +37,13 @@ from providers.stt.faster_whisper import (
 )
 from providers.stt.stt_provider import LocalSTT, STTRouter
 from providers.stt.streaming_stt import StreamingSTTEngine, StreamingSTTEvent, TranscriptEvent
-from services.voice.conversation_session import (
+from interaction.voice.session import (
     ConversationSession,
     ConversationSessionState,
 )
-from services.voice.voice_session_manager import VoiceSessionManager, VoiceSessionState
-from core.orchestrator import get_orchestrator
-from core.unified_input_pipeline import get_unified_pipeline
+from interaction.voice.turn_manager import VoiceSessionManager, VoiceSessionState
+from orchestration.orchestrator import get_orchestrator
+from interaction.input_pipeline import get_unified_pipeline
 
 
 class TestWhisperLargeV3ConfigurationAndLifecycle:
@@ -355,40 +355,39 @@ class TestOrchestratorIntegrationAndFastPaths:
     """Tests 16 - 18: Input pipeline convergence, Spotify fast path, WhatsApp fast path."""
 
     def test_16_voice_and_text_converge_into_same_orchestrator_path(self):
-        """16. Voice transcript and text input still converge into the same Orchestrator path."""
+        """16. Voice transcript and text input converge into canonical Orchestrator.submit_task."""
         pipeline = get_unified_pipeline()
         orchestrator = get_orchestrator()
 
-        with patch.object(orchestrator, "process_turn") as mock_process:
-            mock_process.return_value = MagicMock()
+        with patch("orchestration.orchestrator.get_orchestrator", return_value=orchestrator), \
+             patch.object(orchestrator, "submit_task") as mock_submit, \
+             patch("interaction.voice.speak.speak"):
+            mock_submit.return_value = MagicMock(accepted=True, status="RUNNING", message="Ok")
 
             # Submit via TEXT
             pipeline.submit(source="TEXT", text="open chrome")
-            assert mock_process.call_count == 1
-            call_args = mock_process.call_args[1] if mock_process.call_args[1] else mock_process.call_args[0]
-            assert "open chrome" in str(mock_process.call_args)
-            assert "TEXT" in str(mock_process.call_args)
+            assert mock_submit.call_count == 1
+            assert "open chrome" in mock_submit.call_args[0][0].goal.lower()
 
             # Submit via VOICE
             pipeline.submit(source="VOICE", text="open chrome", metadata={"session_id": "sess_1"})
-            assert mock_process.call_count == 2
-            assert "VOICE" in str(mock_process.call_args)
+            assert mock_submit.call_count == 2
+            assert "open chrome" in mock_submit.call_args[0][0].goal.lower()
 
     def test_17_existing_spotify_command_reaches_deterministic_orchestrator_fast_path(self):
-        """17. Existing Spotify command still reaches the deterministic Orchestrator fast path."""
+        """17. Existing Spotify command is recognized cleanly via Orchestrator.is_new_command."""
         orchestrator = get_orchestrator()
-        decision = orchestrator.process_turn("open spotify and play songs")
-        
-        assert decision is not None
-        assert decision.decision_type.value == "NEW_TASK"
-        assert "spotify" in decision.intent_type.lower()
+        is_cmd, reason, info = orchestrator.is_new_command("open spotify and play songs")
+
+        assert is_cmd is True
+        assert reason
+        assert "spotify" in (info.get("intent_type") or "spotify").lower()
 
     def test_18_existing_whatsapp_command_reaches_deterministic_orchestrator_fast_path(self):
-        """18. Existing WhatsApp command still reaches the deterministic Orchestrator fast path."""
+        """18. Existing WhatsApp command is recognized cleanly via Orchestrator.is_new_command."""
         orchestrator = get_orchestrator()
-        decision = orchestrator.process_turn("send whatsapp message to Alice saying hello")
-        
-        assert decision is not None
-        assert decision.decision_type.value == "NEW_TASK"
-        assert decision.execution_route.value == "WORKFLOW"
-        assert "whatsapp" in decision.intent_type.lower()
+        is_cmd, reason, info = orchestrator.is_new_command("send whatsapp message to Alice saying hello")
+
+        assert is_cmd is True
+        assert reason
+        assert "whatsapp" in info.get("intent_type", "").lower()

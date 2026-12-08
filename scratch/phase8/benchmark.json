@@ -1,0 +1,26 @@
+{
+  "scope": "100 independent SQLite claims, 4 workers; no providers/adapters",
+  "python": "3.14.3 (tags/v3.14.3:323c59a, Feb  3 2026, 16:04:56) [MSC v.1944 64 bit (AMD64)]",
+  "logical_cpus": 8,
+  "machine_ram_bytes": 33957662720,
+  "bootstrap_four_stores_ms": 95.31379998952616,
+  "wall_seconds": 1.4031749999994645,
+  "claim_p50_ms": 23.574999999254942,
+  "claim_p95_ms": 78.85520000127144,
+  "before": {
+    "rss_bytes": 83054592,
+    "threads": 11,
+    "cpu_seconds": 2.1875
+  },
+  "workers_active": {
+    "rss_bytes": 84021248,
+    "threads": 15,
+    "cpu_seconds": 3.09375
+  },
+  "after_shutdown": {
+    "rss_bytes": 83877888,
+    "threads": 11,
+    "cpu_seconds": 3.09375
+  },
+  "remaining_active_claims": 0
+}

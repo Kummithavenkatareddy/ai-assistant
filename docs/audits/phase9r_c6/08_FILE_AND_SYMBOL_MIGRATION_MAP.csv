@@ -1,0 +1,40 @@
+source_or_target,action,canonical_location,key_symbols,compatibility_shim_or_notes
+contracts/events.py,CREATED,contracts/events.py,"EventCategory, EventEnvelope, TaskActivityProjection, RuntimeReadinessProjection",Pure runtime-neutral contract dataclasses
+events/__init__.py,CREATED,events/__init__.py,"EventBus, SubscriptionRecord, event_bus_scope, get_event_bus, set_event_bus, reset_event_bus, TelemetryCollector, get_telemetry_collector, reset_telemetry_collector, redact_sensitive_fields",Canonical events package root
+events/bus.py,CREATED,events/bus.py,"EventBus, MAX_SUBSCRIBERS_PER_TOPIC, SubscriptionRecord, event_bus_scope, get_event_bus, set_event_bus, reset_event_bus",Sole authoritative operational EventBus
+events/state.py,CREATED,events/state.py,"get_system_state, set_system_state, emit_event, emit_chain_event, update_runtime_dimension, get_runtime_dimensions, register_request_id_resolver, reset_runtime_state",Independent UI/voice/conversation dimensions & state emitter
+events/user_stream.py,CREATED,events/user_stream.py,"emit_user_event, VALID_USER_EVENT_TYPES",Session-scoped user event emitter
+events/telemetry.py,CREATED,events/telemetry.py,"TelemetryCollector, get_telemetry_collector, reset_telemetry_collector, redact_sensitive_fields",Bounded memory metrics & recursive redaction
+events/projections/__init__.py,CREATED,events/projections/__init__.py,"project_task_summary, project_tasks_snapshot, project_agents_panel_state, project_runtime_readiness",Read-only projection package
+events/projections/tasks.py,CREATED,events/projections/tasks.py,"project_task_summary, project_tasks_snapshot",Read-only task activity & snapshot projection
+events/projections/agents.py,CREATED,events/projections/agents.py,project_agents_panel_state,Derives actual_agent_pool & scheduler_workers from DeterministicScheduler + TaskStateStore
+events/projections/runtime.py,CREATED,events/projections/runtime.py,project_runtime_readiness,Read-only multi-dimension runtime readiness projection
+core/event_bus.py,SHIMMED,events/bus.py,EventBus.*,Zero-logic re-export shim pending 9R-C9 deletion
+core/events.py,SHIMMED,events/state.py,"get_system_state, emit_event, ...",Zero-logic re-export shim with PEP 562 live metrics
+core/user_event_stream.py,SHIMMED,events/user_stream.py,"emit_user_event, VALID_USER_EVENT_TYPES",Zero-logic re-export shim pending 9R-C9 deletion
+core/agent_pool.py,RETIRED_FROM_PROD,events/projections/agents.py,AgentPool,0 non-shim production callers remaining
+orchestration/orchestrator.py,UPDATED,orchestration/orchestrator.py,Orchestrator.get_agents_panel_state,Delegated to project_agents_panel_state
+server/task_presentation.py,UPDATED,server/task_presentation.py,task_summary,Delegated to project_task_summary
+server/ws.py,HARDENED,server/ws.py,WebSocketConnectionManager,"Removed record_task_event SQLite write; added send timeouts, session filter, dedup, INITIAL_STATE/INITIAL_SNAPSHOT recovery"
+server/app.py,UPDATED,server/app.py,"lifespan, websocket_endpoint","Added session_id query param, clear_subscriptions shutdown cleanup"
+server/router.py,UPDATED,server/router.py,"health_check, get_system_telemetry","Reads events.state & TelemetryCollector.snapshot()"
+server/schemas.py,UPDATED,server/schemas.py,SystemTelemetryResponse,Added redacted telemetry field
+bootstrap/composition.py,UPDATED,bootstrap/composition.py,"AppRuntime, build_runtime","Owns event_bus, agent_runner, runtime-bound tool_defaults_resolver"
+bootstrap/lifecycle.py,UPDATED,bootstrap/lifecycle.py,"startup, shutdown",Ordered shutdown cleanup for runtime event_bus
+security/approval_manager.py,UPDATED,security/approval_manager.py,ApprovalManager.set_tool_defaults_resolver,Per-runtime tool defaults resolver binding
+execution/tools/registry.py,UPDATED,execution/tools/registry.py,"ToolRegistry, build_tool_defaults_resolver",Isolated wire_global_defaults support
+execution/tools/builtins.py,UPDATED,execution/tools/builtins.py,create_default_tool_registry,Propagates wire_global_defaults flag
+execution/tools/calling_layer.py,FIXED,execution/tools/calling_layer.py,ToolCallingLayer.execute_action,Safe getattr observation_ref handling on ToolCallRequest
+agents/main_agent.py,UPDATED,agents/main_agent.py,MainAgent.__init__,Injected call_runner parameter
+agents/planner_agent.py,UPDATED,agents/planner_agent.py,PlannerAgent.__init__,Injected call_runner parameter
+agents/execution_agent.py,UPDATED,agents/execution_agent.py,PydanticAIExecutionAgent.__init__,Injected call_runner & events.state import
+contracts/agents/execution.py,HARDENED,contracts/agents/execution.py,"StepExecutionRequest,_FORBIDDEN_META_FLAGS",Rejects _resolved_identity/pre_resolved_identity/_recipient_validated & verification flags
+persistence/migrations/v003_memory_schema.py,HARDENED,persistence/migrations/v003_memory_schema.py,_migrate_conflicting_episodic_memories,Pre-copy duplicate-PK conflict check & post-copy content parity verification
+core/request_context.py,DECOUPLED,core/request_context.py,register_request_id_resolver,Unidirectional request_id hook into events.state
+"40 production modules",MIGRATED,events/{bus,state,user_stream}.py,"from events.bus/state/user_stream import ...",Zero non-shim production imports to legacy core.event_bus/events/user_event_stream
+build_packaging/sam-backend.spec,UPDATED,build_packaging/sam-backend.spec,hidden_imports,Added events.* and contracts.events submodules
+AGENTS.md,UPDATED,AGENTS.md,Phase 9R-C6 Rules,Updated canonical package paths & deferred inventory
+tests/architecture/test_architecture_rules.py,UPDATED,tests/architecture/test_architecture_rules.py,test_dependency_direction_phase9r_c6_boundaries,Enforces 9R-C6 acyclic & read-only transport boundaries
+tests/runtime/test_phase9r_c6_followup_conditions.py,CREATED,tests/runtime/test_phase9r_c6_followup_conditions.py,Follow-up verification tests,Verifies BaseTool/isolated defaults/migration 007/provenance/runner follow-ups
+tests/events/test_phase9r_c6_event_architecture.py,CREATED,tests/events/test_phase9r_c6_event_architecture.py,Event & transport verification suite,Tests EventBus/telemetry/projections/dimensions/WS isolation & reconnect
+scratch/run_probe_9rc6.py,CREATED,scratch/run_probe_9rc6.py,30-scenario cumulative harness,End-to-end production-path verification with SQLite & live side-effect guards

@@ -9,8 +9,8 @@ import sys
 import os
 sys.path.insert(0, os.path.abspath("."))
 import time
-from execution.drivers.spotify.controller import SpotifyController
-from execution.drivers.spotify.matcher import SpotifyResultType
+from capabilities.spotify.controller import SpotifyController
+from capabilities.spotify.matcher import SpotifyResultType
 
 def run_hardware_verification():
     print("=" * 60)

@@ -1,0 +1,13 @@
+run_id,command_or_target,tier,scope,passed_count,failed_count,duration_s,status,notes
+select_voice_t2_backend,python scripts/select_tests.py --subsystem voice --tier T2 --include-frontend --run,T2,11 backend voice/ingress/stt/wake/bootstrap files,76,0,38.67,PASSED,Executed after final code edit; includes all 11 Phase 10 tests
+select_voice_t2_frontend,npm.cmd test -- --run src/state/approvalState.test.ts src/state/orbPresentation.test.ts,T2,Targeted Vitest files from selector,34,0,2.36,PASSED,Executed via select_tests.py after final code edit
+frontend_vite_build,npm.cmd run build,T2,Frontend TypeScript check + Vite bundle,1,0,3.56,PASSED,1622 modules built via tsc && vite build
+frontend_vitest_full,npm.cmd test -- --run,T2,All 11 Vitest files (66 tests),66,0,5.37,PASSED,Includes AudioInputManager.test.ts (8) and AudioPlaybackManager.test.ts (6)
+tauri_cargo_check,TAURI_CONFIG overlay cargo check --manifest-path src-tauri/Cargo.toml,T2,Rust/Tauri compilation check,1,0,0.65,PASSED,Compiled dev profile cleanly without bundle resources
+framework_t3_suite,11-file T3 backend invariant suite under TESTING=1,T3,agents concurrency / architecture rules / contract neutrality / bootstrap / gateway / ws bridge,76,0,91.88,PASSED,Executed after final code edit; zero skips/failures
+voice_arch_wake_readiness,tests/services/test_frontend_audio_architecture.py + test_wake_diagnostics.py + test_server_readiness.py,T2,Frontend audio wiring + wake diagnostics + /health readiness,18,0,11.12,PASSED,Executed after final code edit
+phase10_benchmark,python scripts/benchmark_phase10_voice.py,T4_bench,25 turns + 25 barge-ins + 20 reconnect cycles,1,0,4.5,PASSED,Clean queue drainage and bounded thread count after final edit
+server_live_health,uvicorn server.app:app GET /health (isolated TESTING=1 temp dir),T2,Live TCP FastAPI startup + readiness endpoint,1,0,4.35,PASSED,Returned execution_ready=True system_state=IDLE
+full_t5_offline_suite,pytest tests/ (historical 9F reference),T5,Historical full regression (scratch/pytest_9f_final.xml),1944,0,0.0,HISTORICAL_NOT_RERUN,Not re-run per AGENTS.md section 5 impact-based policy
+hardware_live_audio_suite,pytest -m hardware (physical mic/speaker/NPU live audio),T4_hw,Physical wakeword/STT/TTS acoustics,0,0,0.0,NOT_RUN,No physical microphone/speaker authorized in headless CLI
+interactive_tauri_gui,npm run tauri:dev interactive window,T4_gui,Desktop WebView2 mic dialog and orb interaction,0,0,0.0,NOT_RUN,Headless CLI cannot verify physical mic prompt or desktop audio output

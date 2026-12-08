@@ -16,7 +16,7 @@ from providers.stt.openvino_whisper import (
     get_openvino_stt_engine,
     reset_openvino_stt_engine,
 )
-from pipelines.voice.tts_runtime import get_tts_runtime
+from interaction.voice.tts import get_tts_runtime
 import scipy.signal
 
 

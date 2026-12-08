@@ -14,16 +14,20 @@ from typing import Optional, Dict, Any, Tuple, List, Union
 
 
 class SlotType(str, Enum):
+    CONTACT = "CONTACT"
+    MESSAGE_TEXT = "MESSAGE_TEXT"
+    TRACK_QUERY = "TRACK_QUERY"
+    APPLICATION = "APPLICATION"
+    URL = "URL"
+    SEARCH_QUERY = "SEARCH_QUERY"
+    CONFIRMATION = "CONFIRMATION"
     DATE = "DATE"
     TIME = "TIME"
     LOCATION = "LOCATION"
-    CONTACT = "CONTACT"
-    APPLICATION = "APPLICATION"
-    CONFIRMATION = "CONFIRMATION"
-    FEEDBACK = "FEEDBACK"
     NUMBER = "NUMBER"
     TEXT = "TEXT"
-    MESSAGE_TEXT = "MESSAGE_TEXT"
+    FEEDBACK = "FEEDBACK"
+    OTHER = "OTHER"
     CUSTOM = "CUSTOM"
 
 
@@ -303,23 +307,49 @@ def parse_location(text: str) -> Optional[Tuple[str, str]]:
 def parse_contact(text: str) -> Optional[Tuple[str, str]]:
     """
     Extracts and validates a contact name from user input.
+    Applies deterministic entity extraction, exact ContactDB lookup,
+    candidate ranking, and valid name fallback.
     """
     if not text:
         return None
 
-    from core.orchestrator import is_valid_contact_name
+    from orchestration.orchestrator import is_valid_contact_name
+    from interaction.pending.confirmation_manager import is_confirmation_token, CONFIRMATION_TOKENS
     clean = text.strip().strip("\"'").rstrip(".!?")
     if not clean:
         return None
 
-    # Handle prefixes: "I want to send this to Rahul", "Send it to Rahul", "Rahul", "Contact Rahul"
+    # Handle prefixes: "I want to send this to Rahul", "Send it to Rahul", "Rahul", "Contact Rahul", "to Rahul"
     m_pref = re.match(
-        r'^(?:i\s+want\s+to\s+send\s+(?:it|this)?\s+to|send\s+(?:it|this)?\s+to|send\s+to|send\s+message\s+to|send\s+it|send|to|contact)\s+([A-Za-z0-9_\s\.\-]+)$',
+        r'^(?:i\s+want\s+to\s+send\s+(?:it|this)?\s+to|send\s+(?:it|this)?\s+to|send\s+to|send\s+message\s+to|send\s+it|send|to|contact|message)\s+([A-Za-z0-9_\s\.\-]+)$',
         clean,
         re.IGNORECASE
     )
     cand = m_pref.group(1).strip() if m_pref else clean
 
+    # Safety Invariant: confirmation-only tokens must NEVER be parsed as contacts
+    if is_confirmation_token(cand) or cand.lower().strip() in CONFIRMATION_TOKENS:
+        return None
+
+    # 1. Deterministic ContactsDB lookup first (exact match)
+    try:
+        from capabilities.whatsapp.contacts_db import get_db
+        db = get_db()
+        exact = db.get_by_name(cand)
+        if exact:
+            return exact.name, clean
+        
+        # 2. Candidate resolution
+        cands = db.find_candidates(cand)
+        if len(cands) == 1:
+            return cands[0].name, clean
+        elif len(cands) > 1:
+            # Multiple matches - return normalized cand name for disambiguation
+            return cand, clean
+    except Exception:
+        pass
+
+    # 3. Fallback to valid contact name rule
     if is_valid_contact_name(cand):
         return cand, clean
 
@@ -425,7 +455,17 @@ class SlotValidator:
             return False, None, None
 
         elif type_str in ("NUMBER", "COUNT", "INTEGER", "AMOUNT"):
-            clean = text.strip()
+            clean = text.strip().lower()
+            word_to_num = {
+                "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+                "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+                "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+                "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17,
+                "eighteen": 18, "nineteen": 19, "twenty": 20,
+                "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+            }
+            if clean in word_to_num:
+                return True, word_to_num[clean], "NUMBER"
             try:
                 num = int(clean)
                 return True, num, "NUMBER"
@@ -436,9 +476,29 @@ class SlotValidator:
                 except ValueError:
                     return False, None, None
 
-        elif type_str in ("TEXT", "MESSAGE", "MESSAGE_TEXT", "QUERY", "SEARCH_QUERY", "BODY", "CUSTOM"):
+        elif type_str in ("TRACK_QUERY", "SONG_NAME", "TRACK", "MUSIC"):
             clean = text.strip().strip("\"'")
-            if type_str in ("MESSAGE", "MESSAGE_TEXT", "TEXT"):
+            clean_q = re.sub(r'^(?:play\s+)?(?:the\s+)?(?:song\s+)?', '', clean, flags=re.IGNORECASE).strip()
+            if clean_q:
+                return True, clean_q, "TRACK_QUERY"
+            return False, None, None
+
+        elif type_str in ("URL", "LINK", "WEBSITE"):
+            clean = text.strip().strip("\"'")
+            if re.match(r'^(https?://|[a-zA-Z0-9_\-]+\.[a-zA-Z]{2,})', clean):
+                return True, clean, "URL"
+            return False, None, None
+
+        elif type_str in ("SEARCH_QUERY", "QUERY"):
+            clean = text.strip().strip("\"'")
+            clean_q = re.sub(r'^(?:search\s+(?:for\s+)?|find\s+)', '', clean, flags=re.IGNORECASE).strip()
+            if clean_q:
+                return True, clean_q, "SEARCH_QUERY"
+            return False, None, None
+
+        elif type_str in ("TEXT", "MESSAGE", "MESSAGE_TEXT", "BODY", "CUSTOM", "OTHER"):
+            clean = text.strip().strip("\"'")
+            if type_str in ("MESSAGE", "MESSAGE_TEXT"):
                 # Strip conversational prefixes if user said "tell him/her/them that ...", "saying that ...", "that ..."
                 m_pref = re.match(
                     r'^(?:tell\s+(?:him|her|them|sam)?\s*(?:that)?|say(?:ing)?\s*(?:that)?|send\s*(?:that)?|that\s+)\s*(.+)$',
@@ -464,7 +524,7 @@ class SlotValidator:
             return SlotType.TIME
         if s in ("origin", "destination", "from", "to", "city", "location", "place"):
             return SlotType.LOCATION
-        if s in ("contact", "recipient", "person", "who", "target_user"):
+        if s in ("contact", "recipient", "person", "who", "target_user", "to_user"):
             return SlotType.CONTACT
         if s in ("platform", "application", "app"):
             return SlotType.APPLICATION
@@ -472,6 +532,12 @@ class SlotValidator:
             return SlotType.CONFIRMATION
         if s in ("count", "number", "amount", "quantity"):
             return SlotType.NUMBER
-        if s in ("message", "message_text", "msg", "body"):
+        if s in ("message", "message_text", "msg", "body", "text_message"):
             return SlotType.MESSAGE_TEXT
+        if s in ("track", "song", "track_query", "music", "song_name"):
+            return SlotType.TRACK_QUERY
+        if s in ("url", "link", "website"):
+            return SlotType.URL
+        if s in ("query", "search_query", "search"):
+            return SlotType.SEARCH_QUERY
         return SlotType.TEXT

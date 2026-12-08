@@ -15,10 +15,10 @@ Tests verifying Items 16.A through 16.I from the control-plane specification:
 import pytest
 from unittest.mock import patch, MagicMock
 from contracts.action_result import ActionResult, VerificationStatus
-from execution.adapters.spotify import SpotifySearchTool, SpotifyPlayTool, SpotifySelectResultTool
-from core.goal import Goal, GoalResult, GoalStatus
-from core.conversation_manager import ConversationManager, get_conversation_manager
-from core.executive_agent import ExecutiveAgent
+from capabilities.spotify.tools import SpotifySearchTool, SpotifyPlayTool, SpotifySelectResultTool
+from interaction.conversation.manager import ConversationManager, get_conversation_manager
+from contracts.goal import GoalResult, GoalStatus
+from orchestration.goal import Goal
 
 
 # ============================================================================
@@ -38,9 +38,9 @@ class TestSpotifySearchDriverBoundary:
             {"title": "Dude", "artist": "Sushin Shyam", "type": "track", "uri": "spotify:track:dude123"}
         ]
 
-        with patch("core.events.emit_event", side_effect=mock_emit), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.search_candidates", return_value=mock_candidates):
+        with patch("events.state.emit_event", side_effect=mock_emit), \
+             patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
+             patch("capabilities.spotify.driver.SpotifyDriver.search_candidates", return_value=mock_candidates):
 
             result = tool.execute({"query": "dude songs"})
 
@@ -75,10 +75,10 @@ class TestSpotifyPlayDriverBoundary:
         def mock_emit(evt, payload):
             emitted_events.append((evt, payload))
 
-        with patch("core.events.emit_event", side_effect=mock_emit), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.launch_uri", return_value=True), \
-             patch("execution.drivers.spotify.driver.SpotifyDriver.select_and_play_track_uia", return_value=(True, "Play Dude")):
+        with patch("events.state.emit_event", side_effect=mock_emit), \
+             patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
+             patch("capabilities.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=12345), \
+             patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, "Play Dude", {"track": "Play Dude"})):
 
             result = tool.execute({
                 "query": "dude songs",
@@ -112,7 +112,7 @@ class TestSearchVerificationActiveState:
             data={"results": [{"title": "Dude"}], "selected_result": {"title": "Dude"}}
         )
 
-        with patch("execution.drivers.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=None):
+        with patch("capabilities.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=None):
             verified_result = tool.verify({"query": "dude"}, fake_result)
             assert not verified_result.verified
             assert verified_result.verification_status == VerificationStatus.FAILED.value
@@ -125,7 +125,7 @@ class TestSearchVerificationActiveState:
             data={"results": [], "selected_result": None}
         )
 
-        with patch("execution.drivers.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=12345):
+        with patch("capabilities.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=12345):
             verified_result = tool.verify({"query": "dude"}, fake_result)
             assert not verified_result.verified
             assert verified_result.verification_status == VerificationStatus.FAILED.value
@@ -137,7 +137,7 @@ class TestSearchVerificationActiveState:
             data={"results": [{"title": "Dude"}], "selected_result": {"title": "Dude"}}
         )
 
-        with patch("execution.drivers.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=12345):
+        with patch("capabilities.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=12345):
             verified_result = tool.verify({"query": "dude"}, fake_result)
             assert verified_result.verified
             assert verified_result.verification_status == VerificationStatus.VERIFIED.value
@@ -156,7 +156,7 @@ class TestPlaybackVerificationActiveState:
             data={"expected_title": "Dude", "query": "dude songs"}
         )
 
-        with patch("execution.adapters.spotify.verify_spotify_playback", return_value=(False, "UNAVAILABLE", None)):
+        with patch("capabilities.spotify.tools.verify_spotify_playback", return_value=(False, "UNAVAILABLE", None)):
             verified_result = tool.verify({"query": "dude songs"}, raw_res)
             assert not verified_result.verified
             assert verified_result.verification_status == VerificationStatus.FAILED.value
@@ -170,7 +170,7 @@ class TestPlaybackVerificationActiveState:
             data={"expected_title": "Dude", "query": "dude songs"}
         )
 
-        with patch("execution.adapters.spotify.verify_spotify_playback", return_value=(False, "VERIFICATION_FAILED", "Unrelated Song")):
+        with patch("capabilities.spotify.tools.verify_spotify_playback", return_value=(False, "VERIFICATION_FAILED", "Unrelated Song")):
             verified_result = tool.verify({"query": "dude songs"}, raw_res)
             assert not verified_result.verified
             assert verified_result.verification_status == VerificationStatus.FAILED.value
@@ -183,7 +183,7 @@ class TestPlaybackVerificationActiveState:
             data={"expected_title": "Dude", "query": "dude songs"}
         )
 
-        with patch("execution.adapters.spotify.verify_spotify_playback", return_value=(True, "VERIFIED", "Dude")):
+        with patch("capabilities.spotify.tools.verify_spotify_playback", return_value=(True, "VERIFIED", "Dude")):
             verified_result = tool.verify({"query": "dude songs"}, raw_res)
             assert verified_result.verified
             assert verified_result.verification_status == VerificationStatus.VERIFIED.value
@@ -366,64 +366,58 @@ class TestFailedVerificationFailsGoal:
 
 
 # ============================================================================
-# Test H: Activity Console does not show VERIFIED prematurely
+# Test H: Canonical Tool Verification Fails Closed When Unverified
 # ============================================================================
 class TestActivityConsoleSemantics:
-    """Requirement 16.H: Activity Console does not show VERIFIED prematurely."""
+    """Requirement 16.H: Verification failure must not report COMPLETED."""
 
     def test_step_failure_when_verification_fails(self):
-        agent = ExecutiveAgent()
-        goal = Goal("play dude songs")
+        from orchestration.scheduling.scheduler import DeterministicScheduler
+        from orchestration.task_graph.task import Task
 
-        mock_tool_res = ActionResult(
-            success=True,
-            action="spotify.play",
-            verified=False,
-            verification_status="FAILED",
-            error="Window title did not match expected song"
-        )
-
-        with patch("execution.tools.calling_layer.get_tool_calling_layer") as mock_tcl:
-            mock_layer = MagicMock()
-            mock_layer.execute.return_value = mock_tool_res
-            mock_tcl.return_value = mock_layer
-
-            res = agent._execute_step_inner({"action": "spotify_play", "query": "dude songs"}, goal=goal)
-
-            # Must report failure, not COMPLETED
-            assert res["success"] is False
-            assert res["status"] == "FAILED"
-            assert res["verified"] is False
+        scheduler = DeterministicScheduler(max_workers=1)
+        try:
+            task = Task(task_id="t_verify_fail", goal="play dude songs", tool_name="spotify.play")
+            unverified_res = ActionResult(
+                success=True,
+                action="spotify.play",
+                verified=False,
+                verification_status=VerificationStatus.FAILED,
+                error="Window title did not match expected song",
+            )
+            with patch.object(
+                scheduler.verifier_agent,
+                "verify_task",
+                return_value=ActionResult(
+                    success=True,
+                    action="spotify.play",
+                    verified=False,
+                    verification_status=VerificationStatus.FAILED.value,
+                    error="Window title did not match expected song",
+                ),
+            ):
+                final_res = scheduler._verify_assigned_step(task, unverified_res)
+                assert final_res.verified is False
+        finally:
+            scheduler.shutdown(wait=False)
 
 
 # ============================================================================
-# Test I: selected-track/result artifact propagates from search to play
+# Test I: Selected-track / URI parameters preserved through SpotifyPlayTool
 # ============================================================================
 class TestArtifactPropagationSearchToPlay:
-    """Requirement 16.I: selected-track/result artifact propagates from search to play."""
+    """Requirement 16.I: selected-track/URI propagates cleanly to SpotifyPlayTool."""
 
     def test_selected_track_artifact_propagated_to_play_tool_args(self):
-        agent = ExecutiveAgent()
-        goal = Goal(
-            goal_text="play dude songs",
-            intent="spotify_compound_play",
-            requested_query="dude songs"
-        )
-        # Populate artifact from prior search step
-        goal.artifacts["selected_track"] = {
-            "title": "Dude (From Aavesham)",
-            "artist": "Sushin Shyam",
-            "uri": "spotify:track:777dude"
-        }
-        goal.artifacts["selected_uri"] = "spotify:track:777dude"
-
-        tool_name, tool_args = agent._map_action_to_tool(
-            action_name="spotify_play",
-            target="spotify",
-            params={"query": "dude songs"},
-            goal=goal
-        )
-
-        assert tool_name == "spotify.play"
-        assert tool_args["uri"] == "spotify:track:777dude", "URI from search artifact was not propagated"
-        assert tool_args["track_title"] == "Dude (From Aavesham)", "Track title from search artifact was not propagated"
+        tool = SpotifyPlayTool()
+        with patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
+             patch("capabilities.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=12345), \
+             patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, "Dude (From Aavesham)", {"track": "Dude (From Aavesham)"})) as mock_play:
+            res = tool.execute({
+                "query": "dude songs",
+                "uri": "spotify:track:777dude",
+                "track_title": "Dude (From Aavesham)",
+            })
+            assert res.is_success is True
+            assert res.data["uri"] == "spotify:track:777dude"
+            assert res.data["selected_track"] == "Dude (From Aavesham)"

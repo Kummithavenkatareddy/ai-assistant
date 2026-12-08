@@ -1,0 +1,13 @@
+export type VoiceState =
+  | "IDLE"
+  | "LISTENING"
+  | "PROCESSING"
+  | "SPEAKING"
+  | "WAITING_FOR_APPROVAL"
+  | "EXECUTING"
+  | "MUTED"
+  | "WAKE_DETECTED"
+  | "INITIALIZING"
+  | "PERMISSION_REQUIRED"
+  | "ERROR"
+  | "DISCONNECTED";

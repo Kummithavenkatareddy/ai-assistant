@@ -34,10 +34,7 @@ from typing import Any, Optional
 
 from logs.logger import logger
 
-_DB_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "database", "memory.db",
-)
+_DB_PATH: Optional[str] = None
 
 
 def _now() -> str:
@@ -51,17 +48,22 @@ def _now() -> str:
 class _DB:
     """Low-level SQLite wrapper shared by all table managers."""
 
-    def __init__(self, path: str) -> None:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        self.path = path
+    def __init__(self, path: Optional[str] = None) -> None:
+        from persistence.database import resolve_memory_database_path, ensure_parent_dir
+        self.path = resolve_memory_database_path(path if path is not None else _DB_PATH)
+        ensure_parent_dir(self.path)
         self._bootstrap()
 
     @contextmanager
     def conn(self):
-        c = sqlite3.connect(self.path, timeout=30.0)
-        c.row_factory = sqlite3.Row
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA busy_timeout=30000")
+        from persistence.database import open_sqlite_connection
+        c, should_close = open_sqlite_connection(
+            self.path,
+            timeout=30.0,
+            foreign_keys=False,
+            wal_mode=True,
+            owner_key=f"memory_manager:{self.path}",
+        )
         try:
             yield c
             c.commit()
@@ -69,129 +71,18 @@ class _DB:
             c.rollback()
             raise
         finally:
-            c.close()
+            if should_close:
+                c.close()
 
     def _bootstrap(self) -> None:
+        from persistence.database import get_sqlite_lock
+        from persistence.migrations import ensure_memory_manager_schema
+
         with self.conn() as c:
-            c.executescript("""
-                CREATE TABLE IF NOT EXISTS contacts (
-                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name       TEXT    NOT NULL,
-                    relation   TEXT    NOT NULL DEFAULT '',
-                    notes      TEXT    NOT NULL DEFAULT '',
-                    created_at TEXT    NOT NULL,
-                    updated_at TEXT    NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS preferences (
-                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                    key        TEXT    NOT NULL UNIQUE,
-                    value      TEXT    NOT NULL,
-                    updated_at TEXT    NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS shortcuts (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name        TEXT    NOT NULL UNIQUE,
-                    target      TEXT    NOT NULL,
-                    description TEXT    NOT NULL DEFAULT '',
-                    created_at  TEXT    NOT NULL,
-                    updated_at  TEXT    NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS history (
-                    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-                    command   TEXT    NOT NULL,
-                    action    TEXT    NOT NULL,
-                    params    TEXT    NOT NULL DEFAULT '{}',
-                    result    TEXT    NOT NULL DEFAULT 'success',
-                    timestamp TEXT    NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS projects (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name        TEXT    NOT NULL UNIQUE,
-                    objective   TEXT    NOT NULL DEFAULT '',
-                    status      TEXT    NOT NULL DEFAULT 'active',
-                    created_at  TEXT    NOT NULL,
-                    updated_at  TEXT    NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS project_tasks (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    project_id  INTEGER NOT NULL,
-                    task_text   TEXT    NOT NULL,
-                    status      TEXT    NOT NULL DEFAULT 'pending',
-                    created_at  TEXT    NOT NULL,
-                    updated_at  TEXT    NOT NULL,
-                    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
-                );
-
-                CREATE TABLE IF NOT EXISTS session_summaries (
-                    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-                    summary_text        TEXT    NOT NULL,
-                    achievements        TEXT    NOT NULL DEFAULT '[]',
-                    next_suggested_task TEXT    NOT NULL DEFAULT '',
-                    timestamp           TEXT    NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS working_memories (
-                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                    project_name TEXT    NOT NULL DEFAULT 'global',
-                    content      TEXT    NOT NULL,
-                    importance   REAL    NOT NULL DEFAULT 5.0,
-                    frequency    INTEGER NOT NULL DEFAULT 1,
-                    is_pinned    INTEGER NOT NULL DEFAULT 0,
-                    created_at   TEXT    NOT NULL,
-                    updated_at   TEXT    NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS vision_history (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp   TEXT    NOT NULL,
-                    question    TEXT    NOT NULL,
-                    active_app  TEXT    NOT NULL,
-                    analysis    TEXT    NOT NULL, -- JSON string
-                    provider    TEXT    NOT NULL,
-                    metrics     TEXT    NOT NULL  -- JSON string
-                );
-
-                CREATE TABLE IF NOT EXISTS episodic_memories (
-                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp    TEXT    NOT NULL,
-                    summary      TEXT    NOT NULL,
-                    people       TEXT    NOT NULL DEFAULT '[]', -- JSON list
-                    applications TEXT    NOT NULL DEFAULT '[]', -- JSON list
-                    project      TEXT    NOT NULL DEFAULT 'global',
-                    websites     TEXT    NOT NULL DEFAULT '[]', -- JSON list
-                    topic        TEXT    NOT NULL DEFAULT '',
-                    duration     REAL    NOT NULL DEFAULT 0.0,
-                    importance   INTEGER NOT NULL DEFAULT 5,
-                    emotion      TEXT    NOT NULL DEFAULT 'neutral',
-                    follow_up    TEXT    NOT NULL DEFAULT '',
-                    embedding    TEXT    NOT NULL DEFAULT '[]'  -- JSON list of floats
-                );
-
-                CREATE TABLE IF NOT EXISTS daily_summaries (
-                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                    date         TEXT    NOT NULL UNIQUE, -- YYYY-MM-DD
-                    summary_text TEXT    NOT NULL,        -- Markdown summary
-                    timestamp    TEXT    NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_contacts_name
-                    ON contacts(name COLLATE NOCASE);
-                CREATE INDEX IF NOT EXISTS idx_shortcuts_name
-                    ON shortcuts(name COLLATE NOCASE);
-                CREATE INDEX IF NOT EXISTS idx_history_ts
-                    ON history(timestamp DESC);
-                CREATE INDEX IF NOT EXISTS idx_working_memories_proj
-                    ON working_memories(project_name);
-                CREATE INDEX IF NOT EXISTS idx_vision_history_ts
-                    ON vision_history(timestamp DESC);
-                CREATE INDEX IF NOT EXISTS idx_episodic_memories_ts
-                    ON episodic_memories(timestamp DESC);
-            """)
+            ensure_memory_manager_schema(
+                c,
+                lock=get_sqlite_lock(self.path, owner_key=f"memory_manager:{self.path}"),
+            )
         logger.info(f"[Memory] DB ready: {self.path}")
 
 
@@ -470,7 +361,7 @@ class MemoryManager:
         answer = mem.recall("Who is Rahul?")
     """
 
-    def __init__(self, db_path: str = _DB_PATH) -> None:
+    def __init__(self, db_path: Optional[str] = None) -> None:
         self._db       = _DB(db_path)
         self.contacts    = ContactsTable(self._db)
         self.preferences = PreferencesTable(self._db)
@@ -939,11 +830,23 @@ _manager: Optional[MemoryManagerV2] = None
 
 
 def get_memory() -> MemoryManagerV2:
-    """Return the shared MemoryManagerV2 instance."""
+    """Return the shared MemoryManagerV2 instance, rebinding cleanly if the resolved DB path changed."""
     global _manager
-    if _manager is None:
-        _manager = MemoryManagerV2()
+    from persistence.database import resolve_memory_database_path
+    target_path = resolve_memory_database_path(_DB_PATH)
+    if _manager is None or getattr(_manager._db, "path", None) != target_path:
+        _manager = MemoryManagerV2(db_path=target_path)
     return _manager
+
+
+def reset_memory(target_db_path: Optional[str] = None) -> None:
+    """Reset the shared MemoryManagerV2 singleton (optionally scoped to target_db_path)."""
+    global _manager
+    if _manager is not None and target_db_path is not None:
+        cur_path = getattr(getattr(_manager, "_db", None), "path", None)
+        if cur_path and os.path.abspath(str(cur_path)) != os.path.abspath(str(target_db_path)):
+            return
+    _manager = None
 
 
 # Convenience shortcuts

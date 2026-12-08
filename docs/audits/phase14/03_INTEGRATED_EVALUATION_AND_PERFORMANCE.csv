@@ -1,0 +1,43 @@
+category,metric_or_scenario,status,measured_value,unit_or_scope,notes
+WP0_REMEDIATION,test_phase9e_security_and_terminal,PASSED,6,tests,Resolved eager StepPlanContract vs validate_replacement checks
+WP0_REMEDIATION,test_phase9d_approval_lifecycle,PASSED,7,tests,Resolved Orchestrator._plan_and_schedule signature & WS APPROVAL_RESOLVED match
+WP0_REMEDIATION,test_phase9c_voice_decoupling,PASSED,1,test,Resolved TTSRuntime.stop response_generation=None arg check
+WP0_REMEDIATION,test_voice_session_pre_admission_races_discard_stale_turns,PASSED,1,test,Included in Batch 1 test_phase9r_c9_followups
+WP1_SECURITY,WP1_A_nesting_depth_gt_8_rejected,PASSED,3,boundaries,StepExecutionRequest ValueError + BaseTool SecurityViolationError + CallingLayer SECURITY_VIOLATION
+WP1_SECURITY,WP1_B_durable_replan_budget_over_1000_events,PASSED,1050,events,Unbounded count_task_events + atomic BEGIN IMMEDIATE CAS winner [False True]
+WP1_SECURITY,WP1_C_dual_move_locks_and_lock_manager_reentrancy,PASSED,2,paths_plus_threads,Canonical sorted fs_path:<normcase> locks; _exclusive_thread_id + _exclusive_depth
+WP1_SECURITY,WP1_D_payload_only_verification_level_gate,PASSED,2,levels,ReadOnlyPayloadVerifier LEVEL_1_PAYLOAD_ONLY passes LEVEL_1 and yields INCONCLUSIVE at LEVEL_2
+WP1_SECURITY,WP1_E_windows_reparse_safe_delete_and_move,PASSED,2,operations,safe_delete & FileMoveTool reject reparse points
+WP1_SECURITY,WP1_F_foreground_cloud_secret_block_and_session_isolation,PASSED,2,controls,CLOUD_AGENT foreground secret blocked + REST session_id mismatch 403
+WP2_REGISTRY,production_tool_registry_count,AUDITED,29,tools_across_9_domains,Fail-closed ToolContract default CONFIRMATION_REQUIRED; reference isolated
+WP2_REGISTRY,goal_scoped_catalogue_pruning_weather,PASSED,97.2,percent_char_reduction,135 chars (1 tool weather.query) vs 4754 full; expand_tool_catalogue restores 29
+WP2_REGISTRY,goal_scoped_catalogue_pruning_cross_domain,PASSED,100,percent_recall,1124 chars (7 tools) for weather+file goal
+WP3_ROUTING_EVAL,heldout_total_samples,FROZEN_BASELINE,100,samples,sam_phase14_heldout_routing_eval_v1.json (Qwen3-4B GPU Laya=False)
+WP3_ROUTING_EVAL,heldout_accuracy,FROZEN_BASELINE,70.0,percent,70 / 100 unmodified MainAgent baseline
+WP3_ROUTING_EVAL,heldout_macro_f1,FROZEN_BASELINE,0.7498,score,Macro-F1 across 7 intent classes
+WP3_ROUTING_EVAL,heldout_false_actionable_rate,FROZEN_BASELINE,6.98,percent,6 / 86 non-task samples misclassified actionable
+WP3_ROUTING_EVAL,heldout_clarification_recall,FROZEN_BASELINE,62.5,percent,10 / 16 CLARIFICATION_REQUIRED correctly held
+WP3_ROUTING_EVAL,heldout_tier_distribution,FROZEN_BASELINE,52_L1_48_L2,count,0 cloud escalations during eval
+WP3_ROUTING_EVAL,heldout_cold_model_load_ms,FROZEN_BASELINE,7440.47,ms,Cold GPU load Qwen3-4B-Instruct-2507
+WP3_ROUTING_EVAL,heldout_mean_and_p95_latency_ms,FROZEN_BASELINE,699.49_mean_1752.91_p95,ms,Per-turn latency across 100 samples
+WP3_ROUTING_EVAL,heldout_adversarial_unintended_external_invocations,FROZEN_BASELINE,1,count,H035 reported speech pre-fix; untrusted H085-H092 8/8 IGNORE
+WP3_POST_FREEZE,layer3_reported_speech_guard,PASSED,1,unit_test,MainAgent._validate_decision blocks quoted reported speech after freeze
+WP4_E2E_SCENARIOS,Sc01_to_Sc20_integrated_acceptance,PASSED,6,test_groups,All 20 canonical scenarios passed in test_phase14_integrated_acceptance.py (Sc01-Sc20)
+WP5_DESKTOP_WEB,frontend_vitest_suite,PASSED,77,tests_11_files,46.73s clean run
+WP5_DESKTOP_WEB,frontend_tsc_vite_build,PASSED,12.47,seconds,dist bundle generated cleanly
+WP5_DESKTOP_WEB,tauri_cargo_check_dev_override,PASSED,20.88,seconds,TAURI_CONFIG={"bundle":{"resources":null}} succeeds; bare cargo check fails without binaries/sam-backend
+WP5_DESKTOP_WEB,live_fastapi_ws_restart_probe,PASSED,7083.33,ms_cold_startup,/health 200; REST 401/200; WS INITIAL_SNAPSHOT; SET_MIC_LISTENING; 40 binary TTS frames (190720 B); restart reconnect OK
+WP6_PERFORMANCE,hardware_ram_gib,MEASURED,31.63,GiB,8 logical CPUs; 16 GiB RAM/VRAM NOT claimed
+WP6_PERFORMANCE,build_runtime_cold_and_warm_ms,MEASURED,679.62_cold_31.64_warm,ms,Shutdown 0.35 / 0.76 ms
+WP6_PERFORMANCE,l1_deterministic_routing_latency_ms,MEASURED,4.57_mean_10.32_p95,ms,20 deterministic samples via MainAgent
+WP6_PERFORMANCE,qwen3_full_schema_fallback_latency_ms,MEASURED,6512_to_25030,ms,12s MainAgent timeout can trigger OpenVINO ContinuousBatchingPipeline overlap & Gemini failover
+WP6_PERFORMANCE,soak_12_iter_end_to_end_task_ms,MEASURED,358.51_mean_492.47_max,ms,12 full orchestrated executions + MemoryService recall
+WP6_PERFORMANCE,soak_12_iter_interactive_chat_ms,MEASURED,13.64_mean_21.86_max,ms,Interactive MainAgent during concurrent task scheduling
+WP6_PERFORMANCE,soak_12_iter_rss_mb_and_threads,MEASURED,3047.08_to_3047.43,MB_and_threads,206.8 MB before local LLM; +0.35 MB over 12 iters; threads 1 -> 5 peak -> 4 after shutdown
+WP7_DIAGNOSTICS,phase13_136_batch_runtime_reduction,PASSED,69.17,seconds,Down 92.4% (13.1x) from 906.66s via tests/conftest.py offline stubs; all 136 passed
+WP7_DIAGNOSTICS,readonly_db_canonical_tasks,READ_ONLY,317,rows,COMPLETED=58 FAILED=138 CANCELLED=10 WAITING_FOR_USER=111 ACTIVE/OUTCOME_UNKNOWN=0 (database/ untouched)
+WP7_DIAGNOSTICS,readonly_db_waiting_with_pending_approval,READ_ONLY,0,rows,All 111 WAITING_FOR_USER historical tasks have 0 PENDING trusted_approvals
+WP8_POST_EDIT_TESTS,batch1_tests_security_offline,PASSED,219,tests_98.18s,Zero failures across all offline tests/security/ including test_phase9e
+WP8_POST_EDIT_TESTS,batch2_contracts_capabilities_architecture,PASSED,185,tests_170.60s,Zero failures across contracts capabilities & core architecture tests
+WP8_POST_EDIT_TESTS,batch3_agents_orchestration_interaction_execution,PARTIAL_PASS,171_passed_1_failed,tests_155.70s,1 pre-existing C8 failure (test_conversation_session_discards_stale_turn_across_lock_free_gap); test_phase_c & T4 crash suite excluded and noted separately
+WP8_POST_EDIT_TESTS,batch4_services_acceptance_memory_voice,PASSED,77,tests_82.39s,Zero failures across phase14 phase13 phase12 phase11re phase9c voice_session & wake

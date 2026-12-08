@@ -11,10 +11,10 @@ from abc import ABC, abstractmethod
 from typing import List, Dict, Optional, Type
 from logs.logger import logger
 
-from core.models import ActionResult
+from contracts.action_result import ActionResult
 from capabilities.browser.intent import BrowserIntent
 from capabilities.browser.session import BrowserSession
-from execution.drivers.browser.controller import BrowserVerificationResult
+from capabilities.browser.result import BrowserVerificationResult
 
 
 class BrowserCapability(ABC):
@@ -97,21 +97,9 @@ class BrowserCapabilityRegistry:
         raise RuntimeError("No suitable browser capability found in registry.")
 
     def _load_default_capabilities(self) -> None:
-        """Loads and registers all default website and generic capabilities."""
+        """Loads and registers generic browser capabilities."""
         from capabilities.browser.generic.generic_navigation import GenericNavigationCapability
         from capabilities.browser.generic.generic_search import GenericSearchCapability
-        from capabilities.browser.generic.youtube import YouTubeCapability
-        from capabilities.browser.generic.prime_video import PrimeVideoCapability
-        from capabilities.browser.generic.hotstar import HotstarCapability
-        from capabilities.browser.generic.bookmyshow import BookMyShowCapability
-        from capabilities.browser.generic.abhibus import AbhiBusCapability
-        from capabilities.browser.generic.redbus import RedBusCapability
 
-        self.register(YouTubeCapability())
-        self.register(PrimeVideoCapability())
-        self.register(HotstarCapability())
-        self.register(BookMyShowCapability())
-        self.register(AbhiBusCapability())
-        self.register(RedBusCapability())
         self.register(GenericSearchCapability())
         self.register(GenericNavigationCapability())

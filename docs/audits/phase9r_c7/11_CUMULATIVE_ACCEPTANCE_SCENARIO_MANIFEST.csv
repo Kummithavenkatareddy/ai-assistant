@@ -1,0 +1,51 @@
+scenario_id,domain,title,status,duration_ms,verification_detail
+01,bootstrap,Startup/shutdown AppRuntime & EventBus wiring,PASS,1427.33,startup/shutdown bound and torn down cleanly
+02,bootstrap,Repeated startup/shutdown/restart cycle creates fresh components,PASS,52.1,fresh EventBus & DeterministicScheduler across restart
+03,bootstrap,Isolated Runtime A/B keep distinct tool defaults resolvers,PASS,68.33,runtime-local tool defaults resolver preserved
+04,bootstrap,Isolated Runtime A shutdown leaves Runtime B active,PASS,81.89,rt_a shutdown left rt_b operational
+05,agents,MainAgent offline TestModel classification via BoundedAgentCallRunner,PASS,2.6,intent=IntentType.ACTIONABLE_TASK
+06,planning,PlannerOutput -> Deterministic DAG TaskGraph dependency edges,PASS,0.1,2-step DAG constructed with s1->s2 dependency
+07,planning,PlanValidator rejects cyclic plan dependencies fail-closed,PASS,0.06,cycle rejected: Cyclic dependency detected: Cyclic dependency detected in TaskGraph along path: a -> b -> a
+08,scheduling,DeterministicScheduler executes DAG tasks in dependency order,PASS,200.89,"order=['probe.first', 'probe.second']"
+09,concurrency,BoundedAgentCallRunner cooperative cancellation & late discard,PASS,1.44,cooperative cancel + late discard count=1
+10,ingress,UnifiedInputPipeline bounded session routing telemetry,PASS,27.75,pipeline session routing tracked & cleared
+11,execution,ToolCallingLayer -> BaseTool.execute -> _do_execute,PASS,28.3,ToolCallingLayer -> BaseTool.execute -> _do_execute succeeded
+12,execution,BaseTool legacy execute auto-relocation & dual override rejection,PASS,0.1,legacy execute() auto-relocated & dual override rejected
+13,security,Forged confirmation and recipient provenance keys rejected,PASS,0.14,all forged flags & provenance keys rejected recursively
+14,security,Concurrent barrier enforces single-use ExecutionCapability,PASS,1.21,at most 1 execution under concurrent capability race
+15,execution,Mid-execution crash after INVOKING preserves OUTCOME_UNKNOWN,PASS,105.58,post-INVOKING failure recorded OUTCOME_UNKNOWN
+16,contracts,Default ToolContract.verify fails closed UNAVAILABLE,PASS,0.06,ToolContract.verify defaults to UNAVAILABLE / verified=False
+17,security,Tampered approval argument digest fails closed,PASS,17.25,tampered approval argument digest rejected fail-closed
+18,security,Orchestrator.resolve_approval enforces session binding,PASS,35.86,mismatched session rejected: Approval 'appr-0f456a389ac9419ab993ca19ae86e0f6' does not belong to session 'sess_wrong'.
+19,security,WhatsApp group_jid enforces CONFIRMATION_REQUIRED trust boundary,PASS,0.26,group_jid triggers CONFIRMATION_REQUIRED deterministically
+20,security,Terminal policy classifies risk purely without subprocess execution,PASS,0.1,"terminal risk classified: (False, <RiskLevel.DANGEROUS: 3>, ""Command 'rm -rf' is on the denylist."")"
+21,security,Nested metadata bypass_verification rejected before dispatch,PASS,0.07,nested bypass_verification in metadata rejected
+22,persistence,TaskStateStore canonical transitions & monotonic versioning,PASS,44.93,"status=RUNNING, task_version=3"
+23,persistence,TESTING=1 unconfigured DB path fails closed against prod DB,PASS,0.05,unconfigured TESTING=1 DB path failed closed
+24,persistence,Migration 007 rolls back atomically on duplicate-PK content conflict,PASS,48.32,conflicting PK rolled back preserving original & legacy tables
+25,events,"Canonical EventBus error isolation, owner cleanup & shutdown",PASS,0.92,"error isolation, owner cleanup, shutdown verified"
+26,telemetry,TelemetryCollector bounds & recursive secret/payload redaction,PASS,0.1,bounded samples + recursive redaction verified
+27,projections,Read-only task/agent/readiness projections without core.agent_pool,PASS,32.54,all 3 read-only projections accurate with 0 agent_pool usage
+28,state,Voice interruption dimension leaves RUNNING task state intact,PASS,29.2,voice barge-in did not overwrite RUNNING task
+29,transport,"WebSocket slow-client drop, session scoping, dedup & 0 DB writes",PASS,254.65,"WS slow client dropped, sessions isolated, dup suppressed, 0 DB writes"
+30,transport,FastAPI REST + WS INITIAL_STATE & INITIAL_SNAPSHOT recovery,PASS,1307.24,REST + WS INITIAL_STATE & INITIAL_SNAPSHOT recovered t30 cleanly
+31,events,EventBus MAX_TOPICS=256 and non_blocking subscriber isolation,PASS,7.75,MAX_TOPICS=256 enforced & non_blocking delivery non-blocking
+32,telemetry,TelemetryCollector metric/counter caps and inline bearer/key redaction,PASS,0.32,metric/counter caps=128 & inline secret redaction verified
+33,state,Scoped RuntimeState and TelemetryCollector multi-runtime isolation,PASS,0.03,runtime_state_scope & telemetry_scope isolate concurrent runtimes
+34,interaction,Canonical UnifiedInputPipeline untrusted control metadata rejection,PASS,30.46,canonical interaction.input_pipeline.UnifiedInputPipeline strips forged metadata
+35,interaction,Retired conversation_task_router has 0 production callers,PASS,40.77,0 production callers of core.conversation_task_router confirmed
+36,context,ContextManager vs ContextAssembler role separation,PASS,4.57,ContextManager (ContextPackage) and ContextAssembler (DecisionContext) role-separated
+37,pending,PendingInteraction clarification vs ConfirmationManager separation,PASS,10.77,PendingInteraction clarification & ConfirmationManager UI view separated
+38,sessions,SessionContext turn creation and barge-in generation invalidation,PASS,0.63,SessionContext generation token invalidated cleanly on barge-in
+39,voice,ConversationSession releases _lock during pipeline submission,PASS,2517.29,ConversationSession._lock released before pipeline submission
+40,voice,VoiceInputEvent enforces partial vs final transcript boundary,PASS,0.02,VoiceInputEvent enforces partial vs final boundary contract
+41,voice,Voice barge-in and goodbye exit leave RUNNING task untouched,PASS,187.23,Voice barge-in and goodbye exit leave RUNNING task untouched
+42,voice,TTSRuntime audio egress decoupled from server.ws via callback,PASS,6.42,interaction.voice.tts has 0 server.* imports & supports callback registration
+43,memory,Memory layer decoupled from services and isolated to temp DB,PASS,1271.65,memory/ isolated to temp DB & decoupled from services/
+44,providers,GraphBuilder gateway cutover and gemini_client context callback decoupling,PASS,11.18,graph_builder uses gateway directly & gemini_client uses context callback
+45,providers,OllamaProvider and OpenAICompatibleAdapter HTTP session pooling,PASS,0.13,OllamaProvider and OpenAICompatibleAdapter pool & close HTTP sessions
+46,concurrency,BoundedAgentCallRunner isolates provider timeouts cleanly,PASS,63.19,BoundedAgentCallRunner isolates timeout & preserves subsequent call availability
+47,providers,providers.resource_manager canonical with intact models mirror,PASS,0.35,providers.resource_manager canonical & models/resource_manager intact pending commit
+48,bootstrap,"AppRuntime owns interaction, runtime_state, and telemetry components",PASS,26.62,"AppRuntime explicitly owns session/context managers, runtime_state & telemetry"
+49,bootstrap,Lifecycle startup/shutdown/restart rebuilds interaction cleanly,PASS,57.89,Lifecycle shutdown->restart cleanly rebuilds session_manager & AppRuntime
+50,shims,Core/voice/pipeline compatibility shims preserve identical class identity,PASS,4.24,Core/voice compatibility shims resolve identical canonical class objects

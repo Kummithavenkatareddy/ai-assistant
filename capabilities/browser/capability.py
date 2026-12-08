@@ -10,7 +10,7 @@ Defines the declarative capability contract for Google Chrome / Browser:
 
 from __future__ import annotations
 
-from core.capability_registry import (
+from contracts.capability import (
     ApplicationCapability,
     ApplicationRegistrationType,
     CapabilityActionSpec,
@@ -28,7 +28,7 @@ def get_browser_capability() -> ApplicationCapability:
     chrome.register_action(CapabilityActionSpec(
         action_name="open",
         description="Launch or focus Google Chrome browser",
-        executor_delegate="SamHarness",
+        executor_delegate="AgentHarness",
         verification_strategy="process_window_check",
         tool_name="browser.open",
     ))
@@ -37,7 +37,7 @@ def get_browser_capability() -> ApplicationCapability:
         description="Search the web via browser engine",
         required_inputs=["query"],
         output_fields=["search_result", "search_url"],
-        executor_delegate="ActionExecutor",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="dom_result_check",
         tool_name="browser.search",
     ))
@@ -45,7 +45,7 @@ def get_browser_capability() -> ApplicationCapability:
         action_name="navigate",
         description="Navigate to a specific URL",
         required_inputs=["url"],
-        executor_delegate="ActionExecutor",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="dom_result_check",
         tool_name="browser.open",
     ))
@@ -54,13 +54,13 @@ def get_browser_capability() -> ApplicationCapability:
         description="Extract text/content from search results or page",
         required_inputs=["query"],
         output_fields=["extracted_text", "summary"],
-        executor_delegate="ActionExecutor",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="dom_result_check",
     ))
     chrome.register_action(CapabilityActionSpec(
         action_name="close",
         description="Close the browser window",
-        executor_delegate="SamHarness",
+        executor_delegate="AgentHarness",
         verification_strategy="process_closed_check",
     ))
     return chrome

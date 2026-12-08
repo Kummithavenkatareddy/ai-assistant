@@ -3,7 +3,15 @@ import logging
 from logging.handlers import RotatingFileHandler
 
 # Define logs directory and file
-LOG_DIR = os.path.dirname(os.path.abspath(__file__))
+def get_canonical_log_dir() -> str:
+    """Resolves authoritative log directory prioritizing SAM_LOG_DIR, SAM_DATA_DIR/logs, or local logs/."""
+    if os.environ.get("SAM_LOG_DIR"):
+        return os.path.abspath(os.environ["SAM_LOG_DIR"])
+    if os.environ.get("SAM_DATA_DIR"):
+        return os.path.abspath(os.path.join(os.environ["SAM_DATA_DIR"], "logs"))
+    return os.path.abspath(os.path.dirname(os.path.abspath(__file__)))
+
+LOG_DIR = get_canonical_log_dir()
 LOG_FILE = os.path.join(LOG_DIR, "sam.log")
 
 # Ensure the logs directory exists
@@ -30,8 +38,26 @@ formatter = logging.Formatter(
     "%(asctime)s [%(levelname)s] [%(request_id)s] (%(filename)s:%(lineno)d): %(message)s"
 )
 
+class SafeStreamHandler(logging.StreamHandler):
+    """StreamHandler that degrades safely when captured streams close during teardown."""
+
+    def emit(self, record):
+        stream = self.stream
+        if stream is not None and getattr(stream, "closed", False):
+            import sys
+            fallback = getattr(sys, "stderr", None)
+            if fallback is None or getattr(fallback, "closed", False):
+                return
+            self.stream = fallback
+        try:
+            super().emit(record)
+        except ValueError:
+            # Raised if stream closes concurrently inside another thread's teardown
+            return
+
+
 # Stream Handler (Console) - Logs INFO and above
-console_handler = logging.StreamHandler()
+console_handler = SafeStreamHandler()
 console_handler.setLevel(logging.INFO)
 console_handler.setFormatter(formatter)
 

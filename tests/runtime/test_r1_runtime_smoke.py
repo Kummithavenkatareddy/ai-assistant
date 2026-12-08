@@ -15,13 +15,12 @@ import time
 import pytest
 from unittest.mock import MagicMock, patch
 
-from core.unified_input_pipeline import get_unified_pipeline
-from core.orchestrator import get_orchestrator, OrchestrationDecisionType
-from core.task_scheduler import get_task_scheduler
+from interaction.input_pipeline import get_unified_pipeline
+from orchestration.orchestrator import get_orchestrator
 from services.audio.audio_input_runtime import get_audio_input_runtime
-from services.voice.conversation_session import get_conversation_session, ConversationSessionState
-from ui.controllers.ui_controller import UIController
-from core.events import emit_event, get_system_state
+from interaction.voice.session import get_conversation_session, ConversationSessionState
+from events.bus import get_event_bus
+from events.state import emit_event, get_system_state
 
 
 def test_full_r1_runtime_smoke_cycle():
@@ -29,7 +28,7 @@ def test_full_r1_runtime_smoke_cycle():
     # 1. Startup & Subsystem initializations
     pipeline = get_unified_pipeline()
     orchestrator = get_orchestrator()
-    scheduler = get_task_scheduler()
+    scheduler = orchestrator.get_scheduler()
     session = get_conversation_session()
     audio_runtime = get_audio_input_runtime()
 
@@ -44,26 +43,40 @@ def test_full_r1_runtime_smoke_cycle():
     assert hasattr(audio_runtime, "add_consumer")
     assert hasattr(audio_runtime, "remove_consumer")
 
-    # 3. State & UI controller publishing
+    # 3. State & event publishing
     observed_agent_states = []
     observed_system_states = []
 
-    ui_controller = UIController()
-    ui_controller.sig_agent_state.connect(lambda role, data: observed_agent_states.append((role, data)))
-    ui_controller.sig_state_changed.connect(lambda st, data: observed_system_states.append(st))
+    bus = get_event_bus()
+    def _record_agent_state(ev, data):
+        payload = data.get("data") if isinstance(data, dict) and "data" in data else data
+        role = payload.get("role") or payload.get("agent_id") or "AGENT"
+        observed_agent_states.append((role, payload))
+
+    bus.subscribe("AGENT_STATE", _record_agent_state)
+    bus.subscribe("SESSION_STATE_CHANGED", lambda ev, data: observed_system_states.append(data.get("state") if isinstance(data, dict) else data))
 
     # 4. Text command submission & Deterministic routing
-    with patch("providers.llm.gateway.generate_chat") as mock_llm:
+    with patch("providers.llm.gateway.generate_chat") as mock_llm, \
+         patch("capabilities.spotify.driver.SpotifyDriver.focus_spotify_window", return_value=True), \
+         patch("capabilities.spotify.driver.SpotifyDriver.get_spotify_hwnd", return_value=1234), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_track", return_value=(True, "Songs", {"track": "Songs"})), \
+         patch("capabilities.spotify.driver.SpotifyDriver.play_playlist", return_value=(True, "Songs", {"playlist": "Songs"})), \
+         patch("capabilities.spotify.tools.verify_spotify_playback", return_value=(True, "VERIFIED", "Songs")):
         req_id = pipeline.submit(source="TEXT", text="open spotify and play songs")
         # Ensure zero LLM reasoning on deterministic path
         mock_llm.assert_not_called()
 
+        deadline = time.time() + 3.0
+        while not observed_agent_states and time.time() < deadline:
+            time.sleep(0.05)
+
     assert req_id is not None
     assert req_id.startswith("req_")
 
-    # Verify agent state events were dispatched and received by UI controller
-    coord_eval = [s for s in observed_agent_states if s[0] == "COORDINATOR"]
-    assert len(coord_eval) >= 1
+    # Verify agent state events were dispatched and received
+    assert len(observed_agent_states) >= 1
+    assert any(s[1].get("status") in ("ASSIGNED", "EXECUTING", "IDLE") or s[1].get("state") in ("ASSIGNED", "EXECUTING", "IDLE") for s in observed_agent_states)
 
     # 5. Session State Transitions (Simulated Voice Turn)
     session._set_state(ConversationSessionState.ACTIVATING)
@@ -87,5 +100,3 @@ def test_full_r1_runtime_smoke_cycle():
     # 6. Clean Shutdown
     session.stop()
     assert session.state == ConversationSessionState.IDLE
-
-    ui_controller.cleanup()

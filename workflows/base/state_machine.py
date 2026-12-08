@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, List, Tuple, Set
 
 from logs.logger import logger
-from core.pending_interaction import PendingInteraction, get_pending_interaction_manager
+from interaction.pending.pending_interaction import PendingInteraction, get_pending_interaction_manager
 from core.task_context import TaskContext
 
 

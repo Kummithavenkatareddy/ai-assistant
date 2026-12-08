@@ -1,0 +1,8 @@
+gap_id,title,priority,category,status,evidence_or_target_phase,notes
+GAP-9E-01,Live dynamic task replanning on mid-flight user modification (modify_task),HIGH,Phase 9E,PHASE_9E_BACKLOG,Phase 9R-D audit finding,TASK_MODIFICATION currently classified & versions TaskStateStore context_version without live DAG rewriter
+GAP-9E-02,"Semantic L1/L2 continuation ('keep going', 'next step') fast-path coverage",LOW,Phase 9E,PHASE_9E_BACKLOG,Phase 9R-D audit finding,MainAgent falls through to L2 model instead of L1 deterministic TASK_CONTROL
+GAP-10-01,"External dynamic/in-function import cycles (max_scc=45, 466 dynamic edges)",MEDIUM,Phase 10,POST_9RD_ARCHITECTURE_DEBT,Phase 9R-D audit finding,0 top-level runtime SCCs; 466 lazy in-function imports form union-AST SCC(45) & SCC(29)
+GAP-10-02,PyInstaller + Tauri NSIS full native installer build on clean toolchain,HIGH,ReleaseOps,BLOCKED_MISSING_TOOLCHAIN,Phase 9R-D audit finding,PyInstaller missing in virtualenv; src-tauri cargo check exits 101 without binaries/sam-backend
+GAP-15-01,Live Chrome CDP / WhatsApp Web / Spotify Desktop / Terminal E2E validation,HIGH,Hardware/App QA,DEFERRED_LIVE_ENV,Phase 9R-D audit finding,Excluded under offline TESTING=1 gate; requires desktop session certification
+GAP-16-01,Physical mic/speaker PortAudio + WakeWord + OpenVINO NPU live hardware smoke,HIGH,Hardware/Audio QA,DEFERRED_LIVE_ENV,Phase 9R-D audit finding,Excluded by TESTING=1; cold offline import & fake-PCM session state machine verified
+GAP-9D-GIT,Selective Git staging of canonical changes & removal of models/resource_manager mirror,MEDIUM,Governance,PENDING_USER_AUTHORIZATION,Phase 9R-D audit finding,Unstaged working tree (629 git status entries) awaiting explicit user authorization

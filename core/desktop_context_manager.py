@@ -158,7 +158,7 @@ def get_browser_details(hwnd, exe_name: str):
         
     if browser_url == "None" and "chrome" in exe_lower:
         try:
-            from execution.drivers.browser.deduplication import find_existing_browser_target
+            from capabilities.browser.drivers.deduplication import find_existing_browser_target
             info = find_existing_browser_target("")
             if info.get("tab_url"):
                 browser_url = info["tab_url"]
@@ -201,8 +201,8 @@ def get_explorer_folder(hwnd) -> str:
 
 
 def get_spotify_song() -> str:
-    """Returns the currently playing Spotify song title via canonical execution.verification.spotify."""
-    from execution.verification.spotify import get_spotify_song as _canonical_get
+    """Returns the currently playing Spotify song title via canonical capabilities.spotify.verification."""
+    from capabilities.spotify.verification import get_spotify_song as _canonical_get
     return _canonical_get()
 
     return "None"

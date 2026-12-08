@@ -10,17 +10,17 @@ import numpy as np
 from services.audio.audio_input_runtime import AudioInputRuntime
 from services.audio.audio_input import AudioInput
 from services.wakeword.engine import SamWakeWordEngine
-from services.voice.conversation_session import (
+from interaction.voice.session import (
     ConversationSession,
     ConversationSessionState,
     get_conversation_session,
 )
-from pipelines.voice.intentional_speech_gate import IntentionalSpeechGate, SpeechDecision
+from interaction.voice.speech_gate import IntentionalSpeechGate, SpeechDecision
 from contracts.execution_identity import ExecutionIdentity
-from core.events import emit_event
-from core.unified_input_pipeline import get_unified_pipeline
-from core.task_scheduler import get_task_scheduler
-from ui.controllers.ui_controller import UIController
+from events.state import emit_event
+from interaction.input_pipeline import get_unified_pipeline
+from orchestration.orchestrator import get_orchestrator
+from events.bus import get_event_bus
 
 
 class TestAudioInputRuntimeExclusivity:
@@ -86,7 +86,7 @@ class TestConversationSessionLifecycle:
             assert session.state == ConversationSessionState.IDLE
 
             # Activate -> ACTIVATING -> ACTIVE_LISTENING
-            with patch("services.voice.speak.speak"):
+            with patch("interaction.voice.speak.speak"):
                 session.activate()
             assert session.state == ConversationSessionState.ACTIVE_LISTENING
 
@@ -158,21 +158,22 @@ class TestMicStateIndependence:
         req_id = pipeline.submit(source="TEXT", text="open chrome")
         assert req_id is not None
 
-        scheduler = get_task_scheduler()
+        scheduler = get_orchestrator().get_scheduler()
         assert scheduler is not None
 
 
 class TestAgentObservabilityAndUIBridge:
-    """Verify agent state events are emitted and received by UI controller."""
+    """Verify agent state events are emitted and received by event bus subscribers."""
 
     def test_agent_state_event_emission_and_ui_controller(self):
         events_received = []
 
-        def on_agent_state(role, payload):
-            events_received.append((role, payload))
+        def on_agent_state(ev, data):
+            payload = data.get("data") if isinstance(data, dict) and "data" in data else data
+            events_received.append((payload.get("role"), payload))
 
-        ui_ctrl = UIController()
-        ui_ctrl.sig_agent_state.connect(on_agent_state)
+        bus = get_event_bus()
+        bus.subscribe("AGENT_STATE", on_agent_state)
 
         emit_event("AGENT_STATE", {
             "role": "COORDINATOR",

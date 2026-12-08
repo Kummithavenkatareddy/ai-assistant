@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default scoped capabilities for SAM Desktop UI","local":true,"windows":["main*"],"permissions":["core:default","dialog:default","dialog:allow-open","notification:default","process:default"]}}

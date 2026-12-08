@@ -1,0 +1,20 @@
+# Phase 9R-C7 Implementation Report
+**Project:** SAM — Modular Agentic Framework for OS-Level Task Automation  
+**Phase:** `9R-C7` — Canonical Interaction, Conversation, Context, Memory, Voice & Provider Consolidation  
+**Branch:** `agents-hardening` (Historical Base HEAD: `33e50d47c2adc95a9a0c6349118d19cc6cd5125f`)  
+
+---
+
+## 1. Executive Summary
+
+Phase `9R-C7` executed across Waves `9R-C7.0` through `9R-C7.11` with zero regressions to trusted execution, approval bindings, persistence isolation, or security boundaries:
+
+1. **Wave `9R-C7.0` Baseline & Git Hygiene:** Verified offline `pytest` baseline (`1872 passed, 0 failed, 0 errors, 0 skipped`) into `scratch/pytest_9rc7_baseline.xml` and left all `507` tracked `scratch/chrome_profile/` files (`STATUS_CP=0`) and staging index untouched.
+2. **Wave `9R-C7.1` Phase `9R-C6` Follow-Ups:**
+   - Performed normalized dependency analysis separating `rule_runtime` vs `full_runtime` vs `full_with_type_checking` and broken upward transport/memory/provider bridges.
+   - Hardened `events/bus.py` (`MAX_TOPICS = 256`, `non_blocking=True` bounded 2-worker `ThreadPoolExecutor`, `_is_shutdown` guard in `publish()`), `events/telemetry.py` (`max_metrics=128`, `max_counters=128`, `_scrub_inline_secrets`, `telemetry_scope`), `events/state.py` (`RuntimeState`, `runtime_state_scope`), `server/ws.py` (`non_blocking=True` EventBus subscription, session-bound `RESOLVE_APPROVAL`), and `frontend/src/hooks/useTaskActivity.ts` (`INITIAL_STATE` + `INITIAL_SNAPSHOT` snapshot reconciliation).
+3. **Waves `9R-C7.2`–`9R-C7.4` Canonical `interaction/` Package:** Relocated input ingestion (`interaction/input_pipeline.py`), session lifecycle (`interaction/sessions/`), Layer 1/Laya routing & task ownership (`interaction/routing/`), pending clarifications & UI confirmation views (`interaction/pending/`), role-separated conversation/turn `ContextManager` vs 9-layer execution `ContextAssembler` (`interaction/context/`), and `ConversationManager` (`interaction/conversation/`) with zero-logic shims in `core/`.
+4. **Wave `9R-C7.5` Memory Consolidation & Decoupling:** Removed dead `_DEFAULT_DB_PATH` in `memory/layered_memory_manager.py`, severed `memory/episodic_memory.py` imports from `services.assistant_manager` (`register_active_project_resolver`) and `services.proactive_suggestion_engine` (`providers.llm.gateway.generate_chat`), and added `memory.reset_memory_singletons()`.
+5. **Wave `9R-C7.6` Canonical `interaction/voice/` & Lock Fix:** Consolidated `services/voice/` and `pipelines/voice/` into `interaction/voice/`, fixed the confirmed Phase 9A `ConversationSession._process_turn_async` lock defect (releasing `self._lock` before TTS `speak()` and `_submit_to_pipeline()`), and severed `interaction/voice/tts.py` from `server.ws` via `register_audio_egress_handler()`.
+6. **Waves `9R-C7.7`–`9R-C7.8` Providers & Gateway Consolidation:** Decoupled `orchestration/planning/graph_builder.py` from `providers.llm.gemini_client` (now calling `providers.llm.gateway.generate_chat`), decoupled `providers/llm/gemini_client.py` from `services.assistant_manager`/`core.context.*`/`core.vision_manager` via `register_gemini_context_builder`, removed unused `core.llm_providers.ollama_client` import in `services/greeting_engine.py`, added pooled `requests.Session` + `.close()` on `OllamaProvider` & `OpenAICompatibleAdapter`, and verified `providers/resource_manager/` parity while keeping `models/resource_manager/` intact until Git commit.
+7. **Waves `9R-C7.9`–`9R-C7.11` Bootstrap, Packaging, Governance & Tests:** Wired `session_manager`, `context_manager`, `context_assembler`, `runtime_state`, and `telemetry` into `bootstrap/{composition,lifecycle}.py` + `tests/conftest.py`, updated `build_packaging/sam-backend.spec`, `AGENTS.md`, `tests/providers/test_resource_manager_reproducibility_9rc1.py`, `tests/architecture/test_architecture_rules.py` (`test_dependency_direction_phase9r_c7_boundaries`), created Wave `9R-C7` test suites, and extended the cumulative probe to 50 scenarios.

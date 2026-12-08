@@ -10,7 +10,7 @@ Defines the declarative capability contract for WhatsApp:
 
 from __future__ import annotations
 
-from core.capability_registry import (
+from contracts.capability import (
     ApplicationCapability,
     ApplicationRegistrationType,
     CapabilityActionSpec,
@@ -28,7 +28,7 @@ def get_whatsapp_capability() -> ApplicationCapability:
     whatsapp.register_action(CapabilityActionSpec(
         action_name="open",
         description="Launch or focus WhatsApp",
-        executor_delegate="SamHarness",
+        executor_delegate="AgentHarness",
         verification_strategy="process_window_check",
     ))
     whatsapp.register_action(CapabilityActionSpec(
@@ -36,7 +36,7 @@ def get_whatsapp_capability() -> ApplicationCapability:
         description="Resolve recipient contact in WhatsApp",
         required_inputs=["recipient"],
         output_fields=["contact_resolved", "phone_or_jid"],
-        executor_delegate="ActionExecutor",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="contact_resolution_check",
         tool_name="whatsapp.search_contact",
     ))
@@ -46,7 +46,7 @@ def get_whatsapp_capability() -> ApplicationCapability:
         required_inputs=["message"],
         optional_inputs=["recipient"],
         output_fields=["draft_ready"],
-        executor_delegate="ActionExecutor",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="chat_input_focused_check",
     ))
     whatsapp.register_action(CapabilityActionSpec(
@@ -62,7 +62,7 @@ def get_whatsapp_capability() -> ApplicationCapability:
         description="Send composed message to WhatsApp recipient",
         required_inputs=["recipient", "message"],
         output_fields=["delivery_status"],
-        executor_delegate="ActionExecutor",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="delivery_status_check",
         requires_confirmation=True,  # Safety Invariant: confirmation required
         tool_name="whatsapp.send_message",
@@ -71,7 +71,7 @@ def get_whatsapp_capability() -> ApplicationCapability:
         action_name="verify_delivery",
         description="Verify message sent and delivered in chat window",
         required_inputs=["recipient"],
-        executor_delegate="ActionExecutor",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="delivery_status_check",
     ))
     return whatsapp

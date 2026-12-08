@@ -1,0 +1,30 @@
+category,metric_name,measured_value,unit,environment_scope,verification_status,notes
+benchmark_turn_latency,turn_dispatch_p50_ms,1.325,ms,offline_testing_script,MEASURED,scripts/benchmark_phase10_voice.py (25 turns under TESTING=1)
+benchmark_turn_latency,turn_dispatch_p95_ms,2.764,ms,offline_testing_script,MEASURED,scripts/benchmark_phase10_voice.py (25 turns under TESTING=1)
+benchmark_barge_in,barge_in_stop_p50_ms,1.751,ms,offline_testing_script,MEASURED,25 synthetic barge-in interruptions
+benchmark_barge_in,barge_in_stop_p95_ms,2.154,ms,offline_testing_script,MEASURED,25 synthetic barge-in interruptions
+benchmark_endurance,turns_executed,25,count,offline_testing_script,MEASURED,Continuous loop without leaks
+benchmark_endurance,interrupts_executed,25,count,offline_testing_script,MEASURED,Zero duplicate turn admissions
+benchmark_endurance,reconnect_cycles,20,count,offline_testing_script,MEASURED,WS sequence=0 reset across 20 reconnect cycles (0 dropped frames)
+benchmark_memory,rss_before_mb,224.88,MB,offline_testing_script,MEASURED,Process RSS before loop
+benchmark_memory,rss_after_mb,539.8,MB,offline_testing_script,MEASURED,Process RSS after numpy/session/bootstrap warmup and loop
+benchmark_threads,threads_before,1,count,offline_testing_script,MEASURED,Main thread prior to runtime warmup
+benchmark_threads,threads_after,2,count,offline_testing_script,MEASURED,Active threads after clean shutdown
+benchmark_queues,buffered_turn_chunks,0,count,offline_testing_script,MEASURED,Turn buffer drained after stop
+benchmark_queues,idle_pre_roll_chunks,0,count,offline_testing_script,MEASURED,Pre-roll deque drained
+benchmark_queues,stt_buffer_samples,0,count,offline_testing_script,MEASURED,StreamingSTTEngine buffer reset cleanly
+benchmark_queues,stt_in_flight,0,count,offline_testing_script,MEASURED,Zero lingering STT worker futures
+server_readiness,testclient_health_startup_s,2.01,s,testing_env_temp_db,MEASURED,GET /health status=200 execution_ready=True
+server_readiness,live_uvicorn_health_startup_s,4.35,s,testing_env_temp_db,MEASURED,TCP bind uvicorn GET /health status=200 execution_ready=True
+hardware_probe,openvino_runtime_version,2026.3.0-22451,version,local_windows_amd64,MEASURED,Core().available_devices=['CPU' 'GPU' 'NPU']
+hardware_probe,faster_whisper_version,1.2.1,version,local_windows_amd64,MEASURED,Python package installed
+hardware_probe,kokoro_onnx_installed,true,bool,local_windows_amd64,MEASURED,Python package importable
+hardware_probe,openwakeword_installed,true,bool,local_windows_amd64,MEASURED,Python package importable
+hardware_probe,onnxruntime_version,1.26.0,version,local_windows_amd64,MEASURED,Python package installed
+hardware_probe,sounddevice_installed,false,bool,local_windows_amd64,MEASURED,Backend standalone fallback optional when CLIENT_INGRESS active
+hardware_assets,openvino_whisper_int8_present,true,bool,local_disk,MEASURED,models/stt/openvino-whisper-large-v3-int8
+hardware_assets,kokoro_model_files_present,true,bool,local_disk,MEASURED,models/kokoro/kokoro-v1.0.onnx and voices-v1.0.bin
+hardware_assets,wakeword_model_files_present,true,bool,local_disk,MEASURED,models/wakeword/hey_sam.{onnx tflite} + melspectrogram + embedding
+live_hardware,physical_mic_wake_50_trials,NOT_RUN,trials,physical_hardware_required,NOT_RUN,Requires live speaker/microphone and owner manual authorization
+live_hardware,physical_speaker_aec_echo_exposure,NOT_RUN,db_or_pass,physical_hardware_required,NOT_RUN,Requires physical acoustic loop verification
+live_gui,interactive_tauri_dev_window,NOT_RUN,pass_fail,interactive_desktop_gui,NOT_RUN,CLI session headless; compile verified via cargo check (0.65s) and vite build (3.56s)

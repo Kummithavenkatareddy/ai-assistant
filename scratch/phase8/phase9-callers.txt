@@ -1,0 +1,56 @@
+services\assistant_manager.py:461:        from core.unified_input_pipeline import get_unified_pipeline
+services\assistant_manager.py:554:                            req_id = get_unified_pipeline().submit(
+services\assistant_manager.py:681:                        from core.unified_input_pipeline import get_unified_pipeline
+services\assistant_manager.py:682:                        get_unified_pipeline().submit(source=event.source, text=event.text)
+services\assistant_manager.py:704:            from core.unified_input_pipeline import get_unified_pipeline
+services\assistant_manager.py:705:            get_unified_pipeline().submit(source="VOICE", text=command_text)
+services\assistant_manager.py:713:        from core.unified_input_pipeline import get_unified_pipeline
+services\assistant_manager.py:714:        get_unified_pipeline().submit(source="TEXT", text=text)
+server\ws.py:16:from core.unified_input_pipeline import get_unified_pipeline
+server\ws.py:315:            pipeline = get_unified_pipeline()
+server\ws.py:406:            from core.task_scheduler import get_task_scheduler
+server\ws.py:407:            scheduler = get_task_scheduler()
+pipelines\voice\speech_input_runtime.py:139:                from core.unified_input_pipeline import get_unified_pipeline
+pipelines\voice\speech_input_runtime.py:140:                pipeline = get_unified_pipeline()
+server\router.py:17:from core.unified_input_pipeline import get_unified_pipeline
+server\router.py:96:    pipeline = get_unified_pipeline()
+server\router.py:253:    from core.task_scheduler import get_task_scheduler
+server\router.py:254:    scheduler = get_task_scheduler()
+server\router.py:585:    from core.task_scheduler import get_task_scheduler
+server\router.py:590:        scheduler = get_task_scheduler()
+server\router.py:678:    from core.task_scheduler import get_task_scheduler
+server\router.py:682:    scheduler = get_task_scheduler()
+core\latency_instrumentation.py:7:  TASK_CREATED            — TaskScheduler.create_task() return
+core\orchestrator.py:300:                from core.task_scheduler import get_task_scheduler
+core\orchestrator.py:301:                self._scheduler = get_task_scheduler()
+core\orchestrator.py:486:                sched.schedule_graph(executable_graph)
+core\orchestrator.py:509:            engine = sched.schedule_graph(graph)
+core\orchestrator.py:598:                            sched.schedule_graph(graph)
+core\orchestrator.py:875:            from core.task_scheduler import get_task_scheduler
+core\orchestrator.py:876:            sched = get_task_scheduler()
+core\orchestrator.py:879:        engine = sched.schedule_graph(graph)
+core\orchestrator.py:922:            from core.task_scheduler import get_task_scheduler
+core\orchestrator.py:923:            sched = get_task_scheduler()
+core\interfaces\assistant_interface.py:18:    def submit_text(self, text: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+core\interfaces\assistant_interface.py:55:    def submit_text(self, text: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+core\interfaces\assistant_interface.py:56:        from core.unified_input_pipeline import get_unified_pipeline
+core\interfaces\assistant_interface.py:57:        pipeline = getattr(self._assistant, "input_pipeline", None) or get_unified_pipeline()
+core\interfaces\assistant_interface.py:63:        from core.unified_input_pipeline import get_unified_pipeline
+core\interfaces\assistant_interface.py:67:        pipeline = getattr(self._assistant, "input_pipeline", None) or get_unified_pipeline()
+core\integration\production_adapter.py:77:    def submit_text(
+core\integration\production_adapter.py:209:def get_v2_production_adapter(
+services\voice\voice_session_manager.py:243:            from core.unified_input_pipeline import get_unified_pipeline
+services\voice\voice_session_manager.py:244:            pipeline = get_unified_pipeline()
+core\harness\harness.py:15:from core.task_scheduler import Task, get_task_scheduler
+core\harness\harness.py:101:            self._scheduler = get_task_scheduler()
+core\harness\harness.py:208:        task = self._get_scheduler().create_task(
+core\unified_input_pipeline.py:17:from core.task_scheduler import get_task_scheduler, Task
+core\unified_input_pipeline.py:27:        self._scheduler = get_task_scheduler()
+core\unified_input_pipeline.py:836:        task = self._scheduler.create_task(
+core\unified_input_pipeline.py:897:            from core.integration.production_adapter import get_v2_production_adapter
+core\unified_input_pipeline.py:898:            adapter = get_v2_production_adapter()
+core\unified_input_pipeline.py:901:            adapter.submit_text(clean_text, metadata=turn_meta, is_shadow=is_shadow)
+core\unified_input_pipeline.py:919:def get_unified_pipeline() -> UnifiedInputPipeline:
+core\task_scheduler.py:1915:def get_task_scheduler() -> TaskScheduler:
+services\voice\conversation_session.py:807:            from core.unified_input_pipeline import get_unified_pipeline
+services\voice\conversation_session.py:808:            pipeline = get_unified_pipeline()

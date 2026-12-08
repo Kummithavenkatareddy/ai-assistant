@@ -133,7 +133,8 @@ class HybridMemoryRetriever:
         except Exception as e:
             logger.warning(f"[HybridRetriever] Structured search error: {e}")
 
-        # 2. Semantic Vector Similarity Search via Vector Store
+        # 2. Semantic Vector Similarity Search via Vector Store (degrades cleanly to SQLite structured search)
+        vector_degraded = False
         try:
             vector_results = self.vector_store.search_similarity(
                 query_text=clean_query,
@@ -148,7 +149,8 @@ class HybridMemoryRetriever:
                     if item:
                         candidates[mem_id] = item
         except Exception as e:
-            logger.warning(f"[HybridRetriever] Vector similarity search fallback: {e}")
+            vector_degraded = True
+            logger.warning(f"[HybridRetriever] Vector similarity search fallback (degraded structured mode): {e}")
 
         # 3. Filter and Rank Candidates
         allowed_sensitivities: Set[SensitivityLevel] = {
@@ -159,6 +161,8 @@ class HybridMemoryRetriever:
             allowed_sensitivities.add(SensitivityLevel.CONFIDENTIAL)
 
         filtered_results: List[MemorySearchResult] = []
+        eff_sem_w = 0.0 if vector_degraded else self.weights.semantic_weight
+        eff_struct_w = (self.weights.structured_weight + self.weights.semantic_weight) if vector_degraded else self.weights.structured_weight
 
         for mem_id, item in candidates.items():
             if item.user_id != user_id:
@@ -180,11 +184,13 @@ class HybridMemoryRetriever:
             s_struct = structured_scores.get(mem_id, 0.0)
 
             base_score = (
-                (self.weights.semantic_weight * s_sem) +
-                (self.weights.structured_weight * s_struct) +
+                (eff_sem_w * s_sem) +
+                (eff_struct_w * s_struct) +
                 (self.weights.importance_weight * (item.importance / 10.0)) +
                 (self.weights.confidence_weight * item.confidence)
             )
+            if vector_degraded:
+                match_reasons.setdefault(mem_id, []).append("degraded_structured_only")
 
             recency_bonus = self._compute_recency_bonus(item.updated_at)
             score = base_score + recency_bonus

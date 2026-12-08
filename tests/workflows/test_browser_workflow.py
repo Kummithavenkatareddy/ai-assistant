@@ -5,7 +5,7 @@ Unit tests for workflows/browser/ and capabilities/browser/.
 from unittest.mock import MagicMock, patch
 from contracts.action_result import ActionResult
 from capabilities.browser.base import BrowserCapability
-from execution.drivers.browser.controller import BrowserController
+from capabilities.browser.drivers.controller import BrowserController
 
 
 def test_browser_capability_declarations():

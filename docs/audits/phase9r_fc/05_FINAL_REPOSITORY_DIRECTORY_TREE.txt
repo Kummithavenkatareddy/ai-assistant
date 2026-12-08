@@ -1,0 +1,293 @@
+# SAM Final Post-Cleanup First-Party Directory Tree (Phase 9R-FC)
+
+ai-assistant/
+├── .pytest_cache/    [PROTECTED/LOCAL]
+├── agent/    [PROTECTED: Python virtual environment (excluded from scan)]
+├── agents/
+│   ├── __init__.py
+│   ├── _concurrency.py
+│   ├── execution_agent.py
+│   ├── main_agent.py
+│   ├── planner_agent.py
+│   ├── verifier_agent.py
+├── assets/
+│   ├── icon.ico
+├── bootstrap/
+│   ├── __init__.py
+│   ├── capabilities.py
+│   ├── composition.py
+│   ├── lifecycle.py
+├── build_packaging/
+│   ├── build_sidecar.py
+│   ├── sam-backend.spec
+├── capabilities/
+│   ├── antigravity/ (3 files)
+│   ├── browser/ (66 files)
+│   ├── desktop/ (18 files)
+│   ├── filesystem/ (6 files)
+│   ├── spotify/ (9 files)
+│   ├── terminal/ (5 files)
+│   ├── utilities/ (3 files)
+│   ├── vscode/ (3 files)
+│   ├── whatsapp/ (12 files)
+│   ├── __init__.py
+│   ├── registry.py
+├── config/
+│   ├── apps.json
+│   ├── automation.yaml
+│   ├── config_schema.json
+│   ├── models_config.json
+│   ├── settings.json
+│   ├── settings.py
+├── contracts/
+│   ├── agents/ (10 files)
+│   ├── __init__.py
+│   ├── action_result.py
+│   ├── action_schema.py
+│   ├── browser.py
+│   ├── capability.py
+│   ├── context.py
+│   ├── decision_routing.py
+│   ├── events.py
+│   ├── execution_identity.py
+│   ├── goal.py
+│   ├── planner.py
+│   ├── protocols.py
+│   ├── schemas.py
+│   ├── task_graph.py
+│   ├── task_state.py
+│   ├── timeouts.py
+│   ├── tool.py
+│   ├── vision.py
+├── core/
+│   ├── cancellation/ (2 files)
+│   ├── skills/ (4 files)
+│   ├── system_events/ (4 files)
+│   ├── __init__.py
+│   ├── app_resolver.py
+│   ├── canonical_task.py
+│   ├── deadline_manager.py
+│   ├── desktop_context_manager.py
+│   ├── exceptions.py
+│   ├── intent_result.py
+│   ├── latency_instrumentation.py
+│   ├── lifecycle_manager.py
+│   ├── local_model_engine.py
+│   ├── proactive_engine.py
+│   ├── prompt_builder.py
+│   ├── request_context.py
+│   ├── runtime_mode.py
+│   ├── slot_types.py
+│   ├── task_context.py
+│   ├── task_context_index.py
+│   ├── vision_interfaces.py
+│   ├── vision_manager.py
+├── database/    [PROTECTED: Production SQLite databases & WAL/SHM files]
+├── docs/
+│   ├── audits/ (190 files)
+│   ├── implementation/ (16 files)
+│   ├── architecture.md
+│   ├── configuration.md
+│   ├── design.md
+│   ├── PRD.md
+│   ├── rules.md
+├── events/
+│   ├── projections/ (4 files)
+│   ├── __init__.py
+│   ├── bus.py
+│   ├── state.py
+│   ├── telemetry.py
+│   ├── user_stream.py
+├── execution/
+│   ├── resources/ (6 files)
+│   ├── tools/ (4 files)
+│   ├── verification/ (3 files)
+│   ├── __init__.py
+│   ├── harness.py
+├── frontend/
+│   ├── dist/ (5 files)
+│   ├── node_modules/    [PROTECTED: Installed npm dependencies]
+│   ├── src/ (44 files)
+│   ├── index.html
+│   ├── package-lock.json
+│   ├── package.json
+│   ├── postcss.config.js
+│   ├── tailwind.config.js
+│   ├── tsconfig.json
+│   ├── tsconfig.node.json
+│   ├── vite.config.ts
+│   ├── vitest.config.ts
+├── interaction/
+│   ├── context/ (6 files)
+│   ├── conversation/ (2 files)
+│   ├── pending/ (3 files)
+│   ├── routing/ (5 files)
+│   ├── sessions/ (4 files)
+│   ├── voice/ (16 files)
+│   ├── __init__.py
+│   ├── input_pipeline.py
+├── logs/
+│   ├── logger.py
+│   ├── proactive_learning.json
+│   ├── sam.log
+│   ├── sam.log.1
+│   ├── sam.log.2
+│   ├── sam.log.3
+│   ├── sam.log.4
+│   ├── sam.log.5
+├── memory/
+│   ├── embeddings/ (1 files)
+│   ├── policy/ (1 files)
+│   ├── retrieval/ (2 files)
+│   ├── service/ (1 files)
+│   ├── storage/ (1 files)
+│   ├── __init__.py
+│   ├── episodic_memory.py
+│   ├── layered_memory_manager.py
+│   ├── memory_layers.py
+│   ├── memory_manager.py
+│   ├── models.py
+├── models/    [PROTECTED: Local ML model weights & temporary models/resource_manager mirror]
+├── orchestration/
+│   ├── cancellation/ (1 files)
+│   ├── fast_path/ (4 files)
+│   ├── lifecycle/ (5 files)
+│   ├── planning/ (5 files)
+│   ├── recovery/ (2 files)
+│   ├── scheduling/ (4 files)
+│   ├── task_graph/ (7 files)
+│   ├── __init__.py
+│   ├── aggregator.py
+│   ├── decision_models.py
+│   ├── goal.py
+│   ├── orchestrator.py
+├── persistence/
+│   ├── migrations/ (5 files)
+│   ├── __init__.py
+│   ├── database.py
+│   ├── task_state_store.py
+├── providers/
+│   ├── llm/ (14 files)
+│   ├── resource_manager/ (7 files)
+│   ├── stt/ (5 files)
+│   ├── vision/ (4 files)
+│   ├── voice/ (4 files)
+│   ├── wakeword/ (3 files)
+│   ├── __init__.py
+├── scratch/    [PROTECTED/LOCAL: Browser profile (scratch/chrome_profile), rollback backups & verification harnesses]
+├── scripts/
+│   ├── benchmark_phase8.py
+│   ├── benchmark_whisper_openvino.py
+│   ├── diagnose_openvino_npu.py
+│   ├── openvino_hardware_smoke_test.py
+│   ├── physical_phase3_validation.py
+│   ├── run_acceptance_9rc9.py
+│   ├── run_acceptance_9rd.py
+│   ├── smoke_test_g1_bounded_conversation.py
+│   ├── smoke_test_g5_runtime.py
+│   ├── smoke_test_waiting_for_user_phase13.py
+│   ├── start_chrome_cdp.bat
+│   ├── start_chrome_cdp.py
+│   ├── validate_openvino_npu_cache.py
+│   ├── verify_real_hardware_result_types.py
+├── security/
+│   ├── __init__.py
+│   ├── approval_manager.py
+│   ├── audit_ledger.py
+│   ├── capability.py
+│   ├── filesystem_policy.py
+│   ├── log_redaction.py
+│   ├── permission_manager.py
+│   ├── terminal_policy.py
+├── server/
+│   ├── __init__.py
+│   ├── app.py
+│   ├── audio_ingress.py
+│   ├── auth.py
+│   ├── lifecycle.py
+│   ├── router.py
+│   ├── schemas.py
+│   ├── task_presentation.py
+│   ├── ws.py
+├── services/
+│   ├── audio/ (11 files)
+│   ├── vision/ (9 files)
+│   ├── wakeword/ (5 files)
+│   ├── __init__.py
+│   ├── assistant_manager.py
+│   ├── config_manager.py
+│   ├── context_collector.py
+│   ├── interrupt_router.py
+│   ├── proactive_suggestion_engine.py
+│   ├── project_tracker.py
+│   ├── screen_capture_service.py
+│   ├── session_summary_engine.py
+│   ├── speech_service.py
+│   ├── tts_service.py
+│   ├── wake_word_service.py
+├── src-tauri/
+│   ├── binaries/ (0 files)
+│   ├── capabilities/ (1 files)
+│   ├── gen/ (4 files)
+│   ├── icons/ (52 files)
+│   ├── src/ (5 files)
+│   ├── target/    [GENERATED: Rust Cargo build directory]
+│   ├── build.rs
+│   ├── Cargo.lock
+│   ├── Cargo.toml
+│   ├── tauri.conf.json
+├── tests/
+│   ├── agents/ (1 files)
+│   ├── architecture/ (21 files)
+│   ├── capabilities/ (2 files)
+│   ├── contracts/ (8 files)
+│   ├── core/ (18 files)
+│   ├── database/    [GENERATED/EXCLUDED]
+│   ├── e2e/ (3 files)
+│   ├── events/ (2 files)
+│   ├── execution/ (30 files)
+│   ├── hardening/ (10 files)
+│   ├── interaction/ (2 files)
+│   ├── memory/ (13 files)
+│   ├── orchestration/ (8 files)
+│   ├── packaging/ (1 files)
+│   ├── pipelines/ (1 files)
+│   ├── planning/ (3 files)
+│   ├── providers/ (4 files)
+│   ├── routing/ (5 files)
+│   ├── runtime/ (9 files)
+│   ├── security/ (16 files)
+│   ├── server/ (6 files)
+│   ├── services/ (10 files)
+│   ├── stt/ (3 files)
+│   ├── whatsapp/ (1 files)
+│   ├── workflows/ (10 files)
+│   ├── conftest.py
+│   ├── laya_intent_smoke.py
+│   ├── offline_laya_smoke.py
+│   ├── test_canonical_date_normalization.py
+│   ├── test_pydantic_ai_poc.py
+├── tools/
+│   ├── wakeword_testing/ (15 files)
+│   ├── wakeword_training/ (9 files)
+│   ├── test_voice_hardware_smoke.py
+├── workflows/
+│   ├── base/ (3 files)
+│   ├── __init__.py
+├── .env    [PROTECTED: Private local environment secrets/credentials]
+├── .env.example
+├── .gitignore
+├── AGENTS.md
+├── ARCHITECTURE.md
+├── main.py
+├── pytest.ini
+├── README.md
+├── requirements.txt
+
+Protected local directories & artifacts NOT deleted during Phase 9R-FC:
+- .env (credentials & keys)
+- database/ (memory.db, contacts.db, assistant DBs)
+- models/ (downloaded local model weights + models/resource_manager/ temporary mirror)
+- scratch/chrome_profile/ (local Chrome browser profile preserved on disk; untracked from index)
+- scratch/backup_9rc9/ & scratch/backup_9rfc/ (rollback checkpoints)
+- agent/ & frontend/node_modules/ (installed Python & npm dependencies)

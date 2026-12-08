@@ -1,7 +1,8 @@
 import re
+import threading
 from typing import Optional
 from logs.logger import logger
-from services.voice.speak import interrupt_speech
+from interaction.voice.speak import interrupt_speech
 
 
 INTERRUPT_PATTERNS = [
@@ -27,35 +28,56 @@ class InterruptRouter:
         return False
 
     @staticmethod
-    def handle_interrupt(text: str, source: str = "VOICE") -> bool:
+    def handle_interrupt(
+        text: str,
+        source: str = "VOICE",
+        session_id: Optional[str] = None,
+        target_task_id: Optional[str] = None,
+    ) -> bool:
         """
-        Executes immediate high-priority cancellation of active speech,
-        reasoning, and goal execution.
+        Halts active TTS speech playback and invalidates conversational generation.
+        Ordinary verbal interruption NEVER cancels background tasks automatically;
+        an explicit target_task_id routes through the canonical Orchestrator.
         """
-        logger.info(f"[InterruptRouter] INTERRUPT DETECTED from {source}: '{text}'")
-        
+        logger.info(
+            f"[InterruptRouter] INTERRUPT DETECTED from {source} (text_len={len(text or '')})"
+        )
+
         # 1. Stop active TTS playback immediately
         try:
-            logger.info(f"[TTS][INTERRUPT_REQUESTED] source=interrupt_router reason=user_interrupt_{text.lower().strip()} caller_thread={threading.current_thread().name}")
+            logger.info(
+                f"[TTS][INTERRUPT_REQUESTED] source=interrupt_router caller_thread={threading.current_thread().name}"
+            )
             interrupt_speech()
             logger.info("[InterruptRouter] Active speech interrupted.")
         except Exception as e:
             logger.warning(f"[InterruptRouter] Failed to interrupt speech: {e}")
 
-        # 2. Cancel active ExecutiveAgent goal if running
-        try:
-            from core.executive_agent import get_executive_agent
-            agent = get_executive_agent()
-            if hasattr(agent, "cancel_active_goal"):
-                cancelled = agent.cancel_active_goal(reason=f"User interrupt: {text}")
-                if cancelled:
-                    logger.info("[InterruptRouter] Active goal cancelled.")
-        except Exception as e:
-            logger.warning(f"[InterruptRouter] Failed to cancel active goal: {e}")
+        # 2. Invalidate current conversational generation only (not background tasks)
+        if session_id:
+            try:
+                from interaction.sessions.manager import get_session_manager
+                sess = get_session_manager().get_session(session_id)
+                if sess:
+                    sess.invalidate_generation(reason="Speech interrupt")
+            except Exception as e:
+                logger.debug(f"[InterruptRouter] Generation invalidation notice: {e}")
 
-        # 3. Emit IDLE state to UI
+        # 3. Only cancel an explicitly identified background task via canonical Orchestrator
+        if target_task_id:
+            try:
+                from orchestration.orchestrator import get_orchestrator
+                get_orchestrator().cancel_task(
+                    target_task_id,
+                    reason="Explicit interrupt task cancellation",
+                    session_id=session_id,
+                )
+            except Exception as e:
+                logger.warning(f"[InterruptRouter] Failed to cancel target task {target_task_id}: {e}")
+
+        # 4. Emit IDLE state to UI
         try:
-            from core.events import emit_event
+            from events.state import emit_event
             emit_event("IDLE")
         except Exception as e:
             logger.warning(f"[InterruptRouter] Failed to emit IDLE event: {e}")

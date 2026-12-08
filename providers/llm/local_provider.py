@@ -40,6 +40,14 @@ class LocalProvider(BaseProvider):
             timeout=float(os.getenv("LOCAL_INFERENCE_TIMEOUT_SEC", "30")),
         )
 
+    def close(self) -> None:
+        """Closes underlying OpenAICompatibleAdapter HTTP session."""
+        if getattr(self, "adapter", None) is not None and hasattr(self.adapter, "close"):
+            try:
+                self.adapter.close()
+            except Exception:
+                pass
+
     def _refresh_adapter(self) -> None:
         current_endpoint = get_local_llm_endpoint()
         current_model = get_local_llm_model()
@@ -49,6 +57,7 @@ class LocalProvider(BaseProvider):
             or current_model != self.adapter.default_model
             or current_key != self.adapter.api_key
         ):
+            self.close()
             self.endpoint = current_endpoint
             self.default_model = current_model
             self.api_key = current_key

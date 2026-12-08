@@ -1,36 +1,41 @@
 """
-Unit tests for core/task_scheduler.py and core/cancellation/token.py.
+Unit tests for canonical resource locking and core/cancellation/token.py.
 """
 
 import threading
-import time
-from core.task_scheduler import get_task_scheduler, AuthoritativeResourceLock
-from core.cancellation.token import CancellationToken, CancellationError
+import pytest
+from execution.resources.resource_manager import ResourceManager, ResourceTimeoutError
+from core.cancellation.token import CancellationToken
 
 
-def test_task_scheduler_resource_locking():
-    """Verify resource lock acquisition and release on TaskScheduler."""
-    sched = get_task_scheduler()
-    lock = sched.get_resource_lock("DESKTOP_INPUT")
-    
-    # Acquire lock
-    acquired = lock.acquire(timeout=1.0)
-    assert acquired is True
+def test_resource_manager_resource_locking():
+    """Verify exclusive resource lock acquisition and release on ResourceManager."""
+    ResourceManager.reset()
+    rm = ResourceManager.get_instance()
 
-    # Try acquiring same lock on different thread with short timeout
-    lock_result = [None]
+    # Acquire exclusive lock from owner 1
+    grant1 = rm.acquire(task_id="t1", resource_ids="DESKTOP_INPUT", owner_id="worker_1", timeout=1.0)
+    assert grant1.is_active is True
+
+    # Contention from owner 2 on another thread must raise ResourceTimeoutError on short timeout
+    timed_out = [False]
+
     def try_lock():
-        lock_result[0] = lock.acquire(timeout=0.1)
+        try:
+            rm.acquire(task_id="t2", resource_ids="DESKTOP_INPUT", owner_id="worker_2", timeout=0.1)
+        except ResourceTimeoutError:
+            timed_out[0] = True
 
     t = threading.Thread(target=try_lock)
     t.start()
     t.join()
-    assert lock_result[0] is False
+    assert timed_out[0] is True
 
     # Release and reacquire
-    lock.release()
-    assert lock.acquire(timeout=0.5) is True
-    lock.release()
+    rm.release(grant1)
+    grant2 = rm.acquire(task_id="t2", resource_ids="DESKTOP_INPUT", owner_id="worker_2", timeout=0.5)
+    assert grant2.is_active is True
+    rm.release(grant2)
 
 
 def test_cancellation_token_propagation():

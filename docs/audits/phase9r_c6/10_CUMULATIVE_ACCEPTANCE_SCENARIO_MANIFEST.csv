@@ -1,0 +1,31 @@
+scenario_id,domain,title,status,duration_ms,verification_detail
+01,bootstrap,Startup/shutdown AppRuntime & EventBus wiring,PASS,68.87,startup/shutdown bound and torn down cleanly
+02,bootstrap,Repeated startup/shutdown/restart cycle creates fresh components,PASS,56.69,fresh EventBus & DeterministicScheduler across restart
+03,bootstrap,Isolated Runtime A/B keep distinct tool defaults resolvers,PASS,76.29,runtime-local tool defaults resolver preserved
+04,bootstrap,Isolated Runtime A shutdown leaves Runtime B active,PASS,55.98,rt_a shutdown left rt_b operational
+05,agents,MainAgent offline TestModel classification via BoundedAgentCallRunner,PASS,2.86,intent=IntentType.ACTIONABLE_TASK
+06,planning,PlannerOutput -> Deterministic DAG TaskGraph dependency edges,PASS,0.11,2-step DAG constructed with s1->s2 dependency
+07,planning,PlanValidator rejects cyclic plan dependencies fail-closed,PASS,0.06,Cyclic dependency detected in TaskGraph along path: a -> b -> a
+08,scheduling,DeterministicScheduler executes DAG tasks in dependency order,PASS,258.23,"order=['probe.first', 'probe.second']"
+09,concurrency,BoundedAgentCallRunner cooperative cancellation & late discard,PASS,1.18,cooperative cancel + late discard count=1
+10,ingress,UnifiedInputPipeline bounded session routing telemetry,PASS,35.68,pipeline session routing tracked & cleared
+11,execution,ToolCallingLayer -> BaseTool.execute -> _do_execute,PASS,37.39,ToolCallingLayer -> BaseTool.execute -> _do_execute succeeded
+12,execution,BaseTool legacy execute auto-relocation & dual override rejection,PASS,0.09,legacy execute() auto-relocated & dual override rejected
+13,security,Forged confirmation and recipient provenance keys rejected,PASS,0.14,all forged flags & provenance keys rejected recursively
+14,security,Concurrent barrier enforces single-use ExecutionCapability,PASS,18.33,at most 1 execution under concurrent capability race
+15,execution,Mid-execution crash after INVOKING preserves OUTCOME_UNKNOWN,PASS,138.1,post-INVOKING failure recorded OUTCOME_UNKNOWN
+16,contracts,Default ToolContract.verify fails closed UNAVAILABLE,PASS,0.09,ToolContract.verify defaults to UNAVAILABLE / verified=False
+17,security,Tampered approval argument digest fails closed,PASS,32.07,tampered approval argument digest rejected fail-closed
+18,security,Orchestrator.resolve_approval enforces session binding,PASS,45.3,mismatched session rejected
+19,security,WhatsApp group_jid enforces CONFIRMATION_REQUIRED trust boundary,PASS,0.25,group_jid triggers CONFIRMATION_REQUIRED deterministically
+20,security,Terminal policy classifies risk purely without subprocess execution,PASS,0.09,"RiskLevel.DANGEROUS: Command 'rm -rf' on denylist"
+21,security,Nested metadata bypass_verification rejected before dispatch,PASS,0.07,nested bypass_verification in metadata rejected
+22,persistence,TaskStateStore canonical transitions & monotonic versioning,PASS,61.79,"status=RUNNING, task_version=3"
+23,persistence,TESTING=1 unconfigured DB path fails closed against prod DB,PASS,0.06,unconfigured TESTING=1 DB path failed closed
+24,persistence,Migration 007 rolls back atomically on duplicate-PK content conflict,PASS,147.49,conflicting PK rolled back preserving original & legacy tables
+25,events,Canonical EventBus error isolation owner cleanup & shutdown,PASS,1.19,"error isolation, owner cleanup, shutdown verified"
+26,telemetry,TelemetryCollector bounds & recursive secret/payload redaction,PASS,0.1,bounded samples + recursive redaction verified
+27,projections,Read-only task/agent/readiness projections without core.agent_pool,PASS,44.15,all 3 read-only projections accurate with 0 agent_pool usage
+28,state,Voice interruption dimension leaves RUNNING task state intact,PASS,31.93,voice barge-in did not overwrite RUNNING task
+29,transport,WebSocket slow-client drop session scoping dedup & 0 DB writes,PASS,2478.67,"WS slow client dropped, sessions isolated, dup suppressed, 0 DB writes"
+30,transport,FastAPI REST + WS INITIAL_STATE & INITIAL_SNAPSHOT recovery,PASS,1015.41,REST + WS INITIAL_STATE & INITIAL_SNAPSHOT recovered t30 cleanly

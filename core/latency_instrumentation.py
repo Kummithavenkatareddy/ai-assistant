@@ -23,16 +23,18 @@ Stage markers used across the pipeline:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import threading
 import time
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from logs.logger import logger
 
 
 _lock = threading.Lock()
-_marks: Dict[str, Dict[str, float]] = {}
-_audio_to_request: Dict[str, str] = {}
+_MAX_TRACKED_REQUESTS = 256
+_marks: "OrderedDict[str, Dict[str, float]]" = OrderedDict()
+_audio_to_request: "OrderedDict[str, str]" = OrderedDict()
 
 
 def mark(request_id: Optional[str], stage: str, timestamp: Optional[float] = None) -> None:
@@ -40,8 +42,15 @@ def mark(request_id: Optional[str], stage: str, timestamp: Optional[float] = Non
         return
     value = timestamp if timestamp is not None else time.perf_counter()
     with _lock:
-        stages = _marks.setdefault(request_id, {})
-        stages[stage] = value
+        stages = _marks.get(request_id)
+        if stages is None:
+            stages = {}
+            _marks[request_id] = stages
+        else:
+            _marks.move_to_end(request_id)
+        stages[stage] = float(value)
+        while len(_marks) > _MAX_TRACKED_REQUESTS:
+            _marks.popitem(last=False)
     logger.info(f"[LATENCY][{request_id}][{stage}] monotonic={value:.9f}")
     _log_metrics(request_id)
 
@@ -55,6 +64,9 @@ def bind_audio(audio_test_id: Optional[str], request_id: Optional[str]) -> None:
     if audio_test_id and request_id:
         with _lock:
             _audio_to_request[audio_test_id] = request_id
+            _audio_to_request.move_to_end(audio_test_id)
+            while len(_audio_to_request) > _MAX_TRACKED_REQUESTS:
+                _audio_to_request.popitem(last=False)
 
 
 def mark_audio(audio_test_id: Optional[str], stage: str) -> None:
@@ -63,12 +75,47 @@ def mark_audio(audio_test_id: Optional[str], stage: str) -> None:
     mark(request_id, stage)
 
 
+def get_stage_summary(request_id: str) -> Dict[str, Any]:
+    """Returns monotonic timestamps and derived stage durations in ms (single-process clock only)."""
+    with _lock:
+        stages = dict(_marks.get(request_id, {}))
+    pairs = {
+        "stt_latency_ms": ("VOICE_CAPTURE_END", "STT_FINAL"),
+        "stt_partial_latency_ms": ("SPEECH_ONSET", "STT_FIRST_PARTIAL"),
+        "endpoint_to_final_ms": ("SPEECH_ENDPOINT", "STT_FINAL"),
+        "router_latency_ms": ("STT_FINAL", "ROUTER"),
+        "model_ttft_ms": ("MODEL_REQUEST_START", "MODEL_FIRST_TOKEN"),
+        "model_total_ms": ("MODEL_REQUEST_START", "MODEL_COMPLETE"),
+        "tts_synth_latency_ms": ("TTS_REQUEST_START", "TTS_FIRST_AUDIO_READY"),
+        "audio_start_latency_ms": ("TTS_REQUEST_START", "AUDIO_PLAYBACK_START"),
+        "end_of_speech_to_first_audio_ms": ("VOICE_CAPTURE_END", "AUDIO_PLAYBACK_START"),
+        "barge_in_stop_ms": ("BARGE_IN_DETECTED", "PLAYBACK_STOPPED"),
+    }
+    derived: Dict[str, float] = {}
+    for metric_name, (start_s, end_s) in pairs.items():
+        if start_s in stages and end_s in stages:
+            derived[metric_name] = round(max(0.0, (stages[end_s] - stages[start_s]) * 1000.0), 3)
+    return {
+        "request_id": request_id,
+        "stages": stages,
+        "metrics_ms": derived,
+    }
+
+
+def clear_metrics() -> None:
+    with _lock:
+        _marks.clear()
+        _audio_to_request.clear()
+
+
 def _log_metrics(request_id: str) -> None:
     with _lock:
         stages = dict(_marks.get(request_id, {}))
     pairs = {
         # Voice path latencies
         "STT_LATENCY": ("VOICE_CAPTURE_END", "STT_FINAL"),
+        "STT_PARTIAL_LATENCY": ("SPEECH_ONSET", "STT_FIRST_PARTIAL"),
+        "ENDPOINT_TO_FINAL_LATENCY": ("SPEECH_ENDPOINT", "STT_FINAL"),
         "INTENT_LATENCY": ("VOICE_CAPTURE_END", "INTENT_CLASSIFIED"),
         # Routing and scheduling
         "ROUTER_LATENCY": ("STT_FINAL", "ROUTER"),
@@ -84,6 +131,7 @@ def _log_metrics(request_id: str) -> None:
         # Audio
         "TTS_LATENCY": ("TTS_REQUEST_START", "TTS_FIRST_AUDIO_READY"),
         "AUDIO_START_LATENCY": ("TTS_REQUEST_START", "AUDIO_PLAYBACK_START"),
+        "BARGE_IN_STOP_LATENCY": ("BARGE_IN_DETECTED", "PLAYBACK_STOPPED"),
         # End-to-end
         "END_OF_SPEECH_TO_FIRST_AUDIO": ("VOICE_CAPTURE_END", "AUDIO_PLAYBACK_START"),
         "INPUT_TO_ACTION": ("ROUTER", "ACTION_STARTED"),
@@ -94,4 +142,4 @@ def _log_metrics(request_id: str) -> None:
         if start in stages and end in stages:
             values.append(f"{name}={(stages[end] - stages[start]) * 1000:.1f}ms")
     if values:
-        logger.info(f"[LATENCY][{request_id}][METRICS] " + " ".join(values))
+        logger.info(f"[LATENCY][{request_id}][METRICS] " + " ".join(values))

@@ -2,8 +2,8 @@
 Unit tests for clarification and ambiguous task ownership resolution.
 """
 
-from core.task_ownership_resolver import TaskOwnershipResolver, OwnershipDecision
-from core.pending_interaction import PendingInteraction
+from interaction.routing.task_ownership import TaskOwnershipResolver, OwnershipDecision
+from interaction.pending.pending_interaction import PendingInteraction
 
 
 def test_task_ownership_continuation():

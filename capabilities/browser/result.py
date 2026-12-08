@@ -2,7 +2,7 @@
 Browser Result and State Machine for sam P1.0.
 
 Provides standard ActionResult factory and state tracking for browser tasks.
-All capabilities MUST return core.models.ActionResult.
+All capabilities MUST return contracts.action_result.ActionResult.
 """
 
 from __future__ import annotations
@@ -10,8 +10,47 @@ from __future__ import annotations
 import time
 from enum import Enum
 from typing import Optional, Dict, Any
-from core.models import ActionResult
+from contracts.action_result import ActionResult
 from logs.logger import logger
+
+
+class BrowserVerificationResult(dict):
+    """
+    Authoritative verification result for browser operations.
+    Supports:
+    - Dict access: res["verified"], res["verification_status"]
+    - Attribute access: res.verified, res.verification_status
+    - 2-tuple unpacking: verif_ok, verif_stat = verify_url_opened(...)
+    """
+
+    def __init__(self, verified: bool, verification_status: str, browser_running: bool = False, **kwargs):
+        super().__init__(
+            verified=verified,
+            verification_status=verification_status,
+            browser_running=browser_running,
+            **kwargs,
+        )
+
+    def __iter__(self):
+        return iter((self["verified"], self["verification_status"]))
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(f"'BrowserVerificationResult' object has no attribute '{name}'")
+
+    @property
+    def verified(self) -> bool:
+        return self.get("verified", False)
+
+    @property
+    def verification_status(self) -> str:
+        return self.get("verification_status", "")
+
+    @property
+    def browser_running(self) -> bool:
+        return self.get("browser_running", False)
 
 
 class BrowserTaskState(str, Enum):
