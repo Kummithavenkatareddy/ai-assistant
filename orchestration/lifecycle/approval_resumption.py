@@ -17,6 +17,44 @@ from events.state import emit_event
 from logs.logger import logger
 
 
+def rehydrate_step_from_reports(
+    *,
+    child: Any,
+    reports: Dict[str, Any],
+    verifications: Dict[tuple[str, str], Dict[str, Any]],
+    scheduler: Any,
+) -> bool:
+    """
+    Reconstructs a persisted child step's execution and verification result without
+    re-running side effects or repeating deterministic verification when a bound
+    VERIFICATION_REPORT already exists for `(child.task_id, report.attempt_id)`.
+    """
+    from contracts.agents.execution import StepExecutionReport
+    from contracts.agents.verification import VerificationReport
+    from orchestration.task_graph.states import TaskStatus
+
+    if child.task_id not in reports:
+        return False
+
+    report = StepExecutionReport.from_dict(reports[child.task_id])
+    if report.task_id != child.task_id or report.step_id != child.step_id:
+        raise ValueError("Persisted execution report identity mismatch")
+    child.attempt_id = report.attempt_id
+    res = report.to_action_result()
+
+    persisted_ver = verifications.get((child.task_id, report.attempt_id))
+    if persisted_ver is not None:
+        v_rep = VerificationReport.from_dict(persisted_ver)
+        res = v_rep.to_action_result(res)
+        child.verified = bool(v_rep.is_verified)
+    elif report.is_success:
+        res = scheduler._verify_assigned_step(child, res)
+
+    child.result = res
+    child.transition_to(TaskStatus.COMPLETED if res.verified else TaskStatus.FAILED, force=True)
+    return True
+
+
 class ApprovalResumptionCoordinator:
     """Cohesive approval resolution & graph resumption coordinator owned by Orchestrator."""
 
@@ -67,6 +105,16 @@ class ApprovalResumptionCoordinator:
             and e["payload"].get("plan_id") == plan["plan_id"]
             and e["payload"].get("report", {}).get("outcome") != "WAITING_FOR_CONFIRMATION"
         }
+        verifications = {
+            (
+                str(e["payload"].get("report", {}).get("task_id") or e["payload"].get("child_task_id") or ""),
+                str(e["payload"].get("report", {}).get("attempt_id") or ""),
+            ): e["payload"]["report"]
+            for e in events
+            if e["event_type"] == "VERIFICATION_REPORT"
+            and e["payload"].get("plan_id") == plan["plan_id"]
+            and isinstance(e["payload"].get("report"), dict)
+        }
         am = self._get_approval_manager()
         am.rebind_approved_approval_for_recovery(approval_rec["approval_id"])
 
@@ -85,15 +133,12 @@ class ApprovalResumptionCoordinator:
                 timeout=step["timeout"],
                 retry_policy={"max_retries": 0},
             )
-            if child.task_id in reports:
-                report = StepExecutionReport.from_dict(reports[child.task_id])
-                child.attempt_id = report.attempt_id
-                res = report.to_action_result()
-                if report.is_success:
-                    res = scheduler._verify_assigned_step(child, res)
-                child.result = res
-                child.transition_to(TaskStatus.COMPLETED if res.verified else TaskStatus.FAILED, force=True)
-            elif child.task_id == approval_rec["task_id"]:
+            if not rehydrate_step_from_reports(
+                child=child,
+                reports=reports,
+                verifications=verifications,
+                scheduler=scheduler,
+            ) and child.task_id == approval_rec["task_id"]:
                 child.confirmation_state = "CONFIRMED"
                 child.execution_context["approved_approval_id"] = approval_rec["approval_id"]
             graph.add_task(child)

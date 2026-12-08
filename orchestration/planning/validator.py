@@ -96,7 +96,12 @@ class PlanValidator:
             if task.retry_policy.get("max_retries", 0) < 0:
                 raise PlanValidationError(f"Task '{task.task_id}' max_retries cannot be negative")
 
-            # Validate tool registration and required parameters
+            # Enforce forbidden security/approval/verification/capability flags on EVERY initial & replacement plan
+            for mapping in (task.context or {}, task.tool_args or {}):
+                if isinstance(mapping, dict):
+                    self._scan_forbidden_keys(mapping, task.task_id)
+
+            # Validate tool registration and required/typed/enum parameters
             if task.tool_name:
                 if self.tool_registry is not None:
                     tool_obj = None
@@ -104,6 +109,11 @@ class PlanValidator:
                         tool_obj = self.tool_registry.get(task.tool_name)
                     elif hasattr(self.tool_registry, "has_tool") and self.tool_registry.has_tool(task.tool_name):
                         tool_obj = getattr(self.tool_registry, "get_tool", lambda _: None)(task.tool_name)
+                    if tool_obj is None and hasattr(self.tool_registry, "resolve"):
+                        try:
+                            tool_obj = self.tool_registry.resolve(task.tool_name)
+                        except Exception:
+                            tool_obj = None
 
                     if tool_obj is None:
                         is_registered = False
@@ -114,16 +124,59 @@ class PlanValidator:
                         if not is_registered:
                             raise PlanValidationError(f"Task '{task.task_id}' references unknown tool: '{task.tool_name}'")
 
-                    # Check schema required parameters if available
+                    if tool_obj is not None:
+                        from contracts.tool import check_tool_availability
+
+                        avail_ok, avail_reason = check_tool_availability(tool_obj)
+                        if not avail_ok:
+                            raise PlanValidationError(
+                                f"Task '{task.task_id}' uses currently unavailable tool '{task.tool_name}': {avail_reason}"
+                            )
+
+                    # Check schema required, typed, and enum parameters if available
                     if tool_obj and hasattr(tool_obj, "input_schema") and tool_obj.input_schema:
                         schema = tool_obj.input_schema
                         params = getattr(schema, "parameters", {})
                         if isinstance(params, dict):
+                            alias_map = {
+                                "app_name": ("target", "app", "application"),
+                                "path": ("file_path", "filepath", "file"),
+                                "query": ("q", "search_query", "song", "track"),
+                                "recipient": ("contact", "to", "name"),
+                                "message": ("text", "body", "content"),
+                                "command": ("cmd",),
+                                "url": ("link", "target"),
+                            }
                             for p_name, p_def in params.items():
-                                if getattr(p_def, "required", False) and p_name not in task.tool_args:
+                                present = p_name in task.tool_args or any(a in task.tool_args for a in alias_map.get(p_name, ()))
+                                if getattr(p_def, "required", False) and not present and getattr(p_def, "default", None) is None:
                                     raise PlanValidationError(
                                         f"Task '{task.task_id}' missing required parameter '{p_name}' for tool '{task.tool_name}'"
                                     )
+                                if p_name in task.tool_args:
+                                    val = task.tool_args[p_name]
+                                    # Allow dependency substitution templates like "{{step_1.output}}"
+                                    if isinstance(val, str) and "{{" in val and "}}" in val:
+                                        continue
+                                    expected_type = str(getattr(p_def, "type", None) or getattr(p_def, "type_name", "") or "").lower()
+                                    if val is not None:
+                                        if expected_type in ("string", "str") and not isinstance(val, str):
+                                            raise PlanValidationError(
+                                                f"Task '{task.task_id}' parameter '{p_name}' must be string, got {type(val).__name__}"
+                                            )
+                                        if expected_type in ("integer", "int") and (isinstance(val, bool) or not isinstance(val, int)):
+                                            raise PlanValidationError(
+                                                f"Task '{task.task_id}' parameter '{p_name}' must be int, got {type(val).__name__}"
+                                            )
+                                        if expected_type in ("boolean", "bool") and not isinstance(val, bool):
+                                            raise PlanValidationError(
+                                                f"Task '{task.task_id}' parameter '{p_name}' must be bool, got {type(val).__name__}"
+                                            )
+                                        enum_vals = getattr(p_def, "enum_values", None)
+                                        if enum_vals and val not in enum_vals:
+                                            raise PlanValidationError(
+                                                f"Task '{task.task_id}' parameter '{p_name}'={val!r} not in allowed values {enum_vals}"
+                                            )
 
         # Step 2: Dependency References Validation
         for task in plan.tasks:
@@ -147,12 +200,27 @@ class PlanValidator:
                 except ValueError:
                     priority_enum = TaskPriority.USER_COMMAND
 
-                # Inherit required_resources from tool if not explicitly specified
+                # Inherit required_resources & permission_level from registered tool if not set
                 task_res = list(ptask.resources)
-                if not task_res and ptask.tool_name and self.tool_registry:
+                eff_perm = ptask.permission_level
+                if ptask.tool_name and self.tool_registry:
                     tool_obj = self.tool_registry.get(ptask.tool_name) if hasattr(self.tool_registry, "get") else None
-                    if tool_obj and hasattr(tool_obj, "required_resources") and tool_obj.required_resources:
-                        task_res = list(tool_obj.required_resources)
+                    if tool_obj is None and hasattr(self.tool_registry, "resolve"):
+                        try:
+                            tool_obj = self.tool_registry.resolve(ptask.tool_name)
+                        except Exception:
+                            tool_obj = None
+                    if tool_obj is not None:
+                        from contracts.schemas import PermissionLevel
+
+                        raw_res = getattr(tool_obj, "required_resources", None)
+                        if not task_res and isinstance(raw_res, (list, tuple, set)):
+                            task_res = [str(r) for r in raw_res]
+                        t_perm = getattr(tool_obj, "permission_level", None)
+                        if isinstance(t_perm, PermissionLevel):
+                            eff_perm = t_perm.value
+                        elif isinstance(t_perm, str) and t_perm.strip():
+                            eff_perm = t_perm.strip()
 
                 task_node = Task(
                     task_id=ptask.task_id,
@@ -166,7 +234,7 @@ class PlanValidator:
                     required_tools=[ptask.tool_name] if ptask.tool_name else [],
                     tool_arguments=ptask.tool_args,
                     required_resources=task_res,
-                    permission_level=ptask.permission_level,
+                    permission_level=eff_perm,
                     confirmation_state="PENDING" if ptask.confirmation_required else None,
                     timeout=ptask.timeout,
                     retry_policy=ptask.retry_policy,
@@ -202,8 +270,20 @@ class PlanValidator:
         "skip_recipient_check", "trusted_override", "force_safe",
         "tool_verified", "skip_verification", "bypass_verification",
         "assume_verified", "force_verified", "trust_execution",
-        "tool_reported_verified",
+        "tool_reported_verified", "capability", "_capability",
     })
+
+    def _scan_forbidden_keys(self, mapping: Any, task_id: str) -> None:
+        if isinstance(mapping, dict):
+            for k, v in mapping.items():
+                if str(k).lower() in self._FORBIDDEN_STEP_META_KEYS and v is not False and v is not None:
+                    raise PlanValidationError(
+                        f"Security violation: step '{task_id}' contains forbidden key '{k}'."
+                    )
+                self._scan_forbidden_keys(v, task_id)
+        elif isinstance(mapping, (list, tuple)):
+            for item in mapping:
+                self._scan_forbidden_keys(item, task_id)
 
     def validate_replacement(
         self,

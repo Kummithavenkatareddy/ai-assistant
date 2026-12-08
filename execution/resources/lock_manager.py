@@ -22,6 +22,8 @@ class ResourceLock:
         self._condition = threading.Condition(self._lock)
         
         self._exclusive_owner: Optional[str] = None
+        self._exclusive_thread_id: Optional[int] = None
+        self._exclusive_depth: int = 0
         self._shared_owners: Set[str] = set()
 
     @property
@@ -62,16 +64,20 @@ class ResourceLock:
     def try_acquire(self, owner_id: str, mode: LockMode = LockMode.EXCLUSIVE) -> Optional[ResourceGrant]:
         """Attempts non-blocking acquisition."""
         with self._lock:
+            tid = threading.get_ident()
             if mode == LockMode.EXCLUSIVE:
                 if self._exclusive_owner is None and len(self._shared_owners) == 0:
                     self._exclusive_owner = owner_id
+                    self._exclusive_thread_id = tid
+                    self._exclusive_depth = 1
                     return ResourceGrant(resource_id=self.resource_id, owner_id=owner_id, lock_mode=mode)
-                elif self._exclusive_owner == owner_id:
-                    # Reentrant exclusive hold by same owner
+                elif self._exclusive_owner == owner_id and self._exclusive_thread_id == tid:
+                    # Reentrant exclusive hold by same owner on same execution thread
+                    self._exclusive_depth += 1
                     return ResourceGrant(resource_id=self.resource_id, owner_id=owner_id, lock_mode=mode)
                 return None
             else:  # SHARED
-                if self._exclusive_owner is None or self._exclusive_owner == owner_id:
+                if self._exclusive_owner is None or (self._exclusive_owner == owner_id and self._exclusive_thread_id == tid):
                     self._shared_owners.add(owner_id)
                     return ResourceGrant(resource_id=self.resource_id, owner_id=owner_id, lock_mode=mode)
                 return None
@@ -113,7 +119,10 @@ class ResourceLock:
         with self._condition:
             released = False
             if self._exclusive_owner == owner_id:
-                self._exclusive_owner = None
+                self._exclusive_depth = max(0, self._exclusive_depth - 1)
+                if self._exclusive_depth == 0:
+                    self._exclusive_owner = None
+                    self._exclusive_thread_id = None
                 released = True
             elif owner_id in self._shared_owners:
                 self._shared_owners.remove(owner_id)
@@ -122,4 +131,7 @@ class ResourceLock:
             if not released:
                 raise LockNotOwnedError(self.resource_id, owner_id)
 
-            self._condition.notify_all()
+            if self._exclusive_owner is None:
+                self._condition.notify_all()
+            else:
+                self._condition.notify_all()

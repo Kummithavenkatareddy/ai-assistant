@@ -255,6 +255,8 @@ class StepExecutionReport(BaseModel):
             success = False
             verif_status = ""
 
+        eff_error_type = (self.metadata or {}).get("error_type") or self.error_code
+        eff_retryable = (self.metadata or {}).get("retryable", True)
         res = ActionResult(
             success=success,
             verified=bool(self.tool_reported_verified) if self.outcome == ExecutionOutcome.SUCCEEDED else False,
@@ -266,6 +268,8 @@ class StepExecutionReport(BaseModel):
             ),
             data=self.result_data or {},
             error=self.error_message if self.outcome != ExecutionOutcome.SUCCEEDED else None,
+            error_type=eff_error_type if self.outcome != ExecutionOutcome.SUCCEEDED else None,
+            retryable=eff_retryable if self.outcome != ExecutionOutcome.SUCCEEDED else True,
             execution_status=status,
             verification_status=verif_status,
             error_code=self.error_code,

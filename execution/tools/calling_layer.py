@@ -19,11 +19,13 @@ The LLM must never directly invoke Python/system functionality.
 
 from __future__ import annotations
 
+import hashlib
+import logging
+import os
+import threading
 import time
 import traceback
-import logging
-import threading
-import hashlib
+import uuid
 from typing import Dict, Any, Optional, List, Union
 
 from contracts.action_result import ActionResult, ExecutionStatus, VerificationStatus
@@ -552,6 +554,22 @@ class ToolCallingLayer:
             res.error_code = "CANCELLED"
             return res
 
+        # Step 3.6: Runtime Availability Prerequisite Enforcement
+        from contracts.tool import check_tool_availability
+        avail_ok, avail_reason = check_tool_availability(tool)
+        if not avail_ok:
+            err_msg = f"Tool '{tool.name}' is unavailable: {avail_reason}"
+            logger.warning("[ToolCallingLayer] %s", err_msg)
+            res = ActionResult.execution_failure(
+                action=action.canonical_name,
+                error=err_msg,
+                error_type="CapabilityUnavailableError",
+                task_id=action.task_id,
+                tool_name=tool.name,
+            )
+            res.error_code = "CAPABILITY_UNAVAILABLE"
+            return res
+
         # Step 4: Validate Input Arguments against Schema (Reject malformed arguments)
         validated_args, validation_err = self._validate_and_fill_arguments(tool, action.arguments)
         if validation_err:
@@ -775,6 +793,21 @@ class ToolCallingLayer:
 
         # Step 6 & 7 & 8: Authoritative Resource Locking -> Tool Execution -> Verification -> Lock Release
         resources_to_acquire = list(dict.fromkeys(r.strip().lower() for r in (tool.required_resources or []) if r and r.strip()))
+        if getattr(tool, "name", "").startswith(("files.", "reference.")) and isinstance(validated_args, dict):
+            path_keys = ("path", "file_path", "source_path", "destination_path", "directory_path", "artifact_path")
+            for pk in path_keys:
+                raw_p = str(validated_args.get(pk) or "").strip()
+                if not raw_p:
+                    continue
+                canon_p = raw_p
+                try:
+                    from capabilities.filesystem.path_sanitizer import get_path_sanitizer
+                    canon_p = str(get_path_sanitizer().sanitize_path(raw_p))
+                except Exception:
+                    canon_p = os.path.abspath(os.path.normpath(raw_p))
+                lock_key = f"fs_path:{os.path.normcase(os.path.normpath(canon_p))}"
+                if lock_key not in resources_to_acquire:
+                    resources_to_acquire.append(lock_key)
         if action.requires_desktop_focus:
             for r in ["desktop_focus", "desktop_input"]:
                 if r not in resources_to_acquire:
@@ -915,7 +948,6 @@ class ToolCallingLayer:
                         try:
                             from interaction.pending.confirmation_manager import get_confirmation_manager
                             from persistence.task_state_store import TaskStateStore
-                            import uuid
 
                             ctx_meta = dict(getattr(context, "metadata", {}) or {}) if context else {}
                             act_meta = dict(getattr(action, "metadata", {}) or {}) if action else {}
@@ -1364,17 +1396,83 @@ class ToolCallingLayer:
                     elif param_def.default is not None:
                         filled_args[param_name] = param_def.default
 
+        def _find_unresolved_template(value: Any, path_key: str = "", depth: int = 0) -> Optional[tuple[str, str]]:
+            if depth > 8:
+                return (path_key or "root", "<exceeds max nesting depth 8>")
+            if isinstance(value, str) and "{{" in value and "}}" in value:
+                return (path_key, value)
+            if isinstance(value, dict):
+                for k, v in value.items():
+                    sub_key = f"{path_key}.{k}" if path_key else str(k)
+                    hit = _find_unresolved_template(v, sub_key, depth + 1)
+                    if hit is not None:
+                        return hit
+            elif isinstance(value, (list, tuple)):
+                for idx, item in enumerate(value):
+                    hit = _find_unresolved_template(item, f"{path_key}[{idx}]", depth + 1)
+                    if hit is not None:
+                        return hit
+            return None
+
+        unresolved = _find_unresolved_template(filled_args)
+        if unresolved is not None:
+            bad_key, bad_val = unresolved
+            return {}, f"Unresolved dependency template in parameter '{bad_key}': {bad_val!r}."
+
+        for param_name, param_def in schema.parameters.items():
+            if param_name not in filled_args or filled_args[param_name] is None:
+                continue
+            val = filled_args[param_name]
+            expected_type = str(
+                getattr(param_def, "type", None) or getattr(param_def, "type_name", "") or ""
+            ).lower()
+            if expected_type in ("string", "str") and not isinstance(val, str):
+                return {}, f"Parameter '{param_name}' must be string, got {type(val).__name__}."
+            if expected_type in ("integer", "int") and (isinstance(val, bool) or not isinstance(val, int)):
+                return {}, f"Parameter '{param_name}' must be int, got {type(val).__name__}."
+            if expected_type in ("boolean", "bool") and not isinstance(val, bool):
+                return {}, f"Parameter '{param_name}' must be bool, got {type(val).__name__}."
+            enum_vals = getattr(param_def, "enum_values", None)
+            if enum_vals and val not in enum_vals:
+                return {}, f"Parameter '{param_name}'={val!r} not in allowed values {enum_vals}."
+
         return filled_args, None
 
     @staticmethod
     def _derive_canonical_resource_id(tool: BaseTool, params: Optional[Dict[str, Any]]) -> str:
         """Single shared helper deriving canonical_resource_id identically across pending creation and invocation claim."""
         clean = params if isinstance(params, dict) else {}
-        return str(
+
+        def _canon_fs_value(raw_val: Any) -> str:
+            raw_s = str(raw_val or "").strip()
+            if not raw_s:
+                return ""
+            if getattr(tool, "name", "").startswith(("files.", "reference.")):
+                try:
+                    from capabilities.filesystem.path_sanitizer import get_path_sanitizer
+                    ok, resolved, _err = get_path_sanitizer().sanitize_path(raw_s)
+                    if ok and resolved:
+                        return str(resolved)
+                except Exception:
+                    pass
+            return raw_s
+
+        if clean.get("source_path") and clean.get("destination_path"):
+            src = _canon_fs_value(clean["source_path"])
+            dst = _canon_fs_value(clean["destination_path"])
+            return f"move:{src}->{dst}"
+
+        fs_target = (
             clean.get("path")
             or clean.get("file_path")
             or clean.get("source_path")
-            or clean.get("group_jid")
+            or clean.get("artifact_path")
+        )
+        if fs_target:
+            return _canon_fs_value(fs_target)
+
+        return str(
+            clean.get("group_jid")
             or clean.get("target")
             or clean.get("contact")
             or clean.get("contact_name")

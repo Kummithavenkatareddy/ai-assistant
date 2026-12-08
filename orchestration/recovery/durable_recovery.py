@@ -269,6 +269,16 @@ class DurableQueueRecoveryService:
                         cid: rep for cid, rep in all_reports.items()
                         if rep.get("outcome") != "WAITING_FOR_CONFIRMATION"
                     }
+                    verifications = {
+                        (
+                            str(event["payload"].get("report", {}).get("task_id") or event["payload"].get("child_task_id") or ""),
+                            str(event["payload"].get("report", {}).get("attempt_id") or ""),
+                        ): event["payload"]["report"]
+                        for event in events
+                        if event["event_type"] == "VERIFICATION_REPORT"
+                        and event["payload"].get("plan_id") == plan["plan_id"]
+                        and isinstance(event["payload"].get("report"), dict)
+                    }
                     invoking = {
                         event["payload"]["child_task_id"]
                         for event in events
@@ -316,16 +326,14 @@ class DurableQueueRecoveryService:
                                 timeout=step["timeout"],
                                 retry_policy={"max_retries": 0},
                             )
-                            if child.task_id in reports:
-                                report = StepExecutionReport.from_dict(reports[child.task_id])
-                                if report.task_id != child.task_id or report.step_id != child.step_id:
-                                    raise ValueError("Persisted execution report identity mismatch")
-                                child.attempt_id = report.attempt_id
-                                result = report.to_action_result()
-                                if report.is_success:
-                                    result = scheduler._verify_assigned_step(child, result)
-                                child.result = result
-                                child.transition_to(TaskStatus.COMPLETED if result.verified else TaskStatus.FAILED, force=True)
+                            from orchestration.lifecycle.approval_resumption import rehydrate_step_from_reports
+                            if rehydrate_step_from_reports(
+                                child=child,
+                                reports=reports,
+                                verifications=verifications,
+                                scheduler=scheduler,
+                            ):
+                                pass
                             elif (step.get("input_context") or {}).get("preserved_verified") is True or step.get("status") == "COMPLETED":
                                 from contracts.action_result import ActionResult
                                 child.verified = True

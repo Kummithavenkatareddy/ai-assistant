@@ -28,12 +28,19 @@ from typing import Optional, Dict, Any, Union, Tuple
 from dataclasses import dataclass, field
 
 from logs.logger import logger
+from security.approval_manager import SecurityViolationError
 from security.filesystem_policy import (
     ScopedFileSystemPolicy,
     get_filesystem_policy,
     FilePermissionScope,
     ForbiddenResourceError,
     PermissionDeniedError,
+)
+from capabilities.filesystem.path_sanitizer import (
+    assert_no_reparse_chain,
+    get_path_sanitizer,
+    is_reparse_point,
+    verify_handle_path_on_windows,
 )
 
 
@@ -143,8 +150,13 @@ class SafeFileWriter:
         Stages proposed write content to a temporary file in the destination's directory.
         """
         canonical = self.policy.canonicalize_path(target_path)
+        if os.path.lexists(canonical) and is_reparse_point(canonical):
+            raise SecurityViolationError(
+                f"Refusing to stage write onto symlink/reparse target: '{canonical}'."
+            )
         parent_dir = canonical.parent
         parent_dir.mkdir(parents=True, exist_ok=True)
+        assert_no_reparse_chain(parent_dir, parent_dir.resolve(), get_path_sanitizer().allowed_roots)
 
         stage_id = f"stage_{uuid.uuid4().hex[:12]}"
         staged_tmp = parent_dir / f".sam_tmp_{stage_id}.tmp"
@@ -224,6 +236,22 @@ class SafeFileWriter:
         backup_path: Optional[Path] = None
 
         try:
+            # Re-verify target and parent immediately before atomic commit (mitigates TOCTOU swaps)
+            if os.path.lexists(target) and is_reparse_point(target):
+                raise SecurityViolationError(
+                    f"Target path became a symlink/reparse point before commit: '{target}'."
+                )
+            if os.path.lexists(target.parent) and is_reparse_point(target.parent):
+                parent_resolved = target.parent.resolve()
+                allowed_roots = get_path_sanitizer().allowed_roots
+                if allowed_roots and not any(
+                    parent_resolved == r or parent_resolved.is_relative_to(r)
+                    for r in allowed_roots
+                ):
+                    raise SecurityViolationError(
+                        f"Target parent escaped allowed roots before commit: '{target.parent}' -> '{parent_resolved}'."
+                    )
+
             # Create backup if modifying existing file
             if target.exists() and create_backup:
                 backup_path = target.parent / f".sam_bak_{stage_id}_{target.name}.bak"
@@ -292,6 +320,73 @@ class SafeFileWriter:
             create_backup=create_backup,
         )
 
+    def create_new_atomic(
+        self,
+        target_path: Union[str, Path],
+        content: Union[str, bytes],
+        session_id: str = "default_session",
+    ) -> SafeWriteResult:
+        """
+        Atomically creates a brand-new file using O_CREAT | O_EXCL so concurrent creation
+        or symlink placement at the destination fails closed without clobbering.
+        """
+        canonical = self.policy.canonicalize_path(target_path)
+        sanitizer = get_path_sanitizer()
+        assert_no_reparse_chain(target_path, canonical, sanitizer.allowed_roots)
+        parent_dir = canonical.parent
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        assert_no_reparse_chain(parent_dir, parent_dir.resolve(), sanitizer.allowed_roots)
+
+        raw_bytes = content.encode("utf-8") if isinstance(content, str) else content
+        content_hash = hashlib.sha256(raw_bytes).hexdigest()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+
+        fd: Optional[int] = None
+        created = False
+        try:
+            fd = os.open(str(canonical), flags, 0o600)
+            created = True
+            ok, err_msg, _ = verify_handle_path_on_windows(fd, canonical, sanitizer.allowed_roots)
+            if not ok:
+                raise SecurityViolationError(err_msg)
+            view = memoryview(raw_bytes)
+            written = 0
+            while written < len(raw_bytes):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+            os.close(fd)
+            fd = None
+            return SafeWriteResult(
+                success=True,
+                file_path=canonical,
+                bytes_written=len(raw_bytes),
+                content_sha256=content_hash,
+                is_overwrite=False,
+                diff_summary=f"Created new file ({len(raw_bytes)} bytes)",
+            )
+        except FileExistsError:
+            return SafeWriteResult(
+                success=False,
+                file_path=canonical,
+                error=f"File already exists: {canonical}",
+            )
+        except Exception as exc:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            if created:
+                try:
+                    os.unlink(canonical)
+                except Exception:
+                    pass
+            return SafeWriteResult(
+                success=False,
+                file_path=canonical,
+                error=str(exc),
+            )
+
     def safe_delete(
         self,
         target_path: Union[str, Path],
@@ -303,6 +398,10 @@ class SafeFileWriter:
         Returns: (success, message, trash_destination)
         """
         canonical = self.policy.canonicalize_path(target_path)
+        sanitizer = get_path_sanitizer()
+        assert_no_reparse_chain(target_path, canonical, sanitizer.allowed_roots)
+        if os.path.lexists(canonical) and is_reparse_point(canonical):
+            return False, f"Security violation: Refusing to delete symlink/reparse point '{canonical}'.", None
 
         if not canonical.exists():
             return False, f"Target path does not exist: {canonical}", None

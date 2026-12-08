@@ -348,13 +348,20 @@ def test_voice_session_pre_admission_races_discard_stale_turns():
     sess.state = ConversationSessionState.ACTIVE_LISTENING
     sess._is_active = True
 
-    def _barge_before_l1(*args, **kwargs):
+    def _barge_before_admission(self_gate, *, transcript="", **kwargs):
         sess._turn_epoch += 1
         sess.state = ConversationSessionState.INTERRUPTING
-        return SimpleNamespace(interaction_type=SimpleNamespace(value="NEW_TASK"), to_dict=lambda: {"interaction_type": "NEW_TASK"})
+        return SimpleNamespace(
+            decision=SimpleNamespace(value="ACCEPT"),
+            category=SimpleNamespace(name="DIRECT_COMMAND", value="DIRECT_COMMAND"),
+            score=0.9,
+            reasons=["barge_in_race_test"],
+            normalized_transcript=transcript,
+        )
 
     try:
-        with patch("interaction.routing.layer1_router.Layer1IntentRouter.classify", side_effect=_barge_before_l1):
+        from interaction.voice.speech_gate import IntentionalSpeechGate
+        with patch.object(IntentionalSpeechGate, "evaluate", autospec=True, side_effect=_barge_before_admission):
             sess._process_turn_async(np.ones(1600, dtype=np.float32) * 0.2)
         assert submitted == []
     finally:

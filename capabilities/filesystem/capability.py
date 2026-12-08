@@ -28,7 +28,7 @@ def get_filesystem_capability() -> ApplicationCapability:
         fs.register_action(CapabilityActionSpec(
             action_name=act,
             description=f"Filesystem {act} operation",
-            executor_delegate="TaskScheduler",
+            executor_delegate="DeterministicScheduler",
             verification_strategy="filesystem_state_check",
             requires_confirmation=req_conf,
             tool_name=tool_name,

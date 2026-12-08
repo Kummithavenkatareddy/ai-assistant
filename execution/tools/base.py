@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional
 
 from contracts.action_result import ActionResult
 from contracts.protocols import CancellationTokenProtocol, TaskContextProtocol
-from contracts.tool import ToolContract
+from contracts.tool import ToolContract, check_tool_availability
 from security.approval_manager import (
     SecurityViolationError,
     canonicalize_arguments,
@@ -25,6 +25,51 @@ from security.capability import (
     MissingExecutionCapabilityError,
     get_capability_signer,
 )
+
+
+_FORBIDDEN_CALLER_FLAGS = frozenset({
+    "confirmed",
+    "_confirmed",
+    "bypass_approval",
+    "approved",
+    "is_confirmed",
+    "is_approved",
+    "bypass_permission",
+    "skip_confirmation",
+    "trusted_override",
+    "force_safe",
+    "tool_verified",
+    "tool_reported_verified",
+    "assume_verified",
+    "force_verified",
+    "trust_execution",
+    "skip_verification",
+    "bypass_verification",
+})
+
+
+def _find_forbidden_caller_flag(value: Any, prefix: str = "", depth: int = 0) -> Optional[str]:
+    """Recursively scans caller parameters for forbidden privilege/verification flags."""
+    if depth > 8:
+        raise SecurityViolationError(
+            f"Security violation: Nested parameter structure at '{prefix or 'root'}' exceeds maximum validation depth (8)."
+        )
+    if isinstance(value, dict):
+        for k, v in value.items():
+            key_str = str(k).strip()
+            key_lower = key_str.lower()
+            full_key = f"{prefix}.{key_str}" if prefix else key_str
+            if key_lower in _FORBIDDEN_CALLER_FLAGS:
+                return full_key
+            nested = _find_forbidden_caller_flag(v, prefix=full_key, depth=depth + 1)
+            if nested is not None:
+                return nested
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            nested = _find_forbidden_caller_flag(item, prefix=f"{prefix}[{idx}]", depth=depth + 1)
+            if nested is not None:
+                return nested
+    return None
 
 
 class BaseTool(ToolContract):
@@ -61,11 +106,25 @@ class BaseTool(ToolContract):
         Authoritative template method enforcing capability validation for sensitive tools.
         Delegates execution to _do_execute().
         """
-        # 1. Reject untrusted caller-supplied confirmation flags (fail closed)
-        if "confirmed" in params or "_confirmed" in params:
-            raise SecurityViolationError(
-                f"Security violation: Untrusted caller confirmation flag supplied to tool '{self.name}'."
+        # 1. Reject untrusted caller-supplied confirmation/verification flags recursively (fail closed)
+        if isinstance(params, dict):
+            forbidden_flag = _find_forbidden_caller_flag(params)
+            if forbidden_flag is not None:
+                raise SecurityViolationError(
+                    f"Security violation: Untrusted caller confirmation flag '{forbidden_flag}' supplied to tool '{self.name}'."
+                )
+
+        # 1.5 Check capability availability prerequisite before sensitive checks/execution
+        avail_ok, avail_reason = check_tool_availability(self)
+        if not avail_ok:
+            res = ActionResult.execution_failure(
+                action=self.name,
+                error=f"Tool '{self.name}' is currently unavailable: {avail_reason}",
+                error_type="CapabilityUnavailableError",
+                tool_name=self.name,
             )
+            res.error_code = "CAPABILITY_UNAVAILABLE"
+            return res
 
         # 2. Inspect subclass _do_execute signature for optional runtime parameters
         sig = inspect.signature(self._do_execute)

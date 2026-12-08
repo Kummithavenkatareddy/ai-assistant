@@ -33,7 +33,7 @@ def kill_process_tree(pid: int) -> None:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 check=False,
-                timeout=5,
+                timeout=2,
             )
         except Exception as e:
             logger.debug(f"[Terminal] taskkill failed for pid {pid}: {e}")
@@ -96,9 +96,15 @@ def execute_command(
             if cancellation_token and hasattr(cancellation_token, "is_cancelled") and cancellation_token.is_cancelled:
                 logger.warning(f"[Terminal] Command cancelled via token: {command!r}. Terminating process tree {proc.pid}")
                 kill_process_tree(proc.pid)
+                for _pipe in (proc.stdout, proc.stderr):
+                    try:
+                        if _pipe is not None:
+                            _pipe.close()
+                    except Exception:
+                        pass
                 try:
                     proc.kill()
-                    proc.communicate(timeout=1)
+                    proc.wait(timeout=0.5)
                 except Exception:
                     pass
                 return False, "Command cancelled by user."
@@ -107,9 +113,15 @@ def execute_command(
             if elapsed >= timeout:
                 logger.error(f"[Terminal] Command timed out after {timeout} seconds. Terminating process tree {proc.pid}")
                 kill_process_tree(proc.pid)
+                for _pipe in (proc.stdout, proc.stderr):
+                    try:
+                        if _pipe is not None:
+                            _pipe.close()
+                    except Exception:
+                        pass
                 try:
                     proc.kill()
-                    proc.communicate(timeout=1)
+                    proc.wait(timeout=0.5)
                 except Exception:
                     pass
                 return False, f"Command timed out after {timeout} seconds."

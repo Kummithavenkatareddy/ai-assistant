@@ -20,28 +20,28 @@ def get_vscode_capability() -> ApplicationCapability:
     vscode.register_action(CapabilityActionSpec(
         action_name="open",
         description="Launch VS Code",
-        executor_delegate="TaskScheduler",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="process_window_check",
     ))
     vscode.register_action(CapabilityActionSpec(
         action_name="close",
         description="Close VS Code",
-        executor_delegate="TaskScheduler",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="process_closed_check",
     ))
     vscode.register_action(CapabilityActionSpec(
         action_name="open_workspace",
         description="Open workspace path in VS Code",
         required_inputs=["workspace_path"],
-        executor_delegate="TaskScheduler",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="process_window_check",
         tool_name="vscode.open_workspace",
     ))
     vscode.register_action(CapabilityActionSpec(
         action_name="get_status",
         description="Get VS Code running status",
-        executor_delegate="TaskScheduler",
-        verification_strategy="process_window_check",
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="read_only",
         tool_name="vscode.get_status",
     ))
     return vscode

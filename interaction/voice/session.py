@@ -1764,6 +1764,7 @@ class ConversationSession:
             if (
                 self._turn_epoch != expected_epoch
                 or self._active_turn_id != turn_id
+                or self.state == ConversationSessionState.INTERRUPTING
                 or (
                     expected_gen_id is not None
                     and hasattr(self.session_context, "is_generation_valid")

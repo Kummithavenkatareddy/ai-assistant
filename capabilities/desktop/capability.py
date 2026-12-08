@@ -21,7 +21,7 @@ def get_desktop_capability() -> ApplicationCapability:
         action_name="open_app",
         description="Launch or focus a desktop application",
         required_inputs=["app_name"],
-        executor_delegate="TaskScheduler",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="process_window_check",
         tool_name="desktop.open_app",
     ))
@@ -29,7 +29,7 @@ def get_desktop_capability() -> ApplicationCapability:
         action_name="window_control",
         description="Focus, maximize, minimize, restore, or close an active window",
         required_inputs=["operation"],
-        executor_delegate="TaskScheduler",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="process_window_check",
         tool_name="desktop.window_control",
     ))
@@ -37,7 +37,7 @@ def get_desktop_capability() -> ApplicationCapability:
         action_name="media_control",
         description="Send OS media control keys",
         required_inputs=["action"],
-        executor_delegate="TaskScheduler",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="process_window_check",
         tool_name="desktop.media_control",
     ))

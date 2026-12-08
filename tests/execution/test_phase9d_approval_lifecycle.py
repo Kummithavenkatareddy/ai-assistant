@@ -549,7 +549,13 @@ def test_wp4_wp5_scenarios_ab_rest_and_ws_resumption(env9d):
                 "plan_version": ws_item["plan_version"],
                 "user_id": "ws_operator",
             }))
-            resolved_msg = json.loads(ws.receive_text())
+            resolved_msg = None
+            for _ in range(10):
+                cand = json.loads(ws.receive_text())
+                if cand.get("type") == "APPROVAL_RESOLVED":
+                    resolved_msg = cand
+                    break
+            assert resolved_msg is not None, "Expected APPROVAL_RESOLVED over /ws"
             assert resolved_msg["type"] == "APPROVAL_RESOLVED"
             assert resolved_msg["approval_id"] == ws_item["approval_id"]
 

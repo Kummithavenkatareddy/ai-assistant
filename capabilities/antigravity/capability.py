@@ -20,7 +20,7 @@ def get_antigravity_capability() -> ApplicationCapability:
     agy.register_action(CapabilityActionSpec(
         action_name="status",
         description="Query environment diagnostics and CLI availability",
-        executor_delegate="TaskScheduler",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="read_only",
         tool_name="antigravity.status",
     ))

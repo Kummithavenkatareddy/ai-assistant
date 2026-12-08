@@ -28,20 +28,20 @@ def get_spotify_capability() -> ApplicationCapability:
     spotify.register_action(CapabilityActionSpec(
         action_name="open",
         description="Launch or focus Spotify application",
-        executor_delegate="SamHarness",
+        executor_delegate="AgentHarness",
         verification_strategy="process_window_check",
     ))
     spotify.register_action(CapabilityActionSpec(
         action_name="verify_ready",
         description="Verify Spotify UI is loaded and responsive",
-        executor_delegate="ActionExecutor",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="ui_ready_check",
     ))
     spotify.register_action(CapabilityActionSpec(
         action_name="search",
         description="Search for a track, album, or artist on Spotify",
         required_inputs=["query"],
-        executor_delegate="ActionExecutor",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="ui_focus_check",
         tool_name="spotify.search",
     ))
@@ -49,27 +49,27 @@ def get_spotify_capability() -> ApplicationCapability:
         action_name="play",
         description="Play music or resume playback",
         optional_inputs=["track", "query"],
-        executor_delegate="ActionExecutor",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="playback_state_check",
         tool_name="spotify.play",
     ))
     spotify.register_action(CapabilityActionSpec(
         action_name="pause",
         description="Pause Spotify playback",
-        executor_delegate="ActionExecutor",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="playback_state_check",
     ))
     spotify.register_action(CapabilityActionSpec(
         action_name="resume",
         description="Resume Spotify playback",
-        executor_delegate="ActionExecutor",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="playback_state_check",
         tool_name="spotify.play",
     ))
     spotify.register_action(CapabilityActionSpec(
         action_name="verify_playback",
         description="Verify Spotify is currently playing audio",
-        executor_delegate="ActionExecutor",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="playback_state_check",
     ))
     return spotify

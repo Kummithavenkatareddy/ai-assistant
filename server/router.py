@@ -199,12 +199,16 @@ def resolve_approval(req: ApprovalResolutionRequest) -> ApprovalResolutionRespon
     cm = get_confirmation_manager()
     pending = cm.get_pending()
 
-    # Determine authoritative approval_id when omitted
+    # Determine authoritative approval_id when omitted (never cross session boundaries)
     appr_id = req.approval_id
+    pending_sess = getattr(pending, "session_id", None) if pending else None
+    same_session_pending = pending is not None and (
+        not req.session_id or not pending_sess or pending_sess == req.session_id
+    )
     if not appr_id and req.confirmation_id:
-        if pending and pending.confirmation_id == req.confirmation_id:
+        if same_session_pending and pending.confirmation_id == req.confirmation_id:
             appr_id = pending.approval_id
-    if not appr_id and pending:
+    if not appr_id and same_session_pending:
         appr_id = pending.approval_id
 
     if not appr_id and not req.confirmation_id:
@@ -643,7 +647,10 @@ def list_tasks(
 
 
 @router.get("/api/tasks/{task_id}", response_model=TaskDetailResponse, dependencies=[Depends(verify_token)])
-def get_task_detail(task_id: str) -> TaskDetailResponse:
+def get_task_detail(
+    task_id: str,
+    session_id: Optional[str] = Query(None, description="Optional session ownership verification filter"),
+) -> TaskDetailResponse:
     """
     Returns full details for a task from TaskStateStore.
     """
@@ -652,6 +659,11 @@ def get_task_detail(task_id: str) -> TaskDetailResponse:
 
     store = get_task_state_store()
     t = store.get_canonical_task(task_id)
+    if t and session_id and t.session_id and t.session_id != session_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Task belongs to another session.",
+        )
     if not t:
         sched = get_orchestrator().get_scheduler()
         s_task = sched.inspect_task(task_id) if hasattr(sched, "inspect_task") else None

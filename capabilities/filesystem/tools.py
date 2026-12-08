@@ -28,7 +28,10 @@ from contracts.schemas import (
     RetryPolicy,
 )
 from capabilities.filesystem.path_sanitizer import (
+    assert_no_reparse_chain,
     get_path_sanitizer,
+    is_reparse_point,
+    verify_handle_path_on_windows,
     PathTraversalError,
     ForbiddenPathError,
 )
@@ -120,8 +123,10 @@ class FileListTool(BaseTool):
             # Cap at 500 entries to prevent memory exhaustion
             for entry in entries[:500]:
                 full_p = canonical / entry
-                # Ignore symlinks that resolve outside or cannot be accessed
+                # Ignore symlinks / NTFS reparse points cleanly
                 try:
+                    if is_reparse_point(full_p):
+                        continue
                     is_dir = full_p.is_dir()
                     size_bytes = full_p.stat().st_size if not is_dir else 0
                     items.append({
@@ -243,24 +248,40 @@ class FileReadTool(BaseTool):
                 error_type="IsADirectoryError",
             )
 
-        # Detect binary files
-        if self.is_binary_file(canonical):
-            stat = canonical.stat()
-            return ActionResult.execution_failure(
-                action="files.read",
-                error=f"File '{canonical.name}' is a binary file ({stat.st_size} bytes). Text reading rejected.",
-                error_type="BinaryFileError",
-                data={
-                    "is_binary": True,
-                    "file_path": str(canonical),
-                    "size_bytes": stat.st_size,
-                },
-            )
-
+        open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        fd: Optional[int] = None
         try:
-            file_size = canonical.stat().st_size
-            with open(canonical, "rb") as f:
-                raw_data = f.read(max_bytes)
+            fd = os.open(str(canonical), open_flags)
+            handle_ok, handle_err, _ = verify_handle_path_on_windows(
+                fd, canonical, sanitizer.allowed_roots
+            )
+            if not handle_ok:
+                os.close(fd)
+                fd = None
+                return ActionResult.execution_failure(
+                    action="files.read",
+                    error=f"Security violation: {handle_err}",
+                    error_type="SecurityViolationError",
+                )
+
+            with os.fdopen(fd, "rb") as f:
+                fd = None  # Owned by os.fdopen
+                file_size = os.fstat(f.fileno()).st_size
+                sniff_len = min(1024, max_bytes)
+                head_chunk = f.read(sniff_len)
+                if b"\x00" in head_chunk:
+                    return ActionResult.execution_failure(
+                        action="files.read",
+                        error=f"File '{canonical.name}' is a binary file ({file_size} bytes). Text reading rejected.",
+                        error_type="BinaryFileError",
+                        data={
+                            "is_binary": True,
+                            "file_path": str(canonical),
+                            "size_bytes": file_size,
+                        },
+                    )
+                remaining = max(0, max_bytes - len(head_chunk))
+                raw_data = head_chunk + (f.read(remaining) if remaining else b"")
 
             # Safe decoding with fallback
             try:
@@ -281,9 +302,15 @@ class FileReadTool(BaseTool):
                     "total_file_size": file_size,
                     "truncated": file_size > max_bytes,
                     "sha256": sha256_hash,
+                    "handle_verified": True,
                 },
             )
         except Exception as exc:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
             return ActionResult.execution_failure(
                 action="files.read",
                 error=f"Error reading file '{canonical}': {exc}",
@@ -509,11 +536,10 @@ class FileCreateTool(BaseTool):
             )
 
         writer = get_safe_file_writer()
-        write_res = writer.write_atomic(
+        write_res = writer.create_new_atomic(
             target_path=canonical,
             content=content,
             session_id=session_id,
-            create_backup=False,
         )
 
         if not write_res.success:
@@ -667,7 +693,22 @@ class FileMoveTool(BaseTool):
             )
 
         try:
+            assert_no_reparse_chain(raw_src, can_src, sanitizer.allowed_roots)
+            assert_no_reparse_chain(raw_dest, can_dest, sanitizer.allowed_roots)
+            if os.path.lexists(can_src) and is_reparse_point(can_src):
+                return ActionResult.execution_failure(
+                    action="files.move",
+                    error=f"Security violation: Source became a symlink/reparse point before move: '{can_src}'.",
+                    error_type="SecurityViolationError",
+                )
+            if os.path.lexists(can_dest) and is_reparse_point(can_dest):
+                return ActionResult.execution_failure(
+                    action="files.move",
+                    error=f"Security violation: Destination is a symlink/reparse point: '{can_dest}'.",
+                    error_type="SecurityViolationError",
+                )
             can_dest.parent.mkdir(parents=True, exist_ok=True)
+            assert_no_reparse_chain(can_dest.parent, can_dest.parent.resolve(), sanitizer.allowed_roots)
             if can_dest.exists() and overwrite:
                 # Remove destination safely first
                 if can_dest.is_dir():

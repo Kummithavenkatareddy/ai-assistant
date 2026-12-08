@@ -9,12 +9,14 @@ Guarantees:
 """
 
 from __future__ import annotations
+import ctypes
 import os
 import re
+import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional, List, Union
+from typing import Optional, List, Union, Tuple
 
 from security.approval_manager import SecurityViolationError
 from security.filesystem_policy import (
@@ -45,6 +47,159 @@ PROTECTED_SYSTEM_PATHS = [
     (Path.home() / ".aws").resolve(),
     (Path.home() / ".gnupg").resolve(),
 ]
+
+
+def is_reparse_point(path: Union[str, Path]) -> bool:
+    """Returns True if path is a symlink or Windows NTFS reparse point (e.g. junction)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if file_attrs and (file_attrs & reparse_flag):
+        return True
+    return False
+
+
+def _normalize_win32_final_path(raw_final: str) -> str:
+    """Strips Windows extended-length device prefixes from GetFinalPathNameByHandleW output."""
+    if raw_final.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw_final[8:]
+    if raw_final.startswith("\\\\?\\"):
+        return raw_final[4:]
+    return raw_final
+
+
+def verify_handle_path_on_windows(
+    fd: int,
+    expected_canonical: Union[str, Path],
+    allowed_roots: Optional[List[Path]] = None,
+) -> Tuple[bool, str, Optional[Path]]:
+    """
+    Verifies an already-open OS file descriptor against expected_canonical and allowed_roots.
+
+    On Windows, resolves the handle via kernel32!GetFinalPathNameByHandleW so that
+    double-open gaps and symlink/junction redirection before open are detected on the
+    exact open handle. Note: user-space Win32 handle checks mitigate check-then-open races
+    on the handle itself, but cannot replicate kernel-level minifilter/OPEN_BY_FILE_ID locks.
+    """
+    expected = Path(expected_canonical).resolve()
+    effective_roots = allowed_roots if allowed_roots is not None else get_path_sanitizer().allowed_roots
+    policy = get_filesystem_policy()
+
+    if sys.platform == "win32":
+        import msvcrt  # noqa: PLC0415
+
+        try:
+            handle = msvcrt.get_osfhandle(fd)
+            buf_size = 32768
+            buf = ctypes.create_unicode_buffer(buf_size)
+            length = ctypes.windll.kernel32.GetFinalPathNameByHandleW(
+                ctypes.c_void_p(handle),
+                buf,
+                buf_size,
+                0,  # FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+            )
+            if length == 0 or length >= buf_size:
+                return False, f"GetFinalPathNameByHandleW failed for handle (length={length}).", None
+            actual_str = _normalize_win32_final_path(buf.value)
+            actual = Path(actual_str).resolve()
+        except Exception as exc:
+            return False, f"Failed to verify Windows file handle path: {exc}", None
+
+        if os.path.normcase(os.path.normpath(str(actual))) != os.path.normcase(os.path.normpath(str(expected))):
+            return (
+                False,
+                f"Handle path mismatch (possible TOCTOU/reparse redirection): expected '{expected}', got '{actual}'.",
+                actual,
+            )
+    else:
+        actual = expected
+        try:
+            st_fd = os.fstat(fd)
+            if expected.exists():
+                st_path = os.stat(expected)
+                if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+                    return False, "File descriptor inode/device mismatch (possible TOCTOU swap).", None
+        except Exception as exc:
+            return False, f"Failed to verify POSIX file handle identity: {exc}", None
+
+    # Validate protected system/internal paths and allowed roots on the handle-resolved path
+    for forbidden in PROTECTED_SYSTEM_PATHS:
+        try:
+            if actual == forbidden or actual.is_relative_to(forbidden):
+                return False, f"Handle targets protected system path '{forbidden}'.", actual
+        except (AttributeError, ValueError):
+            pass
+
+    for internal in policy.internal_protected_paths:
+        try:
+            if actual == internal or actual.is_relative_to(internal):
+                return False, f"Handle targets protected SAM internal state '{internal.name}'.", actual
+        except (AttributeError, ValueError):
+            pass
+
+    if effective_roots:
+        contained = False
+        for root in effective_roots:
+            try:
+                actual.relative_to(root)
+                contained = True
+                break
+            except ValueError:
+                continue
+        if not contained:
+            return False, f"Handle path '{actual}' escapes authorized workspace boundaries.", actual
+
+    return True, "", actual
+
+
+def assert_no_reparse_chain(
+    raw_path: Union[str, Path],
+    resolved_canonical: Path,
+    allowed_roots: Optional[List[Path]] = None,
+) -> None:
+    """
+    Verifies no intermediate subpath or leaf strictly inside allowed_roots is a reparse point/symlink
+    that redirects outside allowed_roots or diverges from resolved_canonical.
+    """
+    roots = [Path(r).resolve() for r in (allowed_roots or [])]
+    if not roots:
+        return
+
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute():
+        candidate = (Path.cwd() / candidate).absolute()
+
+    # Walk parent chain downward only for components strictly inside an allowed root
+    chain: List[Path] = [candidate] + list(candidate.parents)
+    for node in chain:
+        inside_root = False
+        for root in roots:
+            try:
+                if node != root and node.is_relative_to(root):
+                    inside_root = True
+                    break
+            except (AttributeError, ValueError):
+                continue
+        if inside_root and os.path.lexists(node) and is_reparse_point(node):
+            target_resolved = Path(node).resolve()
+            still_contained = any(
+                (target_resolved == r or target_resolved.is_relative_to(r))
+                for r in roots
+            )
+            if not still_contained:
+                raise PathTraversalError(
+                    f"Reparse point/symlink escape detected at '{node}' -> '{target_resolved}'."
+                )
+            # Also reject leaf reparse points directly to prevent symlink swap confusion
+            if node == candidate:
+                raise PathTraversalError(
+                    f"Direct symlink/reparse-point target is disallowed for safety: '{node}'."
+                )
 
 
 class PathSanitizer:
@@ -168,6 +323,8 @@ class PathSanitizer:
         if check_exists and not resolved.exists():
             raise FileNotFoundError(f"Path does not exist: {resolved}")
 
+        assert_no_reparse_chain(path_str, resolved, effective_roots)
+
         return resolved
 
 
@@ -188,4 +345,7 @@ __all__ = [
     "ForbiddenPathError",
     "get_path_sanitizer",
     "PROTECTED_SYSTEM_PATHS",
+    "is_reparse_point",
+    "verify_handle_path_on_windows",
+    "assert_no_reparse_chain",
 ]

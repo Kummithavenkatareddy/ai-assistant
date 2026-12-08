@@ -80,21 +80,24 @@ class CapabilityRegistry:
         word.register_action(CapabilityActionSpec(
             action_name="open",
             description="Launch Microsoft Word",
-            executor_delegate="TaskScheduler",
+            executor_delegate="DeterministicScheduler",
             verification_strategy="process_window_check",
+            tool_name="desktop.open_app",
         ))
         word.register_action(CapabilityActionSpec(
             action_name="close",
             description="Close Microsoft Word",
-            executor_delegate="TaskScheduler",
+            executor_delegate="DeterministicScheduler",
             verification_strategy="process_closed_check",
+            tool_name="desktop.window_control",
         ))
         word.register_action(CapabilityActionSpec(
             action_name="type_text",
             description="Type text into active Word document",
             required_inputs=["text"],
-            executor_delegate="ActionExecutor",
+            executor_delegate="DeterministicScheduler",
             verification_strategy="ui_text_check",
+            tool_name=None,
         ))
         self.register_application(word)
 
@@ -107,21 +110,24 @@ class CapabilityRegistry:
         notepad.register_action(CapabilityActionSpec(
             action_name="open",
             description="Launch Notepad",
-            executor_delegate="TaskScheduler",
+            executor_delegate="DeterministicScheduler",
             verification_strategy="process_window_check",
+            tool_name="desktop.open_app",
         ))
         notepad.register_action(CapabilityActionSpec(
             action_name="close",
             description="Close Notepad",
-            executor_delegate="TaskScheduler",
+            executor_delegate="DeterministicScheduler",
             verification_strategy="process_closed_check",
+            tool_name="desktop.window_control",
         ))
         notepad.register_action(CapabilityActionSpec(
             action_name="type_text",
             description="Type text into active Notepad document",
             required_inputs=["text"],
-            executor_delegate="ActionExecutor",
+            executor_delegate="DeterministicScheduler",
             verification_strategy="ui_text_check",
+            tool_name=None,
         ))
         self.register_application(notepad)
 
@@ -134,14 +140,16 @@ class CapabilityRegistry:
         calc.register_action(CapabilityActionSpec(
             action_name="open",
             description="Launch Calculator",
-            executor_delegate="TaskScheduler",
+            executor_delegate="DeterministicScheduler",
             verification_strategy="process_window_check",
+            tool_name="desktop.open_app",
         ))
         calc.register_action(CapabilityActionSpec(
             action_name="close",
             description="Close Calculator",
-            executor_delegate="TaskScheduler",
+            executor_delegate="DeterministicScheduler",
             verification_strategy="process_closed_check",
+            tool_name="desktop.window_control",
         ))
         self.register_application(calc)
 
@@ -156,14 +164,16 @@ class CapabilityRegistry:
             cap.register_action(CapabilityActionSpec(
                 action_name="open",
                 description=f"Launch {g_app}",
-                executor_delegate="TaskScheduler",
+                executor_delegate="DeterministicScheduler",
                 verification_strategy="process_window_check",
+                tool_name="desktop.open_app",
             ))
             cap.register_action(CapabilityActionSpec(
                 action_name="close",
                 description=f"Close {g_app}",
-                executor_delegate="TaskScheduler",
+                executor_delegate="DeterministicScheduler",
                 verification_strategy="process_closed_check",
+                tool_name="desktop.window_control",
             ))
             self.register_application(cap)
 

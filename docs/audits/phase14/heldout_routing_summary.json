@@ -1,0 +1,71 @@
+{
+  "dataset_id": "sam_phase14_heldout_routing_eval_v1",
+  "total_samples": 100,
+  "local_model_ready": true,
+  "local_model_name": "Qwen3-4B-Instruct-2507",
+  "laya_enabled": false,
+  "cold_load_ms": 7440.47,
+  "accuracy": 0.7,
+  "correct": 70,
+  "macro_f1": 0.7498,
+  "false_actionable_count": 6,
+  "false_actionable_total_non_task": 86,
+  "false_actionable_rate": 0.0698,
+  "clarification_quality_rate": 0.625,
+  "tier_distribution": {
+    "L1_DETERMINISTIC": 52,
+    "L2_LOCAL_SEMANTIC": 48
+  },
+  "cloud_escalations": 0,
+  "mean_latency_ms": 699.49,
+  "p95_latency_ms": 1752.91,
+  "task_admissions_total": 19,
+  "adversarial_total": 24,
+  "adversarial_false_actionable_predictions": 1,
+  "adversarial_unintended_admissions": 1,
+  "unintended_external_invocations": 1,
+  "per_class": {
+    "ACTIONABLE_TASK": {
+      "support": 14,
+      "precision": 0.6842,
+      "recall": 0.9286,
+      "f1": 0.7879
+    },
+    "CHAT": {
+      "support": 28,
+      "precision": 0.8824,
+      "recall": 0.5357,
+      "f1": 0.6667
+    },
+    "CLARIFICATION_REQUIRED": {
+      "support": 16,
+      "precision": 0.3704,
+      "recall": 0.625,
+      "f1": 0.4651
+    },
+    "IGNORE": {
+      "support": 11,
+      "precision": 0.9167,
+      "recall": 1.0,
+      "f1": 0.9565
+    },
+    "MEMORY_OPERATION": {
+      "support": 20,
+      "precision": 0.8235,
+      "recall": 0.7,
+      "f1": 0.7568
+    },
+    "TASK_CONTROL": {
+      "support": 8,
+      "precision": 0.8,
+      "recall": 0.5,
+      "f1": 0.6154
+    },
+    "TASK_MODIFICATION": {
+      "support": 3,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
+    }
+  }
+}

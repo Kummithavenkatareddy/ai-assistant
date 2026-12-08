@@ -147,19 +147,34 @@ def test_phase9e_forbids_control_flag_injection(forbidden_key):
     from orchestration.planning.validator import PlanValidationError, PlanValidator
 
     validator = PlanValidator(tool_registry=ToolRegistry())
-    bad_plan = PlanProposalContract(
+    with pytest.raises(ValueError, match="forbidden"):
+        StepPlanContract(
+            step_id="s1",
+            goal="Run",
+            tool_name="",
+            tool_args={},
+            context={forbidden_key: True},
+        )
+
+    # Also verify PlanValidator independently catches unvalidated / post-mutated forbidden keys
+    raw_step = StepPlanContract.model_construct(
+        step_id="s1",
+        goal="Run",
+        tool_name="",
+        tool_args={},
+        dependencies=[],
+        context={forbidden_key: True},
+        expected_outputs=[],
+        expected_postconditions=[],
+        recovery_eligible=True,
+    )
+    bad_plan = PlanProposalContract.model_construct(
         task_id="task_sec_1",
         session_id="sess_1",
         goal="Modified goal",
-        steps=[
-            StepPlanContract(
-                step_id="s1",
-                goal="Run",
-                tool_name="",
-                tool_args={},
-                context={forbidden_key: True},
-            )
-        ],
+        steps=[raw_step],
+        plan_id="plan_bad",
+        plan_version=1,
     )
     with pytest.raises((PlanValidationError, Exception)):
         validator.validate_replacement(bad_plan, expected_task_id="task_sec_1")

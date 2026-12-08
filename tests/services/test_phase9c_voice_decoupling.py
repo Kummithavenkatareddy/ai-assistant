@@ -133,7 +133,12 @@ def test_wp6_interrupted_tts_aborts_stale_ws_chunk_stream():
         )
         try:
             rt.stop()
-            mock_ws_cancel.assert_called_once_with("TTS-101")
+            mock_ws_cancel.assert_called_once_with(
+                "TTS-101",
+                session_id=None,
+                turn_id=None,
+                response_generation=None,
+            )
         finally:
             clear_audio_egress_handler()
         assert rt._stop_event.is_set() is True

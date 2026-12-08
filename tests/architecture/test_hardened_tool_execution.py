@@ -287,6 +287,7 @@ class TestResourceLockingAndConcurrency:
                     name="mock.heavy_tool",
                     description="Long tool",
                     input_schema=schema,
+                    permission_level=PermissionLevel.SAFE_WRITE,
                     required_resources=["HEAVY_COMPUTE"],
                     timeout=5.0,
                 )
@@ -345,6 +346,7 @@ class TestDesktopFocusLifecycle:
                     name="desktop.type_text",
                     description="Types text",
                     input_schema=schema,
+                    permission_level=PermissionLevel.SAFE_WRITE,
                     required_resources=[],  # DesktopFocusManager auto-injects desktop_focus
                     has_verification=True,
                 )
@@ -411,6 +413,7 @@ class TestLockCleanupOnFailure:
                     name="desktop.crash_test",
                     description="Crashes",
                     input_schema=schema,
+                    permission_level=PermissionLevel.SAFE_WRITE,
                     required_resources=["DESKTOP_INPUT"],
                 )
             def execute(self, params, context=None, cancellation_token=None):
@@ -502,6 +505,7 @@ class TestHardenedExecutionPipelineIntegration:
                     name="pipeline.search_bus",
                     description="Search buses",
                     input_schema=schema,
+                    permission_level=PermissionLevel.SAFE_WRITE,
                     required_resources=["BROWSER_WINDOW"],
                     has_verification=True,
                 )

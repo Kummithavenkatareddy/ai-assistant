@@ -47,6 +47,7 @@ class PlannerContext:
     session_id: str = "default_session"
     turn_id: str = "default_turn"
     tool_catalogue: Optional[List[Dict[str, Any]]] = None
+    capability_catalogue: Optional[List[Dict[str, Any]]] = None
     completed_steps: Optional[List[Dict[str, Any]]] = None
     constraints: Optional[Dict[str, Any]] = None
     clarification_response: Optional[str] = None
@@ -56,25 +57,43 @@ class PlannerContext:
     observations: Optional[List[Dict[str, Any]]] = None
     remaining_work: Optional[List[Dict[str, Any]]] = None
     modification_context: Optional[Dict[str, Any]] = None
+    privacy_restricted: bool = False
+    max_iterations: int = 12
     priority: int = 50
     timeout: float = 30.0
 
     def get_tool_catalogue_summary(self) -> str:
-        """Formats the registered tool catalogue into a concise schema description."""
+        """Formats registered tool & capability schemas into a concise grounded description."""
         if not self.tool_catalogue:
             return "No registered tools explicitly available."
         lines = []
         for t in self.tool_catalogue:
             name = t.get("name", "")
             desc = t.get("description", "")
+            domain = t.get("capability_domain")
             params = t.get("parameters", [])
+            param_schemas = t.get("parameter_schemas")
             perm = t.get("permission_level", "SAFE")
-            if params:
-                lines.append(f"- {name} [{perm}]: {desc} (parameters: {params})")
+            idem = t.get("idempotency_mode", "UNKNOWN")
+            domain_tag = f", domain={domain}" if domain else ""
+            if isinstance(param_schemas, dict) and param_schemas:
+                sig_parts = []
+                for pn, ps in param_schemas.items():
+                    req_tag = "required" if ps.get("required") else "optional"
+                    ptype = ps.get("type", "any")
+                    enum_vals = ps.get("enum_values")
+                    enum_str = f", enum={enum_vals}" if enum_vals else ""
+                    sig_parts.append(f"{pn}: {ptype} ({req_tag}{enum_str})")
+                lines.append(f"- {name} [{perm}, idem={idem}{domain_tag}]: {desc} | params: {', '.join(sig_parts)}")
+            elif params:
+                lines.append(f"- {name} [{perm}{domain_tag}]: {desc} (parameters: {params})")
             elif desc:
-                lines.append(f"- {name} [{perm}]: {desc}")
+                lines.append(f"- {name} [{perm}{domain_tag}]: {desc}")
             else:
-                lines.append(f"- {name} [{perm}]")
+                lines.append(f"- {name} [{perm}{domain_tag}]")
+        if self.capability_catalogue:
+            cap_names = [f"{c.get('app_id')}({','.join(c.get('actions', [])[:6])})" for c in self.capability_catalogue]
+            lines.append("Available App Capabilities: " + "; ".join(cap_names))
         return "\n".join(lines)
 
 
@@ -133,7 +152,11 @@ class PydanticAIPlannerAgent:
         max_retries: int = 2,
         call_runner: Optional[Any] = None,
     ):
-        self.model = model or SamGatewayModel()
+        if model is None:
+            from providers.llm.gateway import RoutingRole  # noqa: PLC0415
+            self.model = SamGatewayModel(routing_role=RoutingRole.TASK_PLANNING)
+        else:
+            self.model = model
         self.tool_registry = tool_registry
         self.max_retries = max_retries
         self._call_runner = call_runner
@@ -191,26 +214,77 @@ class PydanticAIPlannerAgent:
                 sections.append(f"\nUser Clarification Response:\n{deps.clarification_response}")
             return "\n".join(sections)
 
-    def build_tool_catalogue(self) -> List[Dict[str, Any]]:
-        """Constructs an unprivileged tool catalogue summary from ToolRegistry."""
+    def build_tool_catalogue(self, goal: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Constructs a typed, unprivileged tool catalogue summary from ToolRegistry.
+
+        Excludes unavailable tools and, when a goal is provided, prunes the
+        catalogue via ToolRegistry.select_relevant_tools() to keep planner context tight.
+        """
         if not self.tool_registry:
             return []
+        if goal and hasattr(self.tool_registry, "select_relevant_tools"):
+            candidate_tools = self.tool_registry.select_relevant_tools(goal)
+        elif hasattr(self.tool_registry, "list_executable_tools"):
+            candidate_tools = self.tool_registry.list_executable_tools()
+        else:
+            candidate_tools = self.tool_registry.list_tools()
+
         tools: List[Dict[str, Any]] = []
-        for tool in self.tool_registry.list_tools():
+        for tool in candidate_tools:
+            if hasattr(tool, "to_catalogue_entry") and callable(tool.to_catalogue_entry):
+                entry = tool.to_catalogue_entry()
+                if isinstance(entry, dict):
+                    tools.append(entry)
+                    continue
             name = getattr(tool, "name", str(tool))
             desc = getattr(tool, "description", "")
             schema = getattr(tool, "input_schema", None)
-            params = []
+            params: List[str] = []
+            param_schemas: Dict[str, Dict[str, Any]] = {}
             if schema and hasattr(schema, "parameters") and isinstance(schema.parameters, dict):
                 params = list(schema.parameters.keys())
-            perm = str(getattr(tool, "permission_level", "SAFE"))
+                for pn, pdef in schema.parameters.items():
+                    param_schemas[pn] = {
+                        "type": getattr(pdef, "type", None) or getattr(pdef, "type_name", "string"),
+                        "required": bool(getattr(pdef, "required", False)),
+                        "enum_values": list(getattr(pdef, "enum_values", None) or []),
+                        "default": getattr(pdef, "default", None),
+                    }
+            perm_raw = getattr(tool, "permission_level", "SAFE")
+            perm = getattr(perm_raw, "value", str(perm_raw))
+            idem_raw = getattr(tool, "idempotency_mode", "UNKNOWN")
+            idem = getattr(idem_raw, "value", str(idem_raw))
             tools.append({
                 "name": name,
                 "description": desc,
                 "parameters": params,
+                "parameter_schemas": param_schemas,
                 "permission_level": perm,
+                "idempotency_mode": idem,
+                "required_resources": list(getattr(tool, "required_resources", None) or []),
             })
         return tools
+
+    def expand_tool_catalogue(self) -> List[Dict[str, Any]]:
+        """Returns the full currently-executable tool catalogue when pruned discovery needs expansion."""
+        return self.build_tool_catalogue(goal=None)
+
+    @staticmethod
+    def build_capability_catalogue() -> List[Dict[str, Any]]:
+        """Reads registered application capabilities read-only from CapabilityRegistry."""
+        try:
+            from capabilities.registry import get_capability_registry  # noqa: PLC0415
+            reg = get_capability_registry()
+            caps = reg.list_capabilities() if hasattr(reg, "list_capabilities") else []
+            out: List[Dict[str, Any]] = []
+            for cap in caps:
+                app_id = getattr(cap, "app_id", "") or getattr(cap, "name", "")
+                actions = list(getattr(cap, "actions", None) or getattr(cap, "supported_actions", None) or [])
+                if app_id:
+                    out.append({"app_id": str(app_id), "actions": [str(a) for a in actions]})
+            return out
+        except Exception:
+            return []
 
     async def plan(
         self,
@@ -224,9 +298,11 @@ class PydanticAIPlannerAgent:
         if cancellation_token:
             cancellation_token.throw_if_cancelled()
 
-        # Populate tool catalogue if not already set
+        # Populate tool & capability catalogues if not already set
         if context.tool_catalogue is None and self.tool_registry:
-            context.tool_catalogue = self.build_tool_catalogue()
+            context.tool_catalogue = self.build_tool_catalogue(goal=context.goal)
+        if context.capability_catalogue is None:
+            context.capability_catalogue = self.build_capability_catalogue()
 
         timeout_s = timeout or context.timeout or 30.0
         user_prompt = f"Decompose this goal into a structured execution plan: '{context.goal}'"
@@ -251,6 +327,20 @@ class PydanticAIPlannerAgent:
                 err_msg = f"Plan proposal violates DAG invariants: {'; '.join(dag_errors)}"
                 logger.warning(f"[PlannerAgent] {err_msg}")
                 raise PlanValidationError(err_msg)
+
+            # Enforce registry grounding on all model-proposed tool names before returning
+            if self.tool_registry is not None:
+                for st in plan.steps:
+                    if st.tool_name:
+                        resolved = None
+                        if hasattr(self.tool_registry, "get"):
+                            resolved = self.tool_registry.get(st.tool_name)
+                        if resolved is None and hasattr(self.tool_registry, "resolve"):
+                            resolved = self.tool_registry.resolve(st.tool_name)
+                        if resolved is None and not (hasattr(self.tool_registry, "contains") and self.tool_registry.contains(st.tool_name)):
+                            raise PlanValidationError(
+                                f"Planner proposed unregistered tool '{st.tool_name}' in step '{st.step_id}'."
+                            )
 
             logger.info(
                 f"[PlannerAgent] Plan '{plan.plan_id}' generated successfully with {len(plan.steps)} steps."

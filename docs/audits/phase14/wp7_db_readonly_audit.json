@@ -1,0 +1,464 @@
+{
+  "db_path": "C:\\Users\\kvred\\projects\\ai-assistant\\database\\memory.db",
+  "size_bytes": 15351808,
+  "tables": [
+    "approval_audit_log",
+    "browser_task_checkpoints",
+    "browser_task_contexts",
+    "browser_task_events",
+    "canonical_tasks",
+    "contacts",
+    "conversation_sessions",
+    "daily_summaries",
+    "episodic_memories",
+    "execution_attempts",
+    "history",
+    "memory_tombstones",
+    "pending_workflows",
+    "persistent_memories",
+    "preferences",
+    "project_tasks",
+    "projects",
+    "schema_migrations",
+    "semantic_knowledge",
+    "session_summaries",
+    "shortcuts",
+    "sqlite_sequence",
+    "task_context_embeddings",
+    "task_dispatch_claims",
+    "task_episode_strategies",
+    "task_events",
+    "task_executions",
+    "task_modification_requests",
+    "task_plans",
+    "tasks",
+    "trusted_approvals",
+    "user_preferences",
+    "vision_history",
+    "working_memories"
+  ],
+  "canonical_tasks_by_status": {
+    "CANCELLED": 10,
+    "COMPLETED": 58,
+    "FAILED": 138,
+    "WAITING_FOR_USER": 111
+  },
+  "non_terminal_tasks": [
+    {
+      "task_id": "task_97e09d75cf415abf8d110abb03d6fa9b",
+      "status": "WAITING_FOR_USER",
+      "goal": "So update my prefer data to",
+      "session_id": "sess_903c64b8",
+      "created_at": 1796725473.2866619,
+      "updated_at": 1796725491.5884292
+    },
+    {
+      "task_id": "task_7e833c9e",
+      "status": "WAITING_FOR_USER",
+      "goal": "search for buses from nellore to bangalore on 1st december",
+      "session_id": "default_session",
+      "created_at": 1794146118.0262601,
+      "updated_at": 1795520121.654599
+    },
+    {
+      "task_id": "5e4ad277-3f56-4681-bd66-c283e1931fc6",
+      "status": "WAITING_FOR_USER",
+      "goal": "browser_search",
+      "session_id": "",
+      "created_at": 1794146085.3330982,
+      "updated_at": 1795520121.6333146
+    },
+    {
+      "task_id": "task_4ba2d970",
+      "status": "WAITING_FOR_USER",
+      "goal": "search for buses from bangalore to nellore from december 26",
+      "session_id": "sess_6ba5279d",
+      "created_at": 1794146085.3270802,
+      "updated_at": 1795520121.6119974
+    },
+    {
+      "task_id": "1b0db4f0-84d5-43d1-b580-c9d86157cad7",
+      "status": "WAITING_FOR_USER",
+      "goal": "whatsapp_send",
+      "session_id": "",
+      "created_at": 1794145999.9876008,
+      "updated_at": 1795520121.5890934
+    },
+    {
+      "task_id": "task_bef2b8d2",
+      "status": "WAITING_FOR_USER",
+      "goal": "send message to Spurthy saying that this is a test message from Venkat Reddy's assistant.",
+      "session_id": "sess_6ba5279d",
+      "created_at": 1794145999.9705608,
+      "updated_at": 1795520121.566388
+    },
+    {
+      "task_id": "task_164bd0f0",
+      "status": "WAITING_FOR_USER",
+      "goal": "send message to harshith saying test message",
+      "session_id": "default_session",
+      "created_at": 1794120130.7565215,
+      "updated_at": 1795520121.544973
+    },
+    {
+      "task_id": "task_c9d28f05",
+      "status": "WAITING_FOR_USER",
+      "goal": "open spotify and play songs",
+      "session_id": "default_session",
+      "created_at": 1794119609.692307,
+      "updated_at": 1795520121.5251956
+    },
+    {
+      "task_id": "task_4b4e7259",
+      "status": "WAITING_FOR_USER",
+      "goal": "search for buses from bangalore to nellore on 26 december",
+      "session_id": "default_session",
+      "created_at": 1794112733.47781,
+      "updated_at": 1795520121.5058422
+    },
+    {
+      "task_id": "task_64387761",
+      "status": "WAITING_FOR_USER",
+      "goal": "open spotify and play songs",
+      "session_id": "default_session",
+      "created_at": 1794070902.069224,
+      "updated_at": 1795520121.4838364
+    },
+    {
+      "task_id": "a3531192-f105-4bb6-86af-fd6fec2c8b6d",
+      "status": "WAITING_FOR_USER",
+      "goal": "spotify_generic_play",
+      "session_id": "",
+      "created_at": 1794070834.5602746,
+      "updated_at": 1795520121.4637136
+    },
+    {
+      "task_id": "0ad96588-e593-4486-839d-fa93c82a37cf",
+      "status": "WAITING_FOR_USER",
+      "goal": "spotify_compound_play",
+      "session_id": "",
+      "created_at": 1793959465.4019864,
+      "updated_at": 1795520121.4432268
+    },
+    {
+      "task_id": "task_f575ac1a",
+      "status": "WAITING_FOR_USER",
+      "goal": "open spotify and play songs",
+      "session_id": "default_session",
+      "created_at": 1793959465.3836942,
+      "updated_at": 1795520121.4210446
+    },
+    {
+      "task_id": "dabe036b-addd-4317-a59d-a8f7a05b64cd",
+      "status": "WAITING_FOR_USER",
+      "goal": "spotify_generic_play",
+      "session_id": "",
+      "created_at": 1793941810.4812884,
+      "updated_at": 1795520121.4007866
+    },
+    {
+      "task_id": "f79ae8f2-deeb-45b3-9463-80929b25fa1b",
+      "status": "WAITING_FOR_USER",
+      "goal": "spotify_generic_play",
+      "session_id": "",
+      "created_at": 1793941621.063396,
+      "updated_at": 1795520121.37896
+    },
+    {
+      "task_id": "task_20a40f59",
+      "status": "WAITING_FOR_USER",
+      "goal": "open chrome",
+      "session_id": "default_session",
+      "created_at": 1793941118.2474387,
+      "updated_at": 1795520121.355517
+    },
+    {
+      "task_id": "task_addbc0ad",
+      "status": "WAITING_FOR_USER",
+      "goal": "open spotify and play songs",
+      "session_id": "default_session",
+      "created_at": 1793941086.2544832,
+      "updated_at": 1795520121.3358502
+    },
+    {
+      "task_id": "task_6d24adc7",
+      "status": "WAITING_FOR_USER",
+      "goal": "open spotify and play songs",
+      "session_id": "default_session",
+      "created_at": 1793941057.6362038,
+      "updated_at": 1795520121.313454
+    },
+    {
+      "task_id": "task_9be87f76",
+      "status": "WAITING_FOR_USER",
+      "goal": "open spotify and play songs",
+      "session_id": "default_session",
+      "created_at": 1793941007.4044023,
+      "updated_at": 1795520121.2929654
+    },
+    {
+      "task_id": "3cf463bf-4bdc-47be-beec-f0b5f09c6f27",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793908883.7891963,
+      "updated_at": 1795520121.273077
+    },
+    {
+      "task_id": "ab973a94-c397-4300-9b02-de68adb7abc7",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793908883.7073245,
+      "updated_at": 1795520121.253933
+    },
+    {
+      "task_id": "task_699daa84",
+      "status": "WAITING_FOR_USER",
+      "goal": "open chrome",
+      "session_id": "default_session",
+      "created_at": 1793908809.0662715,
+      "updated_at": 1795520121.2322104
+    },
+    {
+      "task_id": "task_8750294a",
+      "status": "WAITING_FOR_USER",
+      "goal": "open spotify and play songs",
+      "session_id": "default_session",
+      "created_at": 1793908809.0162876,
+      "updated_at": 1795520121.2122614
+    },
+    {
+      "task_id": "8b87f38b-f1e9-488a-ba3d-612993cb65ed",
+      "status": "WAITING_FOR_USER",
+      "goal": "spotify_compound_play",
+      "session_id": "",
+      "created_at": 1793908808.9741359,
+      "updated_at": 1795520121.1914444
+    },
+    {
+      "task_id": "task_2777937b",
+      "status": "WAITING_FOR_USER",
+      "goal": "open spotify",
+      "session_id": "default_session",
+      "created_at": 1793903920.479085,
+      "updated_at": 1795520121.1715388
+    },
+    {
+      "task_id": "46a74a1a-6dae-4589-a4d8-b1d7df69e7f9",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793902351.9008534,
+      "updated_at": 1795520121.1515026
+    },
+    {
+      "task_id": "0a540e49-2794-426a-a927-a263f43e0199",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793902351.8564136,
+      "updated_at": 1795520121.1306446
+    },
+    {
+      "task_id": "641574bc-2474-43c7-9df9-fc34801057ef",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793902321.6973994,
+      "updated_at": 1795520121.108193
+    },
+    {
+      "task_id": "task_9bba6a0b",
+      "status": "WAITING_FOR_USER",
+      "goal": "test cancellation",
+      "session_id": "sess_c",
+      "created_at": 1793902321.6942961,
+      "updated_at": 1795520121.08524
+    },
+    {
+      "task_id": "task_35c21647",
+      "status": "WAITING_FOR_USER",
+      "goal": "open spotify and play songs",
+      "session_id": "default_session",
+      "created_at": 1793902106.8376045,
+      "updated_at": 1795520121.0638278
+    },
+    {
+      "task_id": "b4f0b38e-fc6e-49bb-9e18-5cfab14e13eb",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793897934.6926477,
+      "updated_at": 1795520121.0422604
+    },
+    {
+      "task_id": "8526d7ed-aab2-477b-ac06-87e508e6090b",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793897934.6711047,
+      "updated_at": 1795520121.0208523
+    },
+    {
+      "task_id": "f5b18838-8e16-43f9-b702-22e85d1a9e50",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793897907.018047,
+      "updated_at": 1795520120.998722
+    },
+    {
+      "task_id": "task_96494bb4",
+      "status": "WAITING_FOR_USER",
+      "goal": "test cancellation",
+      "session_id": "sess_c",
+      "created_at": 1793897907.00987,
+      "updated_at": 1795520120.9784698
+    },
+    {
+      "task_id": "task_5d4423e7",
+      "status": "WAITING_FOR_USER",
+      "goal": "open spotify and play songs",
+      "session_id": "default_session",
+      "created_at": 1793897687.977711,
+      "updated_at": 1795520120.9585147
+    },
+    {
+      "task_id": "ac2e2238-af9b-418d-a7b2-9c8918318c2a",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793474348.4092767,
+      "updated_at": 1795520120.934588
+    },
+    {
+      "task_id": "f51a286a-dde8-45d9-a8ef-2954d8055e5e",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793474348.3653965,
+      "updated_at": 1795520120.9104807
+    },
+    {
+      "task_id": "ca426505-c0ab-43a9-9898-c2792a04f349",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793474323.966215,
+      "updated_at": 1795520120.8866982
+    },
+    {
+      "task_id": "task_7e9152bd",
+      "status": "WAITING_FOR_USER",
+      "goal": "test cancellation",
+      "session_id": "sess_c",
+      "created_at": 1793474323.9564018,
+      "updated_at": 1795520120.863456
+    },
+    {
+      "task_id": "cefa3b59-d649-458e-8124-568fa93ced11",
+      "status": "WAITING_FOR_USER",
+      "goal": "spotify_compound_play",
+      "session_id": "",
+      "created_at": 1793474126.8996682,
+      "updated_at": 1795520120.8408988
+    },
+    {
+      "task_id": "task_00d441da",
+      "status": "WAITING_FOR_USER",
+      "goal": "open spotify and play songs",
+      "session_id": "default_session",
+      "created_at": 1793474126.8921325,
+      "updated_at": 1795520120.8200326
+    },
+    {
+      "task_id": "7772c78e-2ad9-40bf-aa8f-ed09525586ab",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793473107.2326405,
+      "updated_at": 1795520120.8013113
+    },
+    {
+      "task_id": "e9119b8b-8f84-44fc-ab0a-4b2bfd6476c3",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793473107.1992586,
+      "updated_at": 1795520120.7812212
+    },
+    {
+      "task_id": "68e70a2c-585c-463d-a340-863a1ab62212",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793473084.8052275,
+      "updated_at": 1795520120.760907
+    },
+    {
+      "task_id": "task_3461396e",
+      "status": "WAITING_FOR_USER",
+      "goal": "test cancellation",
+      "session_id": "sess_c",
+      "created_at": 1793473084.798119,
+      "updated_at": 1795520120.742554
+    },
+    {
+      "task_id": "task_ee17fb7f",
+      "status": "WAITING_FOR_USER",
+      "goal": "open spotify and play songs",
+      "session_id": "default_session",
+      "created_at": 1793472872.6057663,
+      "updated_at": 1795520120.7237582
+    },
+    {
+      "task_id": "94a570dc-c5a4-49fe-b193-0f5f7994fe4e",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793470054.0165713,
+      "updated_at": 1795520120.7012327
+    },
+    {
+      "task_id": "d4a6ac8b-1f84-463a-9260-2b541dbe0db1",
+      "status": "WAITING_FOR_USER",
+      "goal": "",
+      "session_id": "",
+      "created_at": 1793470053.9703114,
+      "updated_at": 1795520120.6813154
+    },
+    {
+      "task_id": "task_1cb1a32f",
+      "status": "WAITING_FOR_USER",
+      "goal": "test cancellation",
+      "session_id": "sess_c",
+      "created_at": 1793469830.5495837,
+      "updated_at": 1795520120.6599727
+    },
+    {
+      "task_id": "task_11bde977",
+      "status": "WAITING_FOR_USER",
+      "goal": "open spotify and play songs",
+      "session_id": "default_session",
+      "created_at": 1793469719.6314507,
+      "updated_at": 1795520120.6402793
+    }
+  ],
+  "trusted_approvals_by_status": {
+    "REJECTED": 12,
+    "REVOKED": 38
+  },
+  "persistent_memories_by_status": {
+    "ACTIVE": 6,
+    "DELETED": 4,
+    "SUPERSEDED": 9
+  },
+  "task_plans_by_status": {
+    "VALIDATED": 13
+  },
+  "execution_attempts_by_status": {
+    "FAILED": 1
+  },
+  "waiting_tasks_with_pending_approval": 0
+}

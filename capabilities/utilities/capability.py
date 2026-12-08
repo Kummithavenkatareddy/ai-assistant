@@ -21,7 +21,7 @@ def get_utilities_capability() -> ApplicationCapability:
         action_name="query",
         description="Query current weather for a city or location",
         required_inputs=["location"],
-        executor_delegate="TaskScheduler",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="read_only",
         tool_name="weather.query",
     ))

@@ -394,7 +394,7 @@ class OutcomeEvaluationService:
                 details=res_data,
             ))
 
-        is_verified_ok = verified is True or verif_status in ("OK", "VERIFIED", "UNAVAILABLE", "")
+        is_verified_ok = verified is True or verif_status in ("OK", "VERIFIED")
         if success and is_verified_ok:
             return _wrap(ActionResultEvaluation(
                 status=ActionVerificationStatus.ACTION_VERIFIED,

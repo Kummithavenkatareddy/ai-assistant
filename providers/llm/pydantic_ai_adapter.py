@@ -288,18 +288,34 @@ class SamGatewayModel(Model):
         model_name: str = "sam_gateway_planner",
         system: str = "sam_gateway",
         mock_inference: Optional[Callable] = None,
+        routing_role: Optional[Any] = None,
+        routing_policy: Optional[Any] = None,
+        privacy_sensitive: bool = False,
     ):
         self._model_name = model_name
         self._system = system
         self.model_manager = model_manager
         self.model_role = model_role
         self.mock_inference = mock_inference
+        self.routing_role = routing_role
+        self.routing_policy = routing_policy
+        self.privacy_sensitive = bool(privacy_sensitive)
         self.call_count = 0
         super().__init__()
 
     @property
     def model_name(self) -> str:
         return self._model_name
+
+    def resolve_policy(self):
+        """Resolves effective gateway RoutingPolicy for this model's role & privacy constraint."""
+        from providers.llm.gateway import RoutingPolicy, resolve_policy_for_role
+
+        if self.routing_policy is not None:
+            return self.routing_policy
+        if self.routing_role is not None:
+            return resolve_policy_for_role(self.routing_role, privacy_sensitive=self.privacy_sensitive)
+        return RoutingPolicy.CLOUD_AGENT
 
     @property
     def system(self) -> str:
@@ -374,12 +390,16 @@ class SamGatewayModel(Model):
 
         # Production agents use the existing gateway when no resource-manager
         # adapter was injected. Never construct a provider or fallback chain here.
-        from providers.llm.gateway import generate_chat, RoutingPolicy
+        from providers.llm.gateway import generate_chat
+        eff_policy = self.resolve_policy()
         gw_kwargs: Dict[str, Any] = {
             "prompt": combined_user,
             "system_instruction": combined_system,
-            "policy": RoutingPolicy.CLOUD_AGENT,
+            "policy": eff_policy,
+            "privacy_sensitive": self.privacy_sensitive,
         }
+        if self.routing_role is not None:
+            gw_kwargs["role"] = self.routing_role
         if cancel_tok is not None:
             gw_kwargs["cancellation_token"] = cancel_tok
         if model_settings and getattr(model_settings, "timeout", None):

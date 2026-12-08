@@ -1242,6 +1242,38 @@ class DeterministicScheduler(IScheduler):
                                     "approval_id": task.execution_context.get("approved_approval_id"),
                                 },
                             )
+                            # Collect verified predecessor outputs for dependent step placeholder substitution
+                            prereq_outputs: Dict[str, Any] = {}
+                            verified_obs: List[Dict[str, Any]] = []
+                            for dep_tid in (task.dependencies or []):
+                                dep_node = None
+                                with self._lock:
+                                    dep_node = self._tasks.get(dep_tid)
+                                dep_res = getattr(dep_node, "result", None) if dep_node is not None else None
+                                if dep_node is not None and dep_res is not None:
+                                    dep_data = getattr(dep_res, "data", None)
+                                    dep_sid = str(getattr(dep_node, "step_id", None) or dep_tid)
+                                    # Only pass predecessor outputs once verified (or explicitly completed read-only)
+                                    if getattr(dep_res, "verified", False) or dep_node.status == TaskStatus.COMPLETED:
+                                        if isinstance(dep_data, dict):
+                                            for dk, dv in dep_data.items():
+                                                prereq_outputs.setdefault(dk, dv)
+                                                prereq_outputs[f"{dep_sid}.{dk}"] = dv
+                                            prereq_outputs[f"{dep_sid}.output"] = (
+                                                dep_data.get("output")
+                                                or dep_data.get("result")
+                                                or dep_data.get("summary")
+                                                or dep_data
+                                            )
+                                        else:
+                                            prereq_outputs[f"{dep_sid}.output"] = dep_data
+                                        verified_obs.append({
+                                            "step_id": dep_sid,
+                                            "task_id": dep_tid,
+                                            "verified": bool(getattr(dep_res, "verified", False)),
+                                            "data": dep_data,
+                                        })
+
                             self.execution_agent._registry = self.tool_calling_layer.registry
                             store.set_step_activity(task.parent_task_id, task.step_id, "executing", task.tool_name)
                             report = self.execution_agent.execute_step(
@@ -1251,6 +1283,10 @@ class DeterministicScheduler(IScheduler):
                                     attempt_id=attempt_id,
                                     plan_id=str(identity["plan_id"]),
                                     plan_version=str(identity["plan_version"]),
+                                    assigned_step=assigned.model_dump(mode="json"),
+                                    prerequisite_outputs=prereq_outputs,
+                                    verified_observations=verified_obs,
+                                    deadline=time.time() + max(1.0, float(task.timeout)),
                                     session_id=task.session_id,
                                     correlation_id=identity.get("correlation_id", task.parent_task_id),
                                     metadata={
@@ -1334,21 +1370,33 @@ class DeterministicScheduler(IScheduler):
                     "attempt_id": attempt_id,
                 })
 
-                # Determine if error is retryable
+                # Explicit retryable vs non-retryable failure classification (no blind retries)
                 non_retryable_errors = {
                     "SecurityPermissionDenied",
                     "SecurityViolationError",
                     "InvalidArgumentsError",
+                    "ValidationError",
+                    "ValueError",
+                    "MissingInputError",
+                    "CapabilityUnavailableError",
                     "CancelledError",
                     "ToolNotFoundError",
+                    "UnknownToolError",
+                    "UnknownOperationError",
                     "UNKNOWN_CONTACT",
                     "ConfirmationRequiredError",
                     "IdentityConsistencyError",
+                    "TaskMismatchError",
+                    "StaleObservationError",
                     "ApprovalBindingMismatchError",
                     "ApprovalRejectedError",
                     "ApprovalExpiredError",
                 }
-                if res.error_type in non_retryable_errors or attempt > max_retries:
+                if (
+                    res.error_type in non_retryable_errors
+                    or res.get("retryable") is False
+                    or attempt > max_retries
+                ):
                     break
 
                 # Sleep with backoff before next attempt
@@ -1609,15 +1657,27 @@ class DeterministicScheduler(IScheduler):
         if not task.parent_task_id:
             return self.verifier_agent.verify_task(task, result)
         from contracts.agents.execution import StepExecutionReport
-        from contracts.agents.verification import VerificationRequest
+        from contracts.agents.verification import VerificationLevel, VerificationRequest
         identity = task.input_context
         report = StepExecutionReport.from_action_result(result, task.task_id, task.step_id, task.attempt_id)
+        req_ctx = task.input_context if isinstance(task.input_context, dict) else {}
+        expected_post = list(req_ctx.get("expected_postconditions") or [])
+        ver_level = VerificationLevel.LEVEL_2
+        try:
+            ver_reg = getattr(self.verifier_agent, "registry", None)
+            verifier_obj = ver_reg.get_verifier(task.tool_name) if ver_reg else None
+            if verifier_obj is not None and verifier_obj.__class__.__name__ == "ReadOnlyPayloadVerifier":
+                ver_level = VerificationLevel.LEVEL_1
+        except Exception:
+            ver_level = VerificationLevel.LEVEL_2
         request = VerificationRequest(
             task_id=task.task_id, step_id=task.step_id, attempt_id=task.attempt_id,
             plan_id=str(identity["plan_id"]),
             plan_version=str(identity["plan_version"]),
             tool_name=task.tool_name, execution_report=report, original_objective=task.goal,
             domain=task.tool_name.split(".")[0],
+            verification_level=ver_level,
+            expected_postconditions=expected_post,
             metadata={"parameters": task.tool_arguments, "parent_task_id": task.parent_task_id},
         )
         self._get_task_store().set_step_activity(task.parent_task_id, task.step_id, "verifying", task.tool_name)
@@ -1728,8 +1788,15 @@ class DeterministicScheduler(IScheduler):
     def _ensure_pending_approval_for_step(self, task: Task) -> Optional[str]:
         """Creates or retrieves a durable ApprovalManager record for a gated step before suspension."""
         try:
-            from security.approval_manager import get_approval_manager
-            am = get_approval_manager()
+            from security.approval_manager import ApprovalManager, get_approval_manager
+            am = None
+            tcl = getattr(self, "tool_calling_layer", None)
+            if tcl is not None and callable(getattr(tcl, "_get_approval_manager", None)):
+                candidate = tcl._get_approval_manager()
+                if isinstance(candidate, ApprovalManager):
+                    am = candidate
+            if am is None:
+                am = get_approval_manager()
             identity = task.input_context if isinstance(task.input_context, dict) else {}
             clean_params = {
                 k: v for k, v in (task.tool_arguments or {}).items()

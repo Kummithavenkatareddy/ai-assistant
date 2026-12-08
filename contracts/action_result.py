@@ -79,13 +79,14 @@ class ActionResult(dict):
         err_type = error_type or error or (failure_reason if not success else None)
         msg = message or output or failure_reason or verification or ""
         meta = metadata if metadata is not None else (data if data is not None else {})
+        data_payload = data if data is not None else (metadata if metadata is not None else {})
         resolved_attempt = attempt_number if attempt_number is not None else (retry_count + 1 if retry_count >= 0 else 1)
 
         super().__init__(
             success=success,
             action=action or tool_name or "",
             message=msg,
-            data=meta,
+            data=data_payload,
             duration_ms=duration_ms,
             verified=verified,
             verification_status=verif_status,

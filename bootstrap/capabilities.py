@@ -145,6 +145,7 @@ def register_builtin_verifiers(verif_registry: Optional[object] = None) -> None:
     from capabilities.browser.verification import BrowserVerifier
     from capabilities.desktop.verification import DesktopVerifier
     from capabilities.terminal.verification import TerminalVerifier
+    from capabilities.utilities.verification import ReadOnlyPayloadVerifier
 
     reg = verif_registry or VerificationRegistry.get_instance()
     filesystem_verifier = FilesystemVerifier()
@@ -153,6 +154,7 @@ def register_builtin_verifiers(verif_registry: Optional[object] = None) -> None:
     browser_verifier = BrowserVerifier()
     desktop_verifier = DesktopVerifier()
     terminal_verifier = TerminalVerifier()
+    readonly_payload_verifier = ReadOnlyPayloadVerifier()
 
     for key in (
         "file", "files", "filesystem", "file.create", "file.write", "file.delete", "file.move",
@@ -177,6 +179,15 @@ def register_builtin_verifiers(verif_registry: Optional[object] = None) -> None:
         "file_explorer", "paint", "cmd", "powershell", "excel", "powerpoint",
     ):
         reg.register_verifier(key, desktop_verifier)
+
+    for key in (
+        "weather",
+        "weather.query",
+        "antigravity",
+        "antigravity.status",
+        "vscode.get_status",
+    ):
+        reg.register_verifier(key, readonly_payload_verifier)
 
 
     try:

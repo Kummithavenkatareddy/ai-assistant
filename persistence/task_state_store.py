@@ -1948,6 +1948,116 @@ class TaskStateStore:
                 logger.error(f"[TaskStateStore] Failed to get events for task {task_id}: {e}")
                 return []
 
+    def count_task_events(self, task_id: str, event_type: str) -> int:
+        """Returns the exact unbounded persisted count of a specific lifecycle event type for a task."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM task_events WHERE task_id = ? AND event_type = ?",
+                        (task_id, event_type),
+                    ).fetchone()
+                    return int(row["cnt"]) if row else 0
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to count events for task {task_id}: {e}")
+                return 0
+
+    def try_activate_corrective_replan(
+        self,
+        *,
+        task_id: str,
+        plan_id: str,
+        version: int,
+        plan_data: Dict[str, Any],
+        max_replans: int,
+        expected_active_plan_id: Optional[str],
+        expected_active_version: Optional[int],
+        event_payload: Dict[str, Any],
+    ) -> Tuple[bool, str]:
+        """Atomically validates budget, active modification fences, and active plan before activating a corrective replan."""
+        with self._db_lock:
+            try:
+                now = time.time()
+                p_str = json.dumps(plan_data) if isinstance(plan_data, dict) else str(plan_data)
+                e_str = json.dumps(event_payload or {}, default=str)
+                with self._conn() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    cnt_row = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM task_events WHERE task_id = ? AND event_type = 'CLOSED_LOOP_REPLAN_ACTIVATED'",
+                        (task_id,),
+                    ).fetchone()
+                    used = int(cnt_row["cnt"]) if cnt_row else 0
+                    if used >= max_replans:
+                        return False, f"Replan budget exhausted ({used}/{max_replans})"
+
+                    mod_row = conn.execute(
+                        "SELECT modification_request_id FROM task_modification_requests "
+                        "WHERE task_id = ? AND status IN ('ACCEPTED', 'PENDING', 'FENCING', 'REPLANNING', 'VALIDATING') "
+                        "LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    if mod_row:
+                        return False, "Active user-driven plan modification supersedes automatic replanning"
+
+                    if expected_active_plan_id is not None or expected_active_version is not None:
+                        cur_active = conn.execute(
+                            "SELECT plan_id, version FROM task_plans WHERE task_id = ? AND is_active = 1 LIMIT 1",
+                            (task_id,),
+                        ).fetchone()
+                        cur_pid = cur_active["plan_id"] if cur_active else ""
+                        cur_ver = int(cur_active["version"]) if cur_active else 0
+                        if expected_active_plan_id is not None and cur_pid != expected_active_plan_id:
+                            return False, f"Active plan changed concurrently ('{cur_pid}' != '{expected_active_plan_id}')"
+                        if expected_active_version is not None and cur_ver != int(expected_active_version):
+                            return False, f"Active plan version changed concurrently ({cur_ver} != {expected_active_version})"
+
+                    conn.execute(
+                        """
+                        UPDATE task_plans
+                        SET is_active = 0,
+                            status = CASE
+                                WHEN status IN ('VALIDATED', 'ACTIVE', 'FENCED') THEN 'SUPERSEDED'
+                                ELSE status
+                            END,
+                            superseded_by_plan_id = CASE
+                                WHEN superseded_by_plan_id = '' THEN ?
+                                ELSE superseded_by_plan_id
+                            END,
+                            updated_at = ?
+                        WHERE task_id = ? AND plan_id != ? AND is_active = 1
+                        """,
+                        (plan_id, now, task_id, plan_id),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO task_plans (
+                            plan_id, task_id, version, status, plan_data,
+                            modification_request_id, activated_at, is_active, reconciled_summary_json,
+                            created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, 'VALIDATED', ?, '', ?, 1, '{}', ?, ?)
+                        ON CONFLICT(plan_id) DO UPDATE SET
+                            version = excluded.version,
+                            status = excluded.status,
+                            plan_data = excluded.plan_data,
+                            is_active = 1,
+                            updated_at = excluded.updated_at
+                        """,
+                        (plan_id, task_id, version, p_str, now, now, now),
+                    )
+                    conn.execute(
+                        "UPDATE canonical_tasks SET active_plan_id = ?, active_plan_version = ?, updated_at = ? WHERE task_id = ?",
+                        (plan_id, version, now, task_id),
+                    )
+                    conn.execute(
+                        "INSERT INTO task_events (task_id, execution_id, event_type, timestamp, payload) VALUES (?, '', 'CLOSED_LOOP_REPLAN_ACTIVATED', ?, ?)",
+                        (task_id, now, e_str),
+                    )
+                    return True, ""
+            except Exception as exc:
+                logger.error(f"[TaskStateStore] Atomic corrective replan activation failed for {task_id}: {exc}")
+                return False, str(exc)
+
     # -----------------------------------------------------------------------
     # Phase 7: Durable Plans, Dispatch Claims & Restart Recovery Queries
     # -----------------------------------------------------------------------

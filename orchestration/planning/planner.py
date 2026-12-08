@@ -147,12 +147,29 @@ class Planner(IPlanner):
             self.planner_agent = planner_agent
         else:
             from agents.planner_agent import PydanticAIPlannerAgent
+            from providers.llm.gateway import RoutingRole
             from providers.llm.pydantic_ai_adapter import SamGatewayModel
-            gateway_model = SamGatewayModel(model_manager=model_manager)
+            gateway_model = SamGatewayModel(model_manager=model_manager, routing_role=RoutingRole.TASK_PLANNING)
             self.planner_agent = PydanticAIPlannerAgent(
                 model=gateway_model,
                 tool_registry=tool_registry,
             )
+
+    def _safe_tool_catalogue(self, goal: Optional[str]) -> Optional[List[Dict[str, Any]]]:
+        fn = getattr(self.planner_agent, "build_tool_catalogue", None)
+        if not callable(fn):
+            return None
+        try:
+            import inspect as _inspect
+            if goal and "goal" in _inspect.signature(fn).parameters:
+                return fn(goal=goal)
+        except Exception:
+            pass
+        return fn()
+
+    def _safe_capability_catalogue(self) -> Optional[List[Dict[str, Any]]]:
+        fn = getattr(self.planner_agent, "build_capability_catalogue", None)
+        return fn() if callable(fn) else None
 
     def plan(
         self,
@@ -160,6 +177,9 @@ class Planner(IPlanner):
         turn: TurnContext,
         goal: str,
         reasoning_context: Optional[Dict[str, Any]] = None,
+        *,
+        constraints: Optional[Any] = None,
+        variables: Optional[Dict[str, Any]] = None,
     ) -> PlannerOutput:
         """
         Decomposes the goal into a structured PlannerOutput via PydanticAIPlannerAgent.
@@ -167,8 +187,24 @@ class Planner(IPlanner):
         """
         from agents.planner_agent import PlannerContext
 
+        merged_constraints: Dict[str, Any] = dict(reasoning_context or {})
+        constraint_list: List[str] = []
+        if isinstance(constraints, dict):
+            merged_constraints.update(constraints)
+            constraint_list.extend(str(k) for k in constraints.keys())
+        elif isinstance(constraints, (list, tuple)):
+            constraint_list.extend(str(c) for c in constraints if str(c).strip())
+            if constraint_list:
+                merged_constraints["constraints"] = list(constraint_list)
+                if "privacy_restricted" in constraint_list:
+                    merged_constraints["privacy_restricted"] = True
+        if variables:
+            merged_constraints["variables"] = dict(variables)
+
         deterministic = self._try_heuristic_plan(goal, session_context.session_id, turn.turn_id)
         if deterministic is not None:
+            if constraint_list:
+                deterministic.metadata["constraints_preserved"] = list(constraint_list)
             self.validator.validate(deterministic)
             return deterministic
 
@@ -177,7 +213,10 @@ class Planner(IPlanner):
             goal=goal,
             session_id=session_context.session_id,
             turn_id=turn.turn_id,
-            constraints=reasoning_context,
+            tool_catalogue=self._safe_tool_catalogue(goal),
+            capability_catalogue=self._safe_capability_catalogue(),
+            constraints=merged_constraints or None,
+            privacy_restricted=bool(merged_constraints.get("privacy_restricted", False)),
         )
 
         try:
@@ -259,6 +298,8 @@ class Planner(IPlanner):
             goal=updated_goal,
             session_id=session_context.session_id,
             turn_id=turn.turn_id,
+            tool_catalogue=self._safe_tool_catalogue(updated_goal),
+            capability_catalogue=self._safe_capability_catalogue(),
             completed_steps=completed_summaries,
             previous_plan=previous_plan,
             reconciled_steps=reconciled_steps,
@@ -532,24 +573,45 @@ class Planner(IPlanner):
         reasoning_context: Optional[Dict[str, Any]] = None,
     ) -> Optional[PlannerOutput]:
         """
-        Produces a recovery plan when a task fails due to a recoverable error.
+        Produces a validated recovery plan when a task fails due to a recoverable error.
+        Preserves completed verified steps and excludes uncertain non-idempotent side effects.
         """
         from agents.planner_agent import PlannerContext
 
+        rc = dict(reasoning_context or {})
         recovery_goal = f"Recover from failure in task '{failed_task_id}': {error}. User goal: {turn.user_input}"
         context = PlannerContext(
-            task_id=f"replan_{turn.turn_id}_{failed_task_id}",
+            task_id=str(rc.get("parent_task_id") or f"replan_{turn.turn_id}_{failed_task_id}"),
             goal=recovery_goal,
             session_id=session_context.session_id,
             turn_id=turn.turn_id,
-            constraints={"failed_task_id": failed_task_id, "error": error, **(reasoning_context or {})},
+            tool_catalogue=self._safe_tool_catalogue(recovery_goal),
+            capability_catalogue=self._safe_capability_catalogue(),
+            completed_steps=rc.get("completed_steps"),
+            previous_plan=rc.get("previous_plan"),
+            reconciled_steps=rc.get("reconciled_steps"),
+            uncertain_steps=rc.get("uncertain_steps"),
+            observations=rc.get("observations"),
+            constraints={"failed_task_id": failed_task_id, "error": error, **rc},
+            privacy_restricted=bool(rc.get("privacy_restricted", False)),
         )
 
         try:
             plan_proposal: PlanProposalContract = self.planner_agent.plan_sync(context)
-            return plan_proposal.to_planner_output()
+            out = plan_proposal.to_planner_output()
+            if rc.get("reconciled_steps") is not None or rc.get("uncertain_steps") is not None:
+                self.validator.validate_replacement(
+                    out,
+                    expected_task_id=context.task_id,
+                    reconciled_steps=rc.get("reconciled_steps"),
+                    uncertain_steps=rc.get("uncertain_steps"),
+                    prior_plan_data=rc.get("previous_plan"),
+                )
+            else:
+                self.validator.validate(out)
+            return out
         except Exception as e:
-            logger.warning(f"[Planner] Replanning failed: {e}")
+            logger.warning(f"[Planner] Replanning failed or rejected by validator: {e}")
             return None
 
     def _get_tool_descriptions(self) -> str:
@@ -618,82 +680,77 @@ class Planner(IPlanner):
         return PlannerOutput.from_dict(data)
 
     def _try_heuristic_plan(self, goal: str, session_id: str, turn_id: str) -> Optional[PlannerOutput]:
-        """Decomposes compound sentences (e.g. 'X and Y', 'X and then Y') into subtasks if model is offline/non-JSON."""
+        """Decomposes simple or compound goals into deterministic DAG steps without unnecessary LLM calls."""
         from core.app_resolver import normalize_app_target
         patterns = [*FAST_ACTION_PATTERNS,
                     (r"^(?:open|launch|start)\s+([\w .-]+)$", "desktop.open_app",
                      lambda match: {"app_name": normalize_app_target(match.group(1))})]
-        splitters = [
-            (" and then ", True),
-            (" then ", True),
-            (" after that ", True),
-            (" and ", False),
-        ]
-        lower_goal = goal.strip().lower()
-        parts = None
-        has_dependency = False
-        for sep, dep in splitters:
-            if sep in lower_goal:
-                idx = lower_goal.find(sep)
-                part1 = goal[:idx].strip()
-                part2 = goal[idx + len(sep):].strip()
-                if part1 and part2:
-                    parts = (part1, part2)
-                    has_dependency = dep
-                    break
-
-        if not parts:
-            for pattern, tool_name, args_factory in patterns:
-                match = re.fullmatch(pattern, goal.strip(), re.IGNORECASE)
-                if match:
-                    arguments = args_factory(match) if callable(args_factory) else dict(args_factory)
-                    return PlannerOutput(plan_id=f"plan_{uuid.uuid4().hex[:8]}", session_id=session_id,
-                        turn_id=turn_id, goal=goal, tasks=[PlannedTask(task_id="step_1", goal=goal,
-                                                                    tool_name=tool_name, tool_args=arguments)])
-            return None
 
         def _match_pattern(text: str):
             clean = text.strip()
             for pattern, tool_name, args_factory in patterns:
                 m = re.match(pattern, clean, re.IGNORECASE)
                 if m:
-                    if callable(args_factory):
-                        args = args_factory(m)
-                    else:
-                        args = dict(args_factory)
+                    args = args_factory(m) if callable(args_factory) else dict(args_factory)
                     return tool_name, args
             return None, None
 
-        t1_tool, t1_args = _match_pattern(parts[0])
-        t2_tool, t2_args = _match_pattern(parts[1])
+        # Split sequentially ("and then" / "then" / "after that") or parallel (" and ")
+        clauses: List[Tuple[str, bool]] = []
+        seq_parts = re.split(r"\s+(?:and\s+then|after\s+that|then)\s+", goal.strip(), flags=re.IGNORECASE)
+        if len(seq_parts) >= 2:
+            for idx, sp in enumerate(seq_parts):
+                sub_parts = [p.strip() for p in re.split(r"\s+and\s+", sp.strip(), flags=re.IGNORECASE) if p.strip()]
+                for sidx, sub in enumerate(sub_parts):
+                    clauses.append((sub, idx > 0 and sidx == 0))
+        elif " and " in goal.lower():
+            par_parts = [p.strip() for p in re.split(r"\s+and\s+", goal.strip(), flags=re.IGNORECASE) if p.strip()]
+            if len(par_parts) >= 2:
+                clauses = [(p, False) for p in par_parts]
 
-        if not t1_tool or not t2_tool:
+        if not clauses:
+            for pattern, tool_name, args_factory in patterns:
+                match = re.fullmatch(pattern, goal.strip(), re.IGNORECASE)
+                if match:
+                    arguments = args_factory(match) if callable(args_factory) else dict(args_factory)
+                    return PlannerOutput(
+                        plan_id=f"plan_{uuid.uuid4().hex[:8]}",
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        goal=goal,
+                        tasks=[PlannedTask(task_id="step_1", goal=goal, tool_name=tool_name, tool_args=arguments)],
+                    )
             return None
 
-        tasks = [
-            PlannedTask(
-                task_id="task_step_1",
-                goal=parts[0],
-                tool_name=t1_tool,
-                tool_args=t1_args,
-                dependencies=[],
-                priority=50,
-            ),
-            PlannedTask(
-                task_id="task_step_2",
-                goal=parts[1],
-                tool_name=t2_tool,
-                tool_args=t2_args,
-                dependencies=["task_step_1"] if has_dependency else [],
-                priority=50,
-            ),
-        ]
+        tasks: List[PlannedTask] = []
+        prev_ids: List[str] = []
+        stage_ids: List[str] = []
+        for idx, (clause, depends_on_prev_stage) in enumerate(clauses, start=1):
+            t_tool, t_args = _match_pattern(clause)
+            if not t_tool:
+                return None
+            if depends_on_prev_stage and stage_ids:
+                prev_ids = list(stage_ids)
+                stage_ids = []
+            step_id = f"task_step_{idx}"
+            deps = list(prev_ids) if depends_on_prev_stage else []
+            tasks.append(
+                PlannedTask(
+                    task_id=step_id,
+                    goal=clause,
+                    tool_name=t_tool,
+                    tool_args=t_args or {},
+                    dependencies=deps,
+                    priority=50,
+                )
+            )
+            stage_ids.append(step_id)
 
         return PlannerOutput(
             plan_id=f"plan_{uuid.uuid4().hex[:8]}",
             session_id=session_id,
             turn_id=turn_id,
             goal=goal,
-            explanation=f"Deterministic decomposition of '{parts[0]}' and '{parts[1]}'",
+            explanation=f"Deterministic decomposition into {len(tasks)} step(s)",
             tasks=tasks,
         )

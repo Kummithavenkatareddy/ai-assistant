@@ -1,0 +1,79 @@
+{
+  "hardware": {
+    "total_ram_gib": 31.63,
+    "cpu_logical": 8,
+    "gpu": "unavailable",
+    "note_16gb": "Measured on ~32 GiB host; 16 GiB RAM/VRAM compatibility NOT claimed."
+  },
+  "startup_shutdown_ms": {
+    "cold_build_runtime_ms": 679.62,
+    "cold_shutdown_ms": 0.35,
+    "warm_build_runtime_ms": 31.64,
+    "warm_shutdown_ms": 0.76
+  },
+  "l1_deterministic_ms": {
+    "samples": 20,
+    "mean_ms": 4.57,
+    "p95_ms": 10.32
+  },
+  "qwen3_local_l2": {
+    "cold_first_call_ms": 25030.01,
+    "runs": [
+      {
+        "prompt": "Could you check if the garage lighting scene feels right tonight?",
+        "latency_ms": 25030.01,
+        "layer": "FALLBACK",
+        "intent": "CHAT"
+      },
+      {
+        "prompt": "Remind me later how best to organize travel receipts",
+        "latency_ms": 15056.88,
+        "layer": "L2_MODEL",
+        "intent": "ACTIONABLE_TASK"
+      },
+      {
+        "prompt": "Maybe summarize what happened yesterday afternoon",
+        "latency_ms": 21413.55,
+        "layer": "FALLBACK",
+        "intent": "CHAT"
+      },
+      {
+        "prompt": "Can we wrap that folder cleanup up soon?",
+        "latency_ms": 21810.49,
+        "layer": "FALLBACK",
+        "intent": "CHAT"
+      },
+      {
+        "prompt": "How would you handle conflicting calendar reminders?",
+        "latency_ms": 7.68,
+        "layer": "L1_DETERMINISTIC",
+        "intent": "CHAT"
+      }
+    ]
+  },
+  "soak_12_iterations": {
+    "orchestration_end_to_end_mean_ms": 358.51,
+    "orchestration_end_to_end_max_ms": 492.47,
+    "interactive_chat_under_load_mean_ms": 13.64,
+    "interactive_chat_under_load_max_ms": 21.86,
+    "rss_before_mb": 206.8,
+    "rss_soak_samples_mb": [
+      3047.08,
+      3047.11,
+      3047.14,
+      3047.18,
+      3047.21,
+      3047.23,
+      3047.28,
+      3047.32,
+      3047.35,
+      3047.38,
+      3047.41,
+      3047.43
+    ],
+    "rss_after_shutdown_mb": 3047.43,
+    "threads_before": 1,
+    "threads_peak": 5,
+    "threads_after_shutdown": 4
+  }
+}

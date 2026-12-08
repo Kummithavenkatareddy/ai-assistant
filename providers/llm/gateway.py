@@ -219,8 +219,8 @@ def _get_fallback_queue(
     return candidate_queue or (["gemini"] if llm_mode == "CLOUD" else (["local_conversation"] if policy == RoutingPolicy.CONVERSATIONAL else ["local_1"]))
 
 
-def _is_private_or_secret_payload(text: Optional[str]) -> bool:
-    """Checks whether text contains credentials/secrets or private user preference/clarification content."""
+def _contains_secret_or_credential(text: Optional[str]) -> bool:
+    """Checks specifically for credentials/keys that must never leave the device in any prompt mode."""
     if not text or not isinstance(text, str):
         return False
     for pat in (
@@ -230,6 +230,19 @@ def _is_private_or_secret_payload(text: Optional[str]) -> bool:
         r"AIza[0-9A-Za-z-_]{30,}",
         r"-----BEGIN (?:RSA )?PRIVATE KEY-----",
         r"(?i)bearer\s+[a-zA-Z0-9_\-\.]{16,}",
+    ):
+        if re.search(pat, text):
+            return True
+    return False
+
+
+def _is_private_or_secret_payload(text: Optional[str]) -> bool:
+    """Checks whether text contains credentials/secrets or private user preference/clarification content."""
+    if not text or not isinstance(text, str):
+        return False
+    if _contains_secret_or_credential(text):
+        return True
+    for pat in (
         r"(?i)\bpreference\.[a-z0-9_]+\b",
         r"\[MEMORY_CLARIFICATION_PROMPT\]|\[PRIVATE_MEMORY_TURN_REDACTED\]",
         r"(?i)\b(?:my\s+(?:preferred|favorite|favourite|default)\s+[a-z0-9_ ]+|actually[,\s]+i\s+prefer|i\s+prefer\s+|remember\s+(?:that\s+)?my\s+|updated\s+your\s+.+?\s+preference|which\s+exact\s+.+?\s+value|preference\s+phrase\s+was\s+(?:incomplete|ambiguous))\b",
@@ -284,13 +297,19 @@ def generate_chat(
     req_session_id = kwargs.get("session_id") or meta.get("session_id") or ""
     req_reason = kwargs.get("reason") or meta.get("reason") or ""
 
-    has_sensitive_payload = _is_private_or_secret_payload(prompt) or _is_private_or_secret_payload(system_instruction)
+    has_secret_payload = _contains_secret_or_credential(prompt) or _contains_secret_or_credential(system_instruction)
+    has_sensitive_payload = has_secret_payload or _is_private_or_secret_payload(prompt) or _is_private_or_secret_payload(system_instruction)
+    mixed_priv_meta = bool(meta.get("privacy_sensitive") or meta.get("mixed_provenance_private"))
     if (
-        has_sensitive_payload
-        and (
-            str(req_source).upper() == "BACKGROUND"
-            or "BACKGROUND" in str(req_trigger).upper()
-            or privacy_sensitive
+        has_secret_payload
+        or (
+            has_sensitive_payload
+            and (
+                str(req_source).upper() == "BACKGROUND"
+                or "BACKGROUND" in str(req_trigger).upper()
+                or privacy_sensitive
+                or mixed_priv_meta
+            )
         )
     ):
         logger.warning(
@@ -302,7 +321,11 @@ def generate_chat(
     if privacy_sensitive or not allow_cloud_fallback:
         local_providers = ("local_conversation", "local_1", "local_2", "ollama", "local")
         fallback_queue = [p for p in fallback_queue if p in local_providers]
-        if not fallback_queue and str(req_source).upper() != "BACKGROUND":
+        if (
+            not fallback_queue
+            and str(req_source).upper() != "BACKGROUND"
+            and not (has_secret_payload and policy == RoutingPolicy.CLOUD_AGENT)
+        ):
             fallback_queue = ["local_conversation"]
         if not fallback_queue:
             return {

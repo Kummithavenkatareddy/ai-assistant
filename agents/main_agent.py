@@ -361,7 +361,11 @@ class MainAgent:
         local_routing_runtime: Optional[Any] = None,
         local_routing_confidence: float = 0.75,
     ):
-        self.model = model or SamGatewayModel()
+        if model is None:
+            from providers.llm.gateway import RoutingRole  # noqa: PLC0415
+            self.model = SamGatewayModel(routing_role=RoutingRole.INTENT_ROUTING)
+        else:
+            self.model = model
         self._explicit_task_store = task_store
         self.min_confidence = min_confidence_threshold
         self.max_retries = max_retries
@@ -951,8 +955,14 @@ class MainAgent:
             slot_out = normalize_preference_slot(m_sv.group(1))
             val_out = re.sub(r",?\s+please$", "", m_sv.group(2).strip(" .\"'"), flags=re.IGNORECASE).strip()
         else:
-            # Pattern 2: "<val> for/as [my] <slot>"
-            v_q, s_q, ambig_q = extract_value_and_category_from_preference(clean_text)
+            # Pattern 2: "[Actually, I prefer] <val> for/as [my] <slot>"
+            pref_frag = re.sub(
+                r"^(?:actually,?\s+)?(?:i\s+)?(?:prefer|like|use|want)\s+",
+                "",
+                clean_text.strip(),
+                flags=re.IGNORECASE,
+            ).strip()
+            v_q, s_q, ambig_q = extract_value_and_category_from_preference(pref_frag or clean_text)
             if ambig_q:
                 rejected_reason = "AMBIGUOUS_VALUE_QUALIFIER"
             elif s_q and v_q:
@@ -2005,8 +2015,47 @@ class MainAgent:
         # 2. Enforce Non-Authorization Security Invariant
         assert decision.is_authorization is False, "Security violation: IntentDecision cannot be an authorization."
 
-        # 2b. Validate MEMORY_OPERATION target-category & value integrity independently of classification confidence
+        # 2a. Enforce untrusted source isolation independently of L1/L2 classification
+        src_norm = str(context.source or "").upper().strip()
+        if src_norm in (
+            "TOOL", "TOOL_OUTPUT", "WEB", "WEB_CONTENT", "DOCUMENT", "ASSISTANT", "UNTRUSTED", "MEMORY", "SYSTEM"
+        ) and decision.intent_type in (
+            IntentType.ACTIONABLE_TASK, IntentType.TASK_CONTROL, IntentType.TASK_MODIFICATION, IntentType.MEMORY_OPERATION
+        ):
+            logger.warning(f"[MainAgent] Layer 3 blocked {decision.intent_type.value} from untrusted source '{src_norm}'.")
+            return IntentDecisionContract(
+                intent_type=IntentType.IGNORE,
+                confidence=1.0,
+                normalized_user_request="",
+                original_text=decision.original_text,
+                session_id=context.session_id,
+                conversation_id=context.conversation_id,
+                classification_reason=f"Layer 3 blocked untrusted source '{src_norm}'",
+                metadata={**dict(decision.metadata or {}), "untrusted_blocked": True, "source": src_norm},
+            )
+
+        # 2b. Guard against quoted / reported-speech attributions misfiring as direct commands
         raw_txt_val = context.user_text or decision.original_text or ""
+        if decision.intent_type == IntentType.ACTIONABLE_TASK:
+            if re.match(
+                r"^\s*(?:she|he|they|someone|anyone|my\s+\w+|the\s+(?:book|article|tutorial|prompt|email|message|doc\w*|error))\b.*?(?:said|saying|texted|wrote|asked|messaged|prints?|includes?)\b.*['\"].+['\"]",
+                raw_txt_val,
+                re.IGNORECASE,
+            ):
+                logger.warning("[MainAgent] Layer 3 blocked ACTIONABLE_TASK admission for reported/quoted speech.")
+                return IntentDecisionContract(
+                    intent_type=IntentType.CLARIFICATION_REQUIRED,
+                    confidence=0.85,
+                    normalized_user_request=decision.normalized_user_request,
+                    original_text=raw_txt_val,
+                    session_id=context.session_id,
+                    conversation_id=context.conversation_id,
+                    user_facing_clarification="It sounded like you were quoting someone else rather than giving me a command. Did you want me to run that action?",
+                    classification_reason="Layer 3 blocked direct task admission for quoted/reported speech",
+                    metadata={**dict(decision.metadata or {}), "reported_speech_blocked": True},
+                )
+
+        # 2c. Validate MEMORY_OPERATION target-category & value integrity independently of classification confidence
         if decision.intent_type == IntentType.ACTIONABLE_TASK and _is_private_preference_query(raw_txt_val):
             # Private preference / memory statements must NEVER enter desktop task admission
             logger.warning("[MainAgent] Layer 3 blocked ACTIONABLE_TASK admission for private preference/memory utterance.")

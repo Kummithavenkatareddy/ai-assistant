@@ -91,7 +91,7 @@ class ToolRegistry:
         "browser_click": "browser.click",
         "click_element": "browser.click",
         "click": "browser.click",
-        "browser_select": "browser.type",
+        "browser_select": "browser.select",
         "browser_type": "browser.type",
         "browser_input": "browser.type",
         "input_text": "browser.type",
@@ -143,6 +143,123 @@ class ToolRegistry:
         """
         with self._lock:
             return [self._tools[k] for k in sorted(self._tools.keys())]
+
+    def availability_status(self, name: str) -> tuple[bool, str]:
+        """Return `(is_available, reason)` for a registered tool or alias."""
+        tool = self.get(name)
+        if tool is None:
+            return False, f"Tool '{name}' is not registered."
+        checker = getattr(tool, "is_available", None)
+        if callable(checker):
+            try:
+                res = checker()
+                if isinstance(res, tuple) and len(res) >= 2:
+                    return bool(res[0]), str(res[1])
+            except Exception as err:
+                return False, f"Availability check failed: {err}"
+        return True, "available"
+
+    def list_executable_tools(self, *, include_unavailable: bool = False) -> List[BaseTool]:
+        """List registered tools filtered cleanly to currently available executable tools."""
+        from contracts.tool import check_tool_availability
+
+        all_tools = self.list_tools()
+        if include_unavailable:
+            return all_tools
+        executable: List[BaseTool] = []
+        for tool in all_tools:
+            ok, _ = check_tool_availability(tool)
+            if ok:
+                executable.append(tool)
+        return executable
+
+    def select_relevant_tools(
+        self,
+        goal: str,
+        *,
+        include_unavailable: bool = False,
+        max_tools: int = 12,
+    ) -> List[BaseTool]:
+        """
+        Task-relevant capability discovery over currently executable tools.
+        Applies stopword filtering, domain-synonym expansion, and balanced
+        per-domain ranking so single- and cross-domain goals achieve high recall
+        without inflating prompt size.
+        """
+        pool = self.list_executable_tools(include_unavailable=include_unavailable)
+        if not goal or len(pool) <= max_tools:
+            return pool
+
+        import re
+        _stopwords = {
+            "a", "an", "and", "at", "by", "check", "do", "for", "from", "get", "i",
+            "in", "into", "is", "it", "me", "my", "of", "on", "or", "please", "run",
+            "the", "then", "this", "that", "to", "use", "using", "via", "with",
+        }
+        _domain_synonyms = {
+            "weather": {"weather", "forecast", "temperature", "climate", "rain", "humidity"},
+            "files": {"file", "files", "save", "read", "write", "create", "delete", "move", "rename", "folder", "directory", "note", "notes", "txt", "json", "md"},
+            "whatsapp": {"whatsapp", "message", "messages", "chat", "contact", "send"},
+            "spotify": {"spotify", "music", "song", "songs", "track", "play", "playlist", "audio"},
+            "terminal": {"terminal", "shell", "cmd", "powershell", "bash", "command", "pytest", "script"},
+            "browser": {"browser", "chrome", "edge", "web", "website", "url", "search", "bus", "buses", "click", "page"},
+            "vscode": {"vscode", "code", "workspace", "ide", "editor"},
+            "desktop": {"desktop", "app", "application", "window", "notepad", "calculator", "media"},
+            "antigravity": {"antigravity", "agy", "diagnostics"},
+            "reference": {"reference", "artifact", "record", "inspect"},
+        }
+        raw_tokens = set(re.findall(r"[a-z0-9_]+", goal.lower()))
+        tokens = {tok for tok in raw_tokens if len(tok) > 1 and tok not in _stopwords}
+        if not tokens:
+            return pool[:max_tools]
+
+        matched_domains = set()
+        for dom_key, syns in _domain_synonyms.items():
+            if tokens & syns:
+                matched_domains.add(dom_key)
+
+        scored: List[tuple[int, str, str, BaseTool]] = []
+        for t in pool:
+            dom = str(getattr(t, "capability_domain", "") or t.name.split(".")[0]).lower()
+            name_toks = {w for w in re.findall(r"[a-z0-9_]+", t.name.lower()) if w not in _stopwords}
+            desc_toks = {w for w in re.findall(r"[a-z0-9_]+", str(t.description or "").lower()) if w not in _stopwords}
+            schema_params = getattr(getattr(t, "input_schema", None), "parameters", {}) or {}
+            param_toks = {str(k).lower() for k in schema_params.keys()} - _stopwords
+
+            score = (
+                (6 if dom in matched_domains else 0)
+                + len(tokens & name_toks) * 5
+                + len(tokens & param_toks) * 2
+                + len(tokens & desc_toks) * 2
+            )
+            scored.append((score, dom, t.name, t))
+
+        positives = [item for item in scored if item[0] > 0]
+        if not positives:
+            return pool[:max_tools]
+        positives.sort(key=lambda x: (-x[0], x[2]))
+
+        # Reserve top representatives across each matched domain first, then fill by score
+        selected: List[BaseTool] = []
+        seen_names = set()
+        if len(matched_domains) > 1:
+            per_dom_cap = max(2, max_tools // max(1, len(matched_domains)))
+            dom_counts: Dict[str, int] = {}
+            for _sc, dom, tname, t in positives:
+                if dom in matched_domains and dom_counts.get(dom, 0) < per_dom_cap:
+                    selected.append(t)
+                    seen_names.add(tname)
+                    dom_counts[dom] = dom_counts.get(dom, 0) + 1
+                if len(selected) >= max_tools:
+                    break
+
+        for _sc, _dom, tname, t in positives:
+            if tname not in seen_names:
+                selected.append(t)
+                seen_names.add(tname)
+            if len(selected) >= max_tools:
+                break
+        return selected
 
     def get_schema(self, name: str) -> Optional[ToolSchema]:
         """

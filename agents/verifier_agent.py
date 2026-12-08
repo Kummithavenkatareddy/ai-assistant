@@ -112,6 +112,7 @@ class VerifierAgent(IVerifier):
         self.registry = registry or VerificationRegistry.get_instance()
         self.model = model
         self.event_sink = event_sink
+        self._probe_cache: Dict[str, Any] = {}
 
     def _emit_event(
         self,
@@ -198,6 +199,10 @@ class VerifierAgent(IVerifier):
             if isinstance(ev, dict):
                 ev_task = ev.get("task_id")
                 ev_attempt = ev.get("attempt_id")
+                ev_step = ev.get("step_id")
+                ev_plan = ev.get("plan_id")
+                ev_plan_version = ev.get("plan_version")
+                ev_tool = ev.get("tool_name")
                 if ev_task and ev_task != request.task_id:
                     raise ValueError(
                         f"Cross-task evidence reference rejected: Evidence bound to task '{ev_task}', "
@@ -208,6 +213,39 @@ class VerifierAgent(IVerifier):
                         f"Stale attempt evidence reference rejected: Evidence bound to attempt '{ev_attempt}', "
                         f"executing verification for '{request.attempt_id}'."
                     )
+                if ev_step and ev_step != request.step_id:
+                    raise ValueError(
+                        f"Mismatched step evidence reference rejected: Evidence bound to step '{ev_step}', "
+                        f"executing verification for '{request.step_id}'."
+                    )
+                if ev_plan and getattr(request, "plan_id", None) and ev_plan != request.plan_id:
+                    raise ValueError(
+                        f"Mismatched plan evidence reference rejected: Evidence bound to plan '{ev_plan}', "
+                        f"executing verification for '{request.plan_id}'."
+                    )
+                if (
+                    ev_plan_version is not None
+                    and getattr(request, "plan_version", None) is not None
+                    and int(ev_plan_version) != int(request.plan_version)
+                ):
+                    raise ValueError(
+                        f"Stale plan-version evidence reference rejected: Evidence version '{ev_plan_version}', "
+                        f"expected '{request.plan_version}'."
+                    )
+                if ev_tool and request.tool_name:
+                    ev_norm = str(ev_tool).strip().lower()
+                    req_norm = str(request.tool_name).strip().lower()
+                    same_tool = (
+                        ev_norm == req_norm
+                        or ev_norm.replace("_", ".") == req_norm.replace("_", ".")
+                        or ev_norm.endswith("." + req_norm)
+                        or req_norm.endswith("." + ev_norm)
+                    )
+                    if not same_tool:
+                        raise ValueError(
+                            f"Mismatched tool evidence reference rejected: Evidence for '{ev_tool}', "
+                            f"expected '{request.tool_name}'."
+                        )
 
         # 5. Caller security bypass flag rejection
         meta = request.metadata or {}
@@ -251,14 +289,14 @@ class VerifierAgent(IVerifier):
 
         # LEVEL_2: Independent read-only state verification (default for mutations)
         if lvl == VerificationLevel.LEVEL_2:
-            trusted_obs = [o for o in observations if o.status == "TRUSTED"]
+            trusted_obs = [o for o in observations if o.status == "TRUSTED" and o.is_independent]
             if trusted_obs:
                 return True, f"Level 2 independent observation available ({len(trusted_obs)} trusted observations)."
             return False, "Level 2 requires at least one independent, trusted read-only observation."
 
         # LEVEL_3: High-impact operations requiring multiple trusted observations
         if lvl == VerificationLevel.LEVEL_3:
-            trusted_obs = [o for o in observations if o.status == "TRUSTED"]
+            trusted_obs = [o for o in observations if o.status == "TRUSTED" and o.is_independent]
             if len(trusted_obs) >= 2:
                 return True, f"Level 3 multi-point verification satisfied ({len(trusted_obs)} trusted observations)."
             elif len(trusted_obs) == 1:
@@ -310,6 +348,12 @@ class VerifierAgent(IVerifier):
             digest_src = str(sorted(probe_details.items()))
             content_digest = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16]
 
+            is_indep = bool(probe_details.get("independent_observation", True))
+            obs_status = (
+                "UNAVAILABLE"
+                if probe_result.verification_status == VerificationStatus.UNAVAILABLE.value
+                else ("TRUSTED" if is_indep else "PAYLOAD_VALIDATED")
+            )
             obs = ObservationRecord(
                 evidence_id=f"ev_{uuid.uuid4().hex[:8]}",
                 task_id=request.task_id,
@@ -318,12 +362,13 @@ class VerifierAgent(IVerifier):
                 source=domain_verifier.__class__.__name__,
                 timestamp_utc=time.time(),
                 resource_reference=str(probe_details.get("path") or probe_details.get("hwnd") or request.tool_name),
-                observation_type=f"{request.domain}_inspection",
+                observation_type=f"{request.domain}_inspection" if is_indep else f"{request.domain}_payload_check",
                 content_digest=content_digest,
-                is_independent=True,
-                status="TRUSTED" if probe_result.verification_status != VerificationStatus.UNAVAILABLE.value else "UNAVAILABLE",
+                is_independent=is_indep,
+                status=obs_status,
                 details=probe_details,
             )
+            self._probe_cache[obs.evidence_id] = probe_result
             observations.append(obs)
 
         except Exception as obs_err:
@@ -588,18 +633,19 @@ class VerifierAgent(IVerifier):
         domain_or_tool = request.tool_name or request.domain
         domain_verifier = self.registry.get_verifier(domain_or_tool)
 
-        # Build optimistic read-only inspection payload so domain verifier checks real-world state
+        # Build optimistic read-only inspection payload preserving original target parameters
+        orig_params = dict(request.metadata.get("parameters") or {}) if isinstance(request.metadata, dict) else {}
         raw_data = dict(request.execution_report.result_data or {})
         temp_res = ActionResult(
             success=True,
             action=request.tool_name,
-            data=raw_data,
-            result=raw_data,
+            data=raw_data or orig_params,
+            result=raw_data or orig_params,
         )
         read_context = dict(request.metadata)
         read_context["requested_by"] = "VerifierAgent"
         read_context["is_read_only"] = True
-        read_context["parameters"] = raw_data
+        read_context["parameters"] = orig_params or raw_data
         if request.expected_postconditions:
             read_context["expected_postconditions"] = request.expected_postconditions
 
@@ -730,9 +776,53 @@ class VerifierAgent(IVerifier):
         observations: List[ObservationRecord],
     ) -> Tuple[VerificationOutcome, Dict[str, Any], str, List[str], List[str]]:
         """
-        Evaluates deterministic domain verifiers from VerificationRegistry.
+        Evaluates deterministic domain verifiers from VerificationRegistry,
+        reusing the fresh read-only observation when already collected.
         """
         domain_or_tool = request.tool_name or request.domain
+        for obs in reversed(observations or []):
+            cached_probe = self._probe_cache.pop(obs.evidence_id, None)
+            if cached_probe is not None:
+                ver_details = cached_probe.get("verification_details") or {}
+                if not isinstance(ver_details, dict):
+                    ver_details = {"raw": str(ver_details)}
+                if cached_probe.verified and cached_probe.verification_status in (
+                    VerificationStatus.VERIFIED.value, VerificationStatus.OK.value
+                ):
+                    if (
+                        not obs.is_independent
+                        and request.verification_level in (VerificationLevel.LEVEL_2, VerificationLevel.LEVEL_3)
+                    ):
+                        return (
+                            VerificationOutcome.INCONCLUSIVE,
+                            ver_details,
+                            "Payload schema validated (LEVEL_1_PAYLOAD_ONLY), but independent external observation is unavailable for LEVEL_2/LEVEL_3.",
+                            [],
+                            ["independent_external_observation_required"],
+                        )
+                    return (
+                        VerificationOutcome.VERIFIED,
+                        ver_details,
+                        ver_details.get("explanation") or "Independent post-condition inspection verified success.",
+                        [],
+                        [],
+                    )
+                if cached_probe.verification_status == VerificationStatus.FAILED.value:
+                    return (
+                        VerificationOutcome.FAILED,
+                        ver_details,
+                        cached_probe.error or ver_details.get("explanation") or "Post-condition check confirmed failure.",
+                        [ver_details.get("explanation") or "check_failed"],
+                        [],
+                    )
+                return (
+                    VerificationOutcome.INCONCLUSIVE,
+                    ver_details,
+                    ver_details.get("explanation") or "Evidence inconclusive to confirm post-conditions.",
+                    [],
+                    request.expected_postconditions or ["inconclusive_evidence"],
+                )
+
         domain_verifier = self.registry.get_verifier(domain_or_tool)
 
         temp_res = request.execution_report.to_action_result()
@@ -823,8 +913,8 @@ class VerifierAgent(IVerifier):
         }
 
         try:
-            # If using mock inference in tests or SamGatewayModel
-            raw_response = None
+            # If using mock inference in tests or real PydanticAI SamGatewayModel
+            assessment = None
             if hasattr(self.model, "mock_inference") and self.model.mock_inference:
                 import asyncio
                 res = asyncio.run(self.model.mock_inference(prompt_payload))
@@ -835,7 +925,26 @@ class VerifierAgent(IVerifier):
                 else:
                     return None
             else:
-                return None
+                from pydantic_ai import Agent
+                from agents._concurrency import get_agent_call_runner
+
+                agent = Agent(
+                    model=self.model,
+                    result_type=LLMVerificationAssessment,
+                    system_prompt=VERIFIER_SYSTEM_PROMPT,
+                )
+                prompt_text = json.dumps(prompt_payload, default=str)
+                run_res = get_agent_call_runner().run_coroutine(
+                    agent.run(prompt_text),
+                    timeout=12.0,
+                    label=f"verifier:{request.step_id}",
+                )
+                if hasattr(run_res, "output") and isinstance(run_res.output, LLMVerificationAssessment):
+                    assessment = run_res.output
+                elif hasattr(run_res, "data") and isinstance(run_res.data, LLMVerificationAssessment):
+                    assessment = run_res.data
+                else:
+                    return None
 
             # CRITICAL SECURITY CHECK: Validate referenced evidence IDs
             for ref_id in assessment.referenced_evidence_ids:

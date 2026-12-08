@@ -169,7 +169,7 @@ class TestPhase11RuntimeScenarios:
         class MultiStepTool(BaseTool):
             def __init__(self, name):
                 schema = ToolSchema(name=name, description="Multi-step test tool", parameters={"step": ToolParameter(name="step", type_name="string", required=True)})
-                super().__init__(name=name, description="Multi-step test tool", input_schema=schema, has_verification=True)
+                super().__init__(name=name, description="Multi-step test tool", input_schema=schema, permission_level=PermissionLevel.SAFE_WRITE, has_verification=True)
 
             def execute(self, params, context=None, cancellation_token=None):
                 step_logs.append(f"{self.name}:{params['step']}")
@@ -421,7 +421,7 @@ class TestPhase11RuntimeScenarios:
         class FlakyTool(BaseTool):
             def __init__(self):
                 schema = ToolSchema(name="flaky.action", description="Flaky tool", parameters={"val": ToolParameter(name="val", type_name="string", required=True)})
-                super().__init__(name="flaky.action", description="Flaky tool", input_schema=schema, has_verification=True)
+                super().__init__(name="flaky.action", description="Flaky tool", input_schema=schema, permission_level=PermissionLevel.SAFE_WRITE, has_verification=True)
 
             def execute(self, params, context=None, cancellation_token=None):
                 nonlocal attempts

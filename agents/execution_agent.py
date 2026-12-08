@@ -119,14 +119,15 @@ class ToolSelectionProposal(BaseModel):
     @field_validator("arguments")
     @classmethod
     def reject_untrusted_caller_flags(cls, v: Dict[str, Any]) -> Dict[str, Any]:
-        """SECURITY INVARIANT: Rejects caller-supplied approval bypass flags."""
-        forbidden_flags = {"bypass_approval", "confirmed", "_confirmed", "approved", "is_confirmed"}
-        for k in v.keys():
-            if str(k).lower() in forbidden_flags:
-                raise ValueError(
-                    f"Security violation: Model or caller supplied forbidden parameter '{k}'. "
-                    "Approvals must be issued solely by ApprovalManager."
-                )
+        """SECURITY INVARIANT: Recursively rejects caller/model-supplied approval bypass flags."""
+        from contracts.agents.execution import _FORBIDDEN_CALLER_FLAGS, _find_forbidden_key
+
+        hit = _find_forbidden_key(v, _FORBIDDEN_CALLER_FLAGS)
+        if hit:
+            raise ValueError(
+                f"Security violation: Model or caller supplied forbidden parameter '{hit}'. "
+                "Approvals must be issued solely by ApprovalManager."
+            )
         return v
 
 
@@ -173,12 +174,18 @@ class PydanticAIExecutionAgent(IExecutionAgent):
         self._call_runner = call_runner
 
         # Wire PydanticAI gateway model (allow optional TestModel/FunctionModel override)
+        from providers.llm.gateway import RoutingRole  # noqa: PLC0415
         self._gateway_model = SamGatewayModel(
             model_manager=model_manager,
             model_name="sam_gateway_executor",
             mock_inference=mock_inference,
+            routing_role=RoutingRole.EXECUTION_STEP,
         )
         self._model = model or self._gateway_model
+
+    @property
+    def model(self) -> Any:
+        return self._model
 
     @property
     def registry(self) -> ToolRegistry:
@@ -410,15 +417,32 @@ class PydanticAIExecutionAgent(IExecutionAgent):
             raise CancellationError("Tool selection aborted: cancellation requested prior to model call")
 
         reg = self.registry
-        available_tools = reg.list_tools()
-        tools_summary = [
-            {
+        sel_goal = getattr(request, "step_goal", None) or request.tool_name
+        if hasattr(reg, "select_relevant_tools"):
+            available_tools = reg.select_relevant_tools(sel_goal)
+        elif hasattr(reg, "list_executable_tools"):
+            available_tools = reg.list_executable_tools()
+        else:
+            available_tools = reg.list_tools()
+        tools_summary = []
+        for t in available_tools:
+            schema = getattr(t, "input_schema", None)
+            params = {}
+            if schema and hasattr(schema, "parameters") and isinstance(schema.parameters, dict):
+                params = {
+                    pn: {
+                        "type": getattr(pdef, "type", None) or getattr(pdef, "type_name", "string"),
+                        "required": bool(getattr(pdef, "required", False)),
+                        "enum_values": list(getattr(pdef, "enum_values", None) or []),
+                    }
+                    for pn, pdef in schema.parameters.items()
+                }
+            tools_summary.append({
                 "name": t.name,
                 "description": t.description,
                 "permission_level": str(t.permission_level),
-            }
-            for t in available_tools
-        ]
+                "parameters": params,
+            })
 
         # Build prompt for bounded selection
         prompt = (
@@ -860,6 +884,8 @@ class PydanticAIExecutionAgent(IExecutionAgent):
                 error_type=type(exec_err).__name__,
                 task_id=request.task_id,
             )
+            if "unknown" in str(exec_err).lower() or "timeout" in type(exec_err).__name__.lower():
+                raw_result["execution_status"] = ExecutionStatus.OUTCOME_UNKNOWN.value
 
         # 7. Check if Approval is Required
         if raw_result.get("requires_confirmation") or raw_result.get("requires_approval"):
@@ -1062,6 +1088,11 @@ class PydanticAIExecutionAgent(IExecutionAgent):
             else:
                 err_class = FailureClassification.RECOVERABLE
 
+            fail_meta = dict(raw_result.get("metadata") or {})
+            fail_meta["error_type"] = err_type
+            if "retryable" in raw_result:
+                fail_meta["retryable"] = bool(raw_result.get("retryable"))
+
             return StepExecutionReport(
                 task_id=request.task_id,
                 step_id=request.step_id,
@@ -1074,7 +1105,7 @@ class PydanticAIExecutionAgent(IExecutionAgent):
                 error_classification=err_class,
                 duration_seconds=duration_s,
                 evidence_references=evidence,
-                metadata=dict(raw_result.get("metadata") or {}),
+                metadata=fail_meta,
             )
 
     # --------------------------------------------------------------------------

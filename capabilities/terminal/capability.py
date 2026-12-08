@@ -23,7 +23,7 @@ def get_terminal_capability() -> ApplicationCapability:
         required_inputs=["command"],
         optional_inputs=["timeout", "cwd"],
         output_fields=["stdout", "output"],
-        executor_delegate="TaskScheduler",
+        executor_delegate="DeterministicScheduler",
         verification_strategy="process_exit_check",
         requires_confirmation=False,
         tool_name="terminal.execute",

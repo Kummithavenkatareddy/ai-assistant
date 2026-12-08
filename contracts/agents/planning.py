@@ -21,6 +21,27 @@ from contracts.planner import PlannerOutput, PlannedTask
 from contracts.task_graph import TaskGraphContract, TaskNode, TaskDependency, WorkflowType, TaskStatus
 
 
+_FORBIDDEN_PLAN_META_KEYS = frozenset({
+    "bypass_approval", "confirmed", "_confirmed", "approved", "is_confirmed",
+    "is_approved", "bypass_permission", "skip_confirmation", "trusted_override",
+    "force_safe", "tool_verified", "tool_reported_verified", "assume_verified",
+    "force_verified", "trust_execution", "skip_verification", "bypass_verification",
+    "capability", "_capability",
+})
+
+
+def _scan_forbidden_plan_flags(data: Any, path: str = "") -> None:
+    if isinstance(data, dict):
+        for k, v in data.items():
+            kl = str(k).lower().strip()
+            if kl in _FORBIDDEN_PLAN_META_KEYS and v is not False and v is not None:
+                raise ValueError(f"Security violation: forbidden flag '{k}' in plan field '{path or k}'.")
+            _scan_forbidden_plan_flags(v, f"{path}.{k}" if path else str(k))
+    elif isinstance(data, (list, tuple)):
+        for i, item in enumerate(data):
+            _scan_forbidden_plan_flags(item, f"{path}[{i}]")
+
+
 class StepPlanContract(BaseModel):
     """Declarative specification for a single execution step within a proposed plan."""
     step_id: str = Field(..., description="Unique identifier for this step within the plan")
@@ -35,8 +56,11 @@ class StepPlanContract(BaseModel):
         default_factory=lambda: {"max_retries": 1, "backoff_s": 1.0},
         description="Retry policy specification"
     )
+    preconditions: List[str] = Field(default_factory=list, description="Preconditions required before step invocation")
+    expected_outputs: List[str] = Field(default_factory=list, description="Named outputs exposed to dependent steps")
     expected_postconditions: List[str] = Field(default_factory=list, description="Expected state after step success")
     verification_requirements: Dict[str, Any] = Field(default_factory=dict, description="Verification criteria")
+    recovery_eligible: bool = Field(default=True, description="Whether transient/verification recovery may consider this step")
     resources: List[str] = Field(default_factory=list, description="Required system or hardware resources")
     context: Dict[str, Any] = Field(default_factory=dict, description="Contextual parameters passed to executor")
 
@@ -45,6 +69,12 @@ class StepPlanContract(BaseModel):
         "frozen": False,
         "populate_by_name": True,
     }
+
+    @field_validator("tool_args", "context")
+    @classmethod
+    def reject_forbidden_flags(cls, v: Dict[str, Any], info) -> Dict[str, Any]:
+        _scan_forbidden_plan_flags(v, str(info.field_name))
+        return v
 
     @field_validator("step_id", "goal")
     @classmethod
@@ -60,12 +90,18 @@ class PlanProposalContract(BaseModel):
     Must be validated by PlanValidator and authorized before execution.
     """
     plan_id: str = Field(default_factory=lambda: f"plan_{uuid.uuid4().hex[:12]}", description="Unique plan ID")
+    plan_version: int = Field(default=1, ge=1, description="Monotonic plan version")
     task_id: str = Field(..., description="Canonical task ID this plan fulfills")
     session_id: str = Field(default="default_session", description="Runtime session ID")
     goal: str = Field(..., description="Overall goal or objective of this plan")
     explanation: str = Field(default="", description="Concise rationale or explanation of the decomposition")
     steps: List[StepPlanContract] = Field(default_factory=list, description="Ordered/DAG-connected execution steps")
     priority: int = Field(default=50, description="Plan priority")
+    constraints_preserved: List[str] = Field(default_factory=list, description="Explicit user constraints preserved in this plan")
+    required_inputs: List[str] = Field(default_factory=list, description="Inputs required before execution can proceed")
+    unresolved_ambiguities: List[str] = Field(default_factory=list, description="Unresolved ambiguities blocking safe execution")
+    iteration_budget: int = Field(default=12, ge=1, le=50, description="Bounded recovery/iteration ceiling")
+    termination_criteria: str = Field(default="", description="Explicit completion/termination criterion")
     clarification_requirements: Optional[str] = Field(
         default=None,
         description="Clarification request if goal cannot be safely planned"
@@ -149,6 +185,11 @@ class PlanProposalContract(BaseModel):
                 ctx["expected_postconditions"] = s.expected_postconditions
             if s.verification_requirements:
                 ctx["verification_requirements"] = s.verification_requirements
+            if s.preconditions:
+                ctx["preconditions"] = s.preconditions
+            if s.expected_outputs:
+                ctx["expected_outputs"] = s.expected_outputs
+            ctx["recovery_eligible"] = bool(s.recovery_eligible)
 
             pt = PlannedTask(
                 task_id=s.step_id,
@@ -166,6 +207,16 @@ class PlanProposalContract(BaseModel):
             tasks.append(pt)
 
         meta = dict(self.metadata)
+        meta["plan_version"] = self.plan_version
+        meta["iteration_budget"] = self.iteration_budget
+        if self.termination_criteria:
+            meta["termination_criteria"] = self.termination_criteria
+        if self.constraints_preserved:
+            meta["constraints_preserved"] = list(self.constraints_preserved)
+        if self.required_inputs:
+            meta["required_inputs"] = list(self.required_inputs)
+        if self.unresolved_ambiguities:
+            meta["unresolved_ambiguities"] = list(self.unresolved_ambiguities)
         if self.clarification_requirements:
             meta["clarification_requirements"] = self.clarification_requirements
 
@@ -191,6 +242,9 @@ class PlanProposalContract(BaseModel):
             ctx = dict(t.context) if t.context else {}
             postconditions = ctx.pop("expected_postconditions", [])
             verif_req = ctx.pop("verification_requirements", {})
+            preconditions = ctx.pop("preconditions", [])
+            expected_outputs = ctx.pop("expected_outputs", [])
+            recovery_eligible = bool(ctx.pop("recovery_eligible", True))
 
             steps.append(
                 StepPlanContract(
@@ -203,8 +257,11 @@ class PlanProposalContract(BaseModel):
                     assigned_agent=t.assigned_agent,
                     timeout=t.timeout,
                     retry_policy=t.retry_policy,
+                    preconditions=list(preconditions),
+                    expected_outputs=list(expected_outputs),
                     expected_postconditions=postconditions,
                     verification_requirements=verif_req,
+                    recovery_eligible=recovery_eligible,
                     resources=list(t.resources),
                     context=ctx,
                 )
@@ -212,16 +269,29 @@ class PlanProposalContract(BaseModel):
 
         meta = dict(output.metadata) if output.metadata else {}
         clarification = meta.pop("clarification_requirements", None)
+        plan_version = int(meta.pop("plan_version", 1) or 1)
+        iteration_budget = int(meta.pop("iteration_budget", 12) or 12)
+        raw_tc = meta.pop("termination_criteria", "")
+        termination_criteria = str(raw_tc) if raw_tc is not None else ""
+        constraints_preserved = list(meta.pop("constraints_preserved", []) or [])
+        required_inputs = list(meta.pop("required_inputs", []) or [])
+        unresolved_ambiguities = list(meta.pop("unresolved_ambiguities", []) or [])
         effective_task_id = task_id or meta.get("task_id", f"task_{output.plan_id}")
 
         return cls(
             plan_id=output.plan_id,
+            plan_version=plan_version,
             task_id=effective_task_id,
             session_id=output.session_id,
             goal=output.goal,
             explanation=output.explanation,
             steps=steps,
             clarification_requirements=clarification,
+            constraints_preserved=constraints_preserved,
+            required_inputs=required_inputs,
+            unresolved_ambiguities=unresolved_ambiguities,
+            iteration_budget=iteration_budget,
+            termination_criteria=termination_criteria,
             metadata=meta,
         )
 

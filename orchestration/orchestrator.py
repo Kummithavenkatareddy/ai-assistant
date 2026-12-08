@@ -290,9 +290,29 @@ class Orchestrator:
                 )
         try:
             self._outcome_evaluator.record_task_stage(req.task_id, "planning_started_mono")
-            original = _contract_to_task_graph(
-                self.plan_task_graph(req.goal, session_id=req.session_id, request_id=req.task_id)
-            )
+            req_constraints: List[str] = []
+            raw_c = req.metadata.get("constraints") or req.parameters.get("constraints")
+            if isinstance(raw_c, list):
+                req_constraints.extend(str(c) for c in raw_c if str(c).strip())
+            if req.metadata.get("privacy_restricted") or req.metadata.get("privacy_sensitive"):
+                if "privacy_restricted" not in req_constraints:
+                    req_constraints.append("privacy_restricted")
+            import inspect as _inspect
+            plan_kwargs: Dict[str, Any] = {
+                "session_id": req.session_id,
+                "request_id": req.task_id,
+                "constraints": req_constraints or None,
+                "variables": dict(req.parameters or {}),
+                "reasoning_context": req.metadata.get("reasoning_context"),
+            }
+            try:
+                sig = _inspect.signature(self.plan_task_graph)
+                has_varkw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                if not has_varkw:
+                    plan_kwargs = {k: v for k, v in plan_kwargs.items() if k in sig.parameters}
+            except Exception:
+                pass
+            original = _contract_to_task_graph(self.plan_task_graph(req.goal, **plan_kwargs))
             self._outcome_evaluator.record_task_stage(req.task_id, "planning_completed_mono")
             post_plan = store.get_canonical_task(req.task_id)
             if post_plan and post_plan.status == "CANCELLED":
@@ -400,9 +420,59 @@ class Orchestrator:
         done = threading.Event()
         result: List[Any] = []
 
-        def finish(graph_result):
+        def finish(graph_result, active_graph=graph):
             try:
-                result.append(self._finalize_parent(req, graph, graph_result))
+                should_replan = self._should_auto_replan(req, active_graph, graph_result)
+            except Exception as err:
+                logger.warning("[Orchestrator] Auto-replan gate check error for %s: %s", req.task_id, err)
+                should_replan = False
+            if should_replan:
+                def _bg_replan() -> None:
+                    submitted = False
+                    try:
+                        new_graph = self._build_corrective_replan(req, active_graph, graph_result)
+                        if new_graph is not None and not self.is_runtime_stale():
+                            adm = scheduler.submit_graph(
+                                new_graph,
+                                request_id=f"{req.metadata.get('request_id', req.task_id)}_replan_{req.metadata.get('_replan_attempt', 1)}",
+                                on_complete=lambda gr, g=new_graph: finish(gr, active_graph=g),
+                            )
+                            submitted = bool(getattr(adm, "accepted", False))
+                    except Exception as bg_err:
+                        logger.warning("[Orchestrator] Background corrective replan error for %s: %s", req.task_id, bg_err)
+                    if not submitted:
+                        try:
+                            result.append(self._finalize_parent(req, active_graph, graph_result))
+                        except Exception as fin_err:
+                            from contracts.agents.orchestration import FinalTaskOutcome, FinalTaskResult
+                            logger.exception("[Orchestrator] Finalization failed after replan for %s", req.task_id)
+                            result.append(FinalTaskResult(
+                                task_id=req.task_id,
+                                session_id=req.session_id,
+                                conversation_id=req.conversation_id,
+                                goal=req.goal,
+                                outcome=FinalTaskOutcome.FAILED,
+                                summary=str(fin_err),
+                            ))
+                        finally:
+                            done.set()
+
+                import threading as _threading
+                _threading.Thread(target=_bg_replan, name=f"sam-replan-{req.task_id}", daemon=True).start()
+                return
+            try:
+                result.append(self._finalize_parent(req, active_graph, graph_result))
+            except Exception as fin_err:
+                from contracts.agents.orchestration import FinalTaskOutcome, FinalTaskResult
+                logger.exception("[Orchestrator] Parent finalization failed for %s", req.task_id)
+                result.append(FinalTaskResult(
+                    task_id=req.task_id,
+                    session_id=req.session_id,
+                    conversation_id=req.conversation_id,
+                    goal=req.goal,
+                    outcome=FinalTaskOutcome.FAILED,
+                    summary=str(fin_err),
+                ))
             finally:
                 done.set()
 
@@ -423,7 +493,338 @@ class Orchestrator:
     def _finalize_parent(self, req, graph, graph_result):
         return self._outcome_evaluator.finalize_parent(req, graph, graph_result)
 
-    def plan_task_graph(self, command: str, session_id: str = "default_session", request_id: Optional[str] = None):
+    def _should_auto_replan(self, req, graph, graph_result) -> bool:
+        """
+        Bounded closed-loop replan gate (max_replans <= 2, default 1).
+        Only triggers when `auto_replan` is requested, NO OUTCOME_UNKNOWN or
+        pending confirmation exists, and at least one recovery-eligible step failed.
+        """
+        if not bool(req.metadata.get("auto_replan", False)) or self.is_runtime_stale():
+            return False
+        store = self.get_task_store()
+        mem_attempt = int(req.metadata.get("_replan_attempt", 0) or 0)
+        persisted_attempt = store.count_task_events(req.task_id, "CLOSED_LOOP_REPLAN_ACTIVATED")
+        attempt = max(mem_attempt, persisted_attempt)
+        max_replans = max(0, min(int(req.metadata.get("max_replans", 1) or 1), 2))
+        if attempt >= max_replans:
+            return False
+        if hasattr(store, "list_modification_requests"):
+            for m in (store.list_modification_requests(req.task_id) or []):
+                if str(m.get("status") or "").upper() in ("PENDING", "FENCING", "REPLANNING", "VALIDATING"):
+                    return False
+
+        from orchestration.task_graph.states import TaskStatus
+        from contracts.action_result import ExecutionStatus
+
+        parent = store.get_canonical_task(req.task_id)
+        if parent is None or parent.status in (
+            "CANCELLED", "OUTCOME_UNKNOWN", "WAITING_FOR_USER", "WAITING_FOR_APPROVAL", "PAUSED"
+        ):
+            return False
+
+        tasks = list(graph.get_all_tasks())
+        for t in tasks:
+            res = getattr(t, "result", None)
+            es = getattr(res, "execution_status", None) if res is not None else None
+            vs = getattr(res, "verification_status", None) if res is not None else None
+            if (
+                t.status in (TaskStatus.OUTCOME_UNKNOWN, TaskStatus.WAITING_FOR_CONFIRMATION)
+                or es == ExecutionStatus.OUTCOME_UNKNOWN
+                or str(es or "").upper() == "OUTCOME_UNKNOWN"
+                or str(vs or "").upper() == "OUTCOME_UNKNOWN"
+            ):
+                return False
+
+        failed_tasks = [t for t in tasks if t.status == TaskStatus.FAILED or not bool(getattr(t, "verified", False))]
+        if not failed_tasks:
+            return False
+        for ft in failed_tasks:
+            if ft.execution_context.get("recovery_eligible") is False:
+                return False
+            res = getattr(ft, "result", None)
+            err_txt = str(getattr(res, "error", "") or "").lower()
+            if "security violation" in err_txt or "approval rejected" in err_txt:
+                return False
+        return True
+
+    def _build_corrective_replan(self, req, graph, graph_result):
+        """Constructs and persists a bounded corrective replacement plan preserving verified steps."""
+        from interaction.sessions.context import SessionContext, TurnContext
+        from orchestration.planning.planner import Planner
+        from orchestration.planning.validator import PlanValidator
+        from orchestration.task_graph.states import TaskStatus
+        from contracts.action_result import ActionResult
+
+        store = self.get_task_store()
+        scheduler = self.get_scheduler()
+        registry = scheduler.tool_calling_layer.registry
+        validator = PlanValidator(tool_registry=registry)
+        planner = Planner(tool_registry=registry, validator=validator, planner_agent=self.get_planner_agent())
+
+        tasks = list(graph.get_all_tasks())
+        verified_tasks = {
+            t.step_id: t
+            for t in tasks
+            if (
+                getattr(t, "status", None) == TaskStatus.COMPLETED
+                and (
+                    bool(getattr(t, "verified", False))
+                    or bool(getattr(getattr(t, "result", None), "verified", False))
+                )
+            )
+        }
+        verified_by_goal = {str(t.goal or "").strip().lower(): t for t in verified_tasks.values()}
+        failed_tasks = [t for t in tasks if t.step_id not in verified_tasks]
+        if not failed_tasks:
+            return None
+
+        first_fail = failed_tasks[0]
+        fail_reason = str(
+            getattr(getattr(first_fail, "result", None), "error", None)
+            or getattr(getattr(first_fail, "result", None), "message", None)
+            or "Verification or execution failed"
+        )
+        prior_plan = store.get_task_plan_by_id(graph.graph_id) or store.get_latest_task_plan(req.task_id)
+        prior_data = (prior_plan or {}).get("plan_data") or graph.to_dict()
+        replan_num = int(req.metadata.get("_replan_attempt", 0) or 0) + 1
+        req.metadata["_replan_attempt"] = replan_num
+
+        try:
+            proposal = planner.replan(
+                SessionContext(session_id=req.session_id),
+                TurnContext(
+                    turn_id=f"{req.task_id}_replan_{replan_num}",
+                    session_id=req.session_id,
+                    user_input=req.goal,
+                ),
+                failed_task_id=first_fail.step_id,
+                error=fail_reason,
+                reasoning_context={
+                    "parent_task_id": req.task_id,
+                    "previous_plan": prior_data,
+                    "completed_steps": list(verified_tasks.keys()),
+                    "constraints": [
+                        *(req.metadata.get("constraints") or []),
+                        f"avoid_failed_step:{first_fail.step_id}",
+                    ],
+                    "observations": [
+                        f"Verified completed steps: {list(verified_tasks.keys())}",
+                        f"Failure: {fail_reason}",
+                    ],
+                    "privacy_restricted": bool(
+                        req.metadata.get("privacy_restricted") or req.metadata.get("privacy_sensitive")
+                    ),
+                },
+            )
+            if proposal is None:
+                return None
+            replacement_base = _contract_to_task_graph(validator.validate(proposal))
+        except Exception as err:
+            logger.warning("[Orchestrator] Closed-loop corrective replan failed for %s: %s", req.task_id, err)
+            store.persist_lifecycle_event(req.task_id, "CLOSED_LOOP_REPLAN_FAILED", {"error": str(err)})
+            return None
+
+        if not replacement_base.get_all_tasks():
+            return None
+
+        latest = store.get_latest_task_plan(req.task_id)
+        version = (latest["version"] + 1) if latest else 2
+        plan_id = f"plan_{req.task_id}_v{version}"
+        bound_graph = bind_graph_step_identities(
+            replacement_base,
+            parent_task_id=req.task_id,
+            plan_id=plan_id,
+            plan_version=version,
+            session_id=req.session_id,
+            correlation_id=req.metadata.get("correlation_id", req.task_id),
+            conversation_id=req.conversation_id,
+        )
+        for child in bound_graph.get_all_tasks():
+            prior_ok = verified_tasks.get(child.step_id) or verified_by_goal.get(str(child.goal or "").strip().lower())
+            if prior_ok is not None:
+                child.verified = True
+                child.result = prior_ok.result or ActionResult(
+                    success=True,
+                    action=child.tool_name or child.goal,
+                    data={},
+                    verified=True,
+                    verification_status="VERIFIED",
+                    task_id=child.task_id,
+                    tool_name=child.tool_name,
+                )
+                child.input_context["preserved_verified"] = True
+                child.transition_to(TaskStatus.COMPLETED, force=True)
+
+        bound_graph.validate()
+        active_plan = store.get_active_task_plan(req.task_id) if hasattr(store, "get_active_task_plan") else None
+        exp_pid = str(active_plan["plan_id"]) if active_plan else None
+        exp_ver = int(active_plan["version"]) if active_plan else None
+        max_replans = max(0, min(int(req.metadata.get("max_replans", 1) or 1), 2))
+        ev_payload = {
+            "plan_id": plan_id,
+            "version": version,
+            "replan_attempt": replan_num,
+            "failed_step_id": first_fail.step_id,
+            "preserved_steps": list(verified_tasks.keys()),
+        }
+        activated, act_err = store.try_activate_corrective_replan(
+            task_id=req.task_id,
+            plan_id=plan_id,
+            version=version,
+            plan_data=bound_graph.to_dict(),
+            max_replans=max_replans,
+            expected_active_plan_id=exp_pid,
+            expected_active_version=exp_ver,
+            event_payload=ev_payload,
+        )
+        if not activated:
+            logger.warning("[Orchestrator] Corrective replan rejected atomically for %s: %s", req.task_id, act_err)
+            return None
+        return bound_graph
+
+    def reconcile_outcome_unknown(
+        self,
+        task_id: str,
+        *,
+        session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Follow-up read-only reconciliation for a parent task in OUTCOME_UNKNOWN.
+        Invokes VerifierAgent.verify() without re-executing external side effects,
+        persists VERIFICATION_REPORT evidence, and transitions canonical state cleanly.
+        """
+        from contracts.agents.execution import StepExecutionReport, ExecutionOutcome
+        from contracts.agents.verification import VerificationRequest, VerificationOutcome
+        from contracts.agents.orchestration import FinalTaskOutcome, FinalTaskResult
+
+        store = self.get_task_store()
+        parent = store.get_canonical_task(task_id)
+        if not parent:
+            return {"task_id": task_id, "status": "NOT_FOUND", "reconciled": False, "message": "Task not found."}
+        if session_id and parent.session_id and session_id != parent.session_id:
+            return {"task_id": task_id, "status": "REJECTED", "reconciled": False, "message": "Session mismatch."}
+        if parent.status != "OUTCOME_UNKNOWN":
+            return {
+                "task_id": task_id,
+                "status": parent.status,
+                "reconciled": parent.status == "COMPLETED",
+                "message": f"Task is in {parent.status} state.",
+            }
+
+        plan = (
+            (store.get_active_task_plan(task_id) if hasattr(store, "get_active_task_plan") else None)
+            or store.get_latest_task_plan(task_id)
+        )
+        if not plan or not isinstance((plan.get("plan_data") or {}).get("tasks"), list):
+            return {"task_id": task_id, "status": "OUTCOME_UNKNOWN", "reconciled": False, "message": "No plan found."}
+
+        events = store.get_task_events(task_id, limit=100000)
+        all_reports = {
+            e["payload"]["child_task_id"]: e["payload"]["report"]
+            for e in events
+            if e["event_type"] == "EXECUTION_REPORT" and e["payload"].get("plan_id") == plan["plan_id"]
+        }
+        verifications = {
+            e["payload"].get("child_task_id"): e["payload"].get("report")
+            for e in events
+            if e["event_type"] == "VERIFICATION_REPORT" and e["payload"].get("plan_id") == plan["plan_id"]
+        }
+        verifier = self.get_verifier_agent()
+        step_outcomes: Dict[str, str] = {}
+        reconciled_any = False
+
+        for step in plan["plan_data"]["tasks"]:
+            cid = step["task_id"]
+            existing_ver = verifications.get(cid)
+            if isinstance(existing_ver, dict) and existing_ver.get("outcome") == "VERIFIED":
+                step_outcomes[cid] = "VERIFIED"
+                continue
+            raw_rep = all_reports.get(cid)
+            if raw_rep:
+                exec_rep = StepExecutionReport.from_dict(raw_rep)
+            else:
+                exec_rep = StepExecutionReport(
+                    task_id=cid,
+                    step_id=step["step_id"],
+                    attempt_id=f"reconcile_{cid}",
+                    tool_name=step.get("tool_name") or "",
+                    outcome=ExecutionOutcome.OUTCOME_UNKNOWN,
+                    error_message="Interrupted or uncertain execution requiring read-only reconciliation",
+                )
+            ver_req = VerificationRequest(
+                task_id=cid,
+                step_id=step["step_id"],
+                attempt_id=exec_rep.attempt_id,
+                plan_id=plan["plan_id"],
+                tool_name=step.get("tool_name") or exec_rep.tool_name,
+                original_objective=step.get("goal") or parent.goal,
+                expected_postconditions=list((step.get("input_context") or {}).get("expected_postconditions") or []),
+                execution_report=exec_rep,
+                metadata={"parameters": dict(step.get("tool_arguments") or {}), "reconciliation": True},
+            )
+            v_rep = verifier.verify(ver_req)
+            step_outcomes[cid] = v_rep.outcome.value
+            store.persist_lifecycle_event(
+                task_id,
+                "VERIFICATION_REPORT",
+                {"plan_id": plan["plan_id"], "child_task_id": cid, "report": v_rep.model_dump(mode="json")},
+            )
+            if v_rep.outcome in (VerificationOutcome.VERIFIED, VerificationOutcome.FAILED):
+                reconciled_any = True
+
+        verified_ids = [cid for cid, out in step_outcomes.items() if out == "VERIFIED"]
+        failed_ids = [cid for cid, out in step_outcomes.items() if out == "FAILED"]
+        unknown_ids = [cid for cid, out in step_outcomes.items() if out in ("OUTCOME_UNKNOWN", "INCONCLUSIVE")]
+
+        if unknown_ids:
+            new_outcome = FinalTaskOutcome.OUTCOME_UNKNOWN
+            target_state = "OUTCOME_UNKNOWN"
+        elif verified_ids and not failed_ids:
+            new_outcome = FinalTaskOutcome.COMPLETED
+            target_state = "COMPLETED"
+        elif verified_ids and failed_ids:
+            new_outcome = FinalTaskOutcome.PARTIALLY_COMPLETED
+            target_state = "PARTIALLY_COMPLETED"
+        else:
+            new_outcome = FinalTaskOutcome.FAILED
+            target_state = "FAILED"
+
+        if target_state != "OUTCOME_UNKNOWN":
+            store.transition_canonical_task(task_id, "VERIFYING", from_state="OUTCOME_UNKNOWN", reason="Read-only reconciliation")
+            final_res = FinalTaskResult(
+                task_id=task_id,
+                session_id=parent.session_id,
+                conversation_id=parent.conversation_id,
+                goal=parent.goal,
+                outcome=new_outcome,
+                summary=f"Read-only reconciliation resolved status to {target_state}.",
+                completed_steps=verified_ids,
+                failed_steps=failed_ids,
+            )
+            store.transition_canonical_task(
+                task_id,
+                target_state,
+                from_state="VERIFYING",
+                reason=final_res.summary,
+                updates={"recovery_state": {"final_result": final_res.to_dict()}},
+            )
+        return {
+            "task_id": task_id,
+            "status": target_state,
+            "reconciled": bool(reconciled_any and not unknown_ids),
+            "step_outcomes": step_outcomes,
+        }
+
+    def plan_task_graph(
+        self,
+        command: str,
+        session_id: str = "default_session",
+        request_id: Optional[str] = None,
+        *,
+        constraints: Optional[List[str]] = None,
+        variables: Optional[Dict[str, Any]] = None,
+        reasoning_context: Optional[Any] = None,
+    ):
         from interaction.sessions.context import SessionContext, TurnContext
         from orchestration.planning.planner import Planner
         from orchestration.planning.validator import PlanValidator
@@ -435,6 +836,9 @@ class Orchestrator:
             SessionContext(session_id=session_id),
             TurnContext(turn_id=request_id or uuid.uuid4().hex, session_id=session_id),
             command,
+            constraints=constraints,
+            variables=variables,
+            reasoning_context=reasoning_context,
         )
         return validator.validate(proposal)
 
