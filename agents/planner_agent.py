@@ -50,6 +50,12 @@ class PlannerContext:
     completed_steps: Optional[List[Dict[str, Any]]] = None
     constraints: Optional[Dict[str, Any]] = None
     clarification_response: Optional[str] = None
+    previous_plan: Optional[Dict[str, Any]] = None
+    reconciled_steps: Optional[List[Dict[str, Any]]] = None
+    uncertain_steps: Optional[List[Dict[str, Any]]] = None
+    observations: Optional[List[Dict[str, Any]]] = None
+    remaining_work: Optional[List[Dict[str, Any]]] = None
+    modification_context: Optional[Dict[str, Any]] = None
     priority: int = 50
     timeout: float = 30.0
 
@@ -153,10 +159,34 @@ class PydanticAIPlannerAgent:
             ]
             if deps.completed_steps:
                 sections.append(
-                    f"\nPreviously Completed Steps (Do NOT duplicate):\n{json.dumps(deps.completed_steps, indent=2)}"
+                    f"\nPreviously Completed Verified Steps (Reuse/preserve unchanged work; do NOT repeat side effects):\n{json.dumps(deps.completed_steps, indent=2, default=str)}"
+                )
+            if deps.previous_plan:
+                sections.append(
+                    f"\nPrevious Validated Plan:\n{json.dumps(deps.previous_plan, indent=2, default=str)}"
+                )
+            if deps.reconciled_steps:
+                sections.append(
+                    f"\nStep Reconciliation Dispositions:\n{json.dumps(deps.reconciled_steps, indent=2, default=str)}"
+                )
+            if deps.uncertain_steps:
+                sections.append(
+                    f"\nUncertain Attempts (NEVER auto-repeat uncertain operations):\n{json.dumps(deps.uncertain_steps, indent=2, default=str)}"
+                )
+            if deps.observations:
+                sections.append(
+                    f"\nVerified Environmental Observations:\n{json.dumps(deps.observations, indent=2, default=str)}"
+                )
+            if deps.remaining_work:
+                sections.append(
+                    f"\nRemaining Work From Prior Plan:\n{json.dumps(deps.remaining_work, indent=2, default=str)}"
+                )
+            if deps.modification_context:
+                sections.append(
+                    f"\nModification Request Context:\n{json.dumps(deps.modification_context, indent=2, default=str)}"
                 )
             if deps.constraints:
-                sections.append(f"\nExecution Constraints:\n{json.dumps(deps.constraints, indent=2)}")
+                sections.append(f"\nExecution Constraints:\n{json.dumps(deps.constraints, indent=2, default=str)}")
             if deps.clarification_response:
                 sections.append(f"\nUser Clarification Response:\n{deps.clarification_response}")
             return "\n".join(sections)

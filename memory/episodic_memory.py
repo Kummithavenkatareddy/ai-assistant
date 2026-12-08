@@ -62,10 +62,30 @@ def _strip_code_fences(raw_text: str) -> str:
     return text
 
 
-def _summarize_with_gateway(prompt: str) -> str:
-    from providers.llm.gateway import generate_chat
-    res = generate_chat(prompt=prompt, temperature=0.2)
-    return str(res.get("text") or "") if isinstance(res, dict) else str(res or "")
+_PRIVATE_MEMORY_PATTERNS = (
+    re.compile(r"\b(?:my\s+(?:preferred|favorite|favourite|default)\s+[a-z0-9_ ]+|prefer(?:red)?\s+[a-z0-9_ ]+\s+preference)\b", re.IGNORECASE),
+    re.compile(r"\b(?:actually[,\s]+i\s+prefer|i\s+prefer\s+|remember\s+(?:that\s+)?my\s+|forget\s+my\s+|change\s+my\s+preferred\s+|update\s+my\s+preferred\s+|switch\s+my\s+(?:preferred|coding)\s+)\b", re.IGNORECASE),
+    re.compile(r"\b(?:updated\s+your\s+.+?\s+preference|your\s+(?:preferred|favorite)\s+.+?\s+is\b|which\s+(?:preference|exact\s+.+?\s+value)\b|preference\s+phrase\s+was\s+(?:incomplete|ambiguous))", re.IGNORECASE),
+    re.compile(r"\bpreference\.[a-z0-9_]+\b", re.IGNORECASE),
+    re.compile(r"\[MEMORY_CLARIFICATION_PROMPT\]|\[PRIVATE_MEMORY_TURN_REDACTED\]"),
+)
+
+
+def _contains_private_memory_or_secret(text: str) -> bool:
+    """Detects private user preferences, memory clarifications, or credentials that must stay local."""
+    if not text or not isinstance(text, str):
+        return False
+    try:
+        from memory.policy.memory_policy import MemoryPolicy  # noqa: PLC0415
+        _, has_sec = MemoryPolicy().sanitize(text)
+        if has_sec:
+            return True
+    except Exception:
+        pass
+    for pat in _PRIVATE_MEMORY_PATTERNS:
+        if pat.search(text):
+            return True
+    return False
 
 
 def _sanitize_text(text: str) -> str:
@@ -73,12 +93,35 @@ def _sanitize_text(text: str) -> str:
     if not text or not isinstance(text, str):
         return ""
     res = text
+    try:
+        from memory.policy.memory_policy import MemoryPolicy  # noqa: PLC0415
+        res, _ = MemoryPolicy().sanitize(res)
+    except Exception:
+        pass
     for key_env in ("OPENROUTER_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "SPOTIFY_CLIENT_SECRET", "ELEVENLABS_API_KEY", "PICOVOICE_ACCESS_KEY"):
         k_val = os.getenv(key_env, "").strip("'\" \t\r\n")
         if k_val and len(k_val) > 6 and k_val in res:
             res = res.replace(k_val, f"{k_val[:3]}...{k_val[-3:]}")
     res = re.sub(r'Bearer\s+[A-Za-z0-9\-._~+/]+=*', 'Bearer [REDACTED]', res)
     return res
+
+
+def _summarize_with_gateway(prompt: str) -> str:
+    if _contains_private_memory_or_secret(prompt):
+        logger.info("[EpisodicMemory] Blocked background cloud LLM egress for private memory/preference or secret content (local-only policy).")
+        return ""
+    from core.request_context import set_is_foreground
+    set_is_foreground(False)
+    from providers.llm.gateway import generate_chat
+    res = generate_chat(
+        prompt=prompt,
+        temperature=0.2,
+        source="BACKGROUND",
+        trigger="BACKGROUND_MEMORY",
+        user_initiated=False,
+        reason="episodic_memory_summarization",
+    )
+    return str(res.get("text") or "") if isinstance(res, dict) else str(res or "")
 
 def cosine_similarity(a: List[float], b: List[float]) -> float:
     """Calculate the cosine similarity between two numeric vectors."""
@@ -162,6 +205,114 @@ class EpisodeState:
         self.topics_discussed: set[str] = set()
         self.commands_run: List[Dict[str, Any]] = []
         self.conversations: List[Dict[str, str]] = []
+        self.contains_private_content: bool = False
+
+_EPISODIC_EXECUTOR = None
+_EPISODIC_EXEC_LOCK = threading.Lock()
+_BACKGROUND_SHUTTING_DOWN = threading.Event()
+_BACKGROUND_GEN: int = 0
+_IN_FLIGHT_FUTURES: set = set()
+_BG_CTX = threading.local()
+
+
+def allow_episodic_background() -> int:
+    """Re-enables episodic background commits cleanly when starting a fresh runtime."""
+    global _BACKGROUND_GEN
+    with _EPISODIC_EXEC_LOCK:
+        _BACKGROUND_SHUTTING_DOWN.clear()
+        return _BACKGROUND_GEN
+
+
+def _current_bg_gen() -> Optional[int]:
+    return getattr(_BG_CTX, "gen", None)
+
+
+def is_episodic_shutting_down(expected_gen: Optional[int] = None) -> bool:
+    """Returns True if shutdown has begun or the background generation was superseded."""
+    if _BACKGROUND_SHUTTING_DOWN.is_set():
+        return True
+    if expected_gen is not None and _BACKGROUND_GEN != expected_gen:
+        return True
+    return False
+
+
+def shutdown_episodic_background(timeout_sec: float = 2.5) -> Dict[str, Any]:
+    """Stops accepting new episodic background tasks, cancels queued ones, and bounds wait for active ones.
+
+    Note: Python's Future.cancel() cancels only queued (not yet started) tasks; already-running
+    inference threads are awaited up to ``timeout_sec`` and any late results are discarded before
+    embedding generation or SQLite insertion via ``_BACKGROUND_GEN`` and ``_BACKGROUND_SHUTTING_DOWN``.
+    """
+    global _EPISODIC_EXECUTOR, _BACKGROUND_GEN
+    from concurrent.futures import wait as _wait_futures  # noqa: PLC0415
+
+    with _EPISODIC_EXEC_LOCK:
+        _BACKGROUND_SHUTTING_DOWN.set()
+        _BACKGROUND_GEN += 1
+        current_gen = _BACKGROUND_GEN
+        executor = _EPISODIC_EXECUTOR
+        _EPISODIC_EXECUTOR = None
+        futures = [f for f in _IN_FLIGHT_FUTURES if not f.done()]
+
+    cancelled_queued = 0
+    running_futures = []
+    for fut in futures:
+        if fut.cancel():
+            cancelled_queued += 1
+        elif not fut.done():
+            running_futures.append(fut)
+
+    settled_in_flight = 0
+    timed_out_in_flight = 0
+    if running_futures:
+        done, not_done = _wait_futures(running_futures, timeout=max(0.0, float(timeout_sec)))
+        settled_in_flight = len(done)
+        timed_out_in_flight = len(not_done)
+
+    if executor is not None:
+        try:
+            executor.shutdown(wait=False, cancel_futures=True)
+        except Exception as exc:
+            logger.debug(f"[EpisodicMemory] Executor shutdown notice: {exc}")
+
+    stats = {
+        "shutting_down": True,
+        "generation": current_gen,
+        "cancelled_queued": cancelled_queued,
+        "settled_in_flight": settled_in_flight,
+        "timed_out_in_flight": timed_out_in_flight,
+    }
+    logger.info(f"[EpisodicMemory] Background shutdown complete: {stats}")
+    return stats
+
+
+def _submit_episodic_background(fn, *args):
+    """Submits episodic maintenance to a single bounded background worker unless shutting down."""
+    global _EPISODIC_EXECUTOR
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+    with _EPISODIC_EXEC_LOCK:
+        if _BACKGROUND_SHUTTING_DOWN.is_set():
+            logger.debug("[EpisodicMemory] Rejecting background commit submission during shutdown.")
+            return None
+        if _EPISODIC_EXECUTOR is None:
+            _EPISODIC_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="episodic_bg")
+        submit_gen = _BACKGROUND_GEN
+
+        def _guarded_runner() -> None:
+            if is_episodic_shutting_down(submit_gen):
+                return
+            _BG_CTX.gen = submit_gen
+            try:
+                fn(*args)
+            finally:
+                _BG_CTX.gen = None
+
+        fut = _EPISODIC_EXECUTOR.submit(_guarded_runner)
+        _IN_FLIGHT_FUTURES.add(fut)
+        fut.add_done_callback(lambda done_fut: _IN_FLIGHT_FUTURES.discard(done_fut))
+        return fut
+
 
 class EpisodicMemoryManager:
     """Subsystem managing human-like episodic memories, semantic vector retrieval, and daily digests."""
@@ -175,10 +326,16 @@ class EpisodicMemoryManager:
         """Processes desktop context updates and triggers memory commits on activity transitions."""
         with self._lock:
             app = new_context.get("foreground_app", "unknown")
-            title = new_context.get("window_title", "")
-            url = new_context.get("browser_url", "None")
+            title = _sanitize_text(new_context.get("window_title", ""))
+            url = _sanitize_text(new_context.get("browser_url", "None"))
             workspace = new_context.get("workspace", "None")
-            active_file = new_context.get("active_file", "None")
+            active_file = _sanitize_text(new_context.get("active_file", "None"))
+            if (
+                _contains_private_memory_or_secret(title)
+                or _contains_private_memory_or_secret(url)
+                or _contains_private_memory_or_secret(active_file)
+            ):
+                self.current_episode.contains_private_content = True
             
             if self.current_episode.foreground_app == "unknown":
                 self.current_episode.foreground_app = app
@@ -227,13 +384,8 @@ class EpisodicMemoryManager:
                     self.current_episode.browser_url = url
                     self.current_episode.workspace = workspace
                     self.current_episode.active_file = active_file
-                    
-                    threading.Thread(
-                        target=self._commit_episode_in_background,
-                        args=(episode_to_commit, reason),
-                        daemon=True,
-                        name="CommitEpisodeThread"
-                    ).start()
+
+                    _submit_episodic_background(self._commit_episode_in_background, episode_to_commit, reason)
                 else:
                     self.current_episode.foreground_app = app
                     self.current_episode.window_title = title
@@ -244,6 +396,11 @@ class EpisodicMemoryManager:
     def log_command(self, command: str, action: str, result: str) -> None:
         """Logs an action executed by the assistant to the current episode."""
         clean_command = _sanitize_text(command)
+        res_lower = str(result or "").strip().lower()
+        # Prevent failed/unverified tool executions from polluting reusable workflow episodes
+        if any(tok in res_lower for tok in ("failed", "error", "unverified", "outcome_unknown", "denied")):
+            logger.debug(f"[EpisodicMemory] Ignoring failed/unverified action log for episode memory: {action}")
+            return
         with self._lock:
             self.current_episode.commands_run.append({
                 "command": clean_command,
@@ -253,9 +410,18 @@ class EpisodicMemoryManager:
             })
 
     def log_conversation_message(self, role: str, content: str) -> None:
-        """Logs chat interactions to the current episode and scans for contacts/people mentioned."""
-        clean_content = _sanitize_text(content)
+        """Logs non-private chat interactions to the current episode; marks & redacts private preference/memory turns."""
+        raw_content = str(content or "")
+        clean_content = _sanitize_text(raw_content)
+        is_private = _contains_private_memory_or_secret(raw_content) or _contains_private_memory_or_secret(clean_content)
         with self._lock:
+            if is_private:
+                self.current_episode.contains_private_content = True
+                self.current_episode.conversations.append({
+                    "role": role,
+                    "content": "[PRIVATE_MEMORY_TURN_REDACTED]",
+                })
+                return
             self.current_episode.conversations.append({
                 "role": role,
                 "content": clean_content
@@ -281,30 +447,54 @@ class EpisodicMemoryManager:
         if synchronous:
             self._commit_episode_in_background(episode_to_commit, reason)
         else:
-            threading.Thread(
-                target=self._commit_episode_in_background,
-                args=(episode_to_commit, reason),
-                daemon=True,
-                name="CommitEpisodeThread"
-            ).start()
+            _submit_episodic_background(self._commit_episode_in_background, episode_to_commit, reason)
 
     def _commit_episode_in_background(self, episode: EpisodeState, reason: str) -> None:
-        duration = time.time() - episode.start_time
-        if duration < 30.0 and not episode.commands_run and not episode.conversations:
-            logger.debug(f"[EpisodicMemory] Discarding brief/idle episode ({duration:.1f}s).")
+        import os as _os  # noqa: PLC0415
+        bg_gen = _current_bg_gen()
+        if is_episodic_shutting_down(bg_gen):
+            logger.debug("[EpisodicMemory] Dropping queued background commit due to shutdown.")
             return
+        if _os.environ.get("SAM_DISABLE_BACKGROUND_EPISODIC_LLM", "").strip().lower() in ("1", "true", "yes"):
+            return
+        from core.request_context import set_is_foreground
+        set_is_foreground(False)
+        duration = time.time() - episode.start_time
+        if not episode.commands_run and not episode.conversations:
+            # Avoid external LLM inference for brief/incidental desktop or browser tab switches
+            if duration < 60.0 or (len(episode.apps_used) <= 2 and duration < 180.0):
+                logger.debug(f"[EpisodicMemory] Skipping incidental activity episode ({duration:.1f}s, apps={len(episode.apps_used)}).")
+                return
         self._create_memory_from_episode(episode, duration, reason)
 
     def _create_memory_from_episode(self, episode: EpisodeState, duration: float, reason: str) -> None:
+        bg_gen = _current_bg_gen()
+        if bg_gen is not None and is_episodic_shutting_down(bg_gen):
+            logger.debug("[EpisodicMemory] Skipping episode summarization before call due to shutdown.")
+            return
         commands_str = ""
         for cmd in episode.commands_run[-10:]:
             commands_str += f"- [{cmd.get('timestamp')}] Command: '{cmd.get('command')}', Action: '{cmd.get('action')}', Result: '{cmd.get('result')}'\n"
-            
+
         conv_str = ""
         for msg in episode.conversations[-10:]:
             conv_str += f"{msg['role'].capitalize()}: {msg['content']}\n"
-            
+
         active_project = _resolve_active_project()
+
+        if (
+            getattr(episode, "contains_private_content", False)
+            or _contains_private_memory_or_secret(commands_str)
+            or _contains_private_memory_or_secret(conv_str)
+            or _contains_private_memory_or_secret(episode.window_title)
+            or _contains_private_memory_or_secret(episode.active_file)
+            or _contains_private_memory_or_secret(active_project)
+            or any(_contains_private_memory_or_secret(u) for u in (episode.urls_visited or ()))
+            or any(_contains_private_memory_or_secret(t) for t in (episode.topics_discussed or ()))
+            or any(_contains_private_memory_or_secret(a) for a in (episode.apps_used or ()))
+        ):
+            logger.info("[EpisodicMemory] Local-only privacy boundary blocked cloud summarization/embedding for private episode.")
+            return
 
         prompt = f"""You are the Episodic Memory Manager for sam, a desktop AI assistant.
 Analyze the following user activities from a recent episode of interaction to determine if it's a meaningful experience to store, and summarize it:
@@ -344,7 +534,13 @@ Respond ONLY with a valid JSON object in the following format:
 }}
 """
         try:
+            if bg_gen is not None and is_episodic_shutting_down(bg_gen):
+                logger.debug("[EpisodicMemory] Aborting summarization before gateway call due to shutdown.")
+                return
             raw_res = _summarize_with_gateway(prompt)
+            if bg_gen is not None and is_episodic_shutting_down(bg_gen):
+                logger.info("[EpisodicMemory] Discarding late episodic summary after shutdown.")
+                return
             res = safe_parse_json_dict(raw_res)
             
             if not res:
@@ -373,11 +569,19 @@ Respond ONLY with a valid JSON object in the following format:
                 text_to_embed += f" People: {', '.join(res.get('people'))}."
             if res.get("applications"):
                 text_to_embed += f" Applications: {', '.join(res.get('applications'))}."
+
+            if bg_gen is not None and is_episodic_shutting_down(bg_gen):
+                logger.info("[EpisodicMemory] Skipping embedding and DB insert after shutdown.")
+                return
                 
             from providers.llm.gateway import generate_embeddings
             embed_res = generate_embeddings(text_to_embed)
             embedding = json.dumps(embed_res.get("embedding", []))
             
+            if bg_gen is not None and is_episodic_shutting_down(bg_gen):
+                logger.info("[EpisodicMemory] Skipping late DB insert after shutdown.")
+                return
+
             timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             
             with self._db.conn() as c:
@@ -388,6 +592,9 @@ Respond ONLY with a valid JSON object in the following format:
                 )
             logger.info(f"[EpisodicMemory] Created new memory: '{summary}'")
         except Exception as e:
+            if is_episodic_shutting_down(bg_gen):
+                logger.debug(f"[EpisodicMemory] Late background task terminated during shutdown: {e}")
+                return
             logger.error(f"[EpisodicMemory] Failed to create episodic memory: {e}")
 
     def remember_explicitly(self, text: str, conversation_history: List[Dict[str, str]]) -> str:
@@ -423,7 +630,27 @@ Respond ONLY with a valid JSON object in the following format:
 }}
 """
         try:
+            bg_gen = _current_bg_gen()
+            if bg_gen is not None and is_episodic_shutting_down(bg_gen):
+                return ""
+            is_private_explicit = (
+                _contains_private_memory_or_secret(text)
+                or _contains_private_memory_or_secret(conv_str)
+            )
+            if is_private_explicit:
+                safe_summary = _sanitize_text(text).replace("remember this", "").strip(" :") or "Private memory item"
+                logger.info("[EpisodicMemory] Local-only privacy enforcement skipped cloud summarization & embeddings for explicit private memory.")
+                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                with self._db.conn() as c:
+                    c.execute(
+                        "INSERT INTO episodic_memories (timestamp, summary, people, applications, project, websites, topic, duration, importance, emotion, follow_up, embedding) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (timestamp, safe_summary, json.dumps(["Reddy"]), "[]", active_project, "[]", "Private Memory", 0.0, 9, "focused", "", "[]"),
+                    )
+                return safe_summary
             raw_res = _summarize_with_gateway(prompt)
+            if bg_gen is not None and is_episodic_shutting_down(bg_gen):
+                return ""
             res = safe_parse_json_dict(raw_res) or {}
             
             summary = res.get("summary", "")
@@ -440,10 +667,14 @@ Respond ONLY with a valid JSON object in the following format:
             follow_up = res.get("follow_up", "")
             
             text_to_embed = f"Summary: {summary}. Topic: {topic}. Project: {project}."
+            if bg_gen is not None and is_episodic_shutting_down(bg_gen):
+                return ""
             from providers.llm.gateway import generate_embeddings
             embed_res = generate_embeddings(text_to_embed)
             embedding = json.dumps(embed_res.get("embedding", []))
             
+            if bg_gen is not None and is_episodic_shutting_down(bg_gen):
+                return ""
             timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             
             with self._db.conn() as c:
@@ -455,6 +686,9 @@ Respond ONLY with a valid JSON object in the following format:
             logger.info(f"[EpisodicMemory] Explicit memory saved: '{summary}'")
             return summary
         except Exception as e:
+            bg_gen = _current_bg_gen()
+            if bg_gen is not None and is_episodic_shutting_down(bg_gen):
+                return ""
             logger.error(f"[EpisodicMemory] Failed to create explicit memory: {e}")
             fallback_summary = text.replace("remember this", "").strip(" :")
             try:
@@ -470,7 +704,26 @@ Respond ONLY with a valid JSON object in the following format:
             return fallback_summary
 
     def retrieve_relevant_memories(self, query: str, active_project: str = "global", limit: int = 5, threshold: float = 0.7) -> List[Dict[str, Any]]:
-        """Performs local vector retrieval with cosine similarity on sqlite-stored embedding arrays."""
+        """Performs local vector retrieval with cosine similarity (local-only keyword match for private queries)."""
+        if _contains_private_memory_or_secret(query):
+            q_terms = {w.lower() for w in re.findall(r"[a-zA-Z0-9_]+", query or "") if len(w) >= 3}
+            matched: List[Dict[str, Any]] = []
+            try:
+                with self._db.conn() as c:
+                    rows = c.execute("SELECT * FROM episodic_memories").fetchall()
+                for r in rows:
+                    d = dict(r)
+                    hay = f"{d.get('summary', '')} {d.get('topic', '')}".lower()
+                    score = sum(1 for t in q_terms if t in hay)
+                    if score > 0:
+                        d["similarity"] = min(0.95, score / max(1, len(q_terms)))
+                        d.pop("embedding", None)
+                        matched.append(d)
+                matched.sort(key=lambda x: x["similarity"], reverse=True)
+                return matched[:limit]
+            except Exception as e:
+                logger.error(f"[EpisodicMemory] Local private query fallback failed: {e}")
+                return []
         try:
             from providers.llm.gateway import generate_embeddings
             embed_res = generate_embeddings(query)
@@ -583,6 +836,10 @@ June 24 Summary
 Only return the formatted markdown text and nothing else. Do not include markdown code block syntax or extra text.
 """
         try:
+            if _contains_private_memory_or_secret(memories_str):
+                logger.info("[EpisodicMemory] Compiling local daily summary without cloud egress due to private memory content.")
+                bullets = "\n".join(f"- {m.get('summary', '')}" for m in memories if m.get("summary"))
+                return f"{date_display} Summary\n{bullets}".strip()
             raw_res = _summarize_with_gateway(prompt)
             summary_text = _strip_code_fences(raw_res)
             

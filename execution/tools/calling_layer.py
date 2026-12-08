@@ -160,6 +160,24 @@ class ToolCallingLayer:
         self._cache_lock = threading.RLock()
         self._idempotency_cache: Dict[str, ActionResult] = {}
         self._request_cache: Dict[str, ActionResult] = {}
+        self._test_barrier_hook: Optional[Any] = None
+        self._inflight_lock = threading.RLock()
+        self._in_flight_parent_counts: Dict[str, int] = {}
+
+    def set_test_barrier_hook(self, hook: Optional[Any]) -> None:
+        """Optional test-only deterministic synchronization barrier callback `(stage, info)`."""
+        self._test_barrier_hook = hook
+
+    def _fire_barrier(self, stage: str, info: Optional[Dict[str, Any]] = None) -> None:
+        hook = self._test_barrier_hook
+        if callable(hook):
+            hook(stage, dict(info or {}))
+
+    def has_in_flight_for_parent(self, parent_task_id: str) -> bool:
+        if not parent_task_id:
+            return False
+        with self._inflight_lock:
+            return self._in_flight_parent_counts.get(parent_task_id, 0) > 0
 
     def _get_approval_manager(self) -> Any:
         if self._approval_manager is not None:
@@ -786,6 +804,60 @@ class ToolCallingLayer:
                 eff_op = action.operation or (tool.name.split(".", 1)[1] if "." in tool.name else tool.name)
                 eff_res = self._derive_canonical_resource_id(tool, validated_args)
 
+                ctx_meta = dict(getattr(context, "metadata", {}) or {}) if context else {}
+                act_meta = dict(getattr(action, "metadata", {}) or {}) if action else {}
+                merged_exec_meta = {**ctx_meta, **act_meta}
+                exec_parent_id = str(merged_exec_meta.get("parent_task_id") or "").strip()
+                exec_plan_id = str(merged_exec_meta.get("plan_id") or "").strip()
+                exec_plan_ver = str(merged_exec_meta.get("plan_version") or "").strip()
+
+                def _check_orchestrated_plan_eligible() -> Optional[str]:
+                    if not exec_parent_id:
+                        return None
+                    try:
+                        st = self._get_task_store()
+                        checker = getattr(st, "is_plan_eligible", None)
+                        if callable(checker):
+                            elig = checker(
+                                exec_parent_id,
+                                plan_id=exec_plan_id or None,
+                                plan_version=exec_plan_ver or None,
+                            )
+                            if isinstance(elig, tuple) and len(elig) >= 2 and elig[0] is False:
+                                return str(elig[1])
+                    except Exception:
+                        pass
+                    return None
+
+                self._fire_barrier(
+                    "initial_eligibility",
+                    {
+                        "tool_name": tool.name,
+                        "task_id": action.task_id,
+                        "parent_task_id": exec_parent_id,
+                        "plan_id": exec_plan_id,
+                        "plan_version": exec_plan_ver,
+                    },
+                )
+                fence_reason = _check_orchestrated_plan_eligible()
+                if fence_reason:
+                    duration_ms = (time.time() - start_time) * 1000.0
+                    logger.warning(
+                        "[ToolCallingLayer] Blocking invocation of '%s' for fenced/stale plan (%s).",
+                        tool.name,
+                        fence_reason,
+                    )
+                    res = ActionResult.execution_failure(
+                        action=action.canonical_name,
+                        error=f"Execution fenced by plan supersession or modification: {fence_reason}",
+                        error_type="IdentityConsistencyError",
+                        duration_ms=duration_ms,
+                        task_id=action.task_id,
+                        tool_name=tool.name,
+                    )
+                    res.error_code = "PLAN_FENCED_OR_SUPERSEDED"
+                    return res
+
                 # Fail-closed capability & approval enforcement for sensitive operations
                 is_sensitive = tool.is_sensitive(validated_args)
                 if is_sensitive:
@@ -919,6 +991,18 @@ class ToolCallingLayer:
                                 process_instance_id=proc_id,
                             )
 
+                            self._fire_barrier(
+                                "approval_claim",
+                                {
+                                    "tool_name": tool.name,
+                                    "task_id": effective_owner,
+                                    "parent_task_id": parent_task_id,
+                                    "plan_id": plan_id,
+                                    "plan_version": plan_version,
+                                    "attempt_id": attempt_id,
+                                    "approval_id": approval_id,
+                                },
+                            )
                             am.claim_approval_for_attempt(
                                 attempt_id=attempt_id,
                                 approval_id=approval_id,
@@ -926,6 +1010,18 @@ class ToolCallingLayer:
                             )
                             claimed_approval = True
 
+                            self._fire_barrier(
+                                "capability_reservation",
+                                {
+                                    "tool_name": tool.name,
+                                    "task_id": effective_owner,
+                                    "parent_task_id": parent_task_id,
+                                    "plan_id": plan_id,
+                                    "plan_version": plan_version,
+                                    "attempt_id": attempt_id,
+                                    "approval_id": approval_id,
+                                },
+                            )
                             cap = signer.sign_capability(
                                 task_id=effective_owner,
                                 attempt_id=attempt_id,
@@ -960,11 +1056,26 @@ class ToolCallingLayer:
                                 audit_ledger=audit_ledger,
                             )
 
-                            # Persist execution boundary: CAPABILITY_ISSUED -> INVOKING
+                            self._fire_barrier(
+                                "invoking_boundary",
+                                {
+                                    "tool_name": tool.name,
+                                    "task_id": effective_owner,
+                                    "parent_task_id": parent_task_id,
+                                    "plan_id": plan_id,
+                                    "plan_version": plan_version,
+                                    "attempt_id": attempt_id,
+                                    "approval_id": approval_id,
+                                },
+                            )
+                            # Atomic SQLite BEGIN IMMEDIATE check + INVOKING boundary recording
                             store.record_invoking_boundary(
                                 attempt_id=attempt_id,
                                 process_instance_id=proc_id,
                                 audit_ledger=audit_ledger,
+                                parent_task_id=parent_task_id or None,
+                                plan_id=plan_id or None,
+                                plan_version=plan_version or None,
                             )
                             invoking_persisted = True
                             if parent_task_id:
@@ -1027,13 +1138,52 @@ class ToolCallingLayer:
                         res.error_code = "MISSING_CAPABILITY"
                         return res
 
+                if not is_sensitive:
+                    self._fire_barrier(
+                        "invoking_boundary",
+                        {
+                            "tool_name": tool.name,
+                            "task_id": action.task_id,
+                            "parent_task_id": exec_parent_id,
+                            "plan_id": exec_plan_id,
+                            "plan_version": exec_plan_ver,
+                        },
+                    )
+                pre_exec_fence = _check_orchestrated_plan_eligible()
+                if pre_exec_fence and not invoking_persisted:
+                    duration_ms = (time.time() - start_time) * 1000.0
+                    res = ActionResult.execution_failure(
+                        action=action.canonical_name,
+                        error=f"Execution blocked immediately before adapter invocation: {pre_exec_fence}",
+                        error_type="IdentityConsistencyError",
+                        duration_ms=duration_ms,
+                        task_id=action.task_id,
+                        tool_name=tool.name,
+                    )
+                    res.error_code = "PLAN_FENCED_OR_SUPERSEDED"
+                    return res
+
                 raw_result = None
                 if is_sensitive and task_ctx is not None and not getattr(task_ctx, "capability_signer", None):
                     try:
                         setattr(task_ctx, "capability_signer", signer)
                     except Exception:
                         pass
+                if exec_parent_id:
+                    with self._inflight_lock:
+                        self._in_flight_parent_counts[exec_parent_id] = self._in_flight_parent_counts.get(exec_parent_id, 0) + 1
                 try:
+                    self._fire_barrier(
+                        "adapter_enter",
+                        {
+                            "tool_name": tool.name,
+                            "task_id": action.task_id,
+                            "parent_task_id": exec_parent_id,
+                            "plan_id": exec_plan_id,
+                            "plan_version": exec_plan_ver,
+                            "attempt_id": attempt_id,
+                        },
+                    )
                     raw_result = tool.execute(
                         params=validated_args,
                         context=task_ctx,
@@ -1042,6 +1192,17 @@ class ToolCallingLayer:
                         attempt_id=attempt_id,
                         operation=eff_op,
                         canonical_resource_id=eff_res,
+                    )
+                    self._fire_barrier(
+                        "result_receipt",
+                        {
+                            "tool_name": tool.name,
+                            "task_id": action.task_id,
+                            "parent_task_id": exec_parent_id,
+                            "plan_id": exec_plan_id,
+                            "plan_version": exec_plan_ver,
+                            "attempt_id": attempt_id,
+                        },
                     )
                 except Exception as exc:
                     duration_ms = (time.time() - start_time) * 1000.0
@@ -1079,6 +1240,13 @@ class ToolCallingLayer:
                         res.error_code = "OUTCOME_UNKNOWN"
                     return res
                 finally:
+                    if exec_parent_id:
+                        with self._inflight_lock:
+                            cur_cnt = self._in_flight_parent_counts.get(exec_parent_id, 0) - 1
+                            if cur_cnt <= 0:
+                                self._in_flight_parent_counts.pop(exec_parent_id, None)
+                            else:
+                                self._in_flight_parent_counts[exec_parent_id] = cur_cnt
                     if attempt_id and approval_id and store and invoking_persisted:
                         try:
                             raw_status = str(
@@ -1112,6 +1280,17 @@ class ToolCallingLayer:
                 final_result = raw_result
                 if tool.has_verification and final_result.success:
                     try:
+                        self._fire_barrier(
+                            "verification",
+                            {
+                                "tool_name": tool.name,
+                                "task_id": action.task_id,
+                                "parent_task_id": exec_parent_id,
+                                "plan_id": exec_plan_id,
+                                "plan_version": exec_plan_ver,
+                                "attempt_id": attempt_id,
+                            },
+                        )
                         final_result = tool.verify(validated_args, final_result, task_ctx)
                     except Exception as verif_exc:
                         final_result.verification_status = VerificationStatus.UNAVAILABLE.value

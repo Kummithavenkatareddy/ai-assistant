@@ -188,6 +188,11 @@ class TaskSummaryItem(BaseModel):
     verification_state: str = "unknown"
     step_index: Optional[int] = None
     step_count: Optional[int] = None
+    active_plan_id: Optional[str] = None
+    active_plan_version: Optional[int] = None
+    modification_pending: bool = False
+    modification_status: Optional[str] = None
+    is_parked_historical: bool = False
 
 
 class TaskListResponse(BaseModel):
@@ -215,6 +220,12 @@ class TaskDetailResponse(BaseModel):
     checkpoints: List[Dict[str, Any]] = Field(default_factory=list)
     verified_artifacts: List[Dict[str, Any]] = Field(default_factory=list)
     recovery_state: Dict[str, Any] = Field(default_factory=dict)
+    active_plan_id: Optional[str] = None
+    active_plan_version: Optional[int] = None
+    modification_pending: bool = False
+    pending_modification_id: Optional[str] = None
+    plan_history: List[Dict[str, Any]] = Field(default_factory=list)
+    modifications: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class TaskEventItem(BaseModel):
@@ -238,11 +249,39 @@ class TaskCancelResponse(BaseModel):
     status: str
 
 
+class ModifyTaskRequest(BaseModel):
+    updated_goal: Optional[str] = None
+    updated_parameters: Dict[str, Any] = Field(default_factory=dict)
+    updated_constraints: List[str] = Field(default_factory=list)
+    reason: str = "User task modification"
+    session_id: Optional[str] = None
+
+
+class TaskModifyResponse(BaseModel):
+    task_id: str
+    modification_request_id: str
+    accepted: bool
+    status: str
+    active_plan_id: Optional[str] = None
+    active_plan_version: Optional[int] = None
+    waiting_for_settlement: bool = False
+    clarification_question: Optional[str] = None
+    blocked_by_uncertainty: bool = False
+    preserved_step_ids: List[str] = Field(default_factory=list)
+    superseded_step_ids: List[str] = Field(default_factory=list)
+    invalidated_approval_ids: List[str] = Field(default_factory=list)
+    message: str = ""
+
+
 class MicrophoneStatusResponse(BaseModel):
     status: str
     listening: bool
     streaming: bool
     device_name: str = ""
+    mode: str = "CLIENT_INGRESS"
+    error: Optional[str] = None
+    track_meta: Dict[str, Any] = Field(default_factory=dict)
+    signal: Dict[str, Any] = Field(default_factory=dict)
 
 
 class MicrophoneControlRequest(BaseModel):

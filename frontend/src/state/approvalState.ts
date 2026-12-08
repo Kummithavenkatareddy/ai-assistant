@@ -55,3 +55,39 @@ export function applyApprovalResolution(
     )
     .filter((item) => item.status === "PENDING" || item.status === "SUBMITTED");
 }
+
+/**
+ * Evict stale approval cards when a parent task's plan is superseded or approvals
+ * are durably revoked (Phase 9E/9F plan-version consistency).
+ */
+export function reconcileApprovalsOnSupersession(
+  approvals: PendingApproval[],
+  event: {
+    revokedApprovalIds?: string[];
+    supersededPlanId?: string | null;
+    parentTaskId?: string | null;
+    activePlanVersion?: number | null;
+  },
+): PendingApproval[] {
+  const revokedSet = new Set(event.revokedApprovalIds || []);
+  const supersededPlanId = event.supersededPlanId || null;
+  const parentTaskId = event.parentTaskId || null;
+  const activePlanVersion =
+    typeof event.activePlanVersion === "number" && Number.isFinite(event.activePlanVersion)
+      ? event.activePlanVersion
+      : null;
+
+  return approvals.filter((item) => {
+    if (revokedSet.has(item.approval_id)) return false;
+    if (supersededPlanId && item.plan_id === supersededPlanId) return false;
+    if (parentTaskId && activePlanVersion !== null && item.parent_task_id === parentTaskId) {
+      const itemVer = item.plan_version !== undefined && item.plan_version !== null
+        ? Number(item.plan_version)
+        : NaN;
+      if (Number.isFinite(itemVer) && itemVer < activePlanVersion) {
+        return false;
+      }
+    }
+    return true;
+  });
+}

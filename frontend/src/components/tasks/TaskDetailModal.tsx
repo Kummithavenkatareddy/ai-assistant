@@ -124,10 +124,43 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                   </span>
                 </div>
                 <div className="p-2.5 bg-graphite-950 rounded border border-graphite-750">
-                  <span className="text-[10px] text-sam-text-muted block">Owner</span>
-                  <span className="text-sam-text-primary font-medium">{detail?.execution_owner || "DEFAULT"}</span>
+                  <span className="text-[10px] text-sam-text-muted block">Owner / Plan</span>
+                  <span className="text-sam-text-primary font-medium">
+                    {detail?.execution_owner || "DEFAULT"}
+                    {detail?.active_plan_version ? ` · v${detail.active_plan_version}` : ""}
+                  </span>
                 </div>
               </div>
+
+              {detail?.modification_pending && (
+                <div className="p-3 bg-status-warning-bg border border-status-warning-border rounded text-xs font-mono text-amber-300 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-bold">Plan Supersession In Progress: </span>
+                    Fencing previous plan and settling any active step before replacement activates.
+                  </div>
+                </div>
+              )}
+
+              {detail?.plan_history && detail.plan_history.length > 0 && (
+                <div className="space-y-1.5">
+                  <span className="text-[10px] font-mono font-bold uppercase text-sam-text-muted block">
+                    Plan Versions ({detail.plan_history.length})
+                  </span>
+                  <div className="bg-graphite-950 border border-graphite-700 rounded divide-y divide-graphite-800 text-[11px] font-mono">
+                    {detail.plan_history.map((p) => (
+                      <div key={String(p.plan_id)} className="px-2.5 py-1.5 flex items-center justify-between gap-2">
+                        <span className="text-sam-text-primary truncate">
+                          v{p.version ?? "?"} ({String(p.plan_id || "")})
+                        </span>
+                        <span className="text-sam-text-muted uppercase">
+                          {p.is_active ? `ACTIVE · ${p.status}` : String(p.status || "")}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Status-Specific Attention Banners */}
               {detail?.status === "WAITING_FOR_USER" && (

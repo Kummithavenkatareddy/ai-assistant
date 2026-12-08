@@ -244,6 +244,12 @@ export const TaskList: React.FC<TaskListProps> = ({
 
                     <div className="flex items-center gap-3 text-[10px] font-mono text-sam-text-muted pt-0.5">
                       <span>Intent: {task.intent || "generic"}</span>
+                      {task.active_plan_version && (
+                        <span>Plan v{task.active_plan_version}</span>
+                      )}
+                      {task.modification_pending && (
+                        <span className="text-amber-300">Updating plan…</span>
+                      )}
                       {task.current_step && (
                         <span>Step: {formatConversationContent(task.current_step)}</span>
                       )}

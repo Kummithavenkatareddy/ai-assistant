@@ -16,6 +16,7 @@ from contracts.schemas import (
     RetryPolicy,
 )
 from capabilities.terminal.driver import evaluate_risk, execute_command, RiskLevel
+from capabilities.terminal.verification import TerminalVerifier
 
 
 class TerminalExecuteTool(BaseTool):
@@ -53,7 +54,7 @@ class TerminalExecuteTool(BaseTool):
             timeout=35.0,
             retry_policy=RetryPolicy(max_retries=0),
             idempotency_behavior=IdempotencyMode.NON_IDEMPOTENT,
-            has_verification=False,
+            has_verification=True,
             supports_cancellation=True,
         )
 
@@ -120,19 +121,49 @@ class TerminalExecuteTool(BaseTool):
                 },
             )
         else:
-            return ActionResult.execution_failure(
+            lower_out = str(output or "").lower()
+            is_cancelled = (
+                (cancellation_token and getattr(cancellation_token, "is_cancelled", False))
+                or "cancelled" in lower_out
+            )
+            is_timed_out = "timed out" in lower_out
+            err_type = "CancelledError" if is_cancelled else ("TimeoutError" if is_timed_out else "CommandExecutionError")
+            res = ActionResult.execution_failure(
                 action="terminal.execute",
                 error=f"Command failed or returned non-zero exit code: {output}",
-                error_type="CommandExecutionError",
+                error_type=err_type,
                 output=output,
                 data={
                     "command": command,
                     "stderr": output,
-                    "exit_code": 1,
-                    "returncode": 1,
-                    "completed": False,
+                    "completed": not (is_cancelled or is_timed_out),
+                    **(
+                        {"exit_code": 1, "returncode": 1}
+                        if not (is_cancelled or is_timed_out)
+                        else {}
+                    ),
                 },
             )
+            if is_cancelled:
+                res["execution_status"] = ExecutionStatus.CANCELLED.value
+            elif is_timed_out:
+                res["execution_status"] = ExecutionStatus.TIMEOUT.value
+            return res
+
+    def verify(
+        self,
+        params: Dict[str, Any],
+        result: ActionResult,
+        context: Optional[Any] = None,
+    ) -> ActionResult:
+        """Delegate read-only exit-code and postcondition verification to canonical TerminalVerifier."""
+        verif_ctx: Dict[str, Any] = {}
+        if isinstance(context, dict):
+            verif_ctx.update(context)
+        elif context is not None and hasattr(context, "metadata") and isinstance(context.metadata, dict):
+            verif_ctx.update(context.metadata)
+        verif_ctx.setdefault("command", params.get("command", ""))
+        return TerminalVerifier().verify(result, context=verif_ctx)
 
 
 __all__ = ["TerminalExecuteTool"]

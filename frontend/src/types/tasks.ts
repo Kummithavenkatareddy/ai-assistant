@@ -25,6 +25,11 @@ export interface CanonicalTaskItem {
   verification_state?: "unknown" | "verifying" | "verified";
   step_index?: number | null;
   step_count?: number | null;
+  active_plan_id?: string | null;
+  active_plan_version?: number | null;
+  modification_pending?: boolean;
+  modification_status?: string | null;
+  is_parked_historical?: boolean;
   task_id: string;
   session_id: string;
   goal: string;
@@ -52,6 +57,12 @@ export interface TaskDetail extends CanonicalTaskItem {
   checkpoints: Array<Record<string, any>>;
   verified_artifacts: Array<Record<string, any>>;
   recovery_state: Record<string, any>;
+  active_plan_id?: string | null;
+  active_plan_version?: number | null;
+  modification_pending?: boolean;
+  pending_modification_id?: string | null;
+  plan_history?: Array<Record<string, any>>;
+  modifications?: Array<Record<string, any>>;
 }
 
 export interface TaskEventItem {

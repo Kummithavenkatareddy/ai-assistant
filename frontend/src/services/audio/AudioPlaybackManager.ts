@@ -49,8 +49,14 @@ export class AudioPlaybackManager {
 
   private state: PlaybackState = "IDLE";
   private activeRequestId: string | null = null;
+  private activeSessionId: string | null = null;
+  private activeResponseGeneration: number | null = null;
+  private cancelledGenerationFloor: number = -1;
+  private cancelledRequestIds: Set<string> = new Set();
   private cancelledRequestHashes: Set<number> = new Set();
   private seenStreamHashes: Set<number> = new Set();
+  private activeRequestHash: number | null = null;
+  private lastStoppedAckKey: string | null = null;
 
   private chunkQueue: QueuedChunk[] = [];
   private isProcessingQueue: boolean = false;
@@ -70,6 +76,43 @@ export class AudioPlaybackManager {
       AudioPlaybackManager.instance = new AudioPlaybackManager();
     }
     return AudioPlaybackManager.instance;
+  }
+
+  public setSessionId(sessionId: string | null): void {
+    this.activeSessionId = sessionId || null;
+  }
+
+  public resetForReconnect(): void {
+    // Do not auto-replay old audio across WebSocket disconnect / backend restart
+    this.cancelledGenerationFloor = -1;
+    this.cancelledRequestIds.clear();
+    this.cancelledRequestHashes.clear();
+    this.lastStoppedAckKey = null;
+    this.stopPlayback("IDLE");
+  }
+
+  private isRequestOrGenerationCancelled(
+    requestId: string,
+    responseGeneration?: number | null
+  ): boolean {
+    if (
+      responseGeneration !== undefined &&
+      responseGeneration !== null &&
+      responseGeneration <= this.cancelledGenerationFloor
+    ) {
+      return true;
+    }
+    if (!requestId) return false;
+    if (this.cancelledRequestIds.has(requestId)) return true;
+    for (const prefix of this.cancelledRequestIds) {
+      if (requestId.startsWith(`${prefix}-`) || prefix.startsWith(`${requestId}-`)) {
+        return true;
+      }
+    }
+    if (this.cancelledRequestHashes.has(hashStringToUint32(requestId))) {
+      return true;
+    }
+    return false;
   }
 
   public getState(): PlaybackState {
@@ -158,13 +201,32 @@ export class AudioPlaybackManager {
   /**
    * Called when backend signals start of a new TTS stream.
    */
-  public onTtsStart(requestId: string, _sampleRate: number = 24000, _channels: number = 1): void {
-    // If another playback is active, stop it cleanly
+  public onTtsStart(
+    requestId: string,
+    _sampleRate: number = 24000,
+    _channels: number = 1,
+    meta?: { sessionId?: string; turnId?: string; responseGeneration?: number | null }
+  ): void {
+    const respGen = meta?.responseGeneration ?? null;
+    if (this.isRequestOrGenerationCancelled(requestId, respGen)) {
+      return;
+    }
+
+    // If another playback is active, stop it cleanly before starting next stream
     if (this.state === "PLAYING" || this.state === "BUFFERING") {
       this.stopPlayback("INTERRUPTED");
     }
 
+    if (this.gainNode) {
+      try {
+        this.gainNode.gain.value = 1.0;
+      } catch {}
+    }
+
     this.activeRequestId = requestId;
+    this.activeResponseGeneration = respGen;
+    this.lastStoppedAckKey = null;
+    this.activeRequestHash = requestId ? hashStringToUint32(requestId) : null;
     if (requestId) {
       this.cancelledRequestHashes.delete(hashStringToUint32(requestId));
     }
@@ -187,6 +249,12 @@ export class AudioPlaybackManager {
 
     const { header, pcm } = packet;
     if (!this.activeRequestId) {
+      return;
+    }
+    if (
+      this.activeResponseGeneration !== null &&
+      this.activeResponseGeneration <= this.cancelledGenerationFloor
+    ) {
       return;
     }
     if (header.requestIdHash && this.cancelledRequestHashes.has(header.requestIdHash)) {
@@ -290,6 +358,10 @@ export class AudioPlaybackManager {
             webSocketService.sendMessage({
               type: "PLAYBACK_STARTED",
               request_id: this.activeRequestId,
+              ...(this.activeSessionId ? { session_id: this.activeSessionId } : {}),
+              ...(this.activeResponseGeneration !== null
+                ? { response_generation: this.activeResponseGeneration }
+                : {}),
             });
           }
         }
@@ -323,14 +395,19 @@ export class AudioPlaybackManager {
    */
   private handlePlaybackComplete(): void {
     const reqId = this.activeRequestId;
+    const respGen = this.activeResponseGeneration;
     this.stopTelemetryAnalysis();
     this.setState("COMPLETED", reqId || undefined);
     this.activeRequestId = null;
+    this.activeRequestHash = null;
+    this.activeResponseGeneration = null;
 
     if (reqId) {
       webSocketService.sendMessage({
         type: "PLAYBACK_COMPLETED",
         request_id: reqId,
+        ...(this.activeSessionId ? { session_id: this.activeSessionId } : {}),
+        ...(respGen !== null ? { response_generation: respGen } : {}),
       });
     }
 
@@ -403,23 +480,77 @@ export class AudioPlaybackManager {
   /**
    * Immediately halts active playback and flushes queue (used on user barge-in).
    */
-  public stopPlayback(reason: "INTERRUPTED" | "ERROR" | "IDLE" = "INTERRUPTED", requestId?: string): void {
+  public stopPlayback(
+    reason: "INTERRUPTED" | "ERROR" | "IDLE" = "INTERRUPTED",
+    requestId?: string,
+    meta?: { sessionId?: string; turnId?: string; responseGeneration?: number | null }
+  ): void {
+    const incomingGen = meta?.responseGeneration ?? null;
+    if (
+      incomingGen !== null &&
+      this.activeResponseGeneration !== null &&
+      incomingGen < this.activeResponseGeneration
+    ) {
+      return;
+    }
+
+    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
     const reqId = this.activeRequestId;
+    const hadActiveAudio = Boolean(
+      reqId ||
+      this.state === "PLAYING" ||
+      this.state === "BUFFERING" ||
+      this.activeSourceNodes.length > 0 ||
+      this.chunkQueue.length > 0
+    );
+    const respGen = incomingGen ?? this.activeResponseGeneration ?? null;
     const cancelledId = requestId || reqId;
+    const prevCancelledFloor = this.cancelledGenerationFloor;
+
+    if (respGen !== null && respGen > this.cancelledGenerationFloor) {
+      this.cancelledGenerationFloor = respGen;
+    }
     if (cancelledId) {
+      this.cancelledRequestIds.add(cancelledId);
+      if (this.cancelledRequestIds.size > 64) {
+        const oldest = this.cancelledRequestIds.values().next().value;
+        if (oldest !== undefined) this.cancelledRequestIds.delete(oldest);
+      }
       this.cancelledRequestHashes.add(hashStringToUint32(cancelledId));
     }
-    if (!requestId || requestId === reqId) {
+
+    const prefixMatch =
+      !requestId ||
+      !reqId ||
+      requestId === reqId ||
+      reqId.startsWith(`${requestId}-`) ||
+      requestId.startsWith(`${reqId}-`) ||
+      (respGen !== null &&
+        this.activeResponseGeneration !== null &&
+        respGen >= this.activeResponseGeneration);
+
+    if (prefixMatch) {
       for (const h of this.seenStreamHashes) {
         this.cancelledRequestHashes.add(h);
       }
+      if (this.activeRequestHash !== null) {
+        this.cancelledRequestHashes.add(this.activeRequestHash);
+      }
       this.seenStreamHashes.clear();
+    }
+
+    // Silence output gain immediately before tearing down active Web Audio source nodes
+    if (this.gainNode) {
+      try {
+        this.gainNode.gain.value = 0;
+      } catch {}
     }
 
     // Stop active audio sources immediately
     for (const source of this.activeSourceNodes) {
       try {
-        source.stop();
+        source.onended = null;
+        source.stop(0);
         source.disconnect();
       } catch {}
     }
@@ -428,12 +559,39 @@ export class AudioPlaybackManager {
     this.nextPlayTime = 0;
     this.stopTelemetryAnalysis();
 
+    const stopLatencyMs = Math.max(
+      0,
+      Number(((typeof performance !== "undefined" ? performance.now() : Date.now()) - t0).toFixed(2))
+    );
+
     if (reason === "INTERRUPTED") {
       this.setState("INTERRUPTED", reqId || undefined);
+      const effSess = meta?.sessionId || this.activeSessionId;
       if (reqId) {
         webSocketService.sendMessage({
           type: "PLAYBACK_INTERRUPTED",
           request_id: reqId,
+          ...(effSess ? { session_id: effSess } : {}),
+          ...(respGen !== null ? { response_generation: respGen } : {}),
+        });
+      }
+      const ackReqId = cancelledId || reqId || "STOP";
+      const stopAckKey = `${ackReqId}:${respGen ?? "none"}`;
+      const isDuplicateOrEmptyStop =
+        !hadActiveAudio &&
+        (
+          this.lastStoppedAckKey === stopAckKey ||
+          ((!cancelledId || ackReqId === "STOP") && respGen === null) ||
+          (respGen !== null && respGen <= prevCancelledFloor)
+        );
+      if (!isDuplicateOrEmptyStop) {
+        this.lastStoppedAckKey = stopAckKey;
+        webSocketService.sendMessage({
+          type: "PLAYBACK_STOPPED_ACK",
+          request_id: ackReqId,
+          ...(effSess ? { session_id: effSess } : {}),
+          ...(respGen !== null ? { response_generation: respGen } : {}),
+          latency_ms: stopLatencyMs,
         });
       }
     } else {
@@ -441,6 +599,8 @@ export class AudioPlaybackManager {
     }
 
     this.activeRequestId = null;
+    this.activeRequestHash = null;
+    this.activeResponseGeneration = null;
   }
 
   public cleanup(): void {

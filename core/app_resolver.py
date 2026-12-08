@@ -47,6 +47,17 @@ UWP_PROTOCOLS: Dict[str, str] = {
 }
 
 
+def normalize_app_target(query: str) -> str:
+    """Normalizes spoken/transcribed application targets (strips quotes and trailing sentence punctuation)."""
+    raw = (query or "").strip().strip("\"'").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low.endswith(".exe") or "\\" in raw or "/" in raw:
+        return raw
+    return raw.rstrip(".!?,;:").strip().strip("\"'").strip()
+
+
 class AppResolver:
     """Centralized service for resolving natural language app requests to paths/protocols on Windows."""
     
@@ -147,8 +158,9 @@ class AppResolver:
         Resolves query to execution target (path, protocol URI, or command) and returns:
         (resolved_target, confidence_score, resolution_method)
         """
-        query_clean = query.lower().strip()
-        logger.info(f"[AppResolver] Resolving: '{query}'")
+        norm_query = normalize_app_target(query)
+        query_clean = norm_query.lower().strip()
+        logger.info(f"[AppResolver] Resolving: '{query}' (normalized='{query_clean}')")
 
         # 1. Alias Match
         alias_key = ALIASES.get(query_clean)

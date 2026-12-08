@@ -23,6 +23,9 @@ class OllamaProvider(BaseProvider):
             except Exception:
                 pass
 
+    def _get(self, url: str, timeout: Any):
+        return self._session.get(url, timeout=timeout)
+
     def _post(self, url: str, json: Dict[str, Any], timeout: Any):
         return self._session.post(url, json=json, timeout=timeout)
 
@@ -172,7 +175,7 @@ class OllamaProvider(BaseProvider):
         
         try:
             logger.info(f"[OllamaProvider] Generating embeddings via {model_name}...")
-            response = requests.post(url, json=payload, timeout=2)
+            response = self._post(url, json=payload, timeout=2)
             response.raise_for_status()
             data = response.json()
             embedding = data.get("embedding", [])
@@ -191,14 +194,14 @@ class OllamaProvider(BaseProvider):
 
     def health(self) -> bool:
         try:
-            response = requests.get(f"{self.base_url}/api/tags", timeout=3)
+            response = self._get(f"{self.base_url}/api/tags", timeout=3)
             return response.status_code == 200
         except Exception:
             return False
 
     def available_models(self) -> List[str]:
         try:
-            response = requests.get(f"{self.base_url}/api/tags", timeout=3)
+            response = self._get(f"{self.base_url}/api/tags", timeout=3)
             if response.status_code == 200:
                 data = response.json()
                 return [m["name"] for m in data.get("models", [])]

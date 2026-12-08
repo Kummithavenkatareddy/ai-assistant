@@ -15,6 +15,7 @@ import { OperationalOrb } from "./components/voice/OperationalOrb";
 import { selectOrbPresentation } from "./state/orbPresentation";
 import { useTaskActivity } from "./hooks/useTaskActivity";
 import { ParticleBackground } from "./components/visual/ParticleBackground";
+import { reconcileApprovalsOnSupersession } from "./state/approvalState";
 import { useWebSocket } from "./hooks/useWebSocket";
 import { UserEventPayload, WebSocketEventMessage } from "./types/events";
 import { PendingApproval } from "./types/approvals";
@@ -61,6 +62,13 @@ export const App: React.FC = () => {
   const [isMicListening, setIsMicListening] = useState<boolean>(false);
   const [isMicToggling, setIsMicToggling] = useState<boolean>(false);
   const [, setMicDeviceName] = useState<string>("Microphone (Client Owned)");
+  const [voiceReadiness, setVoiceReadiness] = useState<WebSocketEventMessage["voice_readiness"] | null>(null);
+  const [isConvModelPreparing, setIsConvModelPreparing] = useState<boolean>(false);
+  const [speechDetected, setSpeechDetected] = useState<boolean>(false);
+  const [uncertainTranscript, setUncertainTranscript] = useState<boolean>(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const runtimeInstanceIdRef = React.useRef<string | null>(null);
+  const autoMicStartedRef = React.useRef<boolean>(false);
 
   // Collapsible Conversation Panel & Drawer Tab State
   const [isChatOpen, setIsChatOpen] = useState<boolean>(false);
@@ -136,17 +144,63 @@ export const App: React.FC = () => {
   }, [isChatOpen]);
 
   const handleWebSocketMessage = useCallback((msg: WebSocketEventMessage) => {
-    // 1. Audio telemetry events from backend
-    if (msg.type === "AUDIO_LEVEL") return;
+    // 1. Audio telemetry & voice lifecycle events from backend
+    if (msg.type === "AUDIO_LEVEL") {
+      if ((msg.source || "MIC") === "MIC" && typeof msg.is_speech === "boolean") {
+        setSpeechDetected(Boolean(msg.is_speech));
+      }
+      return;
+    }
 
     if (msg.type === "SESSION_STATE_CHANGED") {
-      const st = msg.state || msg.data?.state || "IDLE";
+      const msgStateStr = msg.state ? String(msg.state) : "";
+      const candidate = msg.data?.state || (msgStateStr && msgStateStr !== "SESSION_STATE_CHANGED" ? msgStateStr : undefined);
+      const st = String(candidate || "IDLE");
       setVoiceSessionState(st);
+      if (st === "IDLE" || st === "SPEAKING" || st === "ACTIVE_LISTENING" || st === "WAITING_FOR_USER") {
+        setIsConvModelPreparing(false);
+      }
+      if (st !== "ACTIVE_LISTENING" && st !== "WAITING_FOR_USER") {
+        setSpeechDetected(false);
+      }
+      if (st === "TRANSCRIBING" || st === "PROCESSING" || st === "IDLE") {
+        setUncertainTranscript(false);
+      }
+      if (st !== "ERROR") {
+        setVoiceError(null);
+      }
       return;
     }
 
     if (msg.type === "WAKE_WORD_DETECTED" || msg.type === "WAKE_CONFIRMED") {
       setVoiceSessionState("ACTIVATING");
+      setUncertainTranscript(false);
+      setVoiceError(null);
+      return;
+    }
+
+    if (msg.type === "LOCAL_CONVERSATION_MODEL_INITIALIZING" || msg.type === "LAYA_MODEL_LOAD_STARTED") {
+      setIsConvModelPreparing(true);
+      return;
+    }
+
+    if (
+      msg.type === "LOCAL_CONVERSATION_MODEL_READY" ||
+      msg.type === "LOCAL_CONVERSATION_MODEL_FAILED" ||
+      msg.type === "LAYA_MODEL_LOAD_COMPLETED" ||
+      msg.type === "CHAT_REASONING_COMPLETED"
+    ) {
+      setIsConvModelPreparing(false);
+      return;
+    }
+
+    if (msg.type === "TRANSCRIPT_UNCERTAIN") {
+      setUncertainTranscript(true);
+      return;
+    }
+
+    if (msg.type === "VOICE_RECOVERABLE_ERROR") {
+      setVoiceError(String(msg.data?.reason || "Voice input interrupted"));
       return;
     }
 
@@ -155,7 +209,14 @@ export const App: React.FC = () => {
       const reqId = msg.request_id || msg.data?.request_id || "";
       const sr = msg.sample_rate || msg.data?.sample_rate || 24000;
       const ch = msg.channels || msg.data?.channels || 1;
-      audioPlaybackManager.onTtsStart(reqId, sr, ch);
+      const respGen = msg.response_generation ?? msg.data?.response_generation ?? null;
+      const sessId = msg.session_id || msg.data?.session_id || undefined;
+      const turnId = msg.turn_id || msg.data?.turn_id || undefined;
+      audioPlaybackManager.onTtsStart(reqId, sr, ch, {
+        sessionId: sessId,
+        turnId,
+        responseGeneration: respGen,
+      });
       return;
     }
 
@@ -171,13 +232,25 @@ export const App: React.FC = () => {
       msg.type === "VOICE_RESPONSE_INTERRUPTED"
     ) {
       const reqId = msg.request_id || msg.data?.request_id || undefined;
-      audioPlaybackManager.stopPlayback("INTERRUPTED", reqId);
+      const respGen = msg.response_generation ?? msg.data?.response_generation ?? null;
+      const sessId = msg.session_id || msg.data?.session_id || undefined;
+      const turnId = msg.turn_id || msg.data?.turn_id || undefined;
+      audioPlaybackManager.stopPlayback("INTERRUPTED", reqId, {
+        sessionId: sessId,
+        turnId,
+        responseGeneration: respGen,
+      });
+      if (msg.type === "VOICE_BARGE_IN_DETECTED") {
+        setVoiceSessionState("TRANSCRIBING");
+        setIsConvModelPreparing(false);
+      }
       return;
     }
 
     if (msg.type === "AUDIO_SESSION_READY") {
       const sessId = msg.session_id || msg.data?.session_id || "";
       audioInputManager.setSessionId(sessId);
+      audioPlaybackManager.setSessionId(sessId);
       return;
     }
 
@@ -190,30 +263,76 @@ export const App: React.FC = () => {
           setMicDeviceName(msg.mic_status.device_name);
         }
       }
+      if (msg.voice_state || msg.voice_readiness?.voice_state) {
+        setVoiceSessionState(String(msg.voice_state || msg.voice_readiness?.voice_state));
+      }
+      if (msg.voice_readiness) {
+        setVoiceReadiness(msg.voice_readiness);
+      }
       return;
     }
 
     if (msg.type === "INITIAL_SNAPSHOT") {
+      const nextRuntimeId = msg.runtime_instance_id || null;
+      const runtimeChanged =
+        nextRuntimeId !== null &&
+        runtimeInstanceIdRef.current !== null &&
+        runtimeInstanceIdRef.current !== nextRuntimeId;
+      if (nextRuntimeId) {
+        runtimeInstanceIdRef.current = nextRuntimeId;
+      }
+      if (runtimeChanged) {
+        audioPlaybackManager.resetForReconnect();
+      }
+      audioInputManager.resetForReconnect(msg.session_id || undefined);
+      if (msg.session_id) {
+        audioPlaybackManager.setSessionId(msg.session_id);
+      }
       if (msg.mic_status) {
         if (msg.mic_status.device_name) {
           setMicDeviceName(msg.mic_status.device_name);
         }
       }
+      if (msg.voice_state || msg.voice_readiness?.voice_state) {
+        setVoiceSessionState(String(msg.voice_state || msg.voice_readiness?.voice_state));
+      }
+      if (msg.voice_readiness) {
+        setVoiceReadiness(msg.voice_readiness);
+      }
       if (Array.isArray(msg.conversation) && msg.conversation.length > 0) {
         setEvents((prev) => {
           const existingIds = new Set(prev.map((e) => e.event_id).filter(Boolean));
+          const hasStartupGreeting = prev.some(
+            (e) => e.type === "SAM_RESPONSE" && e.metadata?.is_greeting
+          );
           const snapshotItems: UserEventPayload[] = [];
           for (const item of msg.conversation || []) {
             const evId = item.event_id || item.id;
+            const subType = item.sub_type || item.type || "SAM_RESPONSE";
+            const content = item.content || item.text || "";
+            const isGreetingItem =
+              Boolean(item.metadata?.is_greeting) ||
+              (subType === "SAM_RESPONSE" &&
+                snapshotItems.some((s) => s.type === "SAM_RESPONSE" && s.content.trim() === content.trim()));
+            if (isGreetingItem && hasStartupGreeting) {
+              continue;
+            }
             if (!evId || !existingIds.has(evId)) {
+              if (evId) existingIds.add(evId);
+              if (
+                subType === "SAM_RESPONSE" &&
+                snapshotItems.some((s) => s.type === "SAM_RESPONSE" && s.content.trim() === content.trim())
+              ) {
+                continue;
+              }
               snapshotItems.push({
                 event_id: evId,
                 task_id: item.task_id,
                 agent_id: item.agent_id,
                 tool_name: item.tool_name,
                 attempt_id: item.attempt_id,
-                type: item.sub_type || item.type || "SAM_RESPONSE",
-                content: item.content || item.text || "",
+                type: subType,
+                content,
                 timestamp: item.timestamp || Date.now() / 1000,
                 time_str: item.time_str || new Date().toLocaleTimeString(),
                 metadata: item.metadata || {},
@@ -234,6 +353,9 @@ export const App: React.FC = () => {
       setIsMicToggling(false);
       if (msg.device_name) {
         setMicDeviceName(msg.device_name);
+      }
+      if (typeof msg.listening === "boolean") {
+        audioInputManager.syncMutedFromBackend(!msg.listening);
       }
       return;
     }
@@ -293,13 +415,14 @@ export const App: React.FC = () => {
           return prev;
         }
 
-        // Prevent duplicate assistant responses with identical content arriving simultaneously
+        // Prevent duplicate assistant responses (including startup greeting re-emissions)
         if (userPayload.type === "SAM_RESPONSE") {
+          const isGreetingPayload = Boolean(userPayload.metadata?.is_greeting);
           const isDup = prev.some(
             (e) =>
               e.type === "SAM_RESPONSE" &&
               e.content.trim() === userPayload.content.trim() &&
-              Math.abs(e.timestamp - userPayload.timestamp) < 2
+              (isGreetingPayload || Boolean(e.metadata?.is_greeting) || Math.abs(e.timestamp - userPayload.timestamp) < 10)
           );
           if (isDup) return prev;
         }
@@ -356,9 +479,43 @@ export const App: React.FC = () => {
       checkPendingApprovals();
       setTaskRefreshTrigger((prev) => prev + 1);
     } else if (
+      msg.type === "ORCHESTRATOR_APPROVAL_INVALIDATED" ||
+      msg.type === "APPROVAL_REVOKED" ||
+      msg.type === "ORCHESTRATOR_PLAN_SUPERSEDED" ||
+      msg.type === "ORCHESTRATOR_PLAN_ACTIVATED"
+    ) {
+      const payload = (msg.data || {}) as Record<string, any>;
+      const revokedIds: string[] = Array.isArray(payload.revoked_approval_ids)
+        ? payload.revoked_approval_ids.map(String)
+        : payload.approval_id
+          ? [String(payload.approval_id)]
+          : [];
+      const supersededPlanId =
+        payload.superseded_plan_id ||
+        (msg.type === "ORCHESTRATOR_APPROVAL_INVALIDATED" ? payload.plan_id : null) ||
+        null;
+      const parentTaskId = payload.parent_task_id || msg.task_id || null;
+      const activePlanVersion =
+        typeof payload.version === "number"
+          ? payload.version
+          : typeof payload.new_plan_version === "number"
+            ? payload.new_plan_version
+            : null;
+      setPendingApprovals((prev) =>
+        reconcileApprovalsOnSupersession(prev, {
+          revokedApprovalIds: revokedIds,
+          supersededPlanId,
+          parentTaskId,
+          activePlanVersion,
+        })
+      );
+      checkPendingApprovals();
+      setTaskRefreshTrigger((prev) => prev + 1);
+    } else if (
       msg.type.startsWith("TASK_") ||
       msg.type.startsWith("TOOL_") ||
       msg.type.startsWith("PLAN") ||
+      msg.type.startsWith("ORCHESTRATOR_") ||
       msg.type.startsWith("VERIF") ||
       msg.type.startsWith("EXECUTION_") ||
       msg.type === "COMMAND_ACCEPTED" ||
@@ -400,6 +557,19 @@ export const App: React.FC = () => {
   }, []);
 
   const { status, systemState, sendMessage } = useWebSocket(handleWebSocketMessage);
+
+  // Resume capture automatically on load/refresh when mic permission is already granted
+  useEffect(() => {
+    if (
+      status === "CONNECTED" &&
+      micLifecycle === "READY" &&
+      !autoMicStartedRef.current &&
+      !audioInputManager.isListeningMuted()
+    ) {
+      autoMicStartedRef.current = true;
+      audioInputManager.startListening().catch(() => {});
+    }
+  }, [status, micLifecycle]);
 
   const handleSendPrompt = (text: string, attachments: string[]) => {
     const clientMsgId = `msg_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
@@ -558,6 +728,19 @@ export const App: React.FC = () => {
   };
 
   const { tasks: activityTasks, synchronized } = useTaskActivity(status === "CONNECTED");
+  const micOrbStatus =
+    micError || voiceError
+      ? "ERROR"
+      : micLifecycle === "PERMISSION_REQUIRED"
+      ? "PERMISSION_REQUIRED"
+      : audioInputManager.isListeningMuted()
+      ? "MUTED"
+      : micLifecycle === "LISTENING"
+      ? "LISTENING"
+      : micLifecycle === "STOPPED"
+      ? "DISABLED"
+      : undefined;
+
   const orbPresentation = useMemo(() => selectOrbPresentation({
     tasks: activityTasks, connected: status === "CONNECTED", synchronized,
     approvalTaskIds: pendingApprovals.filter(a => a.status === "PENDING").map(a => a.task_id),
@@ -567,7 +750,12 @@ export const App: React.FC = () => {
       .sort((a, b) => b.created_at - a.created_at || a.task_id.localeCompare(b.task_id))[0]?.task_id,
     listening: micLifecycle === "LISTENING" && isMicListening,
     speaking: playbackState === "PLAYING", systemState, voiceState: voiceSessionState,
-  }), [activityTasks, synchronized, status, pendingApprovals, micLifecycle, isMicListening, playbackState, systemState, voiceSessionState]);
+    micStatus: micOrbStatus,
+    modelLoading: isConvModelPreparing,
+    speechDetected,
+    voiceError: voiceError || (micError ? String(micError) : null),
+    uncertainTranscript,
+  }), [activityTasks, synchronized, status, pendingApprovals, micLifecycle, isMicListening, playbackState, systemState, voiceSessionState, micOrbStatus, isConvModelPreparing, speechDetected, voiceError, micError, uncertainTranscript]);
 
   const conversationCount = events.filter((e) =>
     ["USER_MESSAGE", "SAM_RESPONSE"].includes(e.type)
@@ -624,6 +812,27 @@ export const App: React.FC = () => {
                       ? "Connecting to SAM backend services..."
                       : micLifecycle === "PERMISSION_REQUIRED"
                       ? "Microphone access required for voice interaction. Click the mic button below to enable."
+                      : isMicListening && voiceReadiness?.wakeword_ready === false
+                      ? "Microphone listening (wakeword model initializing or unavailable)."
+                      : isMicListening && audioInputManager.getCaptureDiagnostics().isVirtualDevice
+                      ? "Virtual microphone detected — select your physical microphone in Settings."
+                      : isConvModelPreparing
+                      ? "Preparing local conversational model..."
+                      : uncertainTranscript
+                      ? "Could not clearly hear that — please repeat your request."
+                      : voiceSessionState === "ACTIVATING"
+                      ? "Wakeword detected — activating listening..."
+                      : [
+                          "ACTIVE_LISTENING",
+                          "WAITING_FOR_USER",
+                          "SPEECH_DETECTED",
+                          "TRANSCRIBING",
+                          "INPUT_READY",
+                          "PROCESSING",
+                          "SPEAKING",
+                          "INTERRUPTING",
+                        ].includes(voiceSessionState)
+                      ? "Continuous conversation active — speak naturally without repeating wakeword"
                       : isMicListening
                       ? 'Say "hey sam" or use the controls below to interact'
                       : "Microphone is muted. Click mic button to enable voice listening."}

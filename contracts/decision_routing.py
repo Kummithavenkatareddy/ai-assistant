@@ -30,6 +30,13 @@ from dataclasses import dataclass, field, asdict
 from typing import Optional, Dict, Any, List, Union
 
 
+KNOWN_APP_NAMES = frozenset({
+    "chrome", "google chrome", "browser", "spotify", "vscode", "vs code", "visual studio code",
+    "notepad", "calculator", "calc", "whatsapp", "file explorer", "explorer", "word",
+    "excel", "powerpoint", "paint", "terminal", "powershell", "cmd",
+})
+
+
 class InteractionType(str, Enum):
     """
     Canonical Layer-1 interaction types.

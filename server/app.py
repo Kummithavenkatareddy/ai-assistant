@@ -94,7 +94,7 @@ def create_app() -> FastAPI:
                     raise WebSocketDisconnect(message.get("code", 1000))
 
                 if "text" in message and message["text"] is not None:
-                    await ws_manager.handle_client_message(websocket, message["text"])
+                    await ws_manager.handle_client_text_dispatch(websocket, message["text"])
                 elif "bytes" in message and message["bytes"] is not None:
                     await ws_manager.handle_client_binary(websocket, message["bytes"])
         except WebSocketDisconnect:

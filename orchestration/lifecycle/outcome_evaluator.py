@@ -5,6 +5,7 @@ orchestration/lifecycle/outcome_evaluator.py
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -20,13 +21,58 @@ from orchestration.decision_models import (
 class OutcomeEvaluationService:
     """Cohesive parent aggregation & action outcome evaluator owned by Orchestrator."""
 
-    def __init__(self, *, get_task_store: Callable[[], Any]) -> None:
+    def __init__(
+        self,
+        *,
+        get_task_store: Callable[[], Any],
+        is_runtime_stale_fn: Optional[Callable[[], bool]] = None,
+    ) -> None:
         self._get_task_store = get_task_store
+        self._is_runtime_stale_fn = is_runtime_stale_fn
         self._retryable_task: Optional[Dict[str, Any]] = None
         self._retry_lock = threading.Lock()
+        self._timings_lock = threading.Lock()
+        self._task_timings: Dict[str, Dict[str, float]] = {}
+        self._shutdown = False
+
+    def record_task_stage(self, task_id: str, stage: str, mono_ts: Optional[float] = None) -> None:
+        """Record monotonic timestamp for a lifecycle stage (bounded LRU/FIFO map)."""
+        if not task_id or not stage:
+            return
+        ts = float(mono_ts if mono_ts is not None else time.monotonic())
+        with self._timings_lock:
+            entry = self._task_timings.get(task_id)
+            if entry is None:
+                if len(self._task_timings) >= 256:
+                    oldest = next(iter(self._task_timings))
+                    self._task_timings.pop(oldest, None)
+                entry = {}
+                self._task_timings[task_id] = entry
+            entry[stage] = ts
+
+    def mark_shutdown(self) -> None:
+        self._shutdown = True
+
+    def _is_runtime_inactive(self) -> bool:
+        return bool(
+            self._shutdown
+            or (self._is_runtime_stale_fn is not None and self._is_runtime_stale_fn())
+        )
 
     def finalize_parent(self, req: Any, graph: Any, graph_result: Any) -> Any:
         from contracts.agents.orchestration import FinalTaskOutcome, FinalTaskResult
+
+        if self._is_runtime_inactive():
+            return FinalTaskResult(
+                task_id=req.task_id,
+                session_id=req.session_id,
+                conversation_id=req.conversation_id,
+                goal=req.goal,
+                outcome=FinalTaskOutcome.CANCELLED,
+                summary="Skipped finalization due to runtime shutdown or superseded generation.",
+                completed_steps=[],
+                failed_steps=[],
+            )
 
         store = self._get_task_store()
         results = graph_result.task_results
@@ -76,6 +122,35 @@ class OutcomeEvaluationService:
                     step_summaries.append(msg)
         summary_text = " ".join(step_summaries) if step_summaries else f"Task outcome: {outcome.value}"
 
+        current = store.get_canonical_task(req.task_id)
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        with self._timings_lock:
+            timings = dict(self._task_timings.get(req.task_id) or {})
+
+        started_wall = float(getattr(current, "created_at", 0.0) or 0.0) if current is not None else 0.0
+        if started_wall <= 0.0:
+            started_wall = float((getattr(req, "metadata", None) or {}).get("_submitted_wall_at") or now_wall)
+        started_at_utc = datetime.fromtimestamp(started_wall, tz=timezone.utc).isoformat()
+        completed_at_utc = datetime.fromtimestamp(now_wall, tz=timezone.utc).isoformat()
+
+        submitted_mono = timings.get("submitted_mono") or (getattr(req, "metadata", None) or {}).get("_submitted_mono")
+        if isinstance(submitted_mono, (int, float)):
+            total_dur_s = max(0.0, float(now_mono - float(submitted_mono)))
+        else:
+            total_dur_s = max(0.0, float(now_wall - started_wall))
+
+        plan_start = timings.get("planning_started_mono")
+        plan_end = timings.get("planning_completed_mono")
+        sched_mono = timings.get("scheduled_mono")
+        stage_timings_ms: Dict[str, float] = {"total_ms": round(total_dur_s * 1000.0, 2)}
+        if plan_start is not None and plan_end is not None:
+            stage_timings_ms["planning_ms"] = round(max(0.0, (plan_end - plan_start) * 1000.0), 2)
+        if isinstance(submitted_mono, (int, float)) and sched_mono is not None:
+            stage_timings_ms["admission_to_schedule_ms"] = round(max(0.0, (sched_mono - float(submitted_mono)) * 1000.0), 2)
+        if sched_mono is not None:
+            stage_timings_ms["execution_and_verification_ms"] = round(max(0.0, (now_mono - sched_mono) * 1000.0), 2)
+
         final = FinalTaskResult(
             task_id=req.task_id,
             session_id=req.session_id,
@@ -86,9 +161,54 @@ class OutcomeEvaluationService:
             completed_steps=verified,
             failed_steps=failed,
             verified_artifacts=collected_artifacts,
+            started_at_utc=started_at_utc,
+            completed_at_utc=completed_at_utc,
+            duration_seconds=round(total_dur_s, 4),
+            metadata={"stage_timings_ms": stage_timings_ms},
         )
-
-        current = store.get_canonical_task(req.task_id)
+        graph_plan_id = str(getattr(graph, "graph_id", "") or "")
+        if current is not None:
+            # Stale-plan / live-modification CAS guard: never allow an obsolete
+            # or fenced graph callback to mutate a newer plan version or settling parent.
+            if getattr(current, "modification_pending", False):
+                return FinalTaskResult(
+                    task_id=req.task_id,
+                    session_id=req.session_id,
+                    conversation_id=req.conversation_id,
+                    goal=current.goal or req.goal,
+                    outcome=FinalTaskOutcome.CANCELLED,
+                    summary="Skipped stale graph finalization while modification is pending.",
+                    completed_steps=verified,
+                    failed_steps=failed,
+                )
+            active_pid = str(getattr(current, "active_plan_id", "") or "")
+            if active_pid and graph_plan_id and graph_plan_id != active_pid:
+                return FinalTaskResult(
+                    task_id=req.task_id,
+                    session_id=req.session_id,
+                    conversation_id=req.conversation_id,
+                    goal=current.goal or req.goal,
+                    outcome=FinalTaskOutcome.CANCELLED,
+                    summary=f"Skipped stale finalization for superseded plan '{graph_plan_id}' (active='{active_pid}').",
+                    completed_steps=verified,
+                    failed_steps=failed,
+                )
+            if graph_plan_id and hasattr(store, "get_task_plan_by_id"):
+                try:
+                    p_rec = store.get_task_plan_by_id(graph_plan_id)
+                    if p_rec and str(p_rec.get("status", "")).upper() in ("FENCED", "SUPERSEDED", "CANCELLED"):
+                        return FinalTaskResult(
+                            task_id=req.task_id,
+                            session_id=req.session_id,
+                            conversation_id=req.conversation_id,
+                            goal=current.goal or req.goal,
+                            outcome=FinalTaskOutcome.CANCELLED,
+                            summary=f"Skipped stale finalization for {p_rec.get('status')} plan '{graph_plan_id}'.",
+                            completed_steps=verified,
+                            failed_steps=failed,
+                        )
+                except Exception:
+                    pass
         if current and current.status == "CANCELLED":
             return FinalTaskResult(
                 task_id=req.task_id,
@@ -127,6 +247,8 @@ class OutcomeEvaluationService:
             }
             sequence = store.persist_lifecycle_event(req.task_id, "PARENT_FINALIZED", payload)
             emit_event("ORCHESTRATOR_TASK_FINALIZED", {**payload, "sequence": sequence})
+            with self._timings_lock:
+                self._task_timings.pop(req.task_id, None)
         return final
 
     def record_retryable_task(

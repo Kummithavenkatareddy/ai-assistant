@@ -118,9 +118,23 @@ class SamWakeWordEngine(WakeWordEngine):
             config = settings.get("wake_words", {})
             
         self.config = config
-        from services.audio.audio_utils import AudioDeviceManager
+        from services.audio.audio_utils import AudioDeviceManager, AudioInputDevice
         if audio_device is None:
-            self.audio_device = AudioDeviceManager.get_input_device(caller="SamWakeWordEngine", purpose="wake_detection")
+            try:
+                from services.audio.audio_input_runtime import get_audio_input_runtime
+                air_mode = get_audio_input_runtime().mode
+            except Exception:
+                air_mode = "CLIENT_INGRESS"
+            if air_mode == "CLIENT_INGRESS":
+                self.audio_device = AudioInputDevice(
+                    name="Frontend Microphone (Client Ingress)",
+                    hostapi="ClientIngress",
+                    device_index=-1,
+                    samplerate=16000,
+                    channels=1,
+                )
+            else:
+                self.audio_device = AudioDeviceManager.get_input_device(caller="SamWakeWordEngine", purpose="wake_detection")
         else:
             self.audio_device = audio_device
 

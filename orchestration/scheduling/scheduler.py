@@ -4,6 +4,7 @@ Orchestrates dependency-aware, resource-arbitrated, parallel task execution.
 """
 
 from __future__ import annotations
+from collections import OrderedDict
 import threading
 import time
 import uuid
@@ -82,6 +83,9 @@ class DeterministicScheduler(IScheduler):
         execution_agent: Optional[ExecutionAgent] = None,
         verifier_agent: Optional[VerifierAgent] = None,
         task_store: Optional[Any] = None,
+        max_retained_terminal_graphs: int = 16,
+        max_retired_graph_results: int = 64,
+        max_retired_graph_ids: int = 1024,
     ) -> None:
         self.tool_calling_layer = tool_calling_layer or ToolCallingLayer(create_default_tool_registry_via_factory())
         self.resource_manager = resource_manager or ResourceManager.get_instance()
@@ -90,6 +94,9 @@ class DeterministicScheduler(IScheduler):
         self._task_store = task_store
         self.max_workers = max_workers
         self.event_sink = event_sink
+        self._max_retained_terminal_graphs = max(0, int(max_retained_terminal_graphs))
+        self._max_retired_graph_results = max(1, int(max_retired_graph_results))
+        self._max_retired_graph_ids = max(16, int(max_retired_graph_ids))
 
         self._lock = threading.RLock()
         self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="sam-worker")
@@ -114,6 +121,158 @@ class DeterministicScheduler(IScheduler):
         }
         self._shutdown = False
         self._completion_callbacks: Dict[str, Callable] = {}
+        self._fenced_parents: Set[str] = set()
+        self._fenced_graph_ids: Set[str] = set()
+
+        # Phase 9F (GAP-15 / WP3 / WP4): bounded terminal-graph retention & settlement waiters
+        self._terminal_graph_order: OrderedDict[str, float] = OrderedDict()
+        self._retired_graph_results: OrderedDict[str, GraphExecutionResult] = OrderedDict()
+        self._retired_graph_ids: OrderedDict[str, float] = OrderedDict()
+        self._settlement_waiters: Dict[str, Set[threading.Event]] = {}
+        self._test_barrier_hook: Optional[Callable[[str, Dict[str, Any]], None]] = None
+
+    def set_test_barrier_hook(self, hook: Optional[Callable[[str, Dict[str, Any]], None]]) -> None:
+        """Optional test-only deterministic synchronization barrier callback `(stage, info)`."""
+        self._test_barrier_hook = hook
+
+    def _fire_barrier(self, stage: str, info: Optional[Dict[str, Any]] = None) -> None:
+        hook = self._test_barrier_hook
+        if callable(hook):
+            hook(stage, dict(info or {}))
+
+    def register_settlement_waiter(self, parent_task_id: str, event: threading.Event) -> None:
+        """Registers an event notified whenever an in-flight worker for parent_task_id finishes."""
+        if not parent_task_id or event is None:
+            return
+        with self._lock:
+            self._settlement_waiters.setdefault(parent_task_id, set()).add(event)
+            if not self.has_in_flight_for_parent(parent_task_id):
+                event.set()
+
+    def unregister_settlement_waiter(self, parent_task_id: str, event: threading.Event) -> None:
+        with self._lock:
+            bucket = self._settlement_waiters.get(parent_task_id)
+            if bucket:
+                bucket.discard(event)
+                if not bucket:
+                    self._settlement_waiters.pop(parent_task_id, None)
+
+    def _notify_settlement_waiters(self, parent_task_id: Optional[str]) -> None:
+        if not parent_task_id:
+            return
+        with self._lock:
+            waiters = list(self._settlement_waiters.get(parent_task_id, ()))
+        for ev in waiters:
+            ev.set()
+
+    def _is_step_plan_eligible(self, task: Task) -> Tuple[bool, str]:
+        """Verifies in-memory and durable SQLite plan eligibility before dispatch/execution."""
+        pid = getattr(task, "parent_task_id", None)
+        identity = task.input_context if isinstance(task.input_context, dict) else {}
+        gid = self._task_to_graph.get(task.task_id, "") or str(identity.get("plan_id") or "")
+        pver = identity.get("plan_version")
+        if pid and pid in self._fenced_parents:
+            return False, "PARENT_MODIFICATION_FENCED"
+        if gid and gid in self._fenced_graph_ids:
+            return False, f"GRAPH_FENCED:{gid}"
+        if pid:
+            try:
+                store = self._get_task_store()
+                checker = getattr(store, "is_plan_eligible", None)
+                if callable(checker):
+                    res = checker(pid, plan_id=str(identity.get("plan_id") or gid or "") or None, plan_version=pver)
+                    if isinstance(res, tuple) and len(res) >= 2 and res[0] is False:
+                        return False, str(res[1])
+            except Exception:
+                pass
+        return True, "ELIGIBLE"
+
+    def clear_parent_fence(self, parent_task_id: str) -> None:
+        """Clears in-memory parent fence after replacement plan activation and sweeps settled prior graphs."""
+        with self._lock:
+            self._fenced_parents.discard(parent_task_id)
+            self._sweep_retired_graphs_locked(keep_recent=self._max_retained_terminal_graphs)
+
+    def fence_parent_plan(
+        self,
+        parent_task_id: str,
+        plan_id: Optional[str] = None,
+        reason: str = "Plan superseded by task modification",
+    ) -> Dict[str, Any]:
+        """Fences old plan dispatch, cancels unclaimed steps, signals in-flight work, and preserves completed/unknown."""
+        cancelled_unclaimed: List[str] = []
+        in_flight_signalled: List[str] = []
+        completed_steps: List[str] = []
+        uncertain_steps: List[str] = []
+        waiting_approval_steps: List[str] = []
+        touched_graphs: Set[str] = set()
+
+        with self._lock:
+            if parent_task_id:
+                self._fenced_parents.add(parent_task_id)
+            if plan_id:
+                self._fenced_graph_ids.add(plan_id)
+
+            matching = [
+                t for t in self._tasks.values()
+                if (t.parent_task_id == parent_task_id or t.task_id == parent_task_id)
+                and (not plan_id or self._task_to_graph.get(t.task_id) == plan_id or (isinstance(t.input_context, dict) and t.input_context.get("plan_id") == plan_id))
+            ]
+            for task in matching:
+                tid = task.task_id
+                gid = self._task_to_graph.get(tid)
+                if gid:
+                    touched_graphs.add(gid)
+                    self._fenced_graph_ids.add(gid)
+                    # Detach obsolete graph finalization callback so old graph unwind never finalizes parent.
+                    self._completion_callbacks.pop(gid, None)
+
+                if task.status == TaskStatus.COMPLETED:
+                    completed_steps.append(tid)
+                    continue
+                if task.status == TaskStatus.OUTCOME_UNKNOWN:
+                    uncertain_steps.append(tid)
+                    continue
+                if task.is_terminal:
+                    continue
+
+                if tid in self._task_cancellations:
+                    self._task_cancellations[tid].cancel(reason)
+                elif task.cancellation_token is not None:
+                    task.cancellation_token.cancel(reason)
+
+                if tid in self._in_flight_tasks or task.status in (TaskStatus.EXECUTING, TaskStatus.VERIFYING):
+                    in_flight_signalled.append(tid)
+                else:
+                    if task.status == TaskStatus.WAITING_FOR_CONFIRMATION:
+                        waiting_approval_steps.append(tid)
+                    task.transition_to(TaskStatus.CANCELLED, reason=reason, force=True)
+                    task.error = reason
+                    task.error_type = "SupersededPlanError"
+                    self._record_task_termination(task, ActionResult.execution_failure(
+                        action=task.tool_name or task.goal,
+                        error=reason,
+                        error_type="SupersededPlanError",
+                        task_id=tid,
+                    ))
+                    cancelled_unclaimed.append(tid)
+                    if gid:
+                        self._propagate_dependency_failure(gid, tid, "CANCELLED", reason)
+
+            for gid in touched_graphs:
+                if gid in self._graph_cancellations:
+                    self._graph_cancellations[gid].cancel(reason)
+                self._evaluate_and_dispatch(gid)
+
+        return {
+            "found": bool(matching),
+            "fenced_graphs": sorted(touched_graphs),
+            "completed_steps": completed_steps,
+            "uncertain_steps": uncertain_steps,
+            "cancelled_unclaimed": cancelled_unclaimed,
+            "waiting_approval_steps": waiting_approval_steps,
+            "in_flight_signalled": in_flight_signalled,
+        }
 
     def _get_task_store(self):
         if self._task_store is not None:
@@ -175,25 +334,59 @@ class DeterministicScheduler(IScheduler):
                 store = self._get_task_store()
                 parent_ids = {t.parent_task_id for t in graph.get_all_tasks() if getattr(t, "parent_task_id", None)}
                 for pid in parent_ids:
+                    if pid in self._fenced_parents:
+                        return ScheduleResult(
+                            graph_id=graph_id,
+                            status="REJECTED",
+                            accepted=False,
+                            error=f"Parent task '{pid}' is currently fenced for plan modification.",
+                        )
                     pstate = store.get_canonical_task(pid)
-                    if pstate and pstate.status in ("CANCELLED", "FAILED", "COMPLETED", "EXPIRED", "PARTIALLY_COMPLETED"):
+                    if pstate and pstate.status in ("CANCELLED", "FAILED", "COMPLETED", "EXPIRED", "PARTIALLY_COMPLETED", "OUTCOME_UNKNOWN"):
                         return ScheduleResult(
                             graph_id=graph_id,
                             status="REJECTED",
                             accepted=False,
                             error=f"Parent task '{pid}' is already {pstate.status}.",
                         )
+                    checker = getattr(store, "is_plan_eligible", None)
+                    first_ctx = next((t.input_context for t in graph.get_all_tasks() if isinstance(getattr(t, "input_context", None), dict) and t.parent_task_id == pid), {})
+                    if callable(checker) and first_ctx.get("plan_id"):
+                        elig = checker(pid, plan_id=str(first_ctx.get("plan_id")), plan_version=first_ctx.get("plan_version"))
+                        if isinstance(elig, tuple) and len(elig) >= 2 and elig[0] is False:
+                            return ScheduleResult(
+                                graph_id=graph_id,
+                                status="REJECTED",
+                                accepted=False,
+                                error=f"Plan '{first_ctx.get('plan_id')}' rejected at graph admission: {elig[1]}",
+                            )
             except Exception as pid_err:
                 logger.debug(f"[DeterministicScheduler] Parent guard check note: {pid_err}")
 
-            # Never replace live or completed execution state on resubmission.
-            # Task IDs are global keys in this scheduler, including across graphs.
-            if graph_id in self._graphs or any(
-                task.task_id in self._tasks for task in graph.get_all_tasks()
+            # Never replace live or retired execution state on resubmission.
+            # Task IDs and retired graph IDs (even after LRU tombstone eviction) must not regain dispatch authority.
+            plan_inactive = False
+            try:
+                get_plan_fn = getattr(store, "get_task_plan_by_id", None)
+                if callable(get_plan_fn):
+                    plan_row = get_plan_fn(graph_id)
+                    if isinstance(plan_row, dict) and (
+                        not bool(plan_row.get("is_active", False))
+                        or str(plan_row.get("status") or "").upper()
+                        in ("FENCED", "SUPERSEDED", "COMPLETED", "FAILED", "CANCELLED")
+                    ):
+                        plan_inactive = True
+            except Exception:
+                pass
+            if (
+                plan_inactive
+                or graph_id in self._graphs
+                or graph_id in self._retired_graph_ids
+                or any(task.task_id in self._tasks for task in graph.get_all_tasks())
             ):
                 return ScheduleResult(
                     graph_id=graph_id, status="REJECTED", accepted=False,
-                    error="Graph or task ID has already been submitted.",
+                    error="Graph or task ID has already been submitted, superseded, or retired.",
                 )
             self._graphs[graph_id] = graph
             if on_complete is not None:
@@ -262,10 +455,115 @@ class DeterministicScheduler(IScheduler):
             event.wait(timeout=2.0)
 
         with self._lock:
-            res = self._graph_results[graph.graph_id]
+            res = self._graph_results.get(graph.graph_id) or self._retired_graph_results.get(graph.graph_id)
+            if res is None:
+                res = GraphExecutionResult(graph_id=graph.graph_id, status="TIMEOUT" if not completed else "UNKNOWN")
             if not completed and res.status == "RUNNING":
                 res.status = "TIMEOUT"
             return res
+
+    def get_graph_result(self, graph_id: str) -> Optional[GraphExecutionResult]:
+        """Returns active or bounded historical GraphExecutionResult for graph_id."""
+        with self._lock:
+            return self._graph_results.get(graph_id) or self._retired_graph_results.get(graph_id)
+
+    def _can_retire_graph_locked(self, graph_id: str) -> bool:
+        if graph_id not in self._graphs or graph_id not in self._graph_results:
+            return False
+        g_res = self._graph_results[graph_id]
+        if g_res.completed_at is None:
+            return False
+        if self._completion_callbacks.get(graph_id) is not None:
+            return False
+        task_ids = self._graph_to_tasks.get(graph_id, set())
+        for tid in task_ids:
+            if tid in self._in_flight_tasks or tid in self._active_futures:
+                return False
+            t = self._tasks.get(tid)
+            if t is None:
+                continue
+            if not t.is_terminal or t.status in (TaskStatus.OUTCOME_UNKNOWN, TaskStatus.WAITING_FOR_CONFIRMATION):
+                return False
+            pid = getattr(t, "parent_task_id", None)
+            if pid and pid in self._fenced_parents:
+                return False
+        return True
+
+    def _retire_graph_locked(self, graph_id: str) -> bool:
+        if not self._can_retire_graph_locked(graph_id):
+            return False
+        g_res = self._graph_results.pop(graph_id, None)
+        if g_res is not None:
+            self._retired_graph_results[graph_id] = g_res
+            self._retired_graph_results.move_to_end(graph_id)
+            while len(self._retired_graph_results) > self._max_retired_graph_results:
+                self._retired_graph_results.popitem(last=False)
+
+        self._retired_graph_ids[graph_id] = time.time()
+        self._retired_graph_ids.move_to_end(graph_id)
+        while len(self._retired_graph_ids) > self._max_retired_graph_ids:
+            self._retired_graph_ids.popitem(last=False)
+
+        self._graphs.pop(graph_id, None)
+        self._graph_events.pop(graph_id, None)
+        self._graph_cancellations.pop(graph_id, None)
+        self._completion_callbacks.pop(graph_id, None)
+        self._fenced_graph_ids.discard(graph_id)
+        self._terminal_graph_order.pop(graph_id, None)
+
+        task_ids = self._graph_to_tasks.pop(graph_id, set())
+        for tid in task_ids:
+            self._tasks.pop(tid, None)
+            if self._task_to_graph.get(tid) == graph_id:
+                self._task_to_graph.pop(tid, None)
+            self._task_cancellations.pop(tid, None)
+            self._active_futures.pop(tid, None)
+        return True
+
+    def _sweep_retired_graphs_locked(self, *, keep_recent: Optional[int] = None) -> int:
+        cap = self._max_retained_terminal_graphs if keep_recent is None else max(0, int(keep_recent))
+        retired = 0
+        candidates = list(self._terminal_graph_order.keys())
+        while len(candidates) > cap:
+            oldest_gid = candidates.pop(0)
+            if self._retire_graph_locked(oldest_gid):
+                retired += 1
+            elif oldest_gid not in self._graphs:
+                self._terminal_graph_order.pop(oldest_gid, None)
+        return retired
+
+    def retire_graph(self, graph_id: str) -> bool:
+        """Explicitly retires a single settled terminal graph if all safety conditions hold."""
+        with self._lock:
+            return self._retire_graph_locked(graph_id)
+
+    def sweep_retired_graphs(self, *, keep_recent: int = 0) -> int:
+        """Retires settled terminal graphs beyond ``keep_recent`` while preserving active/unresolved work."""
+        with self._lock:
+            return self._sweep_retired_graphs_locked(keep_recent=keep_recent)
+
+    def get_retention_stats(self) -> Dict[str, int]:
+        """Returns exact counts of all mutable scheduler collections for diagnostics & benchmarks."""
+        with self._lock:
+            return {
+                "graphs": len(self._graphs),
+                "tasks": len(self._tasks),
+                "graph_to_tasks": len(self._graph_to_tasks),
+                "task_to_graph": len(self._task_to_graph),
+                "graph_cancellations": len(self._graph_cancellations),
+                "task_cancellations": len(self._task_cancellations),
+                "graph_events": len(self._graph_events),
+                "graph_results": len(self._graph_results),
+                "active_futures": len(self._active_futures),
+                "in_flight_tasks": len(self._in_flight_tasks),
+                "completion_callbacks": len(self._completion_callbacks),
+                "fenced_parents": len(self._fenced_parents),
+                "fenced_graph_ids": len(self._fenced_graph_ids),
+                "terminal_graph_order": len(self._terminal_graph_order),
+                "retired_graph_results": len(self._retired_graph_results),
+                "retired_graph_ids": len(self._retired_graph_ids),
+                "settlement_waiters": sum(len(v) for v in self._settlement_waiters.values()),
+            }
 
     def execute_task(
         self,
@@ -307,6 +605,10 @@ class DeterministicScheduler(IScheduler):
                     pass
 
             if task.status == TaskStatus.WAITING_FOR_CONFIRMATION:
+                ok_elig, elig_reason = self._is_step_plan_eligible(task)
+                if not ok_elig:
+                    logger.warning(f"[DeterministicScheduler] Refusing confirm_task for fenced/stale step '{task_id}': {elig_reason}")
+                    return False
                 task.confirmation_state = "CONFIRMED"
                 if approval_id:
                     task.execution_context["approved_approval_id"] = approval_id
@@ -553,6 +855,10 @@ class DeterministicScheduler(IScheduler):
             self._shutdown = True
             for cts in self._graph_cancellations.values():
                 cts.cancel("Scheduler shutting down")
+            all_waiters = [ev for bucket in self._settlement_waiters.values() for ev in bucket]
+            self._settlement_waiters.clear()
+        for ev in all_waiters:
+            ev.set()
         self._executor.shutdown(wait=wait)
 
     # -----------------------------------------------------------------------
@@ -594,6 +900,30 @@ class DeterministicScheduler(IScheduler):
                             "approval_id": task.execution_context.get("pending_approval_id"),
                         })
                     self._sync_parent_after_step_change(graph_id)
+                    continue
+
+                # 1.5 Check durable/in-memory plan eligibility (Phase 9E dispatch fencing)
+                if getattr(task, "parent_task_id", None):
+                    self._fire_barrier(
+                        "initial_eligibility",
+                        {
+                            "task_id": task.task_id,
+                            "parent_task_id": task.parent_task_id,
+                            "graph_id": graph_id,
+                        },
+                    )
+                ok_elig, elig_reason = self._is_step_plan_eligible(task)
+                if not ok_elig:
+                    task.transition_to(TaskStatus.CANCELLED, reason=f"Fenced before dispatch ({elig_reason})", force=True)
+                    task.error = f"Plan fenced before dispatch: {elig_reason}"
+                    task.error_type = "SupersededPlanError"
+                    self._record_task_termination(task, ActionResult.execution_failure(
+                        action=task.tool_name or task.goal,
+                        error=task.error,
+                        error_type="SupersededPlanError",
+                        task_id=task.task_id,
+                    ))
+                    self._propagate_dependency_failure(graph_id, task.task_id, "CANCELLED", task.error)
                     continue
 
                 # 2. Check Cancellation
@@ -705,12 +1035,27 @@ class DeterministicScheduler(IScheduler):
                 dispatch_seq = int(task.execution_context.get("_dispatch_seq", 0)) + 1
                 task.execution_context["_dispatch_seq"] = dispatch_seq
                 dispatch_attempt_id = f"exec_{task_id}_{dispatch_seq}_{uuid.uuid4().hex[:6]}"
+                identity_ctx = task.input_context if isinstance(task.input_context, dict) else {}
+                if task.parent_task_id:
+                    self._fire_barrier(
+                        "dispatch_claim",
+                        {
+                            "task_id": task_id,
+                            "parent_task_id": task.parent_task_id,
+                            "step_id": step_id,
+                            "plan_id": str(identity_ctx.get("plan_id") or graph_id or ""),
+                            "plan_version": identity_ctx.get("plan_version"),
+                        },
+                    )
                 dispatch_claim = store.claim_dispatch(
                     task_id=task_id,
                     step_id=step_id,
                     attempt_id=dispatch_attempt_id,
                     worker_id=worker_id,
                     lease_duration=max(60.0, (task.timeout or 30.0) * 2),
+                    parent_task_id=task.parent_task_id,
+                    plan_id=str(identity_ctx.get("plan_id") or graph_id or "") or None,
+                    plan_version=identity_ctx.get("plan_version"),
                 )
                 if dispatch_claim is None:
                     logger.warning(f"[DeterministicScheduler] Step {task_id}:{step_id} already claimed by an active worker. Skipping duplicate dispatch.")
@@ -858,6 +1203,11 @@ class DeterministicScheduler(IScheduler):
                             elif parent_state.status in ("CANCELLED", "FAILED", "COMPLETED", "EXPIRED", "PARTIALLY_COMPLETED"):
                                 identity_ok = False
                                 identity_err = f"Parent task '{task.parent_task_id}' is already {parent_state.status}"
+                        if identity_ok and task.parent_task_id:
+                            ok_elig, elig_reason = self._is_step_plan_eligible(task)
+                            if not ok_elig:
+                                identity_ok = False
+                                identity_err = f"Plan fenced or superseded before execution: {elig_reason}"
                         if identity_ok and latest_plan is not None:
                             if str(identity.get("plan_id")) != str(latest_plan.get("plan_id")) or str(identity.get("plan_version")) != str(latest_plan.get("version")):
                                 identity_ok = False
@@ -1060,6 +1410,8 @@ class DeterministicScheduler(IScheduler):
             with self._lock:
                 self._in_flight_tasks.discard(task_id)
                 self._active_futures.pop(task_id, None)
+            if task.parent_task_id and not self.has_in_flight_for_parent(task.parent_task_id):
+                self._notify_settlement_waiters(task.parent_task_id)
 
             if graph_id:
                 self._evaluate_and_dispatch(graph_id)
@@ -1262,7 +1614,8 @@ class DeterministicScheduler(IScheduler):
         report = StepExecutionReport.from_action_result(result, task.task_id, task.step_id, task.attempt_id)
         request = VerificationRequest(
             task_id=task.task_id, step_id=task.step_id, attempt_id=task.attempt_id,
-            plan_id=identity["plan_id"], plan_version=identity["plan_version"],
+            plan_id=str(identity["plan_id"]),
+            plan_version=str(identity["plan_version"]),
             tool_name=task.tool_name, execution_report=report, original_objective=task.goal,
             domain=task.tool_name.split(".")[0],
             metadata={"parameters": task.tool_arguments, "parent_task_id": task.parent_task_id},
@@ -1446,11 +1799,13 @@ class DeterministicScheduler(IScheduler):
             graph = self._graphs.get(graph_id)
             if not graph:
                 return
+            if graph_id in self._fenced_graph_ids:
+                return
             graph_task_ids = self._graph_to_tasks.get(graph_id, set())
             tasks = [self._tasks[tid] for tid in graph_task_ids if tid in self._tasks]
             if not tasks:
                 return
-            parent_ids = {t.parent_task_id for t in tasks if getattr(t, "parent_task_id", None)}
+            parent_ids = {t.parent_task_id for t in tasks if getattr(t, "parent_task_id", None) and t.parent_task_id not in self._fenced_parents}
             if not parent_ids:
                 return
 
@@ -1618,6 +1973,13 @@ class DeterministicScheduler(IScheduler):
                     event = self._graph_events.get(graph_id)
                     if event and not event.is_set():
                         event.set()
+                    if not any(
+                        t.status in (TaskStatus.OUTCOME_UNKNOWN, TaskStatus.WAITING_FOR_CONFIRMATION)
+                        for t in tasks
+                    ):
+                        self._terminal_graph_order[graph_id] = g_res.completed_at
+                        self._terminal_graph_order.move_to_end(graph_id)
+                        self._sweep_retired_graphs_locked(keep_recent=self._max_retained_terminal_graphs)
 
     def _emit_event(
         self,

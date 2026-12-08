@@ -155,10 +155,10 @@ class LocalVoicePipeline(VoicePipeline):
             logger.info("[LocalVoicePipeline] Stopped.")
 
     def interrupt(self) -> None:
-        """Interrupts local TTS output immediately."""
+        """Interrupts local TTS output immediately without re-entering speak.interrupt_speech."""
         try:
-            from interaction.voice.tts import interrupt_speech
-            interrupt_speech()
+            from services.tts_service import get_tts_service
+            get_tts_service().interrupt(source="local_voice_pipeline")
         except Exception as exc:
             logger.debug(f"[LocalVoicePipeline] interrupt error: {exc}")
 

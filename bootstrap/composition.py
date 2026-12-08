@@ -14,6 +14,7 @@ Supports:
 from __future__ import annotations
 
 import os
+import itertools
 import threading
 import uuid
 import weakref
@@ -91,6 +92,7 @@ class AppRuntime:
         self._started = False
         self._shutdown = False
         self._state_lock = threading.RLock()
+        self.runtime_generation: int = next(_RUNTIME_GEN_COUNTER)
 
     @property
     def is_started(self) -> bool:
@@ -116,6 +118,7 @@ class AppRuntime:
 _runtime: Optional[AppRuntime] = None
 _runtime_lock = threading.RLock()
 _ACTIVE_RUNTIMES: "weakref.WeakSet[AppRuntime]" = weakref.WeakSet()
+_RUNTIME_GEN_COUNTER = itertools.count(1)
 
 
 def has_other_active_runtime_for_db(runtime: Optional[AppRuntime], db_path: str) -> bool:
@@ -160,12 +163,33 @@ def reset_runtime() -> None:
     set_runtime(None)
 
 
+def _current_runtime_status() -> tuple[int, bool]:
+    """Return active global runtime generation and shutdown status for decoupled subscribers."""
+    rt = get_runtime()
+    if rt is None:
+        return (0, False)
+    return (int(getattr(rt, "runtime_generation", 0) or 0), bool(getattr(rt, "is_shutdown", False)))
+
+
+try:
+    from interaction.voice.session import register_runtime_status_resolver as _register_voice_runtime_resolver
+    _register_voice_runtime_resolver(_current_runtime_status)
+except Exception:
+    pass
+
+
 def _cleanup_partial_build(
     scheduler: Optional[DeterministicScheduler],
     agent_runner: Optional[Any] = None,
     event_bus: Optional[EventBus] = None,
+    orchestrator: Optional[Orchestrator] = None,
 ) -> None:
     """Ensures partially constructed worker pools, runners, and subscriptions are stopped on failure."""
+    if orchestrator is not None:
+        try:
+            orchestrator.shutdown(wait=False)
+        except Exception as exc:
+            logger.debug(f"[Bootstrap] Partial orchestrator cleanup notice: {exc}")
     if scheduler is not None:
         try:
             scheduler.shutdown(wait=False)
@@ -211,6 +235,7 @@ def build_runtime(
     """
     runtime_id = f"rt_{uuid.uuid4().hex[:10]}"
     scheduler: Optional[DeterministicScheduler] = None
+    orchestrator: Optional[Orchestrator] = None
     agent_runner: Optional[Any] = None
     event_bus: Optional[EventBus] = EventBus()
 
@@ -289,7 +314,7 @@ def build_runtime(
                 tool_calling_layer = scheduler.tool_calling_layer
                 tool_registry = tool_calling_layer.registry
                 approval_manager.set_tool_defaults_resolver(build_tool_defaults_resolver(tool_registry))
-                main_agent = MainAgent(call_runner=agent_runner)
+                main_agent = MainAgent(task_store=task_store, call_runner=agent_runner)
                 planner_agent = existing_orch.get_planner_agent() if getattr(existing_orch, "_planner_agent", None) else PydanticAIPlannerAgent(tool_registry=tool_registry, call_runner=agent_runner)
                 execution_agent = getattr(scheduler, "execution_agent", None) or ExecutionAgent(registry=tool_registry, calling_layer=tool_calling_layer, call_runner=agent_runner)
                 verifier_agent = getattr(scheduler, "verifier_agent", None) or VerifierAgent()
@@ -307,7 +332,7 @@ def build_runtime(
                 )
 
                 # 5. Four Canonical General-Purpose Agents (owned explicitly by runtime)
-                main_agent = MainAgent(call_runner=agent_runner)
+                main_agent = MainAgent(task_store=task_store, call_runner=agent_runner)
                 planner_agent = PydanticAIPlannerAgent(tool_registry=tool_registry, call_runner=agent_runner)
                 execution_agent = ExecutionAgent(registry=tool_registry, calling_layer=tool_calling_layer, call_runner=agent_runner)
                 verifier_agent = VerifierAgent()
@@ -364,6 +389,20 @@ def build_runtime(
                 event_bus=event_bus,
             )
             _ACTIVE_RUNTIMES.add(runtime)
+            if hasattr(orchestrator, "bind_runtime_generation"):
+                def _is_runtime_active(rt: AppRuntime = runtime) -> bool:
+                    if rt.is_shutdown:
+                        return False
+                    if not rt.isolated:
+                        cur = get_runtime()
+                        if cur is not None and cur is not rt:
+                            return False
+                    return True
+
+                orchestrator.bind_runtime_generation(
+                    runtime.runtime_generation,
+                    active_check=_is_runtime_active,
+                )
 
             if not isolated:
                 # Publish global compatibility bindings only after ALL components succeed
@@ -389,5 +428,10 @@ def build_runtime(
             return runtime
 
         except Exception:
-            _cleanup_partial_build(scheduler, agent_runner=agent_runner, event_bus=event_bus)
+            _cleanup_partial_build(
+                scheduler,
+                agent_runner=agent_runner,
+                event_bus=event_bus,
+                orchestrator=orchestrator,
+            )
             raise

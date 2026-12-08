@@ -13,7 +13,7 @@ Invariants:
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from contracts.decision_routing import InteractionDecision, InteractionType
@@ -26,6 +26,7 @@ class IntentType(str, Enum):
     TASK_CONTROL = "TASK_CONTROL"
     TASK_MODIFICATION = "TASK_MODIFICATION"
     CLARIFICATION_REQUIRED = "CLARIFICATION_REQUIRED"
+    MEMORY_OPERATION = "MEMORY_OPERATION"
     IGNORE = "IGNORE"
 
 
@@ -36,6 +37,7 @@ INTENT_TO_INTERACTION_TYPE_MAP: Dict[IntentType, InteractionType] = {
     IntentType.TASK_CONTROL: InteractionType.TASK_CONTROL,
     IntentType.TASK_MODIFICATION: InteractionType.TASK,
     IntentType.CLARIFICATION_REQUIRED: InteractionType.CLARIFICATION,
+    IntentType.MEMORY_OPERATION: InteractionType.CHAT,
     IntentType.IGNORE: InteractionType.IGNORE,
 }
 
@@ -46,6 +48,31 @@ INTERACTION_TO_INTENT_TYPE_MAP: Dict[InteractionType, IntentType] = {
     InteractionType.CLARIFICATION: IntentType.CLARIFICATION_REQUIRED,
     InteractionType.IGNORE: IntentType.IGNORE,
 }
+
+
+class MemoryTargetSpec(BaseModel):
+    """Typed single target within a memory retrieval or mutation decision."""
+    operation: str = Field(default="RECALL", description="REMEMBER | UPDATE | FORGET | RECALL | CLARIFY")
+    slot: str = Field(default="", description="Normalized canonical preference slot/category")
+    raw_slot: str = Field(default="", description="Raw category phrase from utterance before normalization")
+    value: str = Field(default="", description="Extracted preference value when applicable")
+    query: str = Field(default="", description="Search/lookup phrase for recall")
+    needs_clarification: bool = Field(default=False)
+    clarification_reason: str = Field(default="")
+
+    model_config = {"extra": "forbid", "frozen": False}
+
+
+class MemoryDecisionPayload(BaseModel):
+    """Typed memory decision supporting validated single mutations and multi-target recall."""
+    operation: str = Field(default="RECALL", description="REMEMBER | UPDATE | FORGET | RECALL | CLARIFY")
+    targets: List[MemoryTargetSpec] = Field(default_factory=list, description="Ordered, deduplicated targets (max 6)")
+    needs_clarification: bool = Field(default=False)
+    clarification_reason: str = Field(default="")
+    context_inherited: bool = Field(default=False)
+    raw_transcript: str = Field(default="", description="Verbatim original utterance preserved separately")
+
+    model_config = {"extra": "forbid", "frozen": False}
 
 
 class IntentDecisionContract(BaseModel):
@@ -70,6 +97,10 @@ class IntentDecisionContract(BaseModel):
     requires_context_resolution: bool = Field(
         default=False,
         description="Whether ambiguous references require retrieval from task or memory context"
+    )
+    memory_decision: Optional[MemoryDecisionPayload] = Field(
+        default=None,
+        description="Typed memory decision for single mutations or multi-target recall",
     )
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Diagnostic telemetry and metadata")
 
@@ -124,6 +155,8 @@ class IntentDecisionContract(BaseModel):
             meta["user_facing_clarification"] = self.user_facing_clarification
         if self.conversation_id:
             meta["conversation_id"] = self.conversation_id
+        if self.memory_decision is not None:
+            meta["memory_decision"] = self.memory_decision.model_dump(mode="json")
 
         effective_task_id = self.target_task_id or self.active_task_id
 
@@ -134,7 +167,7 @@ class IntentDecisionContract(BaseModel):
             original_text=self.original_text,
             reason=self.classification_reason or f"Classified as {self.intent_type.value}",
             session_id=self.session_id,
-            turn_id=self.metadata.get("turn_id", "default_turn"),
+            turn_id=str(self.metadata.get("turn_id") or "default_turn"),
             active_task_id=effective_task_id,
             metadata=meta,
         )
@@ -158,6 +191,8 @@ class IntentDecisionContract(BaseModel):
         req_res = meta.get("requires_context_resolution", False)
         target_tid = meta.get("target_task_id") or decision.active_task_id
         mod_details = meta.get("modification_details", {})
+        raw_mem_dec = meta.get("memory_decision")
+        mem_dec = MemoryDecisionPayload.model_validate(raw_mem_dec) if isinstance(raw_mem_dec, dict) else None
 
         return cls(
             intent_type=intent,
@@ -172,6 +207,7 @@ class IntentDecisionContract(BaseModel):
             classification_reason=decision.reason,
             user_facing_clarification=clarification,
             requires_context_resolution=req_res,
+            memory_decision=mem_dec,
             metadata=meta,
         )
 
@@ -180,6 +216,8 @@ __all__ = [
     "IntentType",
     "INTENT_TO_INTERACTION_TYPE_MAP",
     "INTERACTION_TO_INTENT_TYPE_MAP",
+    "MemoryTargetSpec",
+    "MemoryDecisionPayload",
     "IntentDecisionContract",
 ]
 

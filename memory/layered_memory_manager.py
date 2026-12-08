@@ -331,7 +331,12 @@ class LayeredMemoryManager:
     # --------------------------------------------------------------------------
 
     def store_episodic_memory(self, record: EpisodicMemoryRecord) -> bool:
-        """Stores a completed execution episode in Episodic Memory."""
+        """Stores a completed execution episode; blocks promoting failed/unverified runs as positive strategies."""
+        outcome_upper = str(record.outcome or "").strip().upper()
+        is_verified_success = outcome_upper in ("SUCCESS", "COMPLETED", "VERIFIED")
+        safe_strategy = record.successful_strategy if is_verified_success else ""
+        safe_tools = record.tool_sequence if is_verified_success else []
+
         with self._db_lock:
             try:
                 with self._conn() as conn:
@@ -350,8 +355,8 @@ class LayeredMemoryManager:
                         record.task_type,
                         record.goal,
                         record.summary,
-                        record.successful_strategy,
-                        json.dumps(record.tool_sequence),
+                        safe_strategy,
+                        json.dumps(safe_tools),
                         record.outcome,
                         record.lessons_learned,
                         record.timestamp,
@@ -365,9 +370,10 @@ class LayeredMemoryManager:
         self,
         goal: str = "",
         task_type: str = "",
-        limit: int = 2
+        limit: int = 2,
+        successful_only: bool = True,
     ) -> List[EpisodicMemoryRecord]:
-        """Searches episodic memories matching task type or goal keywords."""
+        """Searches episodic memories matching task type or goal keywords; excludes failed procedures by default."""
         with self._db_lock:
             try:
                 with self._conn() as conn:
@@ -377,6 +383,9 @@ class LayeredMemoryManager:
                     goal_words = set(re.findall(r"\w+", goal.lower()))
 
                     for r in rows:
+                        outcome_upper = str(r["outcome"] or "").strip().upper()
+                        if successful_only and outcome_upper not in ("SUCCESS", "COMPLETED", "VERIFIED"):
+                            continue
                         rec = EpisodicMemoryRecord(
                             episode_id=r["episode_id"],
                             task_type=r["task_type"],

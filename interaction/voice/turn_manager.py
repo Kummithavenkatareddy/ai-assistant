@@ -60,7 +60,7 @@ class TurnManager:
 
         self.min_silence_ms = int(min_silence_ms if min_silence_ms is not None else stt_cfg.get("min_silence_ms", 800))
         self.min_speech_duration_ms = int(min_speech_duration_ms if min_speech_duration_ms is not None else stt_cfg.get("min_speech_duration_ms", 250))
-        self.max_turn_duration_sec = float(max_turn_duration_sec if max_turn_duration_sec is not None else stt_cfg.get("max_turn_duration_sec", 10.0))
+        self.max_turn_duration_sec = float(max_turn_duration_sec if max_turn_duration_sec is not None else max(20.0, float(stt_cfg.get("max_turn_duration_sec", 20.0))))
 
         self._vad = vad_detector
         if self._vad is None:
@@ -73,7 +73,9 @@ class TurnManager:
 
         self._is_user_speaking = False
         self._speech_start_time: Optional[float] = None
+        self._speech_start_mono: Optional[float] = None
         self._last_speech_time: Optional[float] = None
+        self._last_speech_mono: Optional[float] = None
         self._turn_finalized = False
         self._pre_roll_chunks: List[np.ndarray] = []
         self._max_pre_roll_chunks = 8  # ~0.64s pre-roll at 80ms chunks
@@ -85,7 +87,9 @@ class TurnManager:
         with self._lock:
             self._is_user_speaking = False
             self._speech_start_time = None
+            self._speech_start_mono = None
             self._last_speech_time = None
+            self._last_speech_mono = None
             self._turn_finalized = False
             self._pre_roll_chunks.clear()
             self._vad_speech_active = False
@@ -115,6 +119,7 @@ class TurnManager:
 
                 if self._vad_speech_active:
                     return True
+                return False
             except Exception as exc:
                 logger.debug(f"[TurnManager] SileroVAD chunk processing exception: {exc}")
 
@@ -198,10 +203,12 @@ class TurnManager:
 
 class VoiceSessionManager:
     """
-    Production Voice Session Manager for Sam.
-    
-    Acts as the canonical conversation boundary coordinating microphone capture,
-    streaming STT, speech boundary finalization, and UnifiedInputPipeline handoff.
+    Standalone Streaming Voice Session Adapter (Legacy/CLI Compatibility).
+
+    In desktop continuous voice mode, ``interaction.voice.session.ConversationSession``
+    paired with ``TurnManager`` is the sole authoritative voice coordinator.
+    ``VoiceSessionManager`` is retained ONLY for standalone tests/legacy callers and
+    NEVER runs concurrently with ``ConversationSession`` under ``AssistantManager``.
     """
 
     def __init__(
@@ -266,9 +273,9 @@ class VoiceSessionManager:
     def _handle_partial_transcript(self, event: TranscriptEvent) -> None:
         """
         CRITICAL ARCHITECTURAL INVARIANT:
-        Partial transcripts are strictly informational.
-        They are NEVER passed to UnifiedInputPipeline, FastRouter, Coordinator,
-        TaskGraph, DeterministicScheduler, ToolCallingLayer, or ActionExecutor.
+        Partial transcripts are strictly observational.
+        They are NEVER passed to UnifiedInputPipeline, MainAgent,
+        Orchestrator, DeterministicScheduler, or ToolCallingLayer.
         """
         with self._lock:
             self.partial_events_log.append(event.text)

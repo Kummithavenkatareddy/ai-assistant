@@ -6,6 +6,7 @@ or ambiguous subsystem boundaries.
 
 import os
 import ast
+import functools
 import re
 from pathlib import Path
 
@@ -244,8 +245,20 @@ def _resolve_relative_module(rel_posix: str, module: str, level: int) -> str:
     return ".".join(base + ([module] if module else []))
 
 
-def _extract_all_ast_imports(fp: Path, rel_posix: str):
-    tree = ast.parse(fp.read_text(encoding="utf-8-sig", errors="replace"), filename=rel_posix)
+@functools.lru_cache(maxsize=None)
+def _parse_ast_cached(abs_path_str: str, mtime_ns: int, rel_posix: str):
+    text = Path(abs_path_str).read_text(encoding="utf-8-sig", errors="replace")
+    return ast.parse(text, filename=rel_posix)
+
+
+def _get_cached_tree(fp: Path, rel_posix: str):
+    st = fp.stat()
+    return _parse_ast_cached(str(fp.resolve()), st.st_mtime_ns, rel_posix)
+
+
+@functools.lru_cache(maxsize=None)
+def _extract_imports_cached(abs_path_str: str, mtime_ns: int, rel_posix: str):
+    tree = _parse_ast_cached(abs_path_str, mtime_ns, rel_posix)
     results = []
 
     class _ImportVisitor(ast.NodeVisitor):
@@ -293,7 +306,13 @@ def _extract_all_ast_imports(fp: Path, rel_posix: str):
                     results.append((node.lineno, resolved, alias.name, scope_path, self.in_type_checking))
 
     _ImportVisitor().visit(tree)
-    return tree, results
+    return tree, tuple(results)
+
+
+def _extract_all_ast_imports(fp: Path, rel_posix: str):
+    st = fp.stat()
+    tree, imports = _extract_imports_cached(str(fp.resolve()), st.st_mtime_ns, rel_posix)
+    return tree, list(imports)
 
 
 def test_no_unauthorized_legacy_imports_in_production_ast():
@@ -369,7 +388,7 @@ def test_persistence_no_hardcoded_db_paths_in_code_ast():
         rel = fp.relative_to(ROOT).as_posix()
         if rel in ("persistence/database.py", "core/session/contracts.py", "interaction/sessions/contracts.py"):
             continue
-        tree = ast.parse(fp.read_text(encoding="utf-8", errors="replace"), filename=rel)
+        tree = _get_cached_tree(fp, rel)
         docstring_nodes = set()
         for node in ast.walk(tree):
             if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -392,7 +411,7 @@ def test_basetool_subclasses_do_not_introduce_new_execute_overrides():
     observed = set()
     for fp in _iter_first_party_non_test_py():
         rel = fp.relative_to(ROOT).as_posix()
-        tree = ast.parse(fp.read_text(encoding="utf-8", errors="replace"), filename=rel)
+        tree = _get_cached_tree(fp, rel)
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 if any("BaseTool" in ast.unparse(b) for b in node.bases):
@@ -537,7 +556,7 @@ def test_dependency_direction_phase9r_c4_boundaries():
     sched_defs = []
     for fp in _iter_first_party_non_test_py():
         rel = fp.relative_to(ROOT).as_posix()
-        tree = ast.parse(fp.read_text(encoding="utf-8-sig", errors="replace"), filename=rel)
+        tree = _get_cached_tree(fp, rel)
         for node in tree.body:
             if isinstance(node, ast.ClassDef):
                 if node.name == "Orchestrator":
@@ -591,7 +610,7 @@ def test_dependency_direction_phase9r_c5_boundaries():
     store_defs = []
     for fp in _iter_first_party_non_test_py():
         rel = fp.relative_to(ROOT).as_posix()
-        tree = ast.parse(fp.read_text(encoding="utf-8-sig", errors="replace"), filename=rel)
+        tree = _get_cached_tree(fp, rel)
         for node in tree.body:
             if isinstance(node, ast.ClassDef):
                 if node.name == "AgentHarness":
@@ -629,7 +648,7 @@ def test_dependency_direction_phase9r_c6_boundaries():
     eventbus_defs = []
     for fp in _iter_first_party_non_test_py():
         rel = fp.relative_to(ROOT).as_posix()
-        tree = ast.parse(fp.read_text(encoding="utf-8-sig", errors="replace"), filename=rel)
+        tree = _get_cached_tree(fp, rel)
         for node in tree.body:
             if isinstance(node, ast.ClassDef) and node.name == "EventBus":
                 eventbus_defs.append(rel)
@@ -735,7 +754,7 @@ def test_dependency_direction_phase9r_c7_boundaries():
     observed_defs = {cls_name: [] for cls_name in expected_defs}
     for fp in _iter_first_party_non_test_py():
         rel = fp.relative_to(ROOT).as_posix()
-        tree = ast.parse(fp.read_text(encoding="utf-8-sig", errors="replace"), filename=rel)
+        tree = _get_cached_tree(fp, rel)
         for node in tree.body:
             if isinstance(node, ast.ClassDef) and node.name in observed_defs:
                 observed_defs[node.name].append(rel)
@@ -812,7 +831,7 @@ def test_dependency_direction_phase9r_c8_boundaries():
     observed_defs = {cls_name: [] for cls_name in expected_defs}
     for fp in _iter_first_party_non_test_py():
         rel = fp.relative_to(ROOT).as_posix()
-        tree = ast.parse(fp.read_text(encoding="utf-8-sig", errors="replace"), filename=rel)
+        tree = _get_cached_tree(fp, rel)
         for node in tree.body:
             if isinstance(node, ast.ClassDef) and node.name in observed_defs:
                 observed_defs[node.name].append(rel)

@@ -694,7 +694,7 @@ class ApprovalManager:
             # Step 2: Query stored trusted_approvals record
             cursor.execute(
                 """
-                SELECT task_id, session_id, tool_name, operation,
+                SELECT task_id, parent_task_id, plan_id, plan_version, session_id, tool_name, operation,
                        canonical_resource_id, canonical_arg_digest,
                        status, process_instance_id, expires_at_utc
                 FROM trusted_approvals
@@ -708,6 +708,9 @@ class ApprovalManager:
 
             (
                 app_task_id,
+                app_parent_task_id,
+                app_plan_id,
+                app_plan_version,
                 app_session_id,
                 app_tool,
                 app_op,
@@ -717,6 +720,43 @@ class ApprovalManager:
                 app_proc_id,
                 app_expires_at,
             ) = app_row
+
+            # Step 2.5: Phase 9E authoritative plan/modification fencing check inside same transaction
+            if app_plan_id:
+                try:
+                    p_row = cursor.execute(
+                        "SELECT status, is_active FROM task_plans WHERE plan_id = ? LIMIT 1",
+                        (app_plan_id,),
+                    ).fetchone()
+                    if p_row is not None:
+                        p_status, p_active = str(p_row[0] or ""), int(p_row[1] or 0)
+                        if p_status in ("FENCED", "SUPERSEDED", "CANCELLED", "REJECTED", "FAILED"):
+                            raise InvalidApprovalStateError(
+                                f"Approval '{approval_id}' belongs to fenced/superseded plan '{app_plan_id}' ({p_status})."
+                            )
+                        eff_parent = app_parent_task_id or ""
+                        if not eff_parent and ":" in str(app_task_id or ""):
+                            eff_parent = str(app_task_id).split(":", 1)[0]
+                        if eff_parent:
+                            other_active = cursor.execute(
+                                "SELECT plan_id FROM task_plans WHERE task_id = ? AND is_active = 1 LIMIT 1",
+                                (eff_parent,),
+                            ).fetchone()
+                            if other_active is not None and str(other_active[0]) != str(app_plan_id):
+                                raise InvalidApprovalStateError(
+                                    f"Approval '{approval_id}' plan '{app_plan_id}' is superseded by '{other_active[0]}'."
+                                )
+                            if p_active == 0 and other_active is None:
+                                ct_row = cursor.execute(
+                                    "SELECT modification_pending FROM canonical_tasks WHERE task_id = ? LIMIT 1",
+                                    (eff_parent,),
+                                ).fetchone()
+                                if ct_row is not None and int(ct_row[0] or 0) == 1:
+                                    raise InvalidApprovalStateError(
+                                        f"Approval '{approval_id}' is fenced during active task modification."
+                                    )
+                except sqlite3.OperationalError:
+                    pass
 
             if app_proc_id != self.process_instance_id:
                 raise ProcessInstanceMismatchError(
@@ -1260,6 +1300,86 @@ class ApprovalManager:
                         )
             cursor.execute("COMMIT;")
             return count
+        except Exception:
+            cursor.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def revoke_approvals_for_plan(
+        self,
+        parent_task_id: str,
+        *,
+        plan_id: Optional[str] = None,
+        obsolete_plan_version: Optional[int] = None,
+        step_ids: Optional[List[str]] = None,
+        reason: str = "PLAN_SUPERSEDED",
+    ) -> list[str]:
+        """Atomically revokes PENDING and unclaimed APPROVED approvals for an obsolete plan version."""
+        if not parent_task_id:
+            return []
+        now = time.time()
+        revoked_ids: list[str] = []
+        step_filter = set(step_ids or [])
+        conn = self._get_connection()
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        try:
+            cursor.execute("BEGIN IMMEDIATE;")
+            rows = cursor.execute(
+                """
+                SELECT approval_id, task_id, step_id, plan_id, plan_version, status
+                FROM trusted_approvals
+                WHERE (parent_task_id = ? OR task_id = ? OR task_id LIKE ?)
+                  AND status IN ('PENDING', 'APPROVED')
+                """,
+                (parent_task_id, parent_task_id, f"{parent_task_id}:%"),
+            ).fetchall()
+            for r in rows:
+                r_plan_id = str(r["plan_id"] or "")
+                r_plan_ver_raw = str(r["plan_version"] or "").strip()
+                r_step_id = str(r["step_id"] or "")
+                if plan_id and r_plan_id and r_plan_id != plan_id:
+                    continue
+                if obsolete_plan_version is not None and r_plan_ver_raw.isdigit():
+                    if int(r_plan_ver_raw) > int(obsolete_plan_version):
+                        continue
+                if step_filter and r_step_id and r_step_id not in step_filter:
+                    continue
+                appr_id = r["approval_id"]
+                tid = r["task_id"]
+                cursor.execute(
+                    """
+                    UPDATE trusted_approvals
+                    SET status = 'REVOKED',
+                        revoked_at_utc = ?,
+                        revocation_reason = ?,
+                        reason = ?
+                    WHERE approval_id = ? AND status IN ('PENDING', 'APPROVED')
+                    """,
+                    (now, reason, reason, appr_id),
+                )
+                if cursor.rowcount == 1:
+                    revoked_ids.append(appr_id)
+                    if self.audit_ledger:
+                        self.audit_ledger.append_entry_in_tx(
+                            cursor=cursor,
+                            event_type="APPROVAL_REVOKED",
+                            task_id=tid,
+                            attempt_id=None,
+                            approval_id=appr_id,
+                            process_instance_id=self.process_instance_id,
+                            details={
+                                "reason": reason,
+                                "previous_status": r["status"],
+                                "plan_id": r_plan_id,
+                                "plan_version": r_plan_ver_raw,
+                                "step_id": r_step_id,
+                            },
+                            timestamp_utc=now,
+                        )
+            cursor.execute("COMMIT;")
+            return revoked_ids
         except Exception:
             cursor.execute("ROLLBACK;")
             raise

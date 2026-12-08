@@ -168,6 +168,12 @@ def main() -> None:
                 pass
 
             logger.info("[SAM_SHUTDOWN] STEP=6_STOP_WORKER_THREADS")
+            try:
+                from memory.episodic_memory import shutdown_episodic_background  # noqa: PLC0415
+                shutdown_episodic_background(timeout_sec=2.5)
+            except Exception as bg_err:
+                logger.warning(f"[Main] Error stopping episodic background workers: {bg_err}")
+
             logger.info("[SAM_SHUTDOWN] STEP=7_STOP_ASSISTANT_SERVICES")
             try:
                 assistant.stop()

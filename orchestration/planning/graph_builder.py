@@ -18,35 +18,57 @@ def contract_to_task_graph(contract: Any) -> Any:
     if isinstance(contract, _TG):
         return contract
 
-    graph_id = getattr(contract, "graph_id", None) or f"graph_{_uuid.uuid4().hex[:8]}"
+    if hasattr(contract, "to_planner_output") and not hasattr(contract, "tasks"):
+        contract = contract.to_planner_output()
+
+    graph_id = getattr(contract, "graph_id", None) or getattr(contract, "plan_id", None) or f"graph_{_uuid.uuid4().hex[:8]}"
     session_id = getattr(contract, "session_id", "default_session")
     tg = _TG(graph_id=graph_id, session_id=session_id)
 
-    tasks_list = getattr(contract, "tasks", [])
+    tasks_list = getattr(contract, "tasks", None)
+    if tasks_list is None:
+        tasks_list = getattr(contract, "steps", [])
     if isinstance(tasks_list, dict):
         tasks_list = list(tasks_list.values())
 
     for node in tasks_list:
-        tid = getattr(node, "task_id", str(_uuid.uuid4().hex[:8]))
+        tid = getattr(node, "task_id", None) or getattr(node, "step_id", None) or str(_uuid.uuid4().hex[:8])
         goal_desc = getattr(node, "description", None) or getattr(node, "goal", "") or getattr(node, "operation", "")
         tool_name = getattr(node, "operation", None) or getattr(node, "tool_name", "")
-        inputs = getattr(node, "inputs", None) or getattr(node, "tool_arguments", {})
-        resources = getattr(node, "required_resources", [])
+        inputs = dict(
+            getattr(node, "inputs", None)
+            or getattr(node, "tool_arguments", None)
+            or getattr(node, "tool_args", None)
+            or {}
+        )
+        ctx = dict(getattr(node, "context", None) or getattr(node, "input_context", None) or {})
+        resources = list(getattr(node, "required_resources", None) or getattr(node, "resources", None) or [])
         priority = getattr(node, "priority", 30)
+        perm_level = getattr(node, "permission_level", None)
+        conf_req = getattr(node, "confirmation_required", False)
+        conf_state = "PENDING" if conf_req else getattr(node, "confirmation_state", None)
+        step_timeout = getattr(node, "timeout", 30.0)
+        retry_pol = dict(getattr(node, "retry_policy", None) or {"max_retries": 0})
 
         t_obj = _Task(
             task_id=tid,
+            step_id=getattr(node, "step_id", None) or tid,
             session_id=session_id,
             goal=goal_desc,
             tool_name=tool_name,
             tool_arguments=inputs,
             required_resources=resources,
             priority=priority,
+            permission_level=perm_level,
+            confirmation_state=conf_state,
+            timeout=step_timeout,
+            retry_policy=retry_pol,
+            input_context=ctx,
         )
         tg.add_task(t_obj)
 
     for node in tasks_list:
-        tid = getattr(node, "task_id", None)
+        tid = getattr(node, "task_id", None) or getattr(node, "step_id", None)
         deps = getattr(node, "dependencies", [])
         for dep in deps:
             dep_id = getattr(dep, "task_id", dep) if not isinstance(dep, str) else dep

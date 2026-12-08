@@ -3,6 +3,7 @@ import {
   applyApprovalResolution,
   markApprovalSubmitted,
   mergePendingApprovalsSnapshot,
+  reconcileApprovalsOnSupersession,
 } from "./approvalState";
 import type { PendingApproval } from "../types/approvals";
 
@@ -61,5 +62,26 @@ describe("approvalState lifecycle reconciliation", () => {
 
     const afterExpire = applyApprovalResolution(afterApprove, "appr-2", "EXPIRED");
     expect(afterExpire).toEqual([]);
+  });
+
+  it("evicts stale approval cards when a plan is superseded or approvals revoked", () => {
+    const approvals = [
+      makeApproval({ approval_id: "appr-v1-a", parent_task_id: "t1", plan_id: "plan_t1_v1", plan_version: "1" }),
+      makeApproval({ approval_id: "appr-v1-b", parent_task_id: "t1", plan_id: "plan_t1_v1", plan_version: "1" }),
+      makeApproval({ approval_id: "appr-v2-c", parent_task_id: "t1", plan_id: "plan_t1_v2", plan_version: "2" }),
+      makeApproval({ approval_id: "appr-other", parent_task_id: "t2", plan_id: "plan_t2_v1", plan_version: "1" }),
+    ];
+
+    // 1. Explicit revoked_approval_ids removes only revoked item
+    const afterRevoke = reconcileApprovalsOnSupersession(approvals, { revokedApprovalIds: ["appr-v1-a"] });
+    expect(afterRevoke.map((a) => a.approval_id)).toEqual(["appr-v1-b", "appr-v2-c", "appr-other"]);
+
+    // 2. Plan supersession removes remaining v1 cards while keeping v2 and unrelated task cards intact
+    const afterSuperseded = reconcileApprovalsOnSupersession(afterRevoke, {
+      supersededPlanId: "plan_t1_v1",
+      parentTaskId: "t1",
+      activePlanVersion: 2,
+    });
+    expect(afterSuperseded.map((a) => a.approval_id)).toEqual(["appr-v2-c", "appr-other"]);
   });
 });

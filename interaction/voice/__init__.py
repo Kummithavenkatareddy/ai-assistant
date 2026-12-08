@@ -40,6 +40,11 @@ def reset_voice_singletons() -> None:
     reset_conversation_session()
     reset_voice_session_manager()
     reset_tts_runtime()
+    try:
+        from services.tts_service import reset_tts_service  # noqa: PLC0415
+        reset_tts_service()
+    except Exception:
+        pass
 
 
 __all__ = [

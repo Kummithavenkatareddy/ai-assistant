@@ -32,16 +32,23 @@ class TestVoiceRuntimeHardening:
     def test_01_audio_input_runtime_is_sole_physical_mic_owner(self):
         """1. AudioInputRuntime is sole physical mic owner."""
         runtime = AudioInputRuntime()
-        with patch.object(runtime, "_pa") as mock_pa:
-            mock_stream = MagicMock()
-            mock_pa.open.return_value = mock_stream
-            
-            with patch("services.audio.audio_input_runtime.acquire_microphone_lock", return_value=True) as mock_acq:
-                assert runtime.start() is True
-                mock_acq.assert_called_with("AudioInputRuntime", timeout=5.0)
-                assert runtime.is_streaming() is True
-                runtime.stop()
-                assert runtime.is_streaming() is False
+        mock_pa = MagicMock()
+        mock_stream = MagicMock()
+        mock_stream.read.return_value = b"\x00" * 2560
+        mock_pa.open.return_value = mock_stream
+        with patch("services.audio.audio_input_runtime.AudioDeviceManager.get_pyaudio", return_value=mock_pa):
+            with patch(
+                "services.audio.audio_input_runtime.AudioDeviceManager.get_input_device",
+                side_effect=RuntimeError("mocked"),
+            ):
+                with patch("services.audio.audio_input_runtime.acquire_microphone_lock", return_value=True) as mock_acq:
+                    try:
+                        assert runtime.start(mode="BACKEND_MIC") is True
+                        mock_acq.assert_called_with("AudioInputRuntime", timeout=5.0)
+                        assert runtime.is_streaming() is True
+                    finally:
+                        runtime.stop()
+                    assert runtime.is_streaming() is False
 
     def test_02_wake_detector_consumes_audio_input_runtime_frames(self):
         """2. Wake detector consumes AudioInputRuntime frames."""
@@ -83,8 +90,10 @@ class TestVoiceRuntimeHardening:
         6. Third utterance works without 'hey sam'.
         """
         submitted_turns = []
+        sink_states = []
 
         def mock_sink(text, meta):
+            sink_states.append(session.state)
             submitted_turns.append((text, meta))
             return meta.get("request_id", "req-1")
 
@@ -101,7 +110,9 @@ class TestVoiceRuntimeHardening:
         mock_stt.transcribe.return_value = "what time is it"
         session._set_state(ConversationSessionState.INPUT_READY)
         session._process_turn_async(np.zeros(1280, dtype=np.float32))
-        assert session.state == ConversationSessionState.PROCESSING
+        # Entered PROCESSING during submission, then returned immediately to WAITING_FOR_USER when no TTS queued (Phase 10R-C)
+        assert sink_states[-1] == ConversationSessionState.PROCESSING
+        assert session.state == ConversationSessionState.WAITING_FOR_USER
         assert len(submitted_turns) == 1
         assert submitted_turns[0][0] == "what time is it"
 
@@ -113,7 +124,8 @@ class TestVoiceRuntimeHardening:
         mock_stt.transcribe.return_value = "and what is the weather"
         session._set_state(ConversationSessionState.INPUT_READY)
         session._process_turn_async(np.zeros(1280, dtype=np.float32))
-        assert session.state == ConversationSessionState.PROCESSING
+        assert sink_states[-1] == ConversationSessionState.PROCESSING
+        assert session.state == ConversationSessionState.WAITING_FOR_USER
         assert len(submitted_turns) == 2
         assert submitted_turns[1][0] == "and what is the weather"
 
@@ -125,7 +137,8 @@ class TestVoiceRuntimeHardening:
         mock_stt.transcribe.return_value = "set a timer for five minutes"
         session._set_state(ConversationSessionState.INPUT_READY)
         session._process_turn_async(np.zeros(1280, dtype=np.float32))
-        assert session.state == ConversationSessionState.PROCESSING
+        assert sink_states[-1] == ConversationSessionState.PROCESSING
+        assert session.state == ConversationSessionState.WAITING_FOR_USER
         assert len(submitted_turns) == 3
         assert submitted_turns[2][0] == "set a timer for five minutes"
 
@@ -240,15 +253,18 @@ class TestVoiceRuntimeHardening:
         tts_runtime._audio_runtime = mock_audio_runtime
 
         # Mock Kokoro synthesizer
-        with patch.object(tts_runtime, "synthesize", return_value=(np.zeros(24000, dtype=np.float32), 24000)):
-            with patch.object(tts_runtime, "_ensure_kokoro", return_value=True):
-                evt = threading.Event()
-                req_id = tts_runtime.speak("Test voice output", completed_event=evt)
-                evt.wait(timeout=2.0)
-                mock_audio_runtime.play.assert_called_once()
-                call_kwargs = mock_audio_runtime.play.call_args[1]
-                assert call_kwargs["sample_rate"] == 24000
-                assert call_kwargs["request_id"] == req_id
+        try:
+            with patch.object(tts_runtime, "synthesize", return_value=(np.zeros(24000, dtype=np.float32), 24000)):
+                with patch.object(tts_runtime, "_ensure_kokoro", return_value=True):
+                    evt = threading.Event()
+                    req_id = tts_runtime.speak("Test voice output", completed_event=evt)
+                    evt.wait(timeout=2.0)
+                    mock_audio_runtime.play.assert_called_once()
+                    call_kwargs = mock_audio_runtime.play.call_args[1]
+                    assert call_kwargs["sample_rate"] == 24000
+                    assert call_kwargs["request_id"] == req_id
+        finally:
+            tts_runtime.shutdown()
 
     def test_16_tts_playback_failure_is_surfaced_correctly(self):
         """16. TTS playback failure is surfaced correctly."""
@@ -257,12 +273,15 @@ class TestVoiceRuntimeHardening:
         mock_audio_runtime.play.return_value = False
         tts_runtime._audio_runtime = mock_audio_runtime
 
-        with patch.object(tts_runtime, "synthesize", return_value=(np.zeros(24000, dtype=np.float32), 24000)):
-            with patch.object(tts_runtime, "_ensure_kokoro", return_value=True):
-                evt = threading.Event()
-                req_id = tts_runtime.speak("Failing playback", completed_event=evt)
-                evt.wait(timeout=2.0)
-                assert tts_runtime.get_state() == TTSState.FAILED
+        try:
+            with patch.object(tts_runtime, "synthesize", return_value=(np.zeros(24000, dtype=np.float32), 24000)):
+                with patch.object(tts_runtime, "_ensure_kokoro", return_value=True):
+                    evt = threading.Event()
+                    req_id = tts_runtime.speak("Failing playback", completed_event=evt)
+                    evt.wait(timeout=2.0)
+                    assert tts_runtime.get_state() == TTSState.FAILED
+        finally:
+            tts_runtime.shutdown()
 
     def test_17_wrong_output_device_selection_is_detected(self):
         """17. Wrong output-device selection is detected."""

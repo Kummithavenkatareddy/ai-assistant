@@ -19,6 +19,7 @@ from bootstrap.composition import (
     AppRuntime,
     build_runtime,
     get_runtime,
+    has_active_runtimes,
     has_other_active_runtime_for_db,
     reset_runtime,
 )
@@ -67,6 +68,12 @@ async def startup(
             reset_runtime()
         raise
 
+    try:
+        from memory.episodic_memory import allow_episodic_background  # noqa: PLC0415
+        allow_episodic_background()
+    except Exception:
+        pass
+
     runtime.mark_started()
     logger.info(f"[Bootstrap] Durable queue recovery complete; runtime '{runtime.runtime_id}' ready.")
     return runtime
@@ -89,6 +96,12 @@ def shutdown(runtime: Optional[AppRuntime] = None) -> None:
             logger.debug(f"[Bootstrap] AppRuntime '{rt.runtime_id}' already shut down.")
             return
 
+        if getattr(rt, "orchestrator", None) is not None:
+            try:
+                rt.orchestrator.shutdown(wait=False)
+            except Exception as exc:
+                logger.debug(f"[Bootstrap] Orchestrator shutdown notice: {exc}")
+
         try:
             rt.scheduler.shutdown(wait=False)
             logger.info(f"[Bootstrap] Scheduler shut down for runtime '{rt.runtime_id}'.")
@@ -100,6 +113,13 @@ def shutdown(runtime: Optional[AppRuntime] = None) -> None:
                 rt.agent_runner.shutdown(wait=False, cancel_futures=True)
             except Exception as exc:
                 logger.debug(f"[Bootstrap] Runtime agent_runner shutdown notice: {exc}")
+
+        if not has_active_runtimes(excluding=rt):
+            try:
+                from memory.episodic_memory import shutdown_episodic_background  # noqa: PLC0415
+                shutdown_episodic_background(timeout_sec=2.5)
+            except Exception as exc:
+                logger.debug(f"[Bootstrap] Episodic background shutdown notice: {exc}")
 
         if rt.isolated and getattr(rt, "task_store", None) is not None:
             try:
@@ -155,11 +175,12 @@ def shutdown(runtime: Optional[AppRuntime] = None) -> None:
             reset_context_manager()
             reset_session_manager()
             reset_memory_singletons()
-            try:
-                from providers.llm.factory import close_provider_sessions  # noqa: PLC0415
-                close_provider_sessions()
-            except Exception:
-                pass
+            if not has_active_runtimes(excluding=rt):
+                try:
+                    from providers.llm.factory import close_provider_sessions  # noqa: PLC0415
+                    close_provider_sessions()
+                except Exception:
+                    pass
             reset_runtime_state()
             reset_telemetry_collector()
             reset_event_bus(clear_subscriptions=True)

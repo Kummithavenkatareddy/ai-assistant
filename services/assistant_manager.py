@@ -1,6 +1,8 @@
+import os
 import threading
 import time
 import sys
+import uuid
 
 from logs.logger import logger
 from services.config_manager import ConfigManager
@@ -91,14 +93,31 @@ class AssistantManager:
             self.last_greeting_time = time.time()
             logger.info(f"[StartupGreeting] status=RELEASED text=\"{greeting}\" speak={speak_tts}")
 
-            # Emit GREETING so WebSocket forwards to frontend as SAM_RESPONSE
+            # Emit GREETING so WebSocket forwards to frontend as SAM_RESPONSE (suppress duplicate SAM_RESPONSE in speak())
+            try:
+                from interaction.voice.speak import mark_user_event_emitted
+                mark_user_event_emitted(greeting)
+            except Exception:
+                pass
             emit_event("GREETING", {"text": greeting})
 
             if speak_tts:
                 def _speak():
                     try:
                         completed = threading.Event()
-                        self.speech.speak(greeting, completed)
+                        greeting_req_id = f"GREETING-{uuid.uuid4().hex[:8]}"
+                        sess = getattr(self, "conversation_session", None)
+                        sess_id = getattr(sess, "session_id", None) or "startup"
+                        try:
+                            self.speech.speak(
+                                greeting,
+                                completed,
+                                request_id=greeting_req_id,
+                                session_id=sess_id,
+                                response_generation=0,
+                            )
+                        except TypeError:
+                            self.speech.speak(greeting, completed)
                         completed.wait(timeout=10.0)
                     except Exception as e:
                         logger.debug(f"[StartupGreeting] Spoken greeting error: {e}")
@@ -135,6 +154,11 @@ class AssistantManager:
         greeting = "Hey! I'm Sam. I'm ready to help. What are we working on?"
         logger.info(f"[STARTUP] GREETING_QUEUED text=\"{greeting}\"")
         logger.info(f'[StartupGreeting] status=QUEUED text="{greeting}"')
+        try:
+            from interaction.voice.speak import mark_user_event_emitted
+            mark_user_event_emitted(greeting)
+        except Exception:
+            pass
         emit_event("GREETING", {"text": greeting})
 
         logger.info("[STARTUP] GREETING_PLAYBACK_STARTED")
@@ -233,7 +257,10 @@ class AssistantManager:
             except Exception as e:
                 logger.warning(f"[AssistantManager] Failed to trigger local models background initialization: {e}")
         else:
-            logger.info("[AssistantManager] SAM_LLM_MODE=CLOUD. Skipping local model initialization (Qwen3 & Qwen2.5-VL will NOT be loaded).")
+            logger.info(
+                f"[AssistantManager] SAM_LLM_MODE={active_llm_mode}. Skipping background pre-load of task models "
+                f"(conversational CHAT fast-path still routes Qwen3-4B locally via RoutingPolicy.CONVERSATIONAL on first CHAT turn)."
+            )
 
         # Resolve effective STT configuration BEFORE any STT provider initialization
         from config.settings import resolve_effective_stt_config
@@ -255,11 +282,17 @@ class AssistantManager:
                 f"[VOICE] STT={effective_stt['provider']}_{effective_stt['device']}\n"
                 f"[VOICE] TTS=KOKORO"
             )
-            # 1. TTSRuntime & Kokoro Initialization & Readiness
+            # 1. TTSRuntime & Kokoro Initialization & Readiness (plus non-blocking short wake-cue cache)
             try:
                 from services.tts_service import get_tts_service
                 tts_svc = get_tts_service()
-                _ = tts_svc.runtime  # Ensures TTSRuntime and Kokoro are primed
+                rt = tts_svc.runtime  # Ensures TTSRuntime and Kokoro are primed
+                if os.environ.get("TESTING", "").strip() != "1":
+                    threading.Thread(
+                        target=rt.warmup_wake_cues,
+                        daemon=True,
+                        name="TTSWakeCueWarmup",
+                    ).start()
                 logger.info("[STARTUP] TTS_READY")
             except Exception as e:
                 logger.warning(f"[AssistantManager] TTS initialization warning: {e}")
@@ -274,24 +307,27 @@ class AssistantManager:
                 logger.warning(f"[AssistantManager] STT initialization warning: {e}")
                 logger.info("[STARTUP] STT_READY")
 
-            # 3. Audio Subsystem Initialization & Readiness
-            logger.info("[AUDIO] INITIALIZING")
+            # 3. Audio Subsystem & Wake Detector Initialization (no PyAudio acquisition in desktop CLIENT_INGRESS mode)
+            is_headless_desktop = ("--no-server" not in sys.argv)
+            audio_mode = "CLIENT_INGRESS" if is_headless_desktop else "BACKEND_MIC"
+            logger.info(f"[AUDIO] INITIALIZING (mode={audio_mode})")
             resolved_mic = None
-            try:
-                from services.audio.audio_utils import AudioDeviceManager
-                resolved_mic = AudioDeviceManager.get_input_device(caller="AssistantManager.start", purpose="startup_initialization")
-            except Exception as e:
-                logger.warning(f"[AssistantManager] Audio device query warning: {e}")
+            if audio_mode == "BACKEND_MIC":
+                try:
+                    from services.audio.audio_utils import AudioDeviceManager
+                    resolved_mic = AudioDeviceManager.get_input_device(caller="AssistantManager.start", purpose="startup_initialization")
+                except Exception as e:
+                    logger.warning(f"[AssistantManager] Audio device query warning: {e}")
             logger.info("[STARTUP] AUDIO_READY")
 
-            # 4. Wake Detector Subsystem Initialization & Readiness
+            # 4. Wake Detector Subsystem Initialization & Readiness (consumes ConversationSession frames in CLIENT_INGRESS)
             logger.info("[WAKE] INITIALIZING")
             self.wake_word.start(audio_device=resolved_mic)
             logger.info("[STARTUP] WAKE_READY")
 
-            from interaction.voice.pipeline import create_voice_pipeline
-            self.voice_pipeline = create_voice_pipeline("LOCAL")
-            self.voice_pipeline.start()
+            # In LOCAL desktop runtime, ConversationSession + TurnManager + AudioInputRuntime
+            # form the single authoritative voice coordinator (no parallel LocalVoicePipeline loop).
+            self.voice_pipeline = None
         elif pipeline_type == "CLOUD":
             from config.settings import get_voice_provider
             voice_prov = get_voice_provider()
@@ -317,23 +353,26 @@ class AssistantManager:
             self.wake_word.start(audio_device=resolved_mic)
             logger.info("[STARTUP] WAKE_READY")
 
-        # Initialize AudioInputRuntime (single physical mic owner) and ConversationSession
+        # Initialize AudioInputRuntime (single physical/ingress capture owner) and ConversationSession (sole coordinator)
+        conv_started = False
         try:
             from services.audio.audio_input_runtime import get_audio_input_runtime
             from interaction.voice.session import get_conversation_session
             self.audio_runtime = get_audio_input_runtime()
-            self.audio_runtime.start()
+            is_headless_desktop = ("--no-server" not in sys.argv)
+            explicit_mode = os.getenv("SAM_AUDIO_MODE") or ("CLIENT_INGRESS" if is_headless_desktop else "BACKEND_MIC")
+            self.audio_runtime.start(mode=explicit_mode)
 
             self.conversation_session = get_conversation_session()
             if getattr(self, "wake_word", None) and getattr(self.wake_word, "detector", None):
                 self.conversation_session.wake_detector = self.wake_word.detector
             self.conversation_session.audio_input_runtime = self.audio_runtime
-            self.conversation_session.start()
-            logger.info("[AssistantManager] Live ConversationSession started with AudioInputRuntime.")
+            conv_started = bool(self.conversation_session.start())
+            logger.info("[AssistantManager] Canonical ConversationSession active (sole continuous voice coordinator).")
         except Exception as exc:
             logger.warning(f"[AssistantManager] Failed to start ConversationSession: {exc}")
 
-        # Initialize and start wake word background thread or continuous listening loop
+        # Initialize and start consumer worker + legacy supervisor ONLY if ConversationSession is inactive
         if self._running or (self.supervisor and self.is_wakeword_running()):
             logger.warning("[AssistantManager] Assistant is already running.")
             return
@@ -353,21 +392,28 @@ class AssistantManager:
                 self.consumer_thread.start()
                 logger.info(f"[AssistantManager] InputConsumerThread started successfully (thread={self.consumer_thread.name}).")
 
-            import os
-            continuous_listen = os.getenv("CONTINUOUS_LISTEN", "false").lower().strip() == "true"
-            if continuous_listen and pipeline_type == "LOCAL":
+            legacy_supervisor_needed = (not conv_started) or (pipeline_type == "CLOUD")
+            if not legacy_supervisor_needed:
+                self.supervisor = None
+                if self.proactive_engine:
+                    self.proactive_engine.start()
+            elif os.getenv("CONTINUOUS_LISTEN", "false").lower().strip() == "true" and pipeline_type == "LOCAL":
+                from interaction.voice.pipeline import create_voice_pipeline
+                if self.voice_pipeline is None:
+                    self.voice_pipeline = create_voice_pipeline("LOCAL")
+                    self.voice_pipeline.start()
                 self.conversation_mode = True
                 if self.supervisor is None:
                     self.supervisor = WakeWordSupervisor(self._run_loop)
                 self.supervisor.start()
-                logger.info("[AssistantManager] Standalone continuous listening thread started via Supervisor.")
+                logger.info("[AssistantManager] Fallback continuous listening thread started via Supervisor.")
                 if self.proactive_engine:
                     self.proactive_engine.start()
             else:
                 if self.supervisor is None:
                     self.supervisor = WakeWordSupervisor(self._run_loop)
                 self.supervisor.start()
-                logger.info("[AssistantManager] Wake-word detection thread started successfully via Supervisor.")
+                logger.info("[AssistantManager] Wake-word fallback thread started via Supervisor.")
                 if self.proactive_engine:
                     self.proactive_engine.start()
             
@@ -433,6 +479,11 @@ class AssistantManager:
                 self.audio_runtime.stop()
             except Exception as e:
                 logger.error(f"[AssistantManager] Failed to stop AudioInputRuntime: {e}")
+        if getattr(self, "wake_word", None):
+            try:
+                self.wake_word.stop()
+            except Exception as e:
+                logger.debug(f"[AssistantManager] WakeWordService stop note: {e}")
         if getattr(self, "voice_pipeline", None):
             try:
                 self.voice_pipeline.stop()

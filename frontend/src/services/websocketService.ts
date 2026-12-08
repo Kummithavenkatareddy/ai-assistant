@@ -141,16 +141,24 @@ class WebSocketService {
         try {
           const parsed: WebSocketEventMessage = JSON.parse(event.data);
 
-          if (parsed.type === "INITIAL_STATE" || parsed.state) {
-            const newState = parsed.state || "IDLE";
-            this.systemState = newState;
-            this.stateListeners.forEach((listener) => {
-              try {
-                listener(newState);
-              } catch (err) {
-                console.error("[WebSocketService] State listener error:", err);
-              }
-            });
+          if (
+            parsed.type === "INITIAL_STATE" ||
+            parsed.type === "INITIAL_SNAPSHOT" ||
+            (typeof parsed.type === "string" && parsed.type.startsWith("state:"))
+          ) {
+            const rawCandidate = parsed.system_state ?? parsed.state;
+            const candidateStr = rawCandidate ? String(rawCandidate) : "";
+            if (candidateStr && candidateStr !== "SESSION_STATE_CHANGED") {
+              const candidateState = candidateStr as SystemState;
+              this.systemState = candidateState;
+              this.stateListeners.forEach((listener) => {
+                try {
+                  listener(candidateState);
+                } catch (err) {
+                  console.error("[WebSocketService] State listener error:", err);
+                }
+              });
+            }
           }
 
           this.messageListeners.forEach((listener) => {

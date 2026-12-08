@@ -65,15 +65,76 @@ class SessionManager:
         session_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
     ) -> SessionContext:
-        """Get existing session or create if missing."""
+        """Get existing session or create (and restore persisted history without LLM calls) if missing."""
         with self._lock:
             sid = session_id or self._active_session_id
             if sid not in self._sessions:
-                self._sessions[sid] = SessionContext(
+                ctx = SessionContext(
                     session_id=sid,
                     conversation_id=conversation_id or "",
                 )
+                self._restore_persisted_session_locked(ctx)
+                self._sessions[sid] = ctx
             return self._sessions[sid]
+
+    def _restore_persisted_session_locked(self, ctx: SessionContext) -> None:
+        """Best-effort zero-LLM session history restoration from SQLite conversation_sessions."""
+        try:
+            from persistence.database import resolve_memory_database_path  # noqa: PLC0415
+            db_path = resolve_memory_database_path()
+            if not db_path:
+                return
+            from memory.layered_memory_manager import get_layered_memory_manager  # noqa: PLC0415
+            lm = get_layered_memory_manager()
+            saved = lm.get_conversation_session(ctx.session_id)
+            if not saved:
+                return
+            if saved.conversation_id and not ctx.conversation_id:
+                ctx.conversation_id = saved.conversation_id
+            if saved.turns:
+                for entry in saved.turns[-20:]:
+                    if isinstance(entry, dict) and entry.get("content"):
+                        ctx.add_history_message(
+                            role=str(entry.get("role", "user")),
+                            content=str(entry.get("content", "")),
+                            turn_id=str(entry.get("turn_id") or "") or None,
+                            timestamp=entry.get("timestamp"),
+                        )
+                ctx.metadata["restored_from_db"] = True
+                ctx.metadata["restored_turns_count"] = len(ctx.conversation_history)
+                ctx.metadata["active_topic"] = saved.active_topic
+        except Exception:
+            pass
+
+    @staticmethod
+    def _persist_turn_to_store(session: SessionContext, turn: TurnContext) -> None:
+        """Persists user/assistant turn messages cleanly to LayeredMemoryManager without LLM calls."""
+        try:
+            from persistence.database import resolve_memory_database_path  # noqa: PLC0415
+            db_path = resolve_memory_database_path()
+            if not db_path:
+                return
+            from memory.layered_memory_manager import get_layered_memory_manager  # noqa: PLC0415
+            lm = get_layered_memory_manager()
+            u_text = (turn.normalized_transcript or turn.user_transcript or turn.user_input or "").strip()
+            if u_text:
+                lm.record_conversation_turn(
+                    session_id=session.session_id,
+                    conversation_id=session.conversation_id or "default",
+                    role="user",
+                    content=u_text[:800],
+                    active_topic=str(session.metadata.get("active_topic", "General")),
+                )
+            if turn.response_text:
+                lm.record_conversation_turn(
+                    session_id=session.session_id,
+                    conversation_id=session.conversation_id or "default",
+                    role="assistant",
+                    content=str(turn.response_text)[:800],
+                    active_topic=str(session.metadata.get("active_topic", "General")),
+                )
+        except Exception:
+            pass
 
     def start_turn(
         self,
@@ -111,7 +172,7 @@ class SessionManager:
             session = self.get_session(session_id)
             if not session:
                 return None
-            return session.complete_turn(
+            turn = session.complete_turn(
                 turn_id=turn_id,
                 response_text=response_text,
                 response_status=response_status,
@@ -119,6 +180,9 @@ class SessionManager:
                 graph_id=graph_id,
                 commit_to_history=commit_to_history,
             )
+            if turn is not None and commit_to_history:
+                self._persist_turn_to_store(session, turn)
+            return turn
 
     def create_generation(self, session_id: str, turn_id: str) -> Tuple[str, Any]:
         """Creates and tracks a new active generation for the session."""

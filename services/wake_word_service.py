@@ -20,11 +20,28 @@ class WakeWordService:
         if self.detector and hasattr(self.detector, "last_detection_timestamp"):
             self.detector.last_detection_timestamp = value
 
-    def start(self, audio_device=None) -> bool:
+    def start(self, audio_device=None, *, require_physical_device: bool = False) -> bool:
         try:
-            from services.audio.audio_utils import AudioDeviceManager
+            from services.audio.audio_utils import AudioDeviceManager, AudioInputDevice
             if audio_device is None:
-                audio_device = AudioDeviceManager.get_input_device(caller="WakeWordService.start", purpose="wake_detection")
+                if require_physical_device:
+                    audio_device = AudioDeviceManager.get_input_device(caller="WakeWordService.start", purpose="wake_detection")
+                else:
+                    try:
+                        from services.audio.audio_input_runtime import get_audio_input_runtime
+                        air_mode = get_audio_input_runtime().mode
+                    except Exception:
+                        air_mode = "CLIENT_INGRESS"
+                    if air_mode == "CLIENT_INGRESS":
+                        audio_device = AudioInputDevice(
+                            name="Frontend Microphone (Client Ingress)",
+                            hostapi="ClientIngress",
+                            device_index=-1,
+                            samplerate=16000,
+                            channels=1,
+                        )
+                    else:
+                        audio_device = AudioDeviceManager.get_input_device(caller="WakeWordService.start", purpose="wake_detection")
             self.detector = SamWakeWordEngine(audio_device=audio_device)
             self.detector.start()
             logger.info("[WakeWordService] Started successfully.")

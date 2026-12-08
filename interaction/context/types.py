@@ -15,6 +15,35 @@ from typing import Optional, Dict, Any, List, Protocol, runtime_checkable
 from contracts.decision_routing import InteractionType
 
 
+class ContextTrustLevel:
+    """Canonical provenance trust classifications separating instructions from passive/untrusted data."""
+    TRUSTED_SYSTEM = "TRUSTED_SYSTEM"
+    USER_CONFIRMED_MEMORY = "USER_CONFIRMED_MEMORY"
+    CONVERSATIONAL_HISTORY = "CONVERSATIONAL_HISTORY"
+    HISTORICAL_REFERENCE = "HISTORICAL_REFERENCE"
+    UNTRUSTED_TOOL_OUTPUT = "UNTRUSTED_TOOL_OUTPUT"
+    UNTRUSTED_WEB_CONTENT = "UNTRUSTED_WEB_CONTENT"
+
+
+_UNTRUSTED_SOURCES = frozenset({
+    "tool", "tool_output", "web", "web_content", "browser", "dom", "html", "document", "external", "untrusted",
+})
+
+
+def classify_fact_trust(source: str, explicit_trust: Optional[str] = None) -> str:
+    """Determines explicit trust level from explicit tag or source origin."""
+    if explicit_trust:
+        return str(explicit_trust).upper().strip()
+    src = (source or "").lower().strip()
+    if any(tok in src for tok in ("web", "browser", "dom", "html", "http")):
+        return ContextTrustLevel.UNTRUSTED_WEB_CONTENT
+    if src in _UNTRUSTED_SOURCES or "tool" in src or "document" in src:
+        return ContextTrustLevel.UNTRUSTED_TOOL_OUTPUT
+    if "history" in src or "episodic" in src:
+        return ContextTrustLevel.HISTORICAL_REFERENCE
+    return ContextTrustLevel.UNTRUSTED_TOOL_OUTPUT
+
+
 # ---------------------------------------------------------------------------
 # Context Stack Components
 # ---------------------------------------------------------------------------
@@ -40,6 +69,15 @@ class FactItem:
     source: str = "retrieval"
     score: float = 1.0
     metadata: Dict[str, Any] = field(default_factory=dict)
+    provenance: str = "RETRIEVED_FACT"
+    trust_level: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.trust_level:
+            self.trust_level = classify_fact_trust(
+                self.source,
+                self.metadata.get("trust_level") if isinstance(self.metadata, dict) else None,
+            )
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -67,6 +105,18 @@ class MemoryItem:
     category: str = "preference"
     relevance_score: float = 1.0
     metadata: Dict[str, Any] = field(default_factory=dict)
+    provenance: str = "LONG_TERM_MEMORY"
+    trust_level: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.trust_level:
+            meta_trust = self.metadata.get("trust_level") if isinstance(self.metadata, dict) else None
+            if meta_trust:
+                self.trust_level = str(meta_trust).upper().strip()
+            elif str(self.category or "").lower() in ("episodic", "history", "historical", "past_task"):
+                self.trust_level = ContextTrustLevel.HISTORICAL_REFERENCE
+            else:
+                self.trust_level = ContextTrustLevel.USER_CONFIRMED_MEMORY
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

@@ -195,3 +195,142 @@ class PlanValidator:
             raise PlanValidationError(f"Cycle detected in task graph: {cycle}")
 
         return graph
+
+    _FORBIDDEN_STEP_META_KEYS = frozenset({
+        "confirmed", "_confirmed", "approved", "is_confirmed", "is_approved",
+        "bypass_approval", "bypass_permission", "skip_confirmation",
+        "skip_recipient_check", "trusted_override", "force_safe",
+        "tool_verified", "skip_verification", "bypass_verification",
+        "assume_verified", "force_verified", "trust_execution",
+        "tool_reported_verified",
+    })
+
+    def validate_replacement(
+        self,
+        plan: Union[PlannerOutput, PlanProposalContract],
+        *,
+        expected_task_id: Optional[str] = None,
+        reconciled_steps: Optional[List[Dict[str, Any]]] = None,
+        uncertain_steps: Optional[List[Dict[str, Any]]] = None,
+        prior_plan_data: Optional[Dict[str, Any]] = None,
+    ) -> TaskGraph:
+        """Validates a replacement proposal against DAG, schema, identity, uncertainty, and stale-ref rules."""
+        if expected_task_id and isinstance(plan, PlanProposalContract):
+            if plan.task_id and plan.task_id != expected_task_id and not str(plan.task_id).startswith(f"task_{expected_task_id}"):
+                raise PlanValidationError(
+                    f"Replacement plan task_id '{plan.task_id}' conflicts with target task '{expected_task_id}'."
+                )
+
+        if isinstance(plan, PlanProposalContract):
+            if plan.clarification_requirements and not plan.steps:
+                raise PlanValidationError(
+                    f"Clarification required before replacement planning: {plan.clarification_requirements}"
+                )
+
+        uncertain_ids = {
+            str(u.get("step_id") or u.get("child_task_id") or "")
+            for u in (uncertain_steps or [])
+            if isinstance(u, dict)
+        } - {""}
+        uncertain_tools = {
+            str(u.get("tool_name") or "")
+            for u in (uncertain_steps or [])
+            if isinstance(u, dict) and u.get("tool_name")
+        }
+
+        reconciled_by_step = {
+            str(r.get("step_id") or ""): r
+            for r in (reconciled_steps or [])
+            if isinstance(r, dict) and r.get("step_id")
+        }
+        prior_obs_ids: Set[str] = set()
+        prior_steps_by_sid: Dict[str, Dict[str, Any]] = {}
+        if isinstance(prior_plan_data, dict):
+            prior_id_to_sid: Dict[str, str] = {}
+            for st in prior_plan_data.get("tasks") or []:
+                if isinstance(st, dict):
+                    tid = str(st.get("task_id") or "")
+                    sid = str(st.get("step_id") or tid)
+                    if tid:
+                        prior_id_to_sid[tid] = sid
+                    if sid:
+                        prior_steps_by_sid[sid] = st
+            for st in prior_plan_data.get("tasks") or []:
+                if isinstance(st, dict):
+                    ctx = st.get("input_context") or {}
+                    if isinstance(ctx, dict) and ctx.get("observation_id"):
+                        prior_obs_ids.add(str(ctx["observation_id"]))
+
+        graph = self.validate(plan)
+        seen_signatures: Set[tuple] = set()
+
+        for node in graph.get_all_tasks():
+            raw_ctx = node.input_context if isinstance(node.input_context, dict) else {}
+            raw_args = node.tool_arguments if isinstance(node.tool_arguments, dict) else {}
+            for mapping in (raw_ctx, raw_args):
+                for k, v in mapping.items():
+                    if str(k).lower() in self._FORBIDDEN_STEP_META_KEYS and v is not False and v is not None:
+                        raise PlanValidationError(
+                            f"Security violation: replacement step '{node.task_id}' contains forbidden key '{k}'."
+                        )
+
+            step_ref = str(node.step_id or node.task_id)
+            rec = reconciled_by_step.get(step_ref) or reconciled_by_step.get(node.task_id)
+            if rec and str(rec.get("disposition", "")).upper() == "BLOCKED_BY_UNCERTAINTY":
+                raise PlanValidationError(
+                    f"Unsafe uncertainty reuse: step '{step_ref}' has unknown outcome and cannot be re-planned."
+                )
+            if step_ref in uncertain_ids or node.tool_name in uncertain_tools:
+                if rec is None or str(rec.get("disposition", "")).upper() != "PRESERVE":
+                    raise PlanValidationError(
+                        f"Unsafe uncertainty reuse: step '{node.task_id}' duplicates uncertain operation '{node.tool_name}'."
+                    )
+
+            # Reject stale browser element / observation references on non-preserved steps
+            is_preserved = bool(rec and str(rec.get("disposition", "")).upper() == "PRESERVE" and rec.get("verified"))
+            if not is_preserved:
+                if raw_args.get("element_ref") and str(raw_args.get("element_ref")).startswith("stale"):
+                    raise PlanValidationError(f"Step '{node.task_id}' uses stale browser element reference.")
+                obs_ref = raw_args.get("observation_ref") or raw_ctx.get("observation_ref")
+                if obs_ref and (str(obs_ref) in prior_obs_ids or str(obs_ref).lower().startswith("stale")):
+                    raise PlanValidationError(
+                        f"Step '{node.task_id}' references stale prior-plan observation '{obs_ref}'."
+                    )
+
+            # Reject forged or invalid preserved completed-step references/markers
+            pres_src = raw_ctx.get("preserved_from_step_id")
+            if raw_ctx.get("preserved_verified") is True or pres_src:
+                src_key = str(pres_src or step_ref)
+                src_rec = reconciled_by_step.get(src_key)
+                if not src_rec or not src_rec.get("verified") or str(src_rec.get("disposition", "")).upper() != "PRESERVE":
+                    raise PlanValidationError(
+                        f"Step '{node.task_id}' references non-verified or non-preservable completed step '{src_key}'."
+                    )
+                if node.tool_name and str(src_rec.get("tool_name") or "") and node.tool_name != str(src_rec.get("tool_name") or ""):
+                    raise PlanValidationError(
+                        f"Step '{node.task_id}' tool '{node.tool_name}' mismatches preserved step '{src_key}' tool '{src_rec.get('tool_name')}'."
+                    )
+                if dict(raw_args) != dict(src_rec.get("parameters") or {}):
+                    raise PlanValidationError(
+                        f"Step '{node.task_id}' altered parameters cannot reuse preserved verification from '{src_key}'."
+                    )
+                # Changed upstream dependency invalidates downstream preserved state
+                for dep_id in (node.dependencies or []):
+                    dep_node = graph.get_task(dep_id)
+                    dep_sid = str(getattr(dep_node, "step_id", None) or dep_id)
+                    dep_rec = reconciled_by_step.get(dep_sid)
+                    if dep_rec and str(dep_rec.get("disposition", "")).upper() != "PRESERVE":
+                        raise PlanValidationError(
+                            f"Step '{node.task_id}' depends on non-preserved upstream step '{dep_sid}'."
+                        )
+
+            # Reject contradictory duplicate non-idempotent side effects in same replacement plan
+            if node.tool_name in ("whatsapp.send_message", "files.delete", "terminal.execute"):
+                sig = (node.tool_name, tuple(sorted((str(k), repr(v)) for k, v in raw_args.items())))
+                if sig in seen_signatures:
+                    raise PlanValidationError(
+                        f"Contradictory duplicate side-effect step detected for '{node.tool_name}' in '{node.task_id}'."
+                    )
+                seen_signatures.add(sig)
+
+        return graph

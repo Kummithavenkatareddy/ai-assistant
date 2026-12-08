@@ -40,23 +40,49 @@ class IngressSessionState:
         self.client_id = client_id
         self.created_at = time.time()
         self.last_frame_at = 0.0
+        self.last_frame_mono = 0.0
+        self.last_interval_ms = 0.0
         self.frames_received = 0
         self.frames_dropped = 0
         self.last_sequence = -1
         self.is_active = True
+        self.is_muted = False
+        self.mute_pause_pending = False
         self.lock = threading.Lock()
 
-    def record_frame(self, sequence: number) -> Tuple[bool, int]:
+    def set_muted(self, muted: bool) -> None:
+        with self.lock:
+            muted_bool = bool(muted)
+            if muted_bool and not self.is_muted:
+                self.is_muted = True
+                self.mute_pause_pending = True
+            elif not muted_bool and self.is_muted:
+                self.is_muted = False
+                self.mute_pause_pending = True
+
+    def record_frame(self, sequence: int) -> Tuple[bool, int, bool]:
         with self.lock:
             now = time.time()
+            now_mono = time.monotonic()
             gap = 0
-            if self.last_sequence != -1 and sequence > self.last_sequence + 1:
+            resumed_from_mute = False
+            # Handle clean WS reconnect sequence restart without inflating dropped frame counts
+            if sequence == 0 and self.last_sequence > 0:
+                self.last_sequence = -1
+            if self.mute_pause_pending:
+                # Intentional client-side mute suspension resets sequence continuity cleanly
+                self.mute_pause_pending = False
+                self.is_muted = False
+                resumed_from_mute = True
+            elif self.last_sequence != -1 and sequence > self.last_sequence + 1:
                 gap = sequence - (self.last_sequence + 1)
                 self.frames_dropped += gap
+            self.last_interval_ms = (now_mono - self.last_frame_mono) * 1000.0 if self.last_frame_mono > 0 else 0.0
+            self.last_frame_mono = now_mono
             self.last_sequence = sequence
             self.frames_received += 1
             self.last_frame_at = now
-            return True, gap
+            return True, gap, resumed_from_mute
 
 
 class AudioIngressGateway:
@@ -68,6 +94,8 @@ class AudioIngressGateway:
         self._sessions: Dict[str, IngressSessionState] = {}
         self._lock = threading.RLock()
         self._audio_input_runtime = None
+        self._last_signal_log_mono = 0.0
+        self._last_signal_snapshot: Dict[str, Any] = {}
 
     def _get_air(self):
         if self._audio_input_runtime is None:
@@ -85,6 +113,16 @@ class AudioIngressGateway:
             if not air.is_running:
                 air.start()
             return state
+
+    def set_muted(self, session_id: Optional[str], muted: bool) -> None:
+        """Marks an ingress session as intentionally muted or unmuted so resume never counts as dropped frames."""
+        with self._lock:
+            if session_id and session_id in self._sessions:
+                self._sessions[session_id].set_muted(muted)
+                return
+            for st in self._sessions.values():
+                if st.is_active:
+                    st.set_muted(muted)
 
     def stop_session(self, session_id: str) -> None:
         """Releases client audio session resources."""
@@ -151,24 +189,60 @@ class AudioIngressGateway:
         if len(payload_bytes) < expected_payload:
             return False, f"Payload truncated ({len(payload_bytes)} < {expected_payload} bytes)"
 
-        # Session tracking
+        # Session tracking & stale frame protection
         if session_id:
             with self._lock:
                 sess_state = self._sessions.get(session_id)
                 if sess_state:
-                    _, gap = sess_state.record_frame(sequence)
-                    if gap > 0:
+                    if sess_hash:
+                        from services.audio.audio_protocol import hash_string_to_uint32
+                        if sess_hash != hash_string_to_uint32(session_id):
+                            return False, "Stale or mismatched session hash on SAM1 audio frame"
+                    _, gap, resumed_from_mute = sess_state.record_frame(sequence)
+                    if resumed_from_mute:
+                        logger.info(
+                            f"[AUDIO_INGRESS] Resumed audio stream after intentional mute suspension (seq={sequence})."
+                        )
+                    elif gap > 0:
                         logger.warning(f"[AUDIO_INGRESS] Dropped frames detected: gap={gap} seq={sequence}")
 
         # Decode PCM16 Little-Endian to normalized Float32 [-1.0, 1.0]
         pcm16 = np.frombuffer(payload_bytes[:expected_payload], dtype=np.int16)
         float32_frame = pcm16.astype(np.float32) / 32768.0
 
-        # Compute RMS
+        # Compute RMS and privacy-safe signal integrity stats
         rms = float(np.sqrt(np.mean(float32_frame ** 2))) if len(float32_frame) > 0 else 0.0
+        now_mono = time.monotonic()
+        sess_interval_ms = 0.0
+        if session_id:
+            with self._lock:
+                st = self._sessions.get(session_id)
+                if st is not None:
+                    sess_interval_ms = st.last_interval_ms
+
+        try:
+            from services.audio.audio_utils import compute_pcm_signal_stats
+            sig = compute_pcm_signal_stats(pcm16, sample_rate=sample_rate, channels=channels)
+            sig["sequence"] = int(sequence)
+            sig["interval_ms"] = round(sess_interval_ms, 2)
+            self._last_signal_snapshot = sig
+            if (now_mono - self._last_signal_log_mono) >= 5.0:
+                self._last_signal_log_mono = now_mono
+                logger.info(
+                    f"[AUDIO_INGRESS_SIGNAL] seq={sequence} interval_ms={sig['interval_ms']:.1f} "
+                    f"sr={sample_rate} ch={channels} dtype=int16 samples={sig['sample_count']} "
+                    f"rms={sig['rms']:.5f} peak={sig['peak']:.5f} nz={sig['nonzero_ratio']:.3f} clip={sig['clipping_ratio']:.4f}"
+                )
+        except Exception:
+            pass
 
         # Feed AudioInputRuntime frame consumers
         air = self._get_air()
+        if hasattr(air, "record_ingress_signal"):
+            try:
+                air.record_ingress_signal(self._last_signal_snapshot)
+            except Exception:
+                pass
         air.feed_client_frame(float32_frame, rms, session_id=session_id)
 
         return True, None

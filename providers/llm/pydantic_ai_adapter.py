@@ -12,10 +12,16 @@ Enforces:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
+import contextvars
 import json
+import queue
 import re
+import threading
+import time
 import uuid
-from typing import Optional, List, Dict, Any, Callable
+from typing import Optional, List, Dict, Any, Callable, Iterator, Tuple
 
 from pydantic_ai.models import Model, ModelSettings, ModelRequestParameters
 from pydantic_ai.messages import (
@@ -40,6 +46,227 @@ def sanitize_planner_error(msg: str) -> str:
     clean = re.sub(r"Bearer\s+[A-Za-z0-9\-_\.]+", "[REDACTED_AUTH_TOKEN]", clean)
     clean = re.sub(r"(?:/|[A-Za-z]:[\\/])[\w\-\./\\]*\.(?:json|key|pem|env)", "[REDACTED_PATH]", clean)
     return clean
+
+
+_SCOPED_CANCEL_TOKEN: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "sam_gateway_model_cancel_token",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def model_request_cancellation_scope(cancellation_token: Optional[Any]) -> Iterator[None]:
+    """Bind a cooperative CancellationToken for PydanticAI SamGatewayModel calls."""
+    token = _SCOPED_CANCEL_TOKEN.set(cancellation_token)
+    try:
+        yield
+    finally:
+        _SCOPED_CANCEL_TOKEN.reset(token)
+
+
+MAX_GATEWAY_WORKERS = 8
+MAX_GATEWAY_QUEUE = 32
+
+
+class _BoundedDaemonExecutor:
+    """Bounded FIFO/priority executor backed exclusively by daemon worker threads."""
+
+    def __init__(self, max_workers: int = MAX_GATEWAY_WORKERS, max_queue: int = MAX_GATEWAY_QUEUE) -> None:
+        self._max_workers = max(1, int(max_workers))
+        self._max_queue = max(1, int(max_queue))
+        self._queue: "queue.PriorityQueue[Tuple[int, int, Any]]" = queue.PriorityQueue(maxsize=self._max_queue)
+        self._lock = threading.Lock()
+        self._workers: List[threading.Thread] = []
+        self._seq = 0
+        self._in_flight = 0
+        self._queued = 0
+        self._rejected = 0
+        self._cancelled_waiters = 0
+        self._peak_workers = 0
+
+    def _ensure_worker_locked(self) -> None:
+        self._workers = [t for t in self._workers if t.is_alive()]
+        idle_estimate = len(self._workers) - self._in_flight
+        if len(self._workers) < self._max_workers and idle_estimate <= 0:
+            idx = len(self._workers) + 1
+            t = threading.Thread(
+                target=self._worker_loop,
+                daemon=True,
+                name=f"SamGatewayWorker-{idx}",
+            )
+            t.start()
+            self._workers.append(t)
+            if len(self._workers) > self._peak_workers:
+                self._peak_workers = len(self._workers)
+
+    def _worker_loop(self) -> None:
+        while True:
+            _prio, _seq, item = self._queue.get()
+            with self._lock:
+                self._queued = max(0, self._queued - 1)
+                self._in_flight += 1
+            try:
+                fn, args, kwargs, ctx, cancel_tok, resolve_fn, reject_fn = item
+                if cancel_tok is not None and getattr(cancel_tok, "is_cancelled", False):
+                    reject_fn(RuntimeError(getattr(cancel_tok, "cancellation_reason", "") or "Model request cancelled"))
+                    continue
+                res = ctx.run(fn, *args, **kwargs)
+                resolve_fn(res)
+            except Exception as exc:
+                reject_fn(exc)
+            finally:
+                with self._lock:
+                    self._in_flight = max(0, self._in_flight - 1)
+                self._queue.task_done()
+
+    def submit(
+        self,
+        fn: Callable[..., Any],
+        args: tuple,
+        kwargs: dict,
+        *,
+        ctx: contextvars.Context,
+        cancellation_token: Optional[Any],
+        resolve_fn: Callable[[Any], None],
+        reject_fn: Callable[[BaseException], None],
+        priority: int = 1,
+    ) -> None:
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
+            self._ensure_worker_locked()
+            try:
+                self._queue.put_nowait((int(priority), seq, (fn, args, kwargs, ctx, cancellation_token, resolve_fn, reject_fn)))
+                self._queued += 1
+            except queue.Full as exc:
+                self._rejected += 1
+                raise RuntimeError(
+                    f"Model gateway worker queue saturated (max_workers={self._max_workers}, max_queue={self._max_queue})"
+                ) from exc
+
+    def record_cancelled_waiter(self) -> None:
+        with self._lock:
+            self._cancelled_waiters += 1
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            alive = sum(1 for t in self._workers if t.is_alive())
+            return {
+                "max_workers": self._max_workers,
+                "max_queue": self._max_queue,
+                "alive_workers": alive,
+                "peak_workers": self._peak_workers,
+                "in_flight": self._in_flight,
+                "queued": self._queued,
+                "rejected": self._rejected,
+                "cancelled_waiters": self._cancelled_waiters,
+            }
+
+
+_GATEWAY_EXECUTOR_LOCK = threading.Lock()
+_GATEWAY_EXECUTOR: Optional[_BoundedDaemonExecutor] = None
+
+
+def get_gateway_executor() -> _BoundedDaemonExecutor:
+    """Return the shared bounded daemon worker executor for SamGatewayModel."""
+    global _GATEWAY_EXECUTOR
+    with _GATEWAY_EXECUTOR_LOCK:
+        if _GATEWAY_EXECUTOR is None:
+            _GATEWAY_EXECUTOR = _BoundedDaemonExecutor()
+        return _GATEWAY_EXECUTOR
+
+
+def get_gateway_executor_stats() -> Dict[str, int]:
+    """Return bounded concurrency statistics for gateway model calls."""
+    return get_gateway_executor().stats()
+
+
+def reset_gateway_executor() -> None:
+    """Replace global executor cleanly (used in isolated tests)."""
+    global _GATEWAY_EXECUTOR
+    with _GATEWAY_EXECUTOR_LOCK:
+        _GATEWAY_EXECUTOR = None
+
+
+async def _run_cancellable_daemon_call(
+    fn: Callable[..., Any],
+    *args: Any,
+    _cancellation_token: Optional[Any] = None,
+    _priority: int = 1,
+    **kwargs: Any,
+) -> Any:
+    """Runs blocking provider/gateway work on a shared bounded daemon worker pool."""
+    if _cancellation_token is not None and getattr(_cancellation_token, "is_cancelled", False):
+        raise RuntimeError(getattr(_cancellation_token, "cancellation_reason", "") or "Model request cancelled")
+
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+    ctx = contextvars.copy_context()
+    executor = get_gateway_executor()
+    settled = threading.Event()
+
+    def _wake_cancelled(reason: str = "cancelled") -> None:
+        if settled.is_set():
+            return
+        settled.set()
+        executor.record_cancelled_waiter()
+
+        def _fail() -> None:
+            if not fut.done():
+                fut.set_exception(RuntimeError(reason or "Model request cancelled"))
+
+        try:
+            loop.call_soon_threadsafe(_fail)
+        except Exception:
+            pass
+
+    if _cancellation_token is not None and hasattr(_cancellation_token, "register_callback"):
+        _cancellation_token.register_callback(_wake_cancelled)
+
+    def _resolve(res: Any) -> None:
+        if settled.is_set():
+            return
+        settled.set()
+
+        def _done() -> None:
+            if not fut.done():
+                fut.set_result(res)
+
+        try:
+            loop.call_soon_threadsafe(_done)
+        except Exception:
+            pass
+
+    def _reject(exc: BaseException) -> None:
+        if settled.is_set():
+            return
+        settled.set()
+
+        def _done() -> None:
+            if not fut.done():
+                fut.set_exception(exc)
+
+        try:
+            loop.call_soon_threadsafe(_done)
+        except Exception:
+            pass
+
+    try:
+        executor.submit(
+            fn,
+            args,
+            kwargs,
+            ctx=ctx,
+            cancellation_token=_cancellation_token,
+            resolve_fn=_resolve,
+            reject_fn=_reject,
+            priority=_priority,
+        )
+    except Exception:
+        settled.set()
+        raise
+
+    return await fut
 
 
 class SamGatewayModel(Model):
@@ -116,6 +343,10 @@ class SamGatewayModel(Model):
         )
         combined_user = "\n\n".join(user_prompts)
 
+        cancel_tok = _SCOPED_CANCEL_TOKEN.get()
+        if cancel_tok is not None and getattr(cancel_tok, "is_cancelled", False):
+            raise RuntimeError(getattr(cancel_tok, "cancellation_reason", "") or "Model request cancelled")
+
         # 4. Dispatch through SAM's Authoritative ModelResourceManager
         if self.model_manager is not None:
             timeout_s = float(model_settings.timeout) if model_settings and model_settings.timeout else 30.0
@@ -127,9 +358,12 @@ class SamGatewayModel(Model):
                 timeout=timeout_s,
             )
 
-            # Offload synchronous execution to worker thread to preserve asyncio event loop
-            loop = asyncio.get_running_loop()
-            res = await loop.run_in_executor(None, self.model_manager.execute_request, req)
+            # Run on a bounded daemon worker so cancellation/timeout returns promptly without executor-shutdown stalls
+            res = await _run_cancellable_daemon_call(
+                self.model_manager.execute_request,
+                req,
+                _cancellation_token=cancel_tok,
+            )
 
             if not res.success:
                 sanitized_err = _sanitize_error_msg(res.error or "Model inference failed")
@@ -141,11 +375,21 @@ class SamGatewayModel(Model):
         # Production agents use the existing gateway when no resource-manager
         # adapter was injected. Never construct a provider or fallback chain here.
         from providers.llm.gateway import generate_chat, RoutingPolicy
-        response = await asyncio.to_thread(
+        gw_kwargs: Dict[str, Any] = {
+            "prompt": combined_user,
+            "system_instruction": combined_system,
+            "policy": RoutingPolicy.CLOUD_AGENT,
+        }
+        if cancel_tok is not None:
+            gw_kwargs["cancellation_token"] = cancel_tok
+        if model_settings and getattr(model_settings, "timeout", None):
+            gw_kwargs["timeout"] = (3.5, min(float(model_settings.timeout), 12.0))
+        elif getattr(cancel_tok, "_deadline_monotonic", None):
+            gw_kwargs["timeout"] = (3.5, 10.0)
+        response = await _run_cancellable_daemon_call(
             generate_chat,
-            prompt=combined_user,
-            system_instruction=combined_system,
-            policy=RoutingPolicy.CLOUD_AGENT,
+            _cancellation_token=cancel_tok,
+            **gw_kwargs,
         )
         raw_text = response.get("text", "")
         if not raw_text or len(raw_text) > 262144:

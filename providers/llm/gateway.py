@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from enum import Enum
 from typing import Optional, Dict, Any, List, Union, Tuple
@@ -12,6 +13,35 @@ class RoutingPolicy(str, Enum):
     FAST_LOCAL = "fast_local"
     HEAVY_LOCAL = "heavy_local"
     CONVERSATIONAL = "conversational"
+
+
+class RoutingRole(str, Enum):
+    """Role-aware model routing classifications across SAM subsystems."""
+    INTENT_ROUTING = "intent_routing"
+    CONVERSATIONAL_CHAT = "conversational_chat"
+    TASK_PLANNING = "task_planning"
+    EXECUTION_STEP = "execution_step"
+    VERIFICATION = "verification"
+    SUMMARIZATION = "summarization"
+    MEMORY_EXTRACTION = "memory_extraction"
+
+
+def resolve_policy_for_role(
+    role: "RoutingRole | str",
+    *,
+    privacy_sensitive: bool = False,
+) -> "RoutingPolicy":
+    """Map an explicit agent/subsystem role and privacy sensitivity to a RoutingPolicy."""
+    role_val = role.value if isinstance(role, RoutingRole) else str(role or "").lower().strip()
+    if role_val in (RoutingRole.INTENT_ROUTING.value, RoutingRole.CONVERSATIONAL_CHAT.value):
+        return RoutingPolicy.CONVERSATIONAL
+    if privacy_sensitive:
+        return RoutingPolicy.CONVERSATIONAL
+    if role_val in (RoutingRole.SUMMARIZATION.value, RoutingRole.MEMORY_EXTRACTION.value):
+        return RoutingPolicy.FAST_LOCAL
+    if role_val in (RoutingRole.TASK_PLANNING.value, RoutingRole.EXECUTION_STEP.value, RoutingRole.VERIFICATION.value):
+        return RoutingPolicy.CLOUD_AGENT
+    return RoutingPolicy.CLOUD_AGENT
 
 _provider_cooldowns: Dict[str, float] = {}
 
@@ -189,6 +219,26 @@ def _get_fallback_queue(
     return candidate_queue or (["gemini"] if llm_mode == "CLOUD" else (["local_conversation"] if policy == RoutingPolicy.CONVERSATIONAL else ["local_1"]))
 
 
+def _is_private_or_secret_payload(text: Optional[str]) -> bool:
+    """Checks whether text contains credentials/secrets or private user preference/clarification content."""
+    if not text or not isinstance(text, str):
+        return False
+    for pat in (
+        r"(?i)(?:api[_-]?key|secret|token|password|auth|bearer)\s*[:=]\s*['\"]?([a-zA-Z0-9_\-\.]{10,})['\"]?",
+        r"sk-[a-zA-Z0-9]{16,}",
+        r"ghp_[a-zA-Z0-9]{16,}",
+        r"AIza[0-9A-Za-z-_]{30,}",
+        r"-----BEGIN (?:RSA )?PRIVATE KEY-----",
+        r"(?i)bearer\s+[a-zA-Z0-9_\-\.]{16,}",
+        r"(?i)\bpreference\.[a-z0-9_]+\b",
+        r"\[MEMORY_CLARIFICATION_PROMPT\]|\[PRIVATE_MEMORY_TURN_REDACTED\]",
+        r"(?i)\b(?:my\s+(?:preferred|favorite|favourite|default)\s+[a-z0-9_ ]+|actually[,\s]+i\s+prefer|i\s+prefer\s+|remember\s+(?:that\s+)?my\s+|updated\s+your\s+.+?\s+preference|which\s+exact\s+.+?\s+value|preference\s+phrase\s+was\s+(?:incomplete|ambiguous))\b",
+    ):
+        if re.search(pat, text):
+            return True
+    return False
+
+
 def generate_chat(
     prompt: str,
     system_instruction: Optional[str] = None,
@@ -204,12 +254,19 @@ def generate_chat(
     Never cascades to LocalProvider for cloud agent reasoning.
     """
     if policy is None:
-        env_provider = os.getenv("AI_PROVIDER", "").lower().strip()
-        if (provider and provider.lower().strip() in ("local", "offline", "ollama")) or env_provider in ("local", "offline", "ollama"):
-            policy = RoutingPolicy.LOCAL_VISION_AGENT
+        role = kwargs.pop("role", None)
+        priv = bool(kwargs.get("privacy_sensitive", False))
+        if role is not None:
+            policy = resolve_policy_for_role(role, privacy_sensitive=priv)
         else:
-            policy = RoutingPolicy.CLOUD_AGENT
+            env_provider = os.getenv("AI_PROVIDER", "").lower().strip()
+            if (provider and provider.lower().strip() in ("local", "offline", "ollama")) or env_provider in ("local", "offline", "ollama"):
+                policy = RoutingPolicy.LOCAL_VISION_AGENT
+            else:
+                policy = RoutingPolicy.CLOUD_AGENT
 
+    allow_cloud_fallback = bool(kwargs.pop("allow_cloud_fallback", True))
+    privacy_sensitive = bool(kwargs.pop("privacy_sensitive", False))
     fallback_queue = _get_fallback_queue(requested_provider=provider, policy=policy)
     start_time = time.time()
     last_exc = None
@@ -226,6 +283,35 @@ def generate_chat(
     )
     req_session_id = kwargs.get("session_id") or meta.get("session_id") or ""
     req_reason = kwargs.get("reason") or meta.get("reason") or ""
+
+    has_sensitive_payload = _is_private_or_secret_payload(prompt) or _is_private_or_secret_payload(system_instruction)
+    if (
+        has_sensitive_payload
+        and (
+            str(req_source).upper() == "BACKGROUND"
+            or "BACKGROUND" in str(req_trigger).upper()
+            or privacy_sensitive
+        )
+    ):
+        logger.warning(
+            f"[AI_GATEWAY] Blocked background/private cloud LLM egress due to sensitive/private payload (request_id={latency_request_id})."
+        )
+        privacy_sensitive = True
+        allow_cloud_fallback = False
+
+    if privacy_sensitive or not allow_cloud_fallback:
+        local_providers = ("local_conversation", "local_1", "local_2", "ollama", "local")
+        fallback_queue = [p for p in fallback_queue if p in local_providers]
+        if not fallback_queue and str(req_source).upper() != "BACKGROUND":
+            fallback_queue = ["local_conversation"]
+        if not fallback_queue:
+            return {
+                "text": "",
+                "content": "",
+                "status": "blocked",
+                "reason": "privacy_policy_cloud_blocked",
+                "success": False,
+            }
 
     # Diagnostic logging (Step 8)
     logger.info(
@@ -279,8 +365,50 @@ def generate_chat(
             active_provider = get_provider(p_name)
             chat_kwargs = dict(kwargs)
             chat_kwargs.pop("cancellation_token", None)
-            if p_name in ("local_conversation", "qwen3_conversation"):
+            on_segment = chat_kwargs.pop("on_segment", None)
+            if cancellation_token is not None and (
+                p_name in ("local_conversation", "qwen3_conversation", "openrouter")
+                or callable(on_segment)
+            ):
                 chat_kwargs["cancellation_token"] = cancellation_token
+
+            segment_buf = []
+            segments_emitted = 0
+            raw_chunks_seen = 0
+
+            def _emit_ready_segments(chunk_text: str) -> None:
+                nonlocal segments_emitted, raw_chunks_seen
+                if not chunk_text:
+                    return
+                raw_chunks_seen += 1
+                if not callable(on_segment):
+                    return
+                if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+                    return
+                segment_buf.append(chunk_text)
+                joined = "".join(segment_buf)
+                # Split on sentence end (. ! ? newline) when reasonably sized (>= 20 chars)
+                while True:
+                    idx = -1
+                    for sep in ("\n", ". ", "! ", "? "):
+                        pos = joined.find(sep)
+                        if pos != -1 and (idx == -1 or pos < idx):
+                            idx = pos + len(sep)
+                    if idx != -1 and idx >= 20:
+                        sentence = joined[:idx].strip()
+                        joined = joined[idx:].lstrip()
+                        if sentence:
+                            segments_emitted += 1
+                            on_segment(sentence)
+                    else:
+                        break
+                segment_buf.clear()
+                if joined:
+                    segment_buf.append(joined)
+
+            if callable(on_segment):
+                chat_kwargs["on_text_chunk"] = _emit_ready_segments
+
             stream_mode = chat_kwargs.pop("stream", True)
             res = active_provider.chat(
                 prompt=prompt,
@@ -300,8 +428,23 @@ def generate_chat(
                     "reason": cancellation_token.cancellation_reason or "cancellation_requested",
                     "cancelled": True,
                 }
-            if not res.get("streamed", False):
-                mark_unavailable(latency_request_id, "MODEL_FIRST_TOKEN", "provider_chat_is_non_streaming")
+            # Flush trailing partial buffer for streaming or emit fallback complete text if provider didn't stream
+            if callable(on_segment) and not (cancellation_token and getattr(cancellation_token, "is_cancelled", False)):
+                remainder = "".join(segment_buf).strip()
+                if remainder:
+                    segments_emitted += 1
+                    on_segment(remainder)
+                elif segments_emitted == 0 and res.get("text"):
+                    full_txt = str(res.get("text") or "").strip()
+                    if full_txt:
+                        segments_emitted += 1
+                        on_segment(full_txt)
+            res["segments_emitted"] = segments_emitted
+            was_streamed = bool(res.get("streamed", False) or raw_chunks_seen > 0)
+            res["streamed"] = was_streamed
+            if not stream_mode or not was_streamed:
+                reason_tag = "stream_disabled" if not stream_mode else "provider_chat_is_non_streaming"
+                mark_unavailable(latency_request_id, "MODEL_FIRST_TOKEN", reason_tag)
             latency = time.time() - start_time
             latency_ms = (time.time() - t_attempt_start) * 1000.0
             mark(latency_request_id, "MODEL_COMPLETE")
@@ -484,6 +627,17 @@ def generate_embeddings(
     """
     if policy is None:
         policy = RoutingPolicy.EMBEDDING
+
+    privacy_sensitive = bool(kwargs.pop("privacy_sensitive", False))
+    if privacy_sensitive or _is_private_or_secret_payload(text):
+        logger.info("[AI_GATEWAY] Blocked cloud embedding egress for private/sensitive payload; returning local fallback vector.")
+        return {
+            "embedding": [0.0] * 384,
+            "provider": "privacy_local_fallback",
+            "latency": 0.0,
+            "model": "local-fallback-384",
+            "privacy_blocked": True,
+        }
 
     fallback_queue = _get_fallback_queue(requested_provider=provider, policy=policy)
     start_time = time.time()

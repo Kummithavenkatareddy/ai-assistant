@@ -57,17 +57,68 @@ def _extract_bus_search_args(text: str) -> Dict[str, Any]:
 FAST_ACTION_PATTERNS = [
     (r"^(?:open|show|list|inspect)\s+(?:the\s+)?(?:my\s+)?project(?:\s+(?:folder|directory))?$", "files.list", {"directory_path": "."}),
     (r"^(?:list\s+(?:the\s+)?files|dir|ls)(?:\s+(?:in|at)\s+(.+))?$", "files.list", lambda m: {"directory_path": ("." if m.group(1) and "project" in m.group(1).lower() else (m.group(1).strip() if m.group(1) else "."))}),
+    (r"^(?:read|show|cat|inspect)\s+(?:the\s+)?file\s+(.+)$", "files.read", lambda m: {"file_path": m.group(1).strip().strip("'\"")}),
+    (r"^(?:create|make)\s+(?:a\s+)?file\s+(?:named\s+|called\s+)?([^\s,]+)(?:\s+with\s+content\s+(.+))?$", "files.create", lambda m: {"file_path": m.group(1).strip().strip("'\""), **({"content": m.group(2).strip()} if m.group(2) else {})}),
+    (r"^(?:write|save)\s+[\"'](.+?)[\"']\s+to\s+(?:file\s+)?([^\s]+)$", "files.write", lambda m: {"file_path": m.group(2).strip().strip("'\""), "content": m.group(1)}),
+    (r"^(?:delete|remove)\s+(?:the\s+)?file\s+([^\s]+)$", "files.delete", lambda m: {"path": m.group(1).strip().strip("'\"")}),
+    (r"^(?:move|rename)\s+(?:the\s+)?file\s+([^\s]+)\s+to\s+([^\s]+)$", "files.move", lambda m: {"source_path": m.group(1).strip().strip("'\""), "destination_path": m.group(2).strip().strip("'\"")}),
     (r"^(?:open|launch|start)\s+spotify\s+(?:and|then|\,)\s+(?:play|listen\s+to)\s+(.+)$", "spotify.play", lambda m: {"query": re.sub(r'^(?:the\s+)?(?:song\s+)?', '', m.group(1).strip(), flags=re.IGNORECASE).strip()}),
     (r"^(?:play|listen\s+to)\s+(.+?)\s+(?:on|in)\s+spotify$", "spotify.play", lambda m: {"query": m.group(1).strip()}),
     (r"^(?:play|listen\s+to)\s+(?:the\s+song\s+|songs?\s+by\s+)?(.+?)$", "spotify.play", lambda m: {"query": re.sub(r'^(?:the\s+)?(?:song\s+)?', '', m.group(1).strip(), flags=re.IGNORECASE).strip() if m.group(1).strip().lower() not in ("spotify", "music", "the music", "songs", "some songs", "result", "the first result", "first result") else ""}),
     (r"^(?:open\s+spotify|play\s+spotify|play\s+music)$", "spotify.play", {}),
-    (r"^.*\b(?:bus|buses)\b.*\bfrom\s+[A-Za-z]+\s+to\s+[A-Za-z]+.*$", "browser.search_buses", lambda m: _extract_bus_search_args(m.group(0))),
+    (r"^.*\b(?:bus|buses)\b.*\bfrom\s+[A-Za-z][A-Za-z\s]*\s+to\s+[A-Za-z][A-Za-z\s]*.*$", "browser.search_buses", lambda m: _extract_bus_search_args(m.group(0))),
     (r"^(?:open|browse|go\s+to)\s+(https?://\S+)$", "browser.open", lambda m: {"url": m.group(1)}),
     (r"^open\s+browser$", "browser.open", {"url": "https://google.com"}),
+    (r"^(?:search|google|look\s+up)\s+(?:google\s+for\s+|the\s+web\s+for\s+|for\s+)?(.+)$", "browser.search", lambda m: {"query": m.group(1).strip()}),
+    (r"^(?:(?:check\s+|what\s+is\s+)?(?:the\s+)?weather)(?:\s+(?:in|for|at)\s+(.+))?$", "weather.query", lambda m: {"location": (m.group(1).strip() if m.group(1) else "current location")}),
     (r"^(?:open\s+(?:my\s+)?project\s+in\s+vs\s*code|open\s+vs\s*code|open\s+code)$", "vscode.open_workspace", {"workspace_path": "."}),
+    (r"^(?:check\s+)?(?:vs\s*code|vscode)\s+status$", "vscode.get_status", {}),
     (r"^(?:check\s+)?antigravity(?:\s+status)?$", "antigravity.status", {}),
+    (r"^(?:run|execute)\s+(?:the\s+)?(?:shell|terminal)\s+command\s+(.+)$", "terminal.execute", lambda m: {"command": m.group(1).strip()}),
     (r"^(?:find|search|lookup)\s+(?:contact\s+|whatsapp\s+contact\s+)?((?!.*\b(?:bus|buses|ticket|tickets|train|flight|flights|hotel|hotels|weather|file|files|folder|song|songs|music|track|playlist|album|google|youtube|bing|abhibus|redbus|makemytrip|ixigo)\b)[A-Za-z0-9_\s]+)$", "whatsapp.search_contact", lambda m: {"query": m.group(1).strip()}),
+    (r"^(?:send\s+(?:a\s+)?whatsapp\s+message\s+to|send\s+whatsapp\s+to|send\s+(?:a\s+)?message\s+to)\s+([A-Za-z0-9_ ]+?)\s+(?:saying|with\s+text|with\s+message|that|:)\s+(.+)$", "whatsapp.send_message", lambda m: {"contact_name": m.group(1).strip(), "message": m.group(2).strip()}),
+    (r"^whatsapp\s+([A-Za-z0-9_ ]+?)\s+(?:saying|with\s+text|with\s+message|:)\s+(.+)$", "whatsapp.send_message", lambda m: {"contact_name": m.group(1).strip(), "message": m.group(2).strip()}),
 ]
+
+
+class OfflinePlanningError(PlanValidationError):
+    """Typed offline planning failure distinguishing missing-info clarification vs provider unavailability."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "OFFLINE_PLANNING_UNAVAILABLE",
+        clarification_question: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.clarification_question = clarification_question
+
+
+def _detect_offline_missing_parameter_clarification(goal: str) -> Optional[str]:
+    """Detects high-confidence supported actions whose required target/parameter is absent."""
+    low = re.sub(r"\s+", " ", (goal or "").strip().lower()).rstrip(".!?")
+    if re.fullmatch(r"(?:send\s+(?:a\s+)?(?:whatsapp\s+)?message|message\s+someone|send\s+message)", low):
+        return "Who would you like to send the message to, and what should the message say?"
+    if re.fullmatch(r"(?:send\s+(?:a\s+)?(?:whatsapp\s+)?message\s+to|whatsapp)\s+[a-z0-9_ ]+", low):
+        return "What message would you like me to send?"
+    if re.fullmatch(r"(?:create|make|write|delete|remove|read)\s+(?:a\s+|the\s+)?file", low):
+        return "Which file path should I target?"
+    if re.fullmatch(r"(?:find|search\s+for|search)\s+buses?", low):
+        return "Which origin and destination cities should I search buses between?"
+    m_missing_field = re.fullmatch(
+        r"(?:actually[,\s]+)?(?:change|update|modify)\s+(?:the\s+)?(destination|origin|city|recipient|contact|date|time|query|path|file)(?:\s+instead)?",
+        low,
+    )
+    if m_missing_field:
+        field_name = m_missing_field.group(1)
+        return f"What {field_name} would you like me to change it to?"
+    if re.fullmatch(r"(?:actually[,\s]+)?(?:change|update|modify|make)\s+(?:it|that|the\s+\w+)?(?:\s+instead)?", low):
+        return "What would you like me to change it to?"
+    if re.fullmatch(r"(?:actually[,\s]+)?change\s+destination\s+to\s+[\w ]+\s+instead", low):
+        return "Which active task should I apply this destination change to?"
+    return None
 
 
 # Canonical planner instructions live in execution/agents/planner_agent.py (PlanProposalContract).
@@ -131,19 +182,346 @@ class Planner(IPlanner):
 
         try:
             plan_proposal: PlanProposalContract = self.planner_agent.plan_sync(context)
+            if plan_proposal.clarification_requirements and not plan_proposal.steps:
+                raise OfflinePlanningError(
+                    plan_proposal.clarification_requirements,
+                    error_code="OFFLINE_CLARIFICATION_REQUIRED",
+                    clarification_question=plan_proposal.clarification_requirements,
+                )
             planner_output = plan_proposal.to_planner_output()
             # Validate output via authoritative PlanValidator
             self.validator.validate(planner_output)
             return planner_output
+        except OfflinePlanningError:
+            raise
         except Exception as exc:
+            from core.cancellation.token import CancellationError
+            if isinstance(exc, CancellationError):
+                raise
             logger.warning(
                 f"[Planner] PydanticAI plan generation failed: {exc}. Attempting heuristic plan fallback."
             )
+            clarification = _detect_offline_missing_parameter_clarification(goal)
+            if clarification:
+                raise OfflinePlanningError(
+                    clarification,
+                    error_code="OFFLINE_CLARIFICATION_REQUIRED",
+                    clarification_question=clarification,
+                ) from exc
             heuristic = self._try_heuristic_plan(goal, session_context.session_id, turn.turn_id)
             if heuristic is not None:
+                self.validator.validate(heuristic)
                 logger.info("[Planner] Successfully fell back to deterministic heuristic plan.")
                 return heuristic
-            raise PlanValidationError(f"Planning failed: {exc}") from exc
+            raise OfflinePlanningError(
+                f"Planning failed offline: {exc}",
+                error_code="OFFLINE_PLANNING_UNAVAILABLE",
+            ) from exc
+
+    def plan_replacement(
+        self,
+        session_context: SessionContext,
+        turn: TurnContext,
+        *,
+        task_id: str,
+        updated_goal: str,
+        updated_parameters: Optional[Dict[str, Any]] = None,
+        previous_plan: Optional[Dict[str, Any]] = None,
+        reconciled_steps: Optional[List[Dict[str, Any]]] = None,
+        uncertain_steps: Optional[List[Dict[str, Any]]] = None,
+        observations: Optional[List[Dict[str, Any]]] = None,
+        remaining_work: Optional[List[Dict[str, Any]]] = None,
+        constraints: Optional[Dict[str, Any]] = None,
+        cancellation_token: Optional[Any] = None,
+    ) -> PlanProposalContract:
+        """Generates a replacement PlanProposalContract using PlannerAgent or validated deterministic offline rules."""
+        from agents.planner_agent import PlannerContext
+        from core.cancellation.token import CancellationError
+        from contracts.agents.planning import StepPlanContract
+
+        if cancellation_token is not None and getattr(cancellation_token, "is_cancelled", False):
+            raise CancellationError("Replacement planning cancelled before start")
+
+        completed_summaries = [
+            {
+                "step_id": r.get("step_id"),
+                "tool_name": r.get("tool_name"),
+                "parameters": r.get("parameters", {}),
+                "disposition": r.get("disposition"),
+                "verified": bool(r.get("verified", False)),
+                "external_effects": r.get("external_effects", {}),
+            }
+            for r in (reconciled_steps or [])
+            if r.get("verified")
+        ]
+        context = PlannerContext(
+            task_id=task_id,
+            goal=updated_goal,
+            session_id=session_context.session_id,
+            turn_id=turn.turn_id,
+            completed_steps=completed_summaries,
+            previous_plan=previous_plan,
+            reconciled_steps=reconciled_steps,
+            uncertain_steps=uncertain_steps,
+            observations=observations,
+            remaining_work=remaining_work,
+            modification_context={
+                "updated_goal": updated_goal,
+                "updated_parameters": dict(updated_parameters or {}),
+            },
+            constraints=constraints,
+        )
+
+        # Try model-backed PlannerAgent first unless explicitly offline/unavailable,
+        # OR deterministic offline replacement when model fails/is TestModel-unconfigured.
+        model_exc: Optional[Exception] = None
+        try:
+            proposal: PlanProposalContract = self.planner_agent.plan_sync(
+                context, cancellation_token=cancellation_token
+            )
+            if proposal.clarification_requirements and not proposal.steps:
+                raise OfflinePlanningError(
+                    proposal.clarification_requirements,
+                    error_code="OFFLINE_CLARIFICATION_REQUIRED",
+                    clarification_question=proposal.clarification_requirements,
+                )
+            # Only accept model output if its steps reference real registered tools cleanly
+            if proposal.steps:
+                self.validator.validate_replacement(
+                    proposal,
+                    expected_task_id=task_id,
+                    reconciled_steps=reconciled_steps,
+                    uncertain_steps=uncertain_steps,
+                    prior_plan_data=(previous_plan or {}).get("plan_data"),
+                )
+                return proposal
+            model_exc = ValueError("Model returned empty replacement steps")
+        except CancellationError:
+            raise
+        except OfflinePlanningError:
+            raise
+        except Exception as exc:
+            model_exc = exc
+            logger.warning(f"[Planner] Replacement planning via agent failed: {exc}")
+
+        clarification = _detect_offline_missing_parameter_clarification(updated_goal)
+        if clarification:
+            raise OfflinePlanningError(
+                clarification,
+                error_code="OFFLINE_CLARIFICATION_REQUIRED",
+                clarification_question=clarification,
+            ) from model_exc
+
+        # Deterministic offline replacement: synthesize cleanly from preserved steps + updated steps
+        offline_proposal = self._build_offline_replacement_proposal(
+            task_id=task_id,
+            session_id=session_context.session_id,
+            turn_id=turn.turn_id,
+            updated_goal=updated_goal,
+            updated_parameters=dict(updated_parameters or {}),
+            previous_plan=previous_plan,
+            reconciled_steps=reconciled_steps or [],
+        )
+        if offline_proposal is not None:
+            self.validator.validate_replacement(
+                offline_proposal,
+                expected_task_id=task_id,
+                reconciled_steps=reconciled_steps,
+                uncertain_steps=uncertain_steps,
+                prior_plan_data=(previous_plan or {}).get("plan_data"),
+            )
+            return offline_proposal
+
+        raise OfflinePlanningError(
+            f"Replacement planning unavailable offline: {model_exc}",
+            error_code="OFFLINE_PLANNING_UNAVAILABLE",
+        ) from model_exc
+
+    def _build_offline_replacement_proposal(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        turn_id: str,
+        updated_goal: str,
+        updated_parameters: Dict[str, Any],
+        previous_plan: Optional[Dict[str, Any]],
+        reconciled_steps: List[Dict[str, Any]],
+    ) -> Optional[PlanProposalContract]:
+        """Builds a validated replacement PlanProposalContract deterministically when offline."""
+        from contracts.agents.planning import StepPlanContract
+
+        preserved_recs = [
+            r for r in reconciled_steps
+            if str(r.get("disposition", "")).upper() == "PRESERVE" and r.get("verified")
+        ]
+        # 1. If prior plan exists with steps and updated_parameters apply directly to prior steps
+        prior_tasks = ((previous_plan or {}).get("plan_data") or {}).get("tasks") or []
+        if prior_tasks:
+            rec_by_sid = {str(r.get("step_id") or ""): r for r in reconciled_steps if r.get("step_id")}
+            built_steps: List[StepPlanContract] = []
+            id_map: Dict[str, str] = {}
+            for st in prior_tasks:
+                orig_tid = str(st.get("task_id") or "")
+                sid = str(st.get("step_id") or orig_tid)
+                id_map[orig_tid] = sid
+
+            changed_any = False
+            for st in prior_tasks:
+                orig_tid = str(st.get("task_id") or "")
+                sid = str(st.get("step_id") or orig_tid)
+                tool_name = str(st.get("tool_name") or "")
+                raw_args = dict(st.get("tool_arguments") or {})
+                deps = [id_map.get(str(d), str(d)) for d in (st.get("dependencies") or [])]
+                rec = rec_by_sid.get(sid)
+                disp = str((rec or {}).get("disposition", "")).upper()
+
+                if disp == "PRESERVE" and rec and rec.get("verified"):
+                    built_steps.append(
+                        StepPlanContract(
+                            step_id=sid,
+                            goal=str(st.get("goal") or tool_name),
+                            tool_name=tool_name,
+                            tool_args=raw_args,
+                            dependencies=deps,
+                            context={
+                                "preserved_from_step_id": sid,
+                                "preserved_verified": True,
+                            },
+                        )
+                    )
+                    continue
+
+                if tool_name and self.tool_registry and (
+                    not (hasattr(self.tool_registry, "contains") and self.tool_registry.contains(tool_name))
+                ):
+                    built_steps = []
+                    break
+
+                merged_args = dict(raw_args)
+                step_changed = False
+                for k, v in updated_parameters.items():
+                    if k in ("raw_modification", "updated_goal"):
+                        continue
+                    if k in merged_args or (tool_name == "browser.search_buses" and k in ("origin", "destination", "date", "site")):
+                        merged_args[k] = v
+                        step_changed = True
+                    elif k == "recipient" and any(ak in merged_args for ak in ("contact", "contact_name", "recipient")):
+                        target_k = "contact" if "contact" in merged_args else ("contact_name" if "contact_name" in merged_args else "recipient")
+                        merged_args[target_k] = v
+                        step_changed = True
+                    elif k == "target_override":
+                        for cand_k in ("destination", "query", "target", "city", "app_name", "file_path", "path"):
+                            if cand_k in merged_args:
+                                merged_args[cand_k] = v
+                                step_changed = True
+                                break
+                    elif k in ("query", "target", "url", "command", "app_name", "message", "path", "file_path", "destination_path", "city", "destination", "origin") and k in merged_args:
+                        merged_args[k] = v
+                        step_changed = True
+
+                changed_any = changed_any or step_changed
+                step_goal = str(st.get("goal") or updated_goal)
+                if step_changed and updated_goal:
+                    step_goal = updated_goal if len(prior_tasks) == 1 else f"{tool_name}: {updated_goal}"
+                built_steps.append(
+                    StepPlanContract(
+                        step_id=sid,
+                        goal=step_goal,
+                        tool_name=tool_name,
+                        tool_args=merged_args,
+                        dependencies=deps,
+                    )
+                )
+
+            if built_steps and (changed_any or updated_goal != str(((previous_plan or {}).get("plan_data") or {}).get("goal", ""))):
+                # Only use updated args directly if no heuristic changed tool entirely;
+                # check if updated_goal itself maps deterministically to a different single tool!
+                heuristic = self._try_heuristic_plan(updated_goal, session_id, turn_id)
+                if heuristic and len(heuristic.tasks) == 1 and len(prior_tasks) > 1:
+                    # Keep preserved setup steps cleanly before heuristic final step
+                    h_task = heuristic.tasks[0]
+                    if all(
+                        (s.tool_name == h_task.tool_name and s.context.get("preserved_verified") is not True)
+                        or s.context.get("preserved_verified") is True
+                        for s in built_steps
+                    ):
+                        return PlanProposalContract(
+                            plan_id=f"plan_{task_id}_rep",
+                            task_id=task_id,
+                            session_id=session_id,
+                            goal=updated_goal,
+                            explanation="Deterministic offline replacement plan preserving verified steps",
+                            steps=built_steps,
+                        )
+                elif len(prior_tasks) >= 1 and changed_any:
+                    return PlanProposalContract(
+                        plan_id=f"plan_{task_id}_rep",
+                        task_id=task_id,
+                        session_id=session_id,
+                        goal=updated_goal,
+                        explanation="Deterministic offline replacement plan with updated parameters",
+                        steps=built_steps,
+                    )
+
+        # 2. Fallback to heuristic plan of updated_goal while keeping preserved dependencies
+        heuristic = self._try_heuristic_plan(updated_goal, session_id, turn_id)
+        if heuristic is not None:
+            steps: List[StepPlanContract] = []
+            preserved_sids: List[str] = []
+            for p_rec in preserved_recs:
+                psid = str(p_rec["step_id"])
+                ptool = str(p_rec.get("tool_name") or "")
+                # Skip preserving if heuristic directly replaces that same tool
+                if any(ht.tool_name == ptool for ht in heuristic.tasks):
+                    continue
+                preserved_sids.append(psid)
+                steps.append(
+                    StepPlanContract(
+                        step_id=psid,
+                        goal=str(p_rec.get("environmental_identity", {}).get("goal") or f"Preserved {ptool}"),
+                        tool_name=ptool,
+                        tool_args=dict(p_rec.get("parameters") or {}),
+                        dependencies=[],
+                        context={
+                            "preserved_from_step_id": psid,
+                            "preserved_verified": True,
+                        },
+                    )
+                )
+            for idx, ht in enumerate(heuristic.tasks):
+                sid = ht.task_id if ht.task_id not in set(preserved_sids) else f"step_new_{idx + 1}"
+                deps = list(ht.dependencies)
+                if not deps and preserved_sids and idx == 0:
+                    deps = list(preserved_sids)
+                args = dict(ht.tool_args or {})
+                for k, v in updated_parameters.items():
+                    if k != "raw_modification" and k in args:
+                        args[k] = v
+                steps.append(
+                    StepPlanContract(
+                        step_id=sid,
+                        goal=ht.goal,
+                        tool_name=ht.tool_name,
+                        tool_args=args,
+                        dependencies=deps,
+                        priority=ht.priority,
+                        assigned_agent=ht.assigned_agent,
+                        resources=list(ht.resources),
+                        timeout=ht.timeout,
+                        retry_policy=dict(ht.retry_policy),
+                    )
+                )
+            return PlanProposalContract(
+                plan_id=f"plan_{task_id}_rep",
+                task_id=task_id,
+                session_id=session_id,
+                goal=updated_goal,
+                explanation=heuristic.explanation or "Deterministic offline replacement plan",
+                steps=steps,
+            )
+
+        return None
 
     def replan(
         self,
@@ -241,9 +619,10 @@ class Planner(IPlanner):
 
     def _try_heuristic_plan(self, goal: str, session_id: str, turn_id: str) -> Optional[PlannerOutput]:
         """Decomposes compound sentences (e.g. 'X and Y', 'X and then Y') into subtasks if model is offline/non-JSON."""
+        from core.app_resolver import normalize_app_target
         patterns = [*FAST_ACTION_PATTERNS,
                     (r"^(?:open|launch|start)\s+([\w .-]+)$", "desktop.open_app",
-                     lambda match: {"app_name": match.group(1).strip()})]
+                     lambda match: {"app_name": normalize_app_target(match.group(1))})]
         splitters = [
             (" and then ", True),
             (" then ", True),

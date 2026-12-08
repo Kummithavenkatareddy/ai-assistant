@@ -93,12 +93,17 @@
       ],
       "description": "Keyword fallback detector for 'Hey Sam' / 'Sam'"
     },
-    "response_phrase": "I'm listening. What do you need?",
+    "response_phrase": "I'm listening.",
     "wake_response_enabled": true,
-    "wake_response_text": "I'm listening. What do you need?",
+    "wake_response_text": "I'm listening.",
     "listen_timeout_after_wake": 1.0,
     "conversation_mode_timeout": 12.0,
+    "inactivity_timeout_enabled": false,
     "chunk_duration_ms": 80
+  },
+  "routing": {
+    "laya_enabled_in_live_voice": false,
+    "local_conversation_prewarm": "on_wake"
   },
   "intentional_speech": {
     "enabled": true,

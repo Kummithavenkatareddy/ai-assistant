@@ -8,7 +8,40 @@ from typing import Any, Dict, List, Optional
 from contracts.events import TaskActivityProjection
 
 
-def project_task_summary(task: Any, plan: Optional[Dict[str, Any]] = None) -> TaskActivityProjection:
+_PROCESS_START_WALL_TIME = time.time()
+
+
+def is_parked_historical_task(
+    task: Any,
+    *,
+    live_approval_task_ids: Optional[set] = None,
+    stale_before_ts: Optional[float] = None,
+) -> bool:
+    """Return True when a nonterminal WAITING_FOR_USER record is a parked historical entry rather than active work."""
+    status = str(getattr(task, "status", "") or "").upper()
+    if status != "WAITING_FOR_USER":
+        return False
+    if bool(getattr(task, "modification_pending", False)):
+        return False
+    tid = str(getattr(task, "task_id", "") or "")
+    if live_approval_task_ids and tid in live_approval_task_ids:
+        return False
+    reason = str(getattr(task, "waiting_reason", "") or "").strip().lower()
+    if reason == "recovery requires review of the original request":
+        return True
+    cutoff = stale_before_ts if stale_before_ts is not None else (_PROCESS_START_WALL_TIME - 3600.0)
+    updated_at = getattr(task, "updated_at", None)
+    if isinstance(updated_at, (int, float)) and updated_at < cutoff:
+        return True
+    return False
+
+
+def project_task_summary(
+    task: Any,
+    plan: Optional[Dict[str, Any]] = None,
+    *,
+    live_approval_task_ids: Optional[set] = None,
+) -> TaskActivityProjection:
     """Derive a read-only TaskActivityProjection from a CanonicalTaskState record."""
     recovery = task.recovery_state if isinstance(getattr(task, "recovery_state", None), dict) else {}
     final = recovery.get("final_result", {})
@@ -67,9 +100,19 @@ def project_task_summary(task: Any, plan: Optional[Dict[str, Any]] = None) -> Ta
     else:
         verification_state = "unknown"
 
+    modification_pending = bool(getattr(task, "modification_pending", False))
+    if modification_pending and task.status in ("RUNNING", "PLANNING"):
+        phase = "coordinating"
+        summary = "Updating execution plan"
+
+    active_plan_id = getattr(task, "active_plan_id", None) or (plan.get("plan_id") if isinstance(plan, dict) else None)
+    active_plan_version = getattr(task, "active_plan_version", None) or (plan.get("version") if isinstance(plan, dict) else None)
+    mod_status = recovery.get("last_modification_status") if isinstance(recovery, dict) else None
+
     created_at = getattr(task, "created_at", None)
     completed_at = getattr(task, "completed_at", None)
     duration = round((completed_at or time.time()) - created_at, 2) if created_at else None
+    parked_hist = is_parked_historical_task(task, live_approval_task_ids=live_approval_task_ids)
 
     return TaskActivityProjection(
         task_id=task.task_id,
@@ -91,6 +134,11 @@ def project_task_summary(task: Any, plan: Optional[Dict[str, Any]] = None) -> Ta
         step_index=step_index,
         step_count=step_count,
         verification_state=verification_state,
+        active_plan_id=active_plan_id,
+        active_plan_version=active_plan_version,
+        modification_pending=modification_pending,
+        modification_status=mod_status,
+        is_parked_historical=parked_hist,
     )
 
 

@@ -57,6 +57,115 @@ class AudioInputRuntime:
         self._device_index: Optional[int] = None
         self._device_name: str = "Frontend Microphone (Client Ingress)"
         self._listening_enabled: bool = True
+        self._client_mic_status: str = "READY"  # READY | LISTENING | MUTED | STOPPED | PERMISSION_REQUIRED | PERMISSION_DENIED | DEVICE_LOST | ERROR
+        self._client_mic_error: Optional[str] = None
+        self._active_ingress_session_id: Optional[str] = None
+        self._client_track_meta: Dict[str, Any] = {}
+        self._last_signal_stats: Dict[str, Any] = {}
+        self._last_output_log_mono: float = 0.0
+
+    @staticmethod
+    def _normalize_mode(mode: Optional[str]) -> str:
+        raw = str(mode or "CLIENT_INGRESS").strip().upper()
+        if raw in ("STANDALONE_HARDWARE", "BACKEND_MIC", "HARDWARE", "PYAUDIO"):
+            return "BACKEND_MIC"
+        return "CLIENT_INGRESS"
+
+    def set_operating_mode(self, mode: str) -> str:
+        """Explicitly switches between exclusive CLIENT_INGRESS and BACKEND_MIC modes."""
+        norm = self._normalize_mode(mode)
+        with self._lock:
+            if norm != self.mode and self._running:
+                self.stop()
+            self.mode = norm
+            if norm == "CLIENT_INGRESS":
+                self._device_name = "Frontend Microphone (Client Ingress)"
+            return self.mode
+
+    def record_ingress_signal(self, stats: Dict[str, Any]) -> None:
+        """Records bounded privacy-safe signal telemetry from ingress decoding."""
+        if isinstance(stats, dict) and stats:
+            with self._lock:
+                self._last_signal_stats = dict(stats)
+
+    def report_client_status(
+        self,
+        *,
+        status: str,
+        device_name: Optional[str] = None,
+        error: Optional[str] = None,
+        session_id: Optional[str] = None,
+        track_meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Synchronizes authoritative physical capture status reported by frontend AudioInputManager."""
+        norm_status = str(status or "READY").strip().upper()
+        with self._lock:
+            self._client_mic_status = norm_status
+            self._client_mic_error = error
+            if device_name:
+                self._device_name = device_name
+            if session_id is not None:
+                self._active_ingress_session_id = session_id or None
+            if isinstance(track_meta, dict):
+                self._client_track_meta = dict(track_meta)
+
+            if norm_status in ("PERMISSION_REQUIRED", "PERMISSION_DENIED", "STOPPED", "DEVICE_LOST", "DEVICE_UNAVAILABLE", "ERROR"):
+                self._listening_enabled = False
+            elif norm_status == "MUTED":
+                self._listening_enabled = False
+            elif norm_status == "LISTENING":
+                self._listening_enabled = True
+                if not self._running and self.mode == "CLIENT_INGRESS":
+                    self._running = True
+
+            snapshot = self.get_status()
+        try:
+            emit_event("MIC_STATUS_CHANGED", {
+                "status": snapshot["status"],
+                "listening": snapshot["listening"],
+                "streaming": snapshot["streaming"],
+                "device_name": snapshot["device_name"],
+                "error": snapshot["error"],
+                "mode": snapshot["mode"],
+            })
+        except Exception:
+            pass
+        return snapshot
+
+    def get_status(self) -> Dict[str, Any]:
+        """Returns authoritative microphone capture, permission, and mode telemetry."""
+        with self._lock:
+            if self.mode == "CLIENT_INGRESS" and self._client_mic_status in (
+                "PERMISSION_REQUIRED",
+                "PERMISSION_DENIED",
+                "STOPPED",
+                "DEVICE_LOST",
+                "DEVICE_UNAVAILABLE",
+                "ERROR",
+            ):
+                return {
+                    "status": self._client_mic_status,
+                    "listening": False,
+                    "streaming": bool(self._running),
+                    "mode": self.mode,
+                    "device_name": self._device_name,
+                    "error": self._client_mic_error,
+                    "total_frames": self._total_frames,
+                    "track_meta": dict(self._client_track_meta),
+                    "signal": dict(self._last_signal_stats),
+                }
+            effective_status = "ON" if self.is_listening else ("MUTED" if self.is_streaming() else "OFF")
+            return {
+                "status": effective_status,
+                "listening": self.is_listening,
+                "streaming": self.is_streaming(),
+                "mode": self.mode,
+                "device_name": self._device_name,
+                "error": self._client_mic_error,
+                "total_frames": self._total_frames,
+                "track_meta": dict(self._client_track_meta),
+                "signal": dict(self._last_signal_stats),
+            }
 
     def add_consumer(self, consumer_id: str, callback: Callable[[np.ndarray, float], None]) -> None:
         """Registers a frame consumer callback: callback(frame_float32, rms)."""
@@ -187,29 +296,39 @@ class AudioInputRuntime:
 
     def start(self, mode: Optional[str] = None) -> bool:
         """
-        Starts audio capture runtime.
-        In CLIENT_INGRESS mode, receives client audio frames without touching PyAudio.
-        In STANDALONE_HARDWARE mode, acquires physical microphone lock and opens PyAudio stream.
+        Starts audio capture runtime in an explicitly exclusive mode:
+        - CLIENT_INGRESS: receives client audio frames without opening backend PyAudio.
+        - BACKEND_MIC: acquires exclusive physical microphone lock and opens PyAudio stream.
         """
         with self._lock:
             if mode:
-                self.mode = mode
+                self.mode = self._normalize_mode(mode)
             if self._running:
                 return True
 
-            # In CLIENT_INGRESS mode (and when _pa is not explicitly patched for hardware tests),
-            # the client owns the physical microphone.
+            # In CLIENT_INGRESS mode (unless _pa is explicitly injected by hardware unit tests),
+            # the frontend owns physical microphone hardware exclusively.
             if self.mode == "CLIENT_INGRESS" and self._pa is None:
                 self._running = True
-                self._listening_enabled = True
+                self._listening_enabled = self._client_mic_status not in (
+                    "PERMISSION_REQUIRED",
+                    "PERMISSION_DENIED",
+                    "STOPPED",
+                    "DEVICE_LOST",
+                    "DEVICE_UNAVAILABLE",
+                    "MUTED",
+                    "ERROR",
+                )
                 self._device_name = "Frontend Microphone (Client Ingress)"
-                logger.info("[AUDIO] AudioInputRuntime started in CLIENT_INGRESS mode (no backend PyAudio stream).")
+                logger.info("[AUDIO] AudioInputRuntime started in exclusive CLIENT_INGRESS mode (no backend PyAudio stream).")
                 try:
+                    snap = self.get_status()
                     emit_event("MIC_STATUS_CHANGED", {
-                        "status": "ON",
-                        "listening": True,
+                        "status": snap["status"],
+                        "listening": snap["listening"],
                         "streaming": True,
                         "device_name": self._device_name,
+                        "mode": self.mode,
                     })
                 except Exception:
                     pass
@@ -445,3 +564,16 @@ def get_audio_input_runtime() -> AudioInputRuntime:
             if _global_audio_input_runtime is None:
                 _global_audio_input_runtime = AudioInputRuntime()
     return _global_audio_input_runtime
+
+
+def reset_audio_input_runtime() -> None:
+    """Stops and resets singleton AudioInputRuntime cleanly."""
+    global _global_audio_input_runtime
+    with _air_lock:
+        inst = _global_audio_input_runtime
+        _global_audio_input_runtime = None
+    if inst is not None:
+        try:
+            inst.stop()
+        except Exception:
+            pass

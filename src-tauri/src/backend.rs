@@ -1,4 +1,5 @@
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
@@ -76,28 +77,95 @@ impl PythonBackendManager {
         }
     }
 
+    /// Resolves source-mode Python interpreter in debug builds (`SAM_PYTHON_EXE`, project virtualenv, then system PATH).
+    #[cfg(debug_assertions)]
+    fn resolve_dev_python(project_root: &Option<PathBuf>) -> String {
+        if let Ok(explicit) = std::env::var("SAM_PYTHON_EXE") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() && PathBuf::from(trimmed).exists() {
+                return trimmed.to_string();
+            }
+        }
+        if let Some(root) = project_root {
+            let candidates = if cfg!(windows) {
+                vec![
+                    root.join("agent").join("Scripts").join("python.exe"),
+                    root.join(".venv").join("Scripts").join("python.exe"),
+                    root.join("venv").join("Scripts").join("python.exe"),
+                ]
+            } else {
+                vec![
+                    root.join("agent").join("bin").join("python"),
+                    root.join(".venv").join("bin").join("python"),
+                    root.join("venv").join("bin").join("python"),
+                ]
+            };
+            for cand in candidates {
+                if cand.exists() {
+                    return cand.to_string_lossy().to_string();
+                }
+            }
+        }
+        if cfg!(windows) { "python".to_string() } else { "python3".to_string() }
+    }
+
+    /// Checks actual loopback readiness (`child` alive or attached external dev backend responds HTTP 200 on `/health`).
+    pub fn is_ready(&self) -> bool {
+        if let Ok(mut lock) = self.child.lock() {
+            if let Some(child) = lock.as_mut() {
+                if let Ok(Some(_exit_status)) = child.try_wait() {
+                    return false;
+                }
+            }
+        }
+        let addr: SocketAddr = format!("127.0.0.1:{}", self.port).parse().unwrap_or_else(|_| ([127, 0, 0, 1], self.port).into());
+        let timeout = Duration::from_millis(500);
+        let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let req = format!(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            self.port
+        );
+        if stream.write_all(req.as_bytes()).is_err() {
+            return false;
+        }
+        let mut buf = [0u8; 256];
+        match stream.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                let head = String::from_utf8_lossy(&buf[..n]);
+                head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+            }
+            _ => false,
+        }
+    }
+
     /// Locates the backend executable or script.
-    /// Returns: (CommandName/Path, Arguments, WorkingDirectory, is_standalone)
-    fn resolve_backend_target(&self) -> (String, Vec<String>, Option<PathBuf>, bool) {
+    /// Release builds strictly require a standalone bundled sidecar (`sam-backend.exe`).
+    /// Debug/development builds may use bundled sidecar or launch source `main.py` via project virtualenv.
+    fn resolve_backend_target(&self) -> Result<(String, Vec<String>, Option<PathBuf>, bool), String> {
         // 1. Check for bundled sidecar in resource_dir if provided
         if let Some(res_dir) = &self.resource_dir {
             let onedir_exe = res_dir.join("sam-backend").join("sam-backend.exe");
             if Self::is_valid_onedir(&onedir_exe) {
-                return (
+                return Ok((
                     onedir_exe.to_string_lossy().to_string(),
                     vec![],
                     onedir_exe.parent().map(|p| p.to_path_buf()),
                     true,
-                );
+                ));
             }
             let res_nested_exe = res_dir.join("binaries").join("sam-backend").join("sam-backend.exe");
             if Self::is_valid_onedir(&res_nested_exe) {
-                return (
+                return Ok((
                     res_nested_exe.to_string_lossy().to_string(),
                     vec![],
                     res_nested_exe.parent().map(|p| p.to_path_buf()),
                     true,
-                );
+                ));
             }
         }
 
@@ -106,12 +174,12 @@ impl PythonBackendManager {
             if let Some(exe_dir) = exe_path.parent() {
                 let local_onedir = exe_dir.join("sam-backend").join("sam-backend.exe");
                 if Self::is_valid_onedir(&local_onedir) {
-                    return (
+                    return Ok((
                         local_onedir.to_string_lossy().to_string(),
                         vec![],
                         local_onedir.parent().map(|p| p.to_path_buf()),
                         true,
-                    );
+                    ));
                 }
             }
         }
@@ -124,34 +192,49 @@ impl PythonBackendManager {
                 .join("sam-backend")
                 .join("sam-backend.exe");
             if Self::is_valid_onedir(&dev_onedir) {
-                return (
+                return Ok((
                     dev_onedir.to_string_lossy().to_string(),
                     vec![],
                     dev_onedir.parent().map(|p| p.to_path_buf()),
                     true,
-                );
+                ));
             }
         }
 
-        // 4. Fallback to development mode: python main.py
-        let python_cmd = if cfg!(windows) { "python" } else { "python3" };
-        let root = Self::find_project_root();
-        (
-            python_cmd.to_string(),
-            vec!["main.py".to_string()],
-            root,
-            false,
-        )
+        // 4. Development source fallback only permitted in debug builds
+        #[cfg(debug_assertions)]
+        {
+            let root = Self::find_project_root().ok_or_else(|| {
+                "Source development mode cannot locate project root containing main.py".to_string()
+            })?;
+            let python_cmd = Self::resolve_dev_python(&Some(root.clone()));
+            Ok((
+                python_cmd,
+                vec!["main.py".to_string()],
+                Some(root),
+                false,
+            ))
+        }
+
+        #[cfg(not(debug_assertions))]
+        {
+            Err("Bundled production sidecar 'sam-backend/sam-backend.exe' is missing; refusing unsafe source fallback in release build.".to_string())
+        }
     }
 
-    /// Spawns the managed Python backend process in headless server mode.
+    /// Spawns the managed Python backend process in headless server mode (single-owner guarded).
     pub fn start(&self) -> Result<(), String> {
+        if std::env::var("SAM_DISABLE_INTERNAL_BACKEND").ok().as_deref() == Some("1") {
+            println!("[Tauri::Backend] External backend ownership requested via SAM_DISABLE_INTERNAL_BACKEND=1; not spawning second backend.");
+            return Ok(());
+        }
+
         let mut lock = self.child.lock().map_err(|e| e.to_string())?;
         if lock.is_some() {
             return Ok(()); // Already running
         }
 
-        let (target, base_args, working_dir, is_standalone) = self.resolve_backend_target();
+        let (target, base_args, working_dir, is_standalone) = self.resolve_backend_target()?;
         println!("[Tauri::Backend] Spawning backend target: {} on port {}", target, self.port);
 
         let mut cmd = Command::new(&target);

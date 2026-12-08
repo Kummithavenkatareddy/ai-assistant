@@ -114,8 +114,12 @@ class LocalConversationRuntime:
 
         self._pipeline = None
         self._is_loaded = False
+        self._is_initializing = False
         self._lock = threading.Lock()
         self._load_duration_sec: float = 0.0
+        self._last_error: Optional[str] = None
+        self._last_generation_ms: float = 0.0
+        self._generation_count: int = 0
 
     @classmethod
     def get_instance(cls) -> "LocalConversationRuntime":
@@ -138,6 +142,48 @@ class LocalConversationRuntime:
 
     def is_ready(self) -> bool:
         return self._is_loaded and self._pipeline is not None
+
+    def get_status(self) -> Dict[str, Any]:
+        """Returns non-blocking conversational runtime status and timing telemetry."""
+        return {
+            "model_name": self.model_name,
+            "requested_device": self.requested_device,
+            "active_device": self.active_device,
+            "is_loaded": self._is_loaded,
+            "is_initializing": self._is_initializing,
+            "has_artifacts": self.has_model_artifacts(),
+            "load_duration_sec": round(self._load_duration_sec, 3),
+            "last_generation_ms": round(self._last_generation_ms, 2),
+            "generation_count": self._generation_count,
+            "last_error": self._last_error,
+        }
+
+    def warmup_async(self, reason: str = "wake_activation") -> bool:
+        """Starts non-blocking background initialization once without stalling audio capture."""
+        if self._is_loaded and self._pipeline is not None:
+            return True
+        if self._is_initializing:
+            return False
+        if not self.has_model_artifacts():
+            return False
+        with self._lock:
+            if self._is_loaded and self._pipeline is not None:
+                return True
+            if self._is_initializing:
+                return False
+            self._is_initializing = True
+
+        def _bg() -> None:
+            try:
+                logger.info(f"[LocalConversationRuntime] Background warmup started (reason={reason})...")
+                self.initialize()
+            except Exception as exc:
+                logger.debug(f"[LocalConversationRuntime] Background warmup note: {exc}")
+            finally:
+                self._is_initializing = False
+
+        threading.Thread(target=_bg, name="LocalConvWarmupThread", daemon=True).start()
+        return True
 
     def has_model_artifacts(self) -> bool:
         """Verifies if the required OpenVINO model artifacts are present on disk."""
@@ -222,6 +268,8 @@ class LocalConversationRuntime:
         with self._lock:
             if self._is_loaded and not force:
                 return True
+            self._is_initializing = True
+            self._last_error = None
 
             emit_event("LOCAL_CONVERSATION_MODEL_INITIALIZING", {
                 "model": self.model_name,
@@ -238,6 +286,8 @@ class LocalConversationRuntime:
                 setup_ok = self.setup_model()
                 if not setup_ok:
                     err_msg = f"Model artifacts missing at {self.model_path} and setup failed."
+                    self._last_error = err_msg
+                    self._is_initializing = False
                     logger.error(f"[LocalConversationRuntime] {err_msg}")
                     emit_event("LOCAL_CONVERSATION_MODEL_FAILED", {
                         "model": self.model_name,
@@ -250,6 +300,8 @@ class LocalConversationRuntime:
                 import openvino_genai as ov_genai
             except ImportError as imp_err:
                 err_msg = f"openvino_genai not installed: {imp_err}"
+                self._last_error = err_msg
+                self._is_initializing = False
                 logger.error(f"[LocalConversationRuntime] {err_msg}")
                 emit_event("LOCAL_CONVERSATION_MODEL_FAILED", {
                     "model": self.model_name,
@@ -281,6 +333,8 @@ class LocalConversationRuntime:
 
             if pipeline is None:
                 err_msg = f"Failed to initialize LLMPipeline on devices {load_devices}: {last_err}"
+                self._last_error = err_msg
+                self._is_initializing = False
                 logger.error(f"[LocalConversationRuntime] {err_msg}")
                 emit_event("LOCAL_CONVERSATION_MODEL_FAILED", {
                     "model": self.model_name,
@@ -290,6 +344,7 @@ class LocalConversationRuntime:
 
             self._pipeline = pipeline
             self._is_loaded = True
+            self._is_initializing = False
             self._load_duration_sec = time.time() - t0
 
             logger.info(
@@ -393,6 +448,8 @@ class LocalConversationRuntime:
         # Post-process for speech
         clean_text = clean_speech_output(raw_text)
         duration_ms = (time.time() - t0) * 1000
+        self._last_generation_ms = duration_ms
+        self._generation_count += 1
 
         emit_event("LOCAL_CONVERSATION_GENERATION_COMPLETED", {
             "model": self.model_name,

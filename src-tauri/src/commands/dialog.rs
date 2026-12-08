@@ -8,8 +8,8 @@ pub fn ping() -> String {
 }
 
 #[command]
-pub fn get_backend_status() -> bool {
-    true
+pub fn get_backend_status(backend: State<Arc<PythonBackendManager>>) -> bool {
+    backend.is_ready()
 }
 
 #[command]

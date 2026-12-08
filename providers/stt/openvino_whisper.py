@@ -347,6 +347,8 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
         clean = text.strip()
         if not clean:
             return "EMPTY_TEXT"
+        if not any(ch.isalnum() for ch in clean):
+            return "NO_ALPHANUMERIC_SPEECH"
 
         # Check compression ratio (repetitive loops like 'play play play play')
         if compression_ratio > self.compression_ratio_threshold:
@@ -393,6 +395,23 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
         t_prep_0 = time.time()
         if audio_data is None or len(audio_data) == 0:
             logger.info("[STT] VALIDATION_SKIPPED reason=EMPTY_AUDIO")
+            self.last_metrics = {
+                "req_id": req_id,
+                "provider": "OPENVINO",
+                "device": self.active_device,
+                "speech_prob": 0.0,
+                "avg_logprob": None,
+                "score_source": "NONE",
+                "audio_duration_sec": 0.0,
+                "preprocessing_sec": 0.0,
+                "inference_sec": 0.0,
+                "postprocessing_sec": 0.0,
+                "gating_sec": 0.0,
+                "total_latency_sec": 0.0,
+                "rtf": 0.0,
+                "decision": "REJECT",
+                "reason": "EMPTY_AUDIO",
+            }
             return TranscriptionResult(
                 text="",
                 confidence="LOW",
@@ -420,17 +439,35 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
         if rms < 0.002:  # Pure digital silence / zero noise
             total_lat = time.time() - t_start
             rtf = total_lat / audio_dur if audio_dur > 0 else 0.0
+            reason = f"SILENCE_RMS_{rms:.5f}"
             logger.info(
                 f"[STT_STAGE_METRICS] req_id={req_id} provider=OPENVINO device={self.active_device} speech_prob=0.00 "
-                f"avg_logprob=-9.90 audio_sec={audio_dur:.2f} prep_sec={prep_dur:.4f} infer_sec=0.0000 "
+                f"avg_logprob=N/A score_source=ESTIMATED_ACOUSTIC audio_sec={audio_dur:.2f} prep_sec={prep_dur:.4f} infer_sec=0.0000 "
                 f"post_sec=0.0000 gate_sec=0.0000 total_sec={total_lat:.4f} rtf={rtf:.2f} "
-                f"decision=REJECT reason=SILENCE_RMS_{rms:.5f}"
+                f"decision=REJECT reason={reason}"
             )
+            self.last_metrics = {
+                "req_id": req_id,
+                "provider": "OPENVINO",
+                "device": self.active_device,
+                "speech_prob": 0.0,
+                "avg_logprob": None,
+                "score_source": "ESTIMATED_ACOUSTIC",
+                "audio_duration_sec": audio_dur,
+                "preprocessing_sec": prep_dur,
+                "inference_sec": 0.0,
+                "postprocessing_sec": 0.0,
+                "gating_sec": 0.0,
+                "total_latency_sec": total_lat,
+                "rtf": rtf,
+                "decision": "REJECT",
+                "reason": reason,
+            }
             return TranscriptionResult(
                 text="",
                 confidence="LOW",
                 status=TranscriptionStatus.NO_SPEECH,
-                rejection_reason=f"SILENCE_RMS_{rms:.5f}",
+                rejection_reason=reason,
                 speech_prob=0.0,
                 avg_logprob=-9.9,
                 no_speech_prob=1.0,
@@ -442,6 +479,23 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
         if not self._is_loaded:
             if not self._load_model():
                 logger.error(f"[OpenVINOWhisperSTT] Engine not initialized; transcription aborted (req_id={req_id}).")
+                self.last_metrics = {
+                    "req_id": req_id,
+                    "provider": "OPENVINO",
+                    "device": self.active_device,
+                    "speech_prob": 0.0,
+                    "avg_logprob": None,
+                    "score_source": "NONE",
+                    "audio_duration_sec": audio_dur,
+                    "preprocessing_sec": prep_dur,
+                    "inference_sec": 0.0,
+                    "postprocessing_sec": 0.0,
+                    "gating_sec": 0.0,
+                    "total_latency_sec": time.time() - t_start,
+                    "rtf": 0.0,
+                    "decision": "REJECT",
+                    "reason": "MODEL_NOT_INITIALIZED",
+                }
                 return TranscriptionResult(
                     text="",
                     confidence="LOW",
@@ -453,6 +507,23 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
 
         if cancellation_token and cancellation_token.is_set():
             logger.info(f"[STT] CANCELLED req_id={req_id}")
+            self.last_metrics = {
+                "req_id": req_id,
+                "provider": "OPENVINO",
+                "device": self.active_device,
+                "speech_prob": 0.0,
+                "avg_logprob": None,
+                "score_source": "NONE",
+                "audio_duration_sec": audio_dur,
+                "preprocessing_sec": prep_dur,
+                "inference_sec": 0.0,
+                "postprocessing_sec": 0.0,
+                "gating_sec": 0.0,
+                "total_latency_sec": time.time() - t_start,
+                "rtf": 0.0,
+                "decision": "REJECT",
+                "reason": "CANCELLED",
+            }
             return TranscriptionResult(
                 text="",
                 confidence="LOW",
@@ -489,11 +560,29 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
         except Exception as exc:
             infer_dur = time.time() - t_infer_0
             logger.error(f"[OpenVINOWhisperSTT] Inference error (req_id={req_id}): {exc}", exc_info=True)
+            err_reason = f"INFERENCE_ERROR: {exc}"
+            self.last_metrics = {
+                "req_id": req_id,
+                "provider": "OPENVINO",
+                "device": self.active_device,
+                "speech_prob": 0.0,
+                "avg_logprob": None,
+                "score_source": "NONE",
+                "audio_duration_sec": audio_dur,
+                "preprocessing_sec": prep_dur,
+                "inference_sec": infer_dur,
+                "postprocessing_sec": 0.0,
+                "gating_sec": 0.0,
+                "total_latency_sec": time.time() - t_start,
+                "rtf": 0.0,
+                "decision": "REJECT",
+                "reason": err_reason,
+            }
             return TranscriptionResult(
                 text="",
                 confidence="LOW",
                 status=TranscriptionStatus.NO_SPEECH,
-                rejection_reason=f"INFERENCE_ERROR: {exc}",
+                rejection_reason=err_reason,
                 duration_sec=audio_dur,
                 latency_sec=time.time() - t_start,
             )
@@ -506,10 +595,22 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
         elif hasattr(raw_res, "chunks") and raw_res.chunks:
             decoded_text = " ".join(c.text for c in raw_res.chunks).strip()
 
-        # Score parsing and estimation
-        scores = getattr(raw_res, "scores", [])
-        avg_logprob = float(scores[0]) if scores else 0.0
-        
+        # Score parsing and explicit measurement provenance (true logprobs <= 0.0 vs OpenVINO placeholder scores > 0.0)
+        raw_scores = getattr(raw_res, "scores", None) or []
+        numeric_scores: List[float] = []
+        for sc in raw_scores:
+            try:
+                fsc = float(sc)
+                if math.isfinite(fsc):
+                    numeric_scores.append(fsc)
+            except Exception:
+                pass
+        has_valid_model_logprob = bool(numeric_scores) and all(sc <= 0.0 for sc in numeric_scores)
+        avg_logprob: Optional[float] = (
+            float(sum(numeric_scores) / len(numeric_scores)) if has_valid_model_logprob else None
+        )
+        score_source = "MODEL_LOGPROB" if has_valid_model_logprob else "ESTIMATED_ACOUSTIC"
+
         # Estimate compression ratio for repetition check
         compression_ratio = 1.0
         if decoded_text:
@@ -518,10 +619,13 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
             compressed = zlib.compress(text_bytes)
             compression_ratio = len(text_bytes) / max(len(compressed), 1)
 
-        # Estimate speech probability based on acoustic RMS and decoded content
+        # Derive speech_prob from measured model logprob if valid, else explicit RMS acoustic estimate
         if not decoded_text:
             speech_prob = 0.0
             no_speech_prob = 1.0
+        elif has_valid_model_logprob and avg_logprob is not None:
+            speech_prob = max(0.05, min(0.99, math.exp(max(-4.0, avg_logprob))))
+            no_speech_prob = 1.0 - speech_prob
         elif rms > 0.015:
             speech_prob = 0.95
             no_speech_prob = 0.05
@@ -541,13 +645,19 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
         else:
             # Hallucination check
             hallucination_reason = self._check_hallucination(
-                decoded_text, avg_logprob, no_speech_prob, audio_dur, compression_ratio
+                decoded_text,
+                avg_logprob if avg_logprob is not None else 0.0,
+                no_speech_prob,
+                audio_dur,
+                compression_ratio,
             )
             if hallucination_reason:
                 status = TranscriptionStatus.HALLUCINATION_FILTERED
                 rejection_reason = hallucination_reason
                 confidence = "LOW"
-            elif speech_prob < (1.0 - self.no_speech_threshold) or (avg_logprob < self.log_prob_threshold and avg_logprob != 0.0):
+            elif speech_prob < (1.0 - self.no_speech_threshold) or (
+                avg_logprob is not None and avg_logprob < self.log_prob_threshold and avg_logprob != 0.0
+            ):
                 status = TranscriptionStatus.LOW_CONFIDENCE
                 rejection_reason = f"LOW_CONFIDENCE_SPEECH_PROB_{speech_prob:.2f}"
                 confidence = "LOW"
@@ -561,11 +671,12 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
         rtf = total_lat / audio_dur if audio_dur > 0 else 0.0
 
         decision = "ACCEPT" if status == TranscriptionStatus.VALID_TRANSCRIPT else "REJECT"
+        avg_logprob_str = f"{avg_logprob:.2f}" if avg_logprob is not None else "N/A"
 
         # Structured stage observability log
         logger.info(
             f"[STT_STAGE_METRICS] req_id={req_id} provider=OPENVINO device={self.active_device} speech_prob={speech_prob:.2f} "
-            f"avg_logprob={avg_logprob:.2f} audio_sec={audio_dur:.2f} prep_sec={prep_dur:.4f} infer_sec={infer_dur:.4f} "
+            f"avg_logprob={avg_logprob_str} score_source={score_source} audio_sec={audio_dur:.2f} prep_sec={prep_dur:.4f} infer_sec={infer_dur:.4f} "
             f"post_sec={post_dur:.4f} gate_sec={gate_dur:.4f} total_sec={total_lat:.4f} rtf={rtf:.2f} "
             f"decision={decision} reason={rejection_reason or 'VALID'}"
         )
@@ -576,6 +687,7 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
             "device": self.active_device,
             "speech_prob": speech_prob,
             "avg_logprob": avg_logprob,
+            "score_source": score_source,
             "audio_duration_sec": audio_dur,
             "preprocessing_sec": prep_dur,
             "inference_sec": infer_dur,
@@ -603,7 +715,7 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
             status=status,
             rejection_reason=rejection_reason,
             speech_prob=speech_prob,
-            avg_logprob=avg_logprob,
+            avg_logprob=avg_logprob if avg_logprob is not None else 0.0,
             no_speech_prob=no_speech_prob,
             compression_ratio=compression_ratio,
             duration_sec=audio_dur,

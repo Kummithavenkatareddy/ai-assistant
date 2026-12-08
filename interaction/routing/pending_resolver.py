@@ -343,9 +343,9 @@ class PendingInteractionResolver:
 
     def _is_strong_new_task(self, text: str) -> bool:
         """Determines if text is an unambiguous command starting a brand new task."""
-        from interaction.routing.layer1_router import _KNOWN_APP_NAMES
+        from contracts.decision_routing import KNOWN_APP_NAMES
         m_app = re.match(r"^(?:open|launch|start|close)\s+([a-zA-Z0-9_\s]+)$", text)
-        if m_app and m_app.group(1).strip() in _KNOWN_APP_NAMES:
+        if m_app and m_app.group(1).strip() in KNOWN_APP_NAMES:
             return True
         if re.match(r"^(?:play|listen\s+to)\s+(?:music|spotify|song|\w+)", text):
             return True

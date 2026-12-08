@@ -55,8 +55,10 @@ class OpenWakeWordDetector(WakeDetector):
         self._last_score_log_time = 0.0
         self._last_diagnostic_time = 0.0
         self._last_frame_time = 0.0
+        self._last_frame_mono = 0.0
         self._latest_score = 0.0
         self._last_detection_timestamp = 0.0
+        self._last_signal_stats: Dict[str, Any] = {}
 
     @property
     def is_running(self) -> bool:
@@ -150,7 +152,12 @@ class OpenWakeWordDetector(WakeDetector):
             else:
                 self.reset_scores()
 
-    def feed_audio(self, audio: np.ndarray) -> Optional[Dict[str, Any]]:
+    def feed_audio(
+        self,
+        audio: np.ndarray,
+        *,
+        enqueued_mono: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
         """
         Feeds a chunk of 16kHz mono audio into the detector.
 
@@ -164,15 +171,29 @@ class OpenWakeWordDetector(WakeDetector):
                 return None
 
             now = time.time()
+            now_mono = time.monotonic()
             self._total_frames += 1
-            frame_age_ms = (now - self._last_frame_time) * 1000 if self._last_frame_time > 0 else 0.0
+            interval_ms = (now_mono - self._last_frame_mono) * 1000.0 if self._last_frame_mono > 0 else 0.0
+            self._last_frame_mono = now_mono
             self._last_frame_time = now
+            queue_age_ms = max(0.0, (now_mono - enqueued_mono) * 1000.0) if enqueued_mono is not None else 0.0
+            frame_age_ms = queue_age_ms if enqueued_mono is not None else interval_ms
 
-            # Ensure audio is 1D int16 array
+            # Ensure audio is 1D int16 array without double-scaling
             if audio.dtype == np.float32 or audio.dtype == np.float64:
                 audio_int16 = np.clip(audio * 32768.0, -32768, 32767).astype(np.int16)
             else:
-                audio_int16 = audio.astype(np.int16)
+                audio_int16 = np.asarray(audio, dtype=np.int16).reshape(-1)
+
+            try:
+                from services.audio.audio_utils import compute_pcm_signal_stats
+                self._last_signal_stats = compute_pcm_signal_stats(
+                    audio_int16,
+                    sample_rate=self.SAMPLE_RATE,
+                    channels=1,
+                )
+            except Exception:
+                self._last_signal_stats = {}
 
             # Predict base wake-word activation
             try:
@@ -197,9 +218,11 @@ class OpenWakeWordDetector(WakeDetector):
             # Rate-limited periodic diagnostics (every 5.0 seconds)
             if (now - self._last_diagnostic_time >= 5.0):
                 self._last_diagnostic_time = now
+                sig = self._last_signal_stats or {}
                 logger.info(
-                    f"[WAKE_DIAGNOSTIC] frames={self._total_frames} age={frame_age_ms:.1f}ms "
+                    f"[WAKE_DIAGNOSTIC] frames={self._total_frames} interval_ms={interval_ms:.1f} age={frame_age_ms:.1f}ms "
                     f"input={self.SAMPLE_RATE}Hz/1ch/{audio_int16.dtype} chunk_len={len(audio_int16)} "
+                    f"rms={sig.get('rms', 0.0):.5f} peak={sig.get('peak', 0.0):.5f} nz={sig.get('nonzero_ratio', 0.0):.3f} "
                     f"expected_shape=[1,{self._model_input_size},96] score={score:.4f} "
                     f"threshold={self.wake_threshold:.3f} decision={decision} "
                     f"candidates={self._candidate_count} confirmed={self._confirmed_count} "

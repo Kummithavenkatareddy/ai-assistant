@@ -75,6 +75,13 @@ class PendingInteraction:
     candidates: List[str] = field(default_factory=list)
     task_version: int = 1
     waiting_since: Optional[float] = None
+    # Clarification continuity & record-version binding (Phase 11R-D WP4)
+    user_id: str = "default_user"
+    conversation_id: str = "default_conversation"
+    original_operation: str = ""
+    expected_record_version: Optional[int] = None
+    expected_memory_id: Optional[str] = None
+    expected_key: str = ""
 
     def __post_init__(self) -> None:
         if not self.prompt_question and self.question:
@@ -161,6 +168,12 @@ class PendingInteraction:
             "candidates": list(self.candidates),
             "task_version": self.task_version,
             "waiting_since": self.waiting_since,
+            "user_id": self.user_id,
+            "conversation_id": self.conversation_id,
+            "original_operation": self.original_operation,
+            "expected_record_version": self.expected_record_version,
+            "expected_memory_id": self.expected_memory_id,
+            "expected_key": self.expected_key,
         }
 
     @classmethod
@@ -204,6 +217,16 @@ class PendingInteraction:
             candidates=list(data.get("candidates", [])),
             task_version=int(data.get("task_version", 1)),
             waiting_since=float(data["waiting_since"]) if data.get("waiting_since") is not None else None,
+            user_id=str(data.get("user_id") or "default_user"),
+            conversation_id=str(data.get("conversation_id") or "default_conversation"),
+            original_operation=str(data.get("original_operation") or ""),
+            expected_record_version=(
+                int(data["expected_record_version"])
+                if data.get("expected_record_version") is not None
+                else None
+            ),
+            expected_memory_id=data.get("expected_memory_id"),
+            expected_key=str(data.get("expected_key") or ""),
         )
 
     def to_task_context(self) -> Any:
@@ -225,6 +248,7 @@ class PendingInteractionManager:
         self._lock = threading.Lock()
         self._pending_by_session: Dict[str, PendingInteraction] = {}
         self._pending_by_task: Dict[str, PendingInteraction] = {}
+        self._terminal_goal_ids: Dict[str, str] = {}
 
     @classmethod
     def get_instance(cls) -> "PendingInteractionManager":
@@ -263,7 +287,20 @@ class PendingInteractionManager:
         with self._lock:
             existing = self._pending_by_session.get(sid)
             if existing and not existing.is_expired and not existing.resolved:
-                if existing.goal_id != interaction.goal_id and existing.task_id != interaction.task_id:
+                if (
+                    existing.workflow_type in ("MEMORY_CLARIFICATION", "MEMORY_READ_CLARIFICATION")
+                    and interaction.workflow_type in ("MEMORY_CLARIFICATION", "MEMORY_READ_CLARIFICATION")
+                    and existing.goal_id != interaction.goal_id
+                ):
+                    existing.resolved = True
+                    existing.status = "SUPERSEDED"
+                    existing.current_state = "SUPERSEDED"
+                    self._terminal_goal_ids[existing.goal_id] = "SUPERSEDED"
+                    logger.info(
+                        f"[PENDING] superseded interaction_id={existing.interaction_id} "
+                        f"goal_id={existing.goal_id} by_goal={interaction.goal_id} session={sid}"
+                    )
+                elif existing.goal_id != interaction.goal_id and existing.task_id != interaction.task_id:
                     logger.info(
                         f"[PENDING] coexisting_clarification interaction_id={existing.interaction_id} "
                         f"task_id={existing.task_id} with new task_id={interaction.task_id}."
@@ -280,6 +317,11 @@ class PendingInteractionManager:
             logger.info(
                 f"[USER_WAIT] task_id={tid or interaction.goal_id} deadline={interaction.expires_at:.2f}"
             )
+            logged_q = (
+                "[MEMORY_CLARIFICATION_PROMPT]"
+                if interaction.workflow_type in ("MEMORY_CLARIFICATION", "MEMORY_READ_CLARIFICATION")
+                else interaction.question
+            )
             logger.info(
                 f"[PENDING] created "
                 f"interaction_id={interaction.interaction_id} "
@@ -289,7 +331,7 @@ class PendingInteractionManager:
                 f"session_id={sid} "
                 f"missing_slots={interaction.missing_slots} "
                 f"candidates={interaction.candidates} "
-                f"question={interaction.question!r}"
+                f"question={logged_q!r}"
             )
         try:
             from core.task_context_index import get_task_context_index
@@ -337,28 +379,69 @@ class PendingInteractionManager:
             active_list.sort(key=lambda p: p.created_at, reverse=True)
             return active_list
 
-    def get_active(self, session_id: Optional[str] = None) -> Optional[PendingInteraction]:
-        """Returns the active pending interaction for the given session if present and not expired or resolved."""
+    def _is_active_entry(self, pending: Optional[PendingInteraction]) -> bool:
+        if pending is None:
+            return False
+        return not (
+            pending.is_expired
+            or pending.resolved
+            or pending.status in (
+                "RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED",
+                "FAILED", "SESSION_ENDED", "EXPIRED", "ABANDONED", "SUPERSEDED",
+            )
+        )
+
+    def _cleanup_if_inactive(self, sid: str, pending: Optional[PendingInteraction]) -> Optional[PendingInteraction]:
+        if pending is None:
+            return None
+        if self._is_active_entry(pending):
+            return pending
+        if pending.is_expired and pending.status not in ("EXPIRED", "RESOLVED", "CANCELLED", "ABANDONED", "SUPERSEDED"):
+            self._expire_interaction(pending)
+        logger.debug(f"[PendingInteraction] Active interaction for goal_id={pending.goal_id} in session={sid} is terminal/expired.")
+        self._pending_by_session.pop(sid, None)
+        if pending.task_id:
+            self._pending_by_task.pop(pending.task_id, None)
+        return None
+
+    def get_active(
+        self,
+        session_id: Optional[str] = None,
+        *,
+        linked_session_ids: Optional[List[str]] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> Optional[PendingInteraction]:
+        """Returns active pending interaction for session_id or explicitly linked logical-conversation sessions."""
         with self._lock:
             if session_id:
-                pending = self._pending_by_session.get(session_id)
-                if pending is not None:
-                    if pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED", "ABANDONED"):
-                        if pending.is_expired and pending.status not in ("EXPIRED", "RESOLVED", "CANCELLED", "ABANDONED"):
-                            self._expire_interaction(pending)
-                        logger.debug(f"[PendingInteraction] Active interaction for goal_id={pending.goal_id} in session={session_id} is terminal/expired.")
-                        self._pending_by_session.pop(session_id, None)
-                        if pending.task_id:
-                            self._pending_by_task.pop(pending.task_id, None)
-                        pending = None
-                    else:
-                        return pending
+                active_direct = self._cleanup_if_inactive(session_id, self._pending_by_session.get(session_id))
+                if active_direct is not None:
+                    if not user_id or not active_direct.user_id or active_direct.user_id == user_id:
+                        return active_direct
 
-                # Fallback: check only 'default_session' if requested session has no active interaction
-                if session_id != "default_session":
-                    default_p = self._pending_by_session.get("default_session")
-                    if default_p is not None and not (default_p.is_expired or default_p.resolved or default_p.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED", "ABANDONED")):
-                        return default_p
+                # Linked logical-conversation sessions (e.g. VOICE sess_... <-> desktop TEXT default_session)
+                cand_sessions: List[str] = []
+                for lsid in (linked_session_ids or []):
+                    if lsid and lsid != session_id and lsid not in cand_sessions:
+                        cand_sessions.append(lsid)
+                if session_id != "default_session" and "default_session" not in cand_sessions:
+                    cand_sessions.append("default_session")
+                for csid in cand_sessions:
+                    cp = self._cleanup_if_inactive(csid, self._pending_by_session.get(csid))
+                    if cp is None:
+                        continue
+                    if user_id and cp.user_id and cp.user_id != user_id:
+                        continue
+                    if (
+                        csid in (linked_session_ids or [])
+                        or (
+                            conversation_id
+                            and conversation_id != "default_conversation"
+                            and cp.conversation_id == conversation_id
+                        )
+                    ):
+                        return cp
                 return None
             else:
                 active_list = list(self._pending_by_session.values())
@@ -366,15 +449,29 @@ class PendingInteractionManager:
                     return None
                 active_list.sort(key=lambda p: p.created_at, reverse=True)
                 for pending in active_list:
-                    if not (pending.is_expired or pending.resolved or pending.status in ("RESOLVED", "CANCELLED", "COMPLETED", "SUCCEEDED", "FAILED", "SESSION_ENDED", "EXPIRED", "ABANDONED")):
-                        return pending
-                    else:
-                        if pending.is_expired and pending.status not in ("EXPIRED", "RESOLVED", "CANCELLED", "ABANDONED"):
-                            self._expire_interaction(pending)
-                        self._pending_by_session.pop(pending.session_id, None)
-                        if pending.task_id:
-                            self._pending_by_task.pop(pending.task_id, None)
+                    checked = self._cleanup_if_inactive(pending.session_id, pending)
+                    if checked is not None:
+                        return checked
                 return None
+
+    def is_goal_active(self, goal_id: str, session_id: Optional[str] = None) -> Tuple[bool, str]:
+        """Checks whether a specific pending goal_id is still active (unresolved & not terminal)."""
+        if not goal_id:
+            return False, "MISSING_GOAL_ID"
+        with self._lock:
+            if goal_id in self._terminal_goal_ids:
+                return False, self._terminal_goal_ids[goal_id]
+            candidates = (
+                [self._pending_by_session.get(session_id)]
+                if session_id and session_id in self._pending_by_session
+                else list(self._pending_by_session.values()) + list(self._pending_by_task.values())
+            )
+            for p in candidates:
+                if p is not None and (p.goal_id == goal_id or p.task_id == goal_id):
+                    if self._is_active_entry(p):
+                        return True, p.status
+                    return False, p.status
+            return False, "NOT_FOUND"
 
     def resolve(
         self,
@@ -382,15 +479,22 @@ class PendingInteractionManager:
         session_id: Optional[str] = None,
         task_id: Optional[str] = None,
         user_response: Any = None
-    ) -> None:
-        """Marks the pending interaction for goal_id or task_id as resolved."""
+    ) -> bool:
+        """Marks the pending interaction for goal_id or task_id as resolved. Returns True if an active entry transitioned."""
+        transitioned = False
         with self._lock:
             if goal_id in self._pending_by_session and session_id is None:
                 session_id = goal_id
                 goal_id = None
             target_id = task_id or goal_id or ""
+            if target_id and target_id in self._terminal_goal_ids:
+                return False
 
             sessions_to_check = [session_id] if session_id and session_id in self._pending_by_session else list(self._pending_by_session.keys())
+            if target_id and session_id:
+                for sid in list(self._pending_by_session.keys()):
+                    if sid not in sessions_to_check:
+                        sessions_to_check.append(sid)
             for sid in sessions_to_check:
                 pending = self._pending_by_session.get(sid)
                 if pending and (
@@ -398,9 +502,13 @@ class PendingInteractionManager:
                     or (task_id and pending.task_id == task_id)
                     or (goal_id and pending.goal_id == goal_id)
                 ):
+                    if self._is_active_entry(pending):
+                        transitioned = True
                     pending.resolved = True
                     pending.status = "RESOLVED"
                     pending.current_state = "RESOLVED"
+                    if pending.goal_id:
+                        self._terminal_goal_ids[pending.goal_id] = "RESOLVED"
                     logger.info(
                         f"[PENDING] resolved "
                         f"interaction_id={pending.interaction_id} "
@@ -411,19 +519,31 @@ class PendingInteractionManager:
                         self._pending_by_task.pop(pending.task_id, None)
             if target_id and target_id in self._pending_by_task:
                 p = self._pending_by_task.pop(target_id)
+                if self._is_active_entry(p):
+                    transitioned = True
                 p.resolved = True
                 p.status = "RESOLVED"
                 p.current_state = "RESOLVED"
+                if p.goal_id:
+                    self._terminal_goal_ids[p.goal_id] = "RESOLVED"
             if task_id and task_id in self._pending_by_task:
                 p = self._pending_by_task.pop(task_id)
+                if self._is_active_entry(p):
+                    transitioned = True
                 p.resolved = True
                 p.status = "RESOLVED"
                 p.current_state = "RESOLVED"
+                if p.goal_id:
+                    self._terminal_goal_ids[p.goal_id] = "RESOLVED"
+            if len(self._terminal_goal_ids) > 512:
+                oldest = next(iter(self._terminal_goal_ids))
+                self._terminal_goal_ids.pop(oldest, None)
         try:
             from core.task_context_index import get_task_context_index
             get_task_context_index().remove_task(target_id)
         except Exception:
             pass
+        return transitioned
 
     def cancel(
         self,
@@ -440,6 +560,10 @@ class PendingInteractionManager:
             target_id = task_id or goal_id or ""
 
             sessions_to_check = [session_id] if session_id and session_id in self._pending_by_session else list(self._pending_by_session.keys())
+            if target_id and session_id:
+                for sid in list(self._pending_by_session.keys()):
+                    if sid not in sessions_to_check:
+                        sessions_to_check.append(sid)
             for sid in sessions_to_check:
                 pending = self._pending_by_session.get(sid)
                 if pending and (
@@ -450,6 +574,8 @@ class PendingInteractionManager:
                     pending.resolved = True
                     pending.status = "CANCELLED"
                     pending.current_state = "CANCELLED"
+                    if pending.goal_id:
+                        self._terminal_goal_ids[pending.goal_id] = "CANCELLED"
                     logger.info(
                         f"[PENDING] cancelled "
                         f"interaction_id={pending.interaction_id} "
@@ -490,6 +616,10 @@ class PendingInteractionManager:
             target_id = task_id or goal_id or ""
 
             sessions_to_check = [session_id] if session_id and session_id in self._pending_by_session else list(self._pending_by_session.keys())
+            if target_id and session_id:
+                for sid in list(self._pending_by_session.keys()):
+                    if sid not in sessions_to_check:
+                        sessions_to_check.append(sid)
             for sid in sessions_to_check:
                 pending = self._pending_by_session.get(sid)
                 if pending and (

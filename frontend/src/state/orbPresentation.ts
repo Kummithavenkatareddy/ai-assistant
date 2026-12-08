@@ -56,7 +56,13 @@ function taskPresentation(task: CanonicalTaskItem): OrbPresentation {
   const role = typeof task.active_agent === "string" ? task.active_agent.toLowerCase() : "";
   result.agent = Object.prototype.hasOwnProperty.call(roles, role) ? roles[role] : result.agent;
   // Only a dedicated public summary, never goals, event content or tool output.
-  if (typeof task.activity_summary === "string") result.activity = task.activity_summary.slice(0, 160);
+  if (task.modification_pending) {
+    result.label = "Updating plan";
+    result.activity = "Updating execution plan";
+    result.animation = "weaving";
+  } else if (typeof task.activity_summary === "string") {
+    result.activity = task.activity_summary.slice(0, 160);
+  }
   if (Number.isInteger(task.step_index) && Number.isInteger(task.step_count) &&
       task.step_index! > 0 && task.step_count! >= task.step_index!)
     result.progress = { current: task.step_index!, total: task.step_count! };
@@ -72,11 +78,18 @@ export interface OrbApplicationState {
   speaking: boolean;
   systemState: string;
   voiceState: string;
+  micStatus?: string;
+  modelLoading?: boolean;
+  speechDetected?: boolean;
+  voiceError?: string | null;
+  uncertainTranscript?: boolean;
 }
 export function selectOrbPresentation(state: OrbApplicationState): OrbPresentation {
-  const ordered = [...state.tasks].sort((a, b) => b.updated_at - a.updated_at || a.task_id.localeCompare(b.task_id));
+  const nonParked = state.tasks.filter(t => !t.is_parked_historical);
+  const ordered = [...nonParked].sort((a, b) => b.updated_at - a.updated_at || a.task_id.localeCompare(b.task_id));
   const active = ordered.filter(t => !terminal.has(t.status));
   let result: OrbPresentation;
+  const activeVoiceProcessing = ["ACTIVATING", "WAKE_CONFIRMED", "ACTIVE_LISTENING", "SPEECH_DETECTED", "TRANSCRIBING", "INPUT_READY", "PROCESSING", "SPEAKING", "WAITING_FOR_USER", "INTERRUPTING", "PREPARING_MODEL"].includes(state.voiceState);
   if (state.approvalTaskIds.length) {
     result = present(["breathing", "Approval required", "Main Agent", "approval"]);
     result.approvalRequired = true;
@@ -87,10 +100,44 @@ export function selectOrbPresentation(state: OrbApplicationState): OrbPresentati
     const attention = active.find(t => ["OUTCOME_UNKNOWN", "WAITING_FOR_USER", "RECOVERING"].includes(t.status));
     const foreground = active.find(t => t.task_id === state.foregroundTaskId);
     if (attention || foreground) result = taskPresentation((attention || foreground)!);
-    else if (state.speaking) result = present(["composing", "Speaking", "Main Agent", "active"]);
-    else if (["TRANSCRIBING", "INPUT_READY", "PROCESSING"].includes(state.voiceState) || ["THINKING", "MAIN_AGENT_CLASSIFICATION_STARTED"].includes(state.systemState)) result = present(phases.classifying);
-    else if (state.listening) result = present(["listening", "Listening", "Main Agent", "active"]);
-    else if (active.length) result = taskPresentation(active[0]);
+    else if (state.voiceState === "ERROR" || state.micStatus === "ERROR" || Boolean(state.voiceError)) {
+      result = present(["breathing", "Recoverable error", "Voice Session", "error"]);
+      result.activity = state.voiceError || "Voice input interrupted";
+    } else if (state.micStatus === "PERMISSION_REQUIRED" || state.micStatus === "DISABLED") {
+      result = present(["breathing", "Microphone disabled", "Voice Session", "warning"]);
+      result.activity = "Enable microphone permission for voice interaction";
+    } else if (state.speaking || state.voiceState === "SPEAKING") {
+      result = present(["composing", "Speaking", "Main Agent", "active"]);
+      result.activity = "Playing spoken response";
+    } else if ((state.modelLoading && activeVoiceProcessing) || state.voiceState === "PREPARING_MODEL") {
+      result = present(["weaving", "Preparing conversational model", "Local Runtime", "active"]);
+      result.activity = "Warming conversational runtime";
+    } else if (state.voiceState === "TRANSCRIBING" || state.voiceState === "INTERRUPTING") {
+      result = present(["searching", "Transcribing", "Speech Engine", "active"]);
+      result.activity = "Transcribing your speech";
+    } else if (["INPUT_READY", "PROCESSING"].includes(state.voiceState) || ["THINKING", "MAIN_AGENT_CLASSIFICATION_STARTED"].includes(state.systemState)) {
+      result = present(phases.classifying);
+    } else if (state.voiceState === "ACTIVATING" || state.voiceState === "WAKE_CONFIRMED") {
+      result = present(["listening", "Wakeword detected", "Voice Session", "active"]);
+      result.activity = "Activating continuous voice";
+    } else if (state.voiceState === "SPEECH_DETECTED" || (state.speechDetected && ["ACTIVE_LISTENING", "WAITING_FOR_USER"].includes(state.voiceState))) {
+      result = present(["searching", "Speech detected", "Voice Session", "active"]);
+      result.activity = "Capturing speech";
+    } else if (state.voiceState === "ACTIVE_LISTENING") {
+      result = present(["listening", "Active listening", "Voice Session", "active"]);
+      result.activity = "Listening for your request";
+    } else if (state.voiceState === "WAITING_FOR_USER") {
+      result = present(["listening", "Waiting for follow-up", "Voice Session", state.uncertainTranscript ? "warning" : "active"]);
+      result.activity = state.uncertainTranscript
+        ? "Uncertain speech — please speak again"
+        : "Continuous listening active";
+    } else if (state.voiceState === "MUTED" || state.micStatus === "MUTED") {
+      result = present(["breathing", "Microphone disabled", "Voice Session", "neutral"]);
+      result.activity = "Microphone muted";
+    } else if (state.listening) {
+      result = present(["listening", "Passive wakeword listening", "Voice Session", "neutral"]);
+      result.activity = 'Standby — say "Hey SAM"';
+    } else if (active.length) result = taskPresentation(active[0]);
     else if (state.systemState === "ERROR") result = present(["breathing", "Needs attention", "Main Agent", "error"]);
     else if (state.systemState === "EXECUTING") result = present(taskMapping.RUNNING);
     else if (state.systemState === "SPEAKING") result = present(phases.responding);
@@ -118,8 +165,10 @@ export function mergeTaskSnapshots(previous: CanonicalTaskItem[], incoming: unkn
     const old = tasks.get(value.task_id);
     if (old && ((old.task_version || 0) > value.task_version! ||
         ((old.task_version || 0) === value.task_version && (
-          (old.context_version || 0) > (value.context_version || 0) ||
-          ((old.context_version || 0) === (value.context_version || 0) && old.updated_at >= value.updated_at))))) continue;
+          (old.active_plan_version || 0) > (value.active_plan_version || 0) ||
+          ((old.active_plan_version || 0) === (value.active_plan_version || 0) && (
+            (old.context_version || 0) > (value.context_version || 0) ||
+            ((old.context_version || 0) === (value.context_version || 0) && old.updated_at >= value.updated_at))))))) continue;
     tasks.set(value.task_id, value);
   }
   return [...tasks.values()];

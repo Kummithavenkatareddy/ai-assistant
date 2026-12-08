@@ -170,8 +170,10 @@ def _cleanup_test_singletons() -> None:
         ("interaction.routing.layer1_router", "reset_layer1_intent_router"),
         ("interaction.routing.laya_classifier", "reset_laya_classifier"),
         ("interaction.routing.pending_resolver", "reset_pending_interaction_resolver"),
+        ("services.audio.audio_input_runtime", "reset_audio_input_runtime"),
         ("interaction.voice", "reset_voice_singletons"),
         ("memory", "reset_memory_singletons"),
+        ("memory.episodic_memory", "allow_episodic_background"),
     ):
         _m = sys.modules.get(_mod_name)
         if _m is not None:
@@ -291,6 +293,47 @@ def isolate_env(monkeypatch, request, _session_isolated_data_dir):
             monkeypatch.setattr(_cdp, "_launch_chrome_with_cdp", _blocked_chrome_launch)
             monkeypatch.setattr(_cdp, "_probe_cdp", _blocked_probe_cdp)
             monkeypatch.setattr(_cdp, "_is_chrome_running", lambda *a, **kw: False)
+        except Exception:
+            pass
+
+    if "live_llm" not in markers and "hardware" not in markers and "benchmark" not in markers:
+        # Prevent deterministic tests from loading Laya PyTorch weights or Kokoro ONNX models
+        try:
+            import interaction.routing.laya_classifier as _laya_mod
+
+            def _offline_laya_init(self, force_reload: bool = False) -> bool:
+                with self._lock:
+                    if self._is_loaded and not force_reload:
+                        return True
+                    self._agent = None
+                    self._is_loaded = False
+                    self._load_error = "Offline test fixture: Laya model loading disabled"
+                    return False
+
+            monkeypatch.setattr(_laya_mod.LayaIntentClassifier, "initialize", _offline_laya_init)
+        except Exception:
+            pass
+
+        try:
+            import interaction.voice.tts as _tts_mod
+            import numpy as _np
+
+            class _OfflineFakeKokoro:
+                def get_voices(self):
+                    return ["af_heart"]
+
+                def create(self, text, voice="af_heart", speed=1.0, lang="en-us"):
+                    return _np.zeros(480, dtype=_np.float32), 24000
+
+            def _offline_ensure_kokoro(self) -> bool:
+                with self._kokoro_lock:
+                    if self._kokoro is not None:
+                        return True
+                    self._kokoro = _OfflineFakeKokoro()
+                    self._available_voices = ["af_heart"]
+                    return True
+
+            monkeypatch.setattr(_tts_mod.TTSRuntime, "_ensure_kokoro", _offline_ensure_kokoro)
         except Exception:
             pass
 

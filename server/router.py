@@ -58,6 +58,8 @@ from server.schemas import (
     TaskEventItem,
     TaskEventsResponse,
     TaskCancelResponse,
+    ModifyTaskRequest,
+    TaskModifyResponse,
     MicrophoneStatusResponse,
     MicrophoneControlRequest,
 )
@@ -100,6 +102,13 @@ def submit_command(cmd: CommandRequest) -> CommandResponse:
         )
 
     meta = dict(cmd.metadata or {})
+    if "user_id" in meta:
+        from server.auth import resolve_server_user_id  # noqa: PLC0415
+
+        server_uid = resolve_server_user_id()
+        if str(meta.get("user_id") or "").strip() not in ("", server_uid, "desktop_user"):
+            logger.warning(f"[REST] Overriding client-supplied user_id with authoritative server identity {server_uid!r}.")
+        meta["user_id"] = server_uid
     meta.setdefault("source", cmd.source)
 
     pipeline = get_unified_pipeline()
@@ -290,8 +299,21 @@ def get_telemetry() -> SystemTelemetryResponse:
     disk = psutil.disk_usage(".")
 
     from persistence.task_state_store import get_task_state_store
+    from events.projections.tasks import is_parked_historical_task
+    from security.approval_manager import get_approval_manager
     store = get_task_state_store()
-    active_count = len(store.get_nonterminal_canonical_tasks())
+    live_approval_ids = set()
+    try:
+        for app in get_approval_manager().list_pending_approvals():
+            tid = app.get("parent_task_id") or app.get("task_id")
+            if tid:
+                live_approval_ids.add(str(tid))
+    except Exception:
+        pass
+    active_count = sum(
+        1 for t in store.get_nonterminal_canonical_tasks()
+        if not is_parked_historical_task(t, live_approval_task_ids=live_approval_ids)
+    )
     completed_count = len(store.list_canonical_tasks(status="COMPLETED", limit=500)) + len(
         store.list_canonical_tasks(status="PARTIALLY_COMPLETED", limit=500)
     )
@@ -589,15 +611,35 @@ def list_tasks(
     status: Optional[str] = Query(None, description="Filter by status: ACTIVE, COMPLETED, FAILED, CANCELLED, etc."),
     session_id: Optional[str] = Query(None, description="Optional session filter"),
     limit: int = Query(50, ge=1, le=200, description="Max tasks to return"),
+    include_parked: bool = Query(False, description="Include parked historical review tasks in ACTIVE filter"),
 ) -> TaskListResponse:
     """
     Retrieves tasks from authoritative SQLite TaskStateStore.
     """
     from persistence.task_state_store import get_task_state_store
+    from events.projections.tasks import project_task_summary
+    from security.approval_manager import get_approval_manager
     store = get_task_state_store()
+    live_approval_ids = set()
+    try:
+        for app in get_approval_manager().list_pending_approvals(session_id=session_id):
+            tid = app.get("parent_task_id") or app.get("task_id")
+            if tid:
+                live_approval_ids.add(str(tid))
+    except Exception:
+        pass
     c_tasks = store.list_canonical_tasks(status=status, session_id=session_id, limit=limit)
-    from server.task_presentation import task_summary
-    return TaskListResponse(tasks=[task_summary(t, store.get_latest_task_plan(t.task_id) if t.status == "RUNNING" else None) for t in c_tasks], total=len(c_tasks))
+    items = []
+    for t in c_tasks:
+        proj = project_task_summary(
+            t,
+            store.get_latest_task_plan(t.task_id) if t.status == "RUNNING" else None,
+            live_approval_task_ids=live_approval_ids,
+        )
+        if status and status.upper().strip() == "ACTIVE" and not include_parked and proj.is_parked_historical:
+            continue
+        items.append(TaskSummaryItem(**proj.to_dict()))
+    return TaskListResponse(tasks=items, total=len(items))
 
 
 @router.get("/api/tasks/{task_id}", response_model=TaskDetailResponse, dependencies=[Depends(verify_token)])
@@ -642,6 +684,32 @@ def get_task_detail(task_id: str) -> TaskDetailResponse:
     elif t.created_at:
         duration = round(time.time() - t.created_at, 2)
 
+    plans = store.list_task_plans(task_id) if hasattr(store, "list_task_plans") else []
+    sanitized_plans = [
+        {
+            "plan_id": p.get("plan_id"),
+            "version": p.get("version"),
+            "status": p.get("status"),
+            "is_active": bool(p.get("is_active")),
+            "superseded_by_plan_id": p.get("superseded_by_plan_id"),
+            "created_at": p.get("created_at"),
+            "fenced_at": p.get("fenced_at"),
+            "activated_at": p.get("activated_at"),
+        }
+        for p in plans
+    ]
+    mods = store.list_modification_requests(task_id) if hasattr(store, "list_modification_requests") else []
+    sanitized_mods = [
+        {
+            "modification_request_id": m.get("modification_request_id"),
+            "status": m.get("status"),
+            "expected_plan_version": m.get("expected_plan_version"),
+            "created_at": m.get("created_at"),
+            "settled_at": m.get("settled_at"),
+        }
+        for m in mods
+    ]
+
     return TaskDetailResponse(
         task_id=t.task_id,
         session_id=t.session_id or "default_session",
@@ -662,6 +730,12 @@ def get_task_detail(task_id: str) -> TaskDetailResponse:
         checkpoints=t.checkpoints if isinstance(t.checkpoints, list) else [],
         verified_artifacts=t.verified_artifacts if isinstance(t.verified_artifacts, list) else [],
         recovery_state=t.recovery_state if isinstance(t.recovery_state, dict) else {},
+        active_plan_id=getattr(t, "active_plan_id", None),
+        active_plan_version=getattr(t, "active_plan_version", None),
+        modification_pending=bool(getattr(t, "modification_pending", False)),
+        pending_modification_id=getattr(t, "pending_modification_id", None),
+        plan_history=sanitized_plans,
+        modifications=sanitized_mods,
     )
 
 
@@ -714,6 +788,49 @@ def cancel_task_endpoint(
         success=bool(result.get("success", False)),
         message=result.get("message", "Cancellation processed."),
         status=result.get("status", "UNKNOWN"),
+    )
+
+
+@router.post("/api/tasks/{task_id}/modify", response_model=TaskModifyResponse, dependencies=[Depends(verify_token)])
+def modify_task_endpoint(
+    task_id: str,
+    req: ModifyTaskRequest,
+) -> TaskModifyResponse:
+    """
+    Safely modifies a live or waiting task through the canonical Orchestrator
+    using durable plan versioning, fencing, settlement, and validation.
+    """
+    from contracts.agents.orchestration import TaskModificationRequest
+    from orchestration.orchestrator import get_orchestrator
+
+    try:
+        mod_req = TaskModificationRequest(
+            parent_task_id=task_id,
+            session_id=req.session_id or "",
+            trusted_source="REST",
+            updated_goal=req.updated_goal,
+            updated_parameters=dict(req.updated_parameters or {}),
+            updated_constraints=list(req.updated_constraints or []),
+            reason=req.reason or "User task modification via UI/REST",
+        )
+    except ValueError as sec_err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(sec_err))
+
+    res = get_orchestrator().modify_task_detailed(mod_req)
+    return TaskModifyResponse(
+        task_id=task_id,
+        modification_request_id=res.modification_request_id,
+        accepted=bool(res.accepted),
+        status=res.status.value,
+        active_plan_id=res.active_plan_id,
+        active_plan_version=res.active_plan_version,
+        waiting_for_settlement=bool(res.waiting_for_settlement),
+        clarification_question=res.clarification_question,
+        blocked_by_uncertainty=bool(res.blocked_by_uncertainty),
+        preserved_step_ids=list(res.preserved_step_ids),
+        superseded_step_ids=list(res.superseded_step_ids),
+        invalidated_approval_ids=list(res.invalidated_approval_ids),
+        message=res.message,
     )
 
 
@@ -822,11 +939,29 @@ def get_microphone_status() -> MicrophoneStatusResponse:
     try:
         from services.audio.audio_input_runtime import get_audio_input_runtime
         air = get_audio_input_runtime()
+        raw_st = air.get_status() if hasattr(air, "get_status") else None
+        st = raw_st if isinstance(raw_st, dict) else {}
+        listening_flag = bool(st["listening"]) if isinstance(st.get("listening"), bool) else bool(air.is_listening)
+        streaming_flag = bool(st["streaming"]) if isinstance(st.get("streaming"), bool) else bool(air.is_running)
+        raw_status = st.get("status")
+        status_str = raw_status if isinstance(raw_status, str) else ("ON" if listening_flag else ("MUTED" if streaming_flag else "OFF"))
+        raw_dev = st.get("device_name")
+        dev_name = raw_dev if isinstance(raw_dev, str) else (str(getattr(air, "_device_name", "")) if isinstance(getattr(air, "_device_name", ""), str) else "")
+        raw_mode = st.get("mode")
+        mode_str = raw_mode if isinstance(raw_mode, str) else (getattr(air, "mode", "CLIENT_INGRESS") if isinstance(getattr(air, "mode", ""), str) else "CLIENT_INGRESS")
+        raw_err = st.get("error")
+        err_str = raw_err if isinstance(raw_err, str) else None
+        track_meta = dict(st["track_meta"]) if isinstance(st.get("track_meta"), dict) else {}
+        signal = dict(st["signal"]) if isinstance(st.get("signal"), dict) else {}
         return MicrophoneStatusResponse(
-            status="ON" if air.is_listening else ("MUTED" if air.is_running else "OFF"),
-            listening=air.is_listening,
-            streaming=air.is_running,
-            device_name=getattr(air, "_device_name", ""),
+            status=status_str,
+            listening=listening_flag,
+            streaming=streaming_flag,
+            device_name=dev_name,
+            mode=mode_str,
+            error=err_str,
+            track_meta=track_meta,
+            signal=signal,
         )
     except Exception as e:
         logger.warning(f"[ROUTER] Error getting mic status: {e}")
@@ -856,19 +991,14 @@ def set_microphone_status(req: MicrophoneControlRequest) -> MicrophoneStatusResp
         # Broadcast change to all connected WebSocket clients
         try:
             from server.ws import ws_manager
-            if ws_manager._loop and ws_manager._loop.is_running():
-                import asyncio
-                asyncio.run_coroutine_threadsafe(
-                    ws_manager.broadcast({
-                        "type": "MIC_STATUS_CHANGED",
-                        "status": status_str,
-                        "listening": air.is_listening,
-                        "streaming": air.is_running,
-                        "device_name": getattr(air, "_device_name", ""),
-                        "timestamp": time.time(),
-                    }),
-                    ws_manager._loop
-                )
+            ws_manager.schedule_broadcast({
+                "type": "MIC_STATUS_CHANGED",
+                "status": status_str,
+                "listening": air.is_listening,
+                "streaming": air.is_running,
+                "device_name": getattr(air, "_device_name", ""),
+                "timestamp": time.time(),
+            })
         except Exception as ws_err:
             logger.debug(f"[ROUTER] WebSocket broadcast error: {ws_err}")
 

@@ -66,4 +66,94 @@ describe("authoritative orb selector", () => {
   it.each([["searching", "searching"], ["connecting", "connecting"], ["coordinating", "weaving"], ["classifying", "solving"], ["responding", "composing"]])("maps backend activity %s", (phase, animation) => {
     expect(selectOrbPresentation(state([{ ...task("RUNNING"), activity_phase: phase as CanonicalTaskItem["activity_phase"] }])).animation).toBe(animation);
   });
+  it("shows plan supersession state cleanly and enforces active_plan_version monotonicity", () => {
+    const modTask = { ...task("RUNNING", "t9e", 2), modification_pending: true, active_plan_version: 2 };
+    const p = selectOrbPresentation(state([modTask]));
+    expect(p.label).toBe("Updating plan");
+    expect(p.activity).toBe("Updating execution plan");
+    expect(p.animation).toBe("weaving");
+    const v2 = { ...task("RUNNING", "t9e", 2), active_plan_version: 2, active_plan_id: "plan_t9e_v2" };
+    const staleV1 = { ...task("RUNNING", "t9e", 2), active_plan_version: 1, active_plan_id: "plan_t9e_v1", updated_at: 999 };
+    const merged = mergeTaskSnapshots([v2], [staleV1]);
+    expect(merged[0].active_plan_version).toBe(2);
+    expect(merged[0].active_plan_id).toBe("plan_t9e_v2");
+  });
+
+  it("handles reconnect during settlement, clarification, replacement failure, and incremental vs snapshot races", () => {
+    // 1. Reconnect during WAITING_FOR_SETTLEMENT keeps "Updating plan" without claiming replacement executes yet
+    const settling = {
+      ...task("RUNNING", "t_settle", 3),
+      modification_pending: true,
+      modification_status: "WAITING_FOR_SETTLEMENT",
+      active_plan_version: 1,
+    };
+    const settleOrb = selectOrbPresentation(state([settling]));
+    expect(settleOrb.label).toBe("Updating plan");
+    expect(settleOrb.animation).toBe("weaving");
+
+    // 2. Reconnect during CLARIFICATION_REQUIRED preserves WAITING_FOR_USER attention state
+    const clarifying = {
+      ...task("WAITING_FOR_USER", "t_clar", 4),
+      active_plan_version: 1,
+      modification_status: "CLARIFICATION_REQUIRED",
+      modification_pending: false,
+    };
+    const clarOrb = selectOrbPresentation(state([clarifying]));
+    expect(clarOrb.label).toBe("Input required");
+    expect(clarOrb.severity).toBe("warning");
+
+    // 3. Replacement failure with prior plan fenced moves cleanly to FAILED / Needs attention
+    const failed = { ...task("FAILED", "t_fail", 5), modification_status: "REPLACEMENT_PLANNING_FAILED" };
+    expect(selectOrbPresentation(state([failed])).label).toBe("Needs attention");
+
+    // 4. Snapshot racing incremental events ignores equal-task_version stale plan update
+    const incV2 = { ...task("RUNNING", "t_race", 5), active_plan_version: 2, updated_at: 100 };
+    const snapV1 = { ...task("RUNNING", "t_race", 5), active_plan_version: 1, updated_at: 200 };
+    const raced = mergeTaskSnapshots([incV2], [snapV1]);
+    expect(raced[0].active_plan_version).toBe(2);
+  });
+
+  it("excludes parked historical WAITING_FOR_USER records from active and background orb counts", () => {
+    const parked = Array.from({ length: 5 }, (_, i) => ({
+      ...task("WAITING_FOR_USER", `old_${i}`, 1),
+      is_parked_historical: true,
+    }));
+    const p = selectOrbPresentation({ ...state(parked), listening: true });
+    expect(p.label).toBe("Passive wakeword listening");
+    expect(p.background).toHaveLength(0);
+  });
+
+  it("renders distinct authoritative voice states without confusing execution_ready or IDLE", () => {
+    expect(selectOrbPresentation({ ...state(), micStatus: "PERMISSION_REQUIRED" }).label).toBe("Microphone disabled");
+    expect(selectOrbPresentation({ ...state(), listening: true, voiceState: "IDLE" }).label).toBe("Passive wakeword listening");
+    expect(selectOrbPresentation({ ...state(), listening: true, voiceState: "ACTIVATING" }).label).toBe("Wakeword detected");
+    expect(selectOrbPresentation({ ...state(), listening: true, voiceState: "ACTIVE_LISTENING" }).label).toBe("Active listening");
+    expect(selectOrbPresentation({ ...state(), listening: true, voiceState: "ACTIVE_LISTENING", speechDetected: true }).label).toBe("Speech detected");
+    expect(selectOrbPresentation({ ...state(), listening: true, voiceState: "TRANSCRIBING" }).label).toBe("Transcribing");
+    expect(selectOrbPresentation({ ...state(), listening: true, voiceState: "PROCESSING" }).label).toBe("Understanding your request");
+    expect(selectOrbPresentation({ ...state(), listening: true, voiceState: "PROCESSING", modelLoading: true }).label).toBe("Preparing conversational model");
+    expect(selectOrbPresentation({ ...state(), listening: true, voiceState: "WAITING_FOR_USER" }).label).toBe("Waiting for follow-up");
+    expect(selectOrbPresentation({ ...state(), voiceState: "ERROR", voiceError: "Mic lost" }).label).toBe("Recoverable error");
+  });
+
+  it("keeps continuous listening visible after COMPLETED or FAILED commands and system IDLE", () => {
+    const completed = { ...task("COMPLETED", "t_done", 2), verification_state: "verified" as const };
+    const failed = task("FAILED", "t_err", 3);
+    const afterSuccess = selectOrbPresentation({
+      ...state([completed]),
+      listening: true,
+      systemState: "IDLE",
+      voiceState: "WAITING_FOR_USER",
+    });
+    expect(afterSuccess.label).toBe("Waiting for follow-up");
+    expect(afterSuccess.activity).toBe("Continuous listening active");
+
+    const afterFailure = selectOrbPresentation({
+      ...state([failed]),
+      listening: true,
+      systemState: "IDLE",
+      voiceState: "ACTIVE_LISTENING",
+    });
+    expect(afterFailure.label).toBe("Active listening");
+  });
 });

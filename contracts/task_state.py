@@ -315,6 +315,10 @@ class CanonicalTaskState:
     task_deadline: Optional[float] = None
     context_version: int = 1
     task_version: int = 1
+    active_plan_id: Optional[str] = None
+    active_plan_version: int = 0
+    modification_pending: bool = False
+    pending_modification_id: Optional[str] = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     completed_at: Optional[float] = None
@@ -475,6 +479,10 @@ class CanonicalTaskState:
             "task_deadline": self.task_deadline,
             "context_version": self.context_version,
             "task_version": self.task_version,
+            "active_plan_id": self.active_plan_id,
+            "active_plan_version": self.active_plan_version,
+            "modification_pending": self.modification_pending,
+            "pending_modification_id": self.pending_modification_id,
             "failure_classification": self.failure_classification,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -538,6 +546,10 @@ class CanonicalTaskState:
             task_deadline=d.get("task_deadline"),
             context_version=int(d.get("context_version", 1)),
             task_version=int(d.get("task_version", 1)),
+            active_plan_id=d.get("active_plan_id") or None,
+            active_plan_version=int(d.get("active_plan_version") or 0),
+            modification_pending=bool(d.get("modification_pending", False)),
+            pending_modification_id=d.get("pending_modification_id") or None,
             created_at=float(d.get("created_at", time.time())),
             updated_at=float(d.get("updated_at", time.time())),
             completed_at=d.get("completed_at"),

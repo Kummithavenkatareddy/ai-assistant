@@ -14,6 +14,7 @@ Guarantees:
 from __future__ import annotations
 
 import os
+import hashlib
 import sqlite3
 import time
 import json
@@ -410,8 +411,10 @@ class TaskStateStore:
                             variables, constraints, required_resources, active_agent, active_tool,
                             pending_question, pending_user_input, pending_input_schema, waiting_reason,
                             waiting_since, resumable, checkpoints, verified_artifacts, recovery_state, retry_count,
-                            task_deadline, context_version, task_version, created_at, updated_at, completed_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            task_deadline, context_version, task_version,
+                            active_plan_id, active_plan_version, modification_pending, pending_modification_id,
+                            created_at, updated_at, completed_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(task_id) DO UPDATE SET
                             session_id = excluded.session_id,
                             conversation_id = excluded.conversation_id,
@@ -440,6 +443,10 @@ class TaskStateStore:
                             task_deadline = excluded.task_deadline,
                             context_version = excluded.context_version,
                             task_version = excluded.task_version,
+                            active_plan_id = excluded.active_plan_id,
+                            active_plan_version = excluded.active_plan_version,
+                            modification_pending = excluded.modification_pending,
+                            pending_modification_id = excluded.pending_modification_id,
                             updated_at = excluded.updated_at,
                             completed_at = excluded.completed_at
                     """, (
@@ -471,6 +478,10 @@ class TaskStateStore:
                         d["task_deadline"],
                         d.get("context_version", 1),
                         d.get("task_version", 1),
+                        d.get("active_plan_id") or "",
+                        int(d.get("active_plan_version") or 0),
+                        1 if d.get("modification_pending") else 0,
+                        d.get("pending_modification_id") or "",
                         d["created_at"],
                         d["updated_at"],
                         d["completed_at"],
@@ -630,10 +641,14 @@ class TaskStateStore:
                             elif k == "pending_user_input":
                                 upd_fields.append(f"{k} = ?")
                                 upd_vals.append(json.dumps(v, default=str) if isinstance(v, (dict, list)) else (str(v) if v is not None else None))
-                            elif k in ("pending_question", "waiting_reason", "active_agent", "active_tool", "current_milestone", "priority", "task_deadline", "waiting_since", "resumable"):
+                            elif k in (
+                                "goal", "pending_question", "waiting_reason", "active_agent",
+                                "active_tool", "current_milestone", "priority", "task_deadline",
+                                "waiting_since", "resumable", "active_plan_id", "pending_modification_id",
+                            ):
                                 upd_fields.append(f"{k} = ?")
-                                upd_vals.append(v)
-                            elif k == "retry_count":
+                                upd_vals.append("" if (k == "pending_modification_id" and v is None) else v)
+                            elif k in ("retry_count", "active_plan_version", "modification_pending"):
                                 upd_fields.append(f"{k} = ?")
                                 upd_vals.append(int(v))
 
@@ -868,6 +883,37 @@ class TaskStateStore:
             if self.save_canonical_task(task):
                 return art
             return None
+
+    def get_active_tasks(self, session_id: Optional[str] = None, limit: int = 50) -> List[CanonicalTaskState]:
+        """Retrieves non-terminal parent canonical tasks, optionally scoped to session_id."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    if session_id:
+                        cur = conn.execute(
+                            """
+                            SELECT * FROM canonical_tasks
+                            WHERE session_id = ?
+                              AND (parent_task_id IS NULL OR parent_task_id = '')
+                              AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED', 'REJECTED')
+                            ORDER BY updated_at DESC LIMIT ?
+                            """,
+                            (session_id, limit),
+                        )
+                    else:
+                        cur = conn.execute(
+                            """
+                            SELECT * FROM canonical_tasks
+                            WHERE (parent_task_id IS NULL OR parent_task_id = '')
+                              AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED', 'REJECTED')
+                            ORDER BY updated_at DESC LIMIT ?
+                            """,
+                            (limit,),
+                        )
+                    return [CanonicalTaskState.from_dict(dict(r)) for r in cur.fetchall()]
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to query active tasks: {e}")
+                return []
 
     def get_active_canonical_task_for_session(self, session_id: str) -> Optional[CanonicalTaskState]:
         """Retrieves most recent active (non-terminal) task for a session."""
@@ -1531,10 +1577,15 @@ class TaskStateStore:
         attempt_id: str,
         process_instance_id: Optional[str] = None,
         audit_ledger: Optional[Any] = None,
+        parent_task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        plan_version: Optional[Union[str, int]] = None,
     ) -> bool:
         """
         Transitions an execution attempt from CAPABILITY_ISSUED to INVOKING within
-        an explicit BEGIN IMMEDIATE transaction and records an audit log entry.
+        an explicit BEGIN IMMEDIATE transaction and records an audit log entry,
+        re-verifying plan eligibility & approval revocation atomically inside
+        the same write transaction.
         """
         from security.approval_manager import (
             AttemptNotFoundError,
@@ -1582,6 +1633,31 @@ class TaskStateStore:
                     raise InvalidAttemptStateError(
                         f"Cannot record invoking boundary for attempt '{attempt_id}' in state '{att_status}'. Expected 'CAPABILITY_ISSUED'."
                     )
+
+                eff_parent = parent_task_id
+                if not eff_parent and ":v" in str(att_task_id):
+                    eff_parent = str(att_task_id).split(":v", 1)[0]
+                if eff_parent:
+                    ok_elig, elig_reason = self._check_plan_eligibility_conn(
+                        conn,
+                        parent_task_id=eff_parent,
+                        plan_id=plan_id,
+                        plan_version=plan_version,
+                    )
+                    if not ok_elig:
+                        raise ConcurrentStateMutationError(
+                            f"Plan fenced/ineligible at INVOKING boundary: {elig_reason}"
+                        )
+
+                if att_approval_id:
+                    appr_row = conn.execute(
+                        "SELECT status FROM trusted_approvals WHERE approval_id = ? LIMIT 1",
+                        (att_approval_id,),
+                    ).fetchone()
+                    if appr_row is not None and str(appr_row["status"] or "") not in ("CLAIMED",):
+                        raise ConcurrentStateMutationError(
+                            f"Approval '{att_approval_id}' is no longer CLAIMED (status={appr_row['status']}) at INVOKING boundary."
+                        )
 
                 cursor.execute(
                     """
@@ -1883,29 +1959,126 @@ class TaskStateStore:
         version: int,
         plan_data: Union[Dict[str, Any], str],
         status: str = "VALIDATED",
+        *,
+        activate: Optional[bool] = None,
+        expected_active_plan_id: Optional[str] = None,
+        expected_active_version: Optional[int] = None,
+        modification_request_id: str = "",
+        reconciled_summary: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """Durably persists or updates a validated task plan."""
+        """Durably persists or atomically activates a validated task plan."""
+        norm_status = str(status or "VALIDATED").upper().strip()
+        should_activate = (
+            bool(activate)
+            if activate is not None
+            else norm_status in ("VALIDATED", "ACTIVE")
+        )
         with self._db_lock:
             try:
                 now = time.time()
                 p_str = json.dumps(plan_data) if isinstance(plan_data, dict) else str(plan_data)
+                rec_str = json.dumps(reconciled_summary or {}, default=str)
                 with self._conn() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if expected_active_plan_id is not None or expected_active_version is not None:
+                        cur_active = conn.execute(
+                            "SELECT plan_id, version FROM task_plans WHERE task_id = ? AND is_active = 1 LIMIT 1",
+                            (task_id,),
+                        ).fetchone()
+                        cur_pid = cur_active["plan_id"] if cur_active else ""
+                        cur_ver = int(cur_active["version"]) if cur_active else 0
+                        if expected_active_plan_id is not None and cur_pid != expected_active_plan_id:
+                            return False
+                        if expected_active_version is not None and cur_ver != int(expected_active_version):
+                            return False
+
+                    if should_activate:
+                        conn.execute(
+                            """
+                            UPDATE task_plans
+                            SET is_active = 0,
+                                status = CASE
+                                    WHEN status IN ('VALIDATED', 'ACTIVE', 'FENCED') THEN 'SUPERSEDED'
+                                    ELSE status
+                                END,
+                                superseded_by_plan_id = CASE
+                                    WHEN superseded_by_plan_id = '' THEN ?
+                                    ELSE superseded_by_plan_id
+                                END,
+                                updated_at = ?
+                            WHERE task_id = ? AND plan_id != ? AND is_active = 1
+                            """,
+                            (plan_id, now, task_id, plan_id),
+                        )
+
                     conn.execute(
                         """
-                        INSERT INTO task_plans (plan_id, task_id, version, status, plan_data, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO task_plans (
+                            plan_id, task_id, version, status, plan_data,
+                            modification_request_id, activated_at, is_active, reconciled_summary_json,
+                            created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(plan_id) DO UPDATE SET
                             version = excluded.version,
                             status = excluded.status,
                             plan_data = excluded.plan_data,
+                            modification_request_id = COALESCE(NULLIF(excluded.modification_request_id, ''), task_plans.modification_request_id),
+                            activated_at = COALESCE(excluded.activated_at, task_plans.activated_at),
+                            is_active = excluded.is_active,
+                            reconciled_summary_json = excluded.reconciled_summary_json,
                             updated_at = excluded.updated_at
                         """,
-                        (plan_id, task_id, version, status, p_str, now, now),
+                        (
+                            plan_id, task_id, int(version), norm_status, p_str,
+                            modification_request_id or "",
+                            now if should_activate else None,
+                            1 if should_activate else 0,
+                            rec_str,
+                            now, now,
+                        ),
                     )
+                    if should_activate:
+                        conn.execute(
+                            """
+                            UPDATE canonical_tasks
+                            SET active_plan_id = ?, active_plan_version = ?, updated_at = ?
+                            WHERE task_id = ?
+                            """,
+                            (plan_id, int(version), now, task_id),
+                        )
                 return True
             except Exception as e:
                 logger.error(f"[TaskStateStore] Failed to save plan {plan_id} for task {task_id}: {e}")
                 return False
+
+    @staticmethod
+    def _row_to_plan_dict(row: sqlite3.Row) -> Dict[str, Any]:
+        p_raw = row["plan_data"]
+        try:
+            p_dict = json.loads(p_raw) if isinstance(p_raw, str) else (p_raw or {})
+        except Exception:
+            p_dict = {"raw": p_raw}
+        r_raw = row["reconciled_summary_json"] if "reconciled_summary_json" in row.keys() else "{}"
+        try:
+            rec_dict = json.loads(r_raw) if isinstance(r_raw, str) else (r_raw or {})
+        except Exception:
+            rec_dict = {}
+        return {
+            "plan_id": row["plan_id"],
+            "task_id": row["task_id"],
+            "version": int(row["version"]),
+            "status": row["status"],
+            "plan_data": p_dict,
+            "superseded_by_plan_id": row["superseded_by_plan_id"] if "superseded_by_plan_id" in row.keys() else "",
+            "modification_request_id": row["modification_request_id"] if "modification_request_id" in row.keys() else "",
+            "fenced_at": row["fenced_at"] if "fenced_at" in row.keys() else None,
+            "activated_at": row["activated_at"] if "activated_at" in row.keys() else None,
+            "is_active": bool(row["is_active"]) if "is_active" in row.keys() else False,
+            "reconciled_summary": rec_dict,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
 
     def get_task_plan(self, task_id: str, version: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """Retrieves a persisted plan for a task (specific version or latest)."""
@@ -1914,54 +2087,734 @@ class TaskStateStore:
                 with self._conn() as conn:
                     if version is not None:
                         cur = conn.execute(
-                            "SELECT plan_id, task_id, version, status, plan_data, created_at, updated_at "
-                            "FROM task_plans WHERE task_id = ? AND version = ? LIMIT 1",
-                            (task_id, version),
+                            "SELECT * FROM task_plans WHERE task_id = ? AND version = ? ORDER BY updated_at DESC LIMIT 1",
+                            (task_id, int(version)),
                         )
                     else:
                         cur = conn.execute(
-                            "SELECT plan_id, task_id, version, status, plan_data, created_at, updated_at "
-                            "FROM task_plans WHERE task_id = ? ORDER BY version DESC, updated_at DESC LIMIT 1",
+                            "SELECT * FROM task_plans WHERE task_id = ? ORDER BY version DESC, updated_at DESC LIMIT 1",
                             (task_id,),
                         )
                     row = cur.fetchone()
-                    if not row:
-                        return None
-                    p_raw = row["plan_data"]
-                    try:
-                        p_dict = json.loads(p_raw) if isinstance(p_raw, str) else (p_raw or {})
-                    except Exception:
-                        p_dict = {"raw": p_raw}
-                    return {
-                        "plan_id": row["plan_id"],
-                        "task_id": row["task_id"],
-                        "version": row["version"],
-                        "status": row["status"],
-                        "plan_data": p_dict,
-                        "created_at": row["created_at"],
-                        "updated_at": row["updated_at"],
-                    }
+                    return self._row_to_plan_dict(row) if row else None
             except Exception as e:
                 logger.error(f"[TaskStateStore] Failed to get plan for task {task_id}: {e}")
                 return None
+
+    def get_active_task_plan(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """Returns the sole currently active authoritative plan for task_id (is_active=1), if any."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    row = conn.execute(
+                        "SELECT * FROM task_plans WHERE task_id = ? AND is_active = 1 LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    return self._row_to_plan_dict(row) if row else None
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to get active plan for task {task_id}: {e}")
+                return None
+
+    def get_task_plan_by_id(self, plan_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieves a persisted plan row by plan_id."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    row = conn.execute("SELECT * FROM task_plans WHERE plan_id = ? LIMIT 1", (plan_id,)).fetchone()
+                    return self._row_to_plan_dict(row) if row else None
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to get plan {plan_id}: {e}")
+                return None
+
+    def list_task_plans(self, task_id: str) -> List[Dict[str, Any]]:
+        """Returns all persisted plan versions for task_id ordered oldest to newest."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    rows = conn.execute(
+                        "SELECT * FROM task_plans WHERE task_id = ? ORDER BY version ASC, created_at ASC",
+                        (task_id,),
+                    ).fetchall()
+                    return [self._row_to_plan_dict(r) for r in rows]
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to list plans for task {task_id}: {e}")
+                return []
 
     def get_latest_task_plan(self, task_id: str) -> Optional[Dict[str, Any]]:
         """Convenience method returning the most recent plan version for a task."""
         return self.get_task_plan(task_id, version=None)
 
     def update_task_plan_status(self, plan_id: str, status: str) -> bool:
-        """Updates the status of a persisted plan (e.g., ACTIVE, COMPLETED, SUPERSEDED)."""
+        """Updates the status of a persisted plan (e.g., ACTIVE, FENCED, SUPERSEDED, CANCELLED)."""
+        norm_status = str(status or "").upper().strip()
         with self._db_lock:
             try:
+                now = time.time()
                 with self._conn() as conn:
+                    clear_active = norm_status in ("FENCED", "SUPERSEDED", "CANCELLED", "REJECTED", "FAILED", "EXPIRED")
                     cur = conn.execute(
-                        "UPDATE task_plans SET status = ?, updated_at = ? WHERE plan_id = ?",
-                        (status, time.time(), plan_id),
+                        """
+                        UPDATE task_plans
+                        SET status = ?,
+                            is_active = CASE WHEN ? THEN 0 ELSE is_active END,
+                            fenced_at = CASE WHEN ? = 'FENCED' THEN COALESCE(fenced_at, ?) ELSE fenced_at END,
+                            updated_at = ?
+                        WHERE plan_id = ?
+                        """,
+                        (norm_status, 1 if clear_active else 0, norm_status, now, now, plan_id),
                     )
                     return cur.rowcount > 0
             except Exception as e:
                 logger.error(f"[TaskStateStore] Failed to update status for plan {plan_id}: {e}")
                 return False
+
+    def is_plan_eligible(
+        self,
+        parent_task_id: str,
+        plan_id: Optional[str] = None,
+        plan_version: Optional[Union[str, int]] = None,
+    ) -> Tuple[bool, str]:
+        """Authoritatively verifies whether (parent_task_id, plan_id, plan_version) is eligible for dispatch/execution."""
+        if not parent_task_id:
+            return True, "NO_PARENT_TASK"
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    return self._check_plan_eligibility_conn(
+                        conn, parent_task_id=parent_task_id, plan_id=plan_id, plan_version=plan_version
+                    )
+            except Exception as exc:
+                return False, f"ELIGIBILITY_CHECK_ERROR:{type(exc).__name__}"
+
+    @staticmethod
+    def _check_plan_eligibility_conn(
+        conn: sqlite3.Connection,
+        *,
+        parent_task_id: str,
+        plan_id: Optional[str] = None,
+        plan_version: Optional[Union[str, int]] = None,
+    ) -> Tuple[bool, str]:
+        p_row = conn.execute(
+            "SELECT status, modification_pending, active_plan_id, active_plan_version FROM canonical_tasks WHERE task_id = ? LIMIT 1",
+            (parent_task_id,),
+        ).fetchone()
+        if p_row is not None:
+            p_status = str(p_row["status"] or "")
+            if p_status in ("CANCELLED", "FAILED", "COMPLETED", "EXPIRED", "PARTIALLY_COMPLETED", "OUTCOME_UNKNOWN"):
+                return False, f"PARENT_{p_status}"
+            if int(p_row["modification_pending"] or 0) == 1:
+                return False, "MODIFICATION_PENDING_FENCED"
+            act_pid = str(p_row["active_plan_id"] or "")
+            act_ver = int(p_row["active_plan_version"] or 0)
+            if act_pid and plan_id and str(plan_id) != act_pid:
+                return False, f"STALE_PLAN_ID:{plan_id}!={act_pid}"
+            if act_ver > 0 and plan_version is not None and str(plan_version).strip() != "" and int(plan_version) != act_ver:
+                return False, f"STALE_PLAN_VERSION:{plan_version}!={act_ver}"
+
+        if plan_id:
+            plan_row = conn.execute(
+                "SELECT status, version, is_active FROM task_plans WHERE plan_id = ? LIMIT 1",
+                (plan_id,),
+            ).fetchone()
+            if plan_row is not None:
+                pl_status = str(plan_row["status"] or "").upper()
+                if pl_status in ("FENCED", "SUPERSEDED", "CANCELLED", "REJECTED", "FAILED", "CANDIDATE"):
+                    return False, f"PLAN_{pl_status}"
+                if plan_version is not None and str(plan_version).strip() != "" and int(plan_row["version"]) != int(plan_version):
+                    return False, f"PLAN_VERSION_MISMATCH:{plan_version}!={plan_row['version']}"
+            active_row = conn.execute(
+                "SELECT plan_id, version FROM task_plans WHERE task_id = ? AND is_active = 1 LIMIT 1",
+                (parent_task_id,),
+            ).fetchone()
+            if active_row is not None and str(active_row["plan_id"]) != str(plan_id):
+                return False, f"SUPERSEDED_BY:{active_row['plan_id']}"
+
+        return True, "ELIGIBLE"
+
+    @staticmethod
+    def _compute_modification_digest(
+        *,
+        parent_task_id: str,
+        session_id: str,
+        payload: Optional[Dict[str, Any]],
+    ) -> str:
+        raw = dict(payload or {})
+        canonical = {
+            "parent_task_id": str(parent_task_id or ""),
+            "session_id": str(session_id or ""),
+            "updated_goal": str(raw.get("updated_goal") or ""),
+            "updated_parameters": raw.get("updated_parameters") or {},
+            "updated_constraints": raw.get("updated_constraints") or [],
+            "reason": str(raw.get("reason") or ""),
+        }
+        return hashlib.sha256(
+            json.dumps(canonical, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+
+    def admit_modification_and_fence_tx(
+        self,
+        *,
+        modification_request_id: str,
+        parent_task_id: str,
+        session_id: str,
+        expected_plan_id: Optional[str] = None,
+        expected_plan_version: Optional[int] = None,
+        expected_context_version: Optional[int] = None,
+        request_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Atomically validates ownership/CAS versions, admits modification request, and fences active plans."""
+        now = time.time()
+        payload_copy = dict(request_payload or {})
+        req_digest = self._compute_modification_digest(
+            parent_task_id=parent_task_id,
+            session_id=session_id,
+            payload=payload_copy,
+        )
+        payload_copy["_request_digest"] = req_digest
+        req_json = json.dumps(payload_copy, default=str)
+        with self._db_lock:
+            with self._conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                existing_req = conn.execute(
+                    "SELECT task_id, session_id, status, request_json, result_json FROM task_modification_requests WHERE modification_request_id = ? LIMIT 1",
+                    (modification_request_id,),
+                ).fetchone()
+                if existing_req is not None:
+                    try:
+                        prev_req_json = json.loads(existing_req["request_json"] or "{}")
+                    except Exception:
+                        prev_req_json = {}
+                    try:
+                        prev_res = json.loads(existing_req["result_json"] or "{}")
+                    except Exception:
+                        prev_res = {}
+                    existing_tid = str(existing_req["task_id"] or "")
+                    existing_sid = str(existing_req["session_id"] or "")
+                    stored_digest = str(prev_req_json.get("_request_digest") or "")
+                    if not stored_digest and prev_req_json:
+                        stored_digest = self._compute_modification_digest(
+                            parent_task_id=existing_tid,
+                            session_id=existing_sid,
+                            payload=prev_req_json,
+                        )
+                    if (
+                        existing_tid != str(parent_task_id or "")
+                        or (session_id and existing_sid and existing_sid != session_id)
+                        or (stored_digest and stored_digest != req_digest)
+                    ):
+                        return {
+                            "admitted": False,
+                            "idempotent_replay": False,
+                            "conflict": True,
+                            "status": "REJECTED",
+                            "error_code": "IDEMPOTENCY_KEY_CONFLICT",
+                            "message": (
+                                f"Modification request ID '{modification_request_id}' reused with "
+                                "conflicting payload, task, or session."
+                            ),
+                        }
+                    return {
+                        "admitted": False,
+                        "idempotent_replay": True,
+                        "conflict": False,
+                        "status": existing_req["status"],
+                        "stored_result": prev_res,
+                    }
+
+                p_row = conn.execute("SELECT * FROM canonical_tasks WHERE task_id = ? LIMIT 1", (parent_task_id,)).fetchone()
+                if p_row is None:
+                    return {
+                        "admitted": False,
+                        "status": "REJECTED",
+                        "error_code": "TASK_NOT_FOUND",
+                        "message": f"Task '{parent_task_id}' not found.",
+                    }
+                parent_session = str(p_row["session_id"] or "")
+                if session_id and parent_session and session_id != parent_session:
+                    return {
+                        "admitted": False,
+                        "status": "REJECTED",
+                        "error_code": "SESSION_MISMATCH",
+                        "message": f"Task '{parent_task_id}' belongs to session '{parent_session}', not '{session_id}'.",
+                    }
+
+                p_status = str(p_row["status"] or "")
+                if p_status == "OUTCOME_UNKNOWN":
+                    return {
+                        "admitted": False,
+                        "status": "BLOCKED_BY_UNCERTAINTY",
+                        "error_code": "OUTCOME_UNKNOWN",
+                        "message": "Task has uncertain external effects and cannot be modified safely.",
+                    }
+                if p_status in TERMINAL_TASK_STATES or p_status == "REJECTED":
+                    return {
+                        "admitted": False,
+                        "status": "REJECTED",
+                        "error_code": "TASK_ALREADY_TERMINAL",
+                        "message": f"Task '{parent_task_id}' is already terminal ({p_status}).",
+                    }
+
+                uncertain_attempt = conn.execute(
+                    "SELECT attempt_id FROM execution_attempts WHERE (task_id = ? OR task_id LIKE ?) "
+                    "AND status = 'OUTCOME_UNKNOWN' LIMIT 1",
+                    (parent_task_id, f"{parent_task_id}:%"),
+                ).fetchone()
+                if uncertain_attempt is not None:
+                    return {
+                        "admitted": False,
+                        "status": "BLOCKED_BY_UNCERTAINTY",
+                        "error_code": "OUTCOME_UNKNOWN_ATTEMPT",
+                        "message": "Task has an attempt with unknown external outcome.",
+                    }
+
+                active_plan = conn.execute(
+                    "SELECT * FROM task_plans WHERE task_id = ? AND is_active = 1 LIMIT 1",
+                    (parent_task_id,),
+                ).fetchone()
+                latest_plan = active_plan or conn.execute(
+                    "SELECT * FROM task_plans WHERE task_id = ? ORDER BY version DESC, updated_at DESC LIMIT 1",
+                    (parent_task_id,),
+                ).fetchone()
+                cur_plan_id = (
+                    (active_plan["plan_id"] if active_plan else None)
+                    or (p_row["active_plan_id"] or None)
+                    or (latest_plan["plan_id"] if latest_plan else None)
+                )
+                cur_plan_ver = int(
+                    (active_plan["version"] if active_plan else 0)
+                    or (p_row["active_plan_version"] or 0)
+                    or (latest_plan["version"] if latest_plan else 0)
+                )
+                cur_ctx_ver = int(p_row["context_version"] or 1)
+                cur_task_ver = int(p_row["task_version"] or 1)
+
+                if expected_plan_id is not None and cur_plan_id and expected_plan_id != cur_plan_id:
+                    return {
+                        "admitted": False,
+                        "status": "VERSION_CONFLICT",
+                        "error_code": "EXPECTED_PLAN_ID_MISMATCH",
+                        "prior_plan_id": cur_plan_id,
+                        "prior_plan_version": cur_plan_ver,
+                        "context_version": cur_ctx_ver,
+                        "task_version": cur_task_ver,
+                        "message": f"Expected plan '{expected_plan_id}', active is '{cur_plan_id}'.",
+                    }
+                if expected_plan_version is not None and int(expected_plan_version) != cur_plan_ver:
+                    return {
+                        "admitted": False,
+                        "status": "VERSION_CONFLICT",
+                        "error_code": "EXPECTED_PLAN_VERSION_MISMATCH",
+                        "prior_plan_id": cur_plan_id,
+                        "prior_plan_version": cur_plan_ver,
+                        "context_version": cur_ctx_ver,
+                        "task_version": cur_task_ver,
+                        "message": f"Expected plan version {expected_plan_version}, active is {cur_plan_ver}.",
+                    }
+                if expected_context_version is not None and int(expected_context_version) != cur_ctx_ver:
+                    return {
+                        "admitted": False,
+                        "status": "VERSION_CONFLICT",
+                        "error_code": "EXPECTED_CONTEXT_VERSION_MISMATCH",
+                        "prior_plan_id": cur_plan_id,
+                        "prior_plan_version": cur_plan_ver,
+                        "context_version": cur_ctx_ver,
+                        "task_version": cur_task_ver,
+                        "message": f"Expected context version {expected_context_version}, active is {cur_ctx_ver}.",
+                    }
+
+                if int(p_row["modification_pending"] or 0) == 1 and str(p_row["pending_modification_id"] or "") != modification_request_id:
+                    return {
+                        "admitted": False,
+                        "status": "VERSION_CONFLICT",
+                        "error_code": "CONCURRENT_MODIFICATION_IN_PROGRESS",
+                        "prior_plan_id": cur_plan_id,
+                        "prior_plan_version": cur_plan_ver,
+                        "context_version": cur_ctx_ver,
+                        "task_version": cur_task_ver,
+                        "message": f"Concurrent modification '{p_row['pending_modification_id']}' is already in progress.",
+                    }
+
+                # Admit modification & fence active/non-terminal plan versions atomically
+                conn.execute(
+                    """
+                    UPDATE canonical_tasks
+                    SET modification_pending = 1,
+                        pending_modification_id = ?,
+                        task_version = task_version + 1,
+                        updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (modification_request_id, now, parent_task_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE task_plans
+                    SET status = 'FENCED',
+                        is_active = 0,
+                        fenced_at = COALESCE(fenced_at, ?),
+                        updated_at = ?
+                    WHERE task_id = ?
+                      AND status NOT IN ('SUPERSEDED', 'CANCELLED', 'REJECTED', 'FAILED')
+                    """,
+                    (now, now, parent_task_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO task_modification_requests (
+                        modification_request_id, task_id, session_id,
+                        expected_plan_id, expected_plan_version, status,
+                        request_json, result_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'ACCEPTED', ?, '{}', ?, ?)
+                    """,
+                    (
+                        modification_request_id, parent_task_id, session_id or parent_session,
+                        expected_plan_id, expected_plan_version, req_json, now, now,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO task_events (task_id, execution_id, event_type, timestamp, payload) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        parent_task_id, "", "MODIFICATION_ADMITTED", now,
+                        json.dumps({
+                            "modification_request_id": modification_request_id,
+                            "prior_plan_id": cur_plan_id,
+                            "prior_plan_version": cur_plan_ver,
+                            "session_id": session_id or parent_session,
+                        }),
+                    ),
+                )
+                if cur_plan_id:
+                    conn.execute(
+                        "INSERT INTO task_events (task_id, execution_id, event_type, timestamp, payload) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            parent_task_id, "", "PLAN_FENCED", now,
+                            json.dumps({
+                                "modification_request_id": modification_request_id,
+                                "plan_id": cur_plan_id,
+                                "plan_version": cur_plan_ver,
+                            }),
+                        ),
+                    )
+                return {
+                    "admitted": True,
+                    "status": "ACCEPTED",
+                    "prior_plan_id": cur_plan_id,
+                    "prior_plan_version": cur_plan_ver,
+                    "latest_plan": self._row_to_plan_dict(latest_plan) if latest_plan else None,
+                    "prior_parent_status": p_status,
+                    "prior_goal": str(p_row["goal"] or ""),
+                    "context_version": cur_ctx_ver,
+                    "task_version": cur_task_ver + 1,
+                }
+
+    def activate_replacement_plan_tx(
+        self,
+        *,
+        modification_request_id: str,
+        parent_task_id: str,
+        prior_plan_id: Optional[str],
+        candidate_plan_id: str,
+        candidate_version: int,
+        candidate_plan_data: Dict[str, Any],
+        updated_goal: str,
+        updated_variables: Dict[str, Any],
+        updated_constraints: List[str],
+        next_parent_status: str = "RUNNING",
+        reconciled_summary: Optional[Dict[str, Any]] = None,
+        result_payload: Optional[Dict[str, Any]] = None,
+        reason: str = "Plan replacement activated",
+    ) -> Tuple[bool, str, Optional[CanonicalTaskState]]:
+        """Atomically supersedes old plan, activates replacement plan, updates canonical task, and clears fence."""
+        now = time.time()
+        with self._db_lock:
+            with self._conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                p_row = conn.execute("SELECT * FROM canonical_tasks WHERE task_id = ? LIMIT 1", (parent_task_id,)).fetchone()
+                if p_row is None:
+                    return False, "TASK_NOT_FOUND", None
+                p_status = str(p_row["status"] or "")
+                if p_status in TERMINAL_TASK_STATES or p_status in ("REJECTED", "OUTCOME_UNKNOWN"):
+                    return False, f"PARENT_{p_status}", CanonicalTaskState.from_dict(dict(p_row))
+                pending_mod = str(p_row["pending_modification_id"] or "")
+                if int(p_row["modification_pending"] or 0) == 1 and pending_mod and pending_mod != modification_request_id:
+                    return False, "MODIFICATION_OWNERSHIP_CONFLICT", CanonicalTaskState.from_dict(dict(p_row))
+
+                existing_active = conn.execute(
+                    "SELECT plan_id, version FROM task_plans WHERE task_id = ? AND is_active = 1 LIMIT 1",
+                    (parent_task_id,),
+                ).fetchone()
+                if existing_active is not None and int(existing_active["version"]) >= int(candidate_version):
+                    return False, "VERSION_CONFLICT", CanonicalTaskState.from_dict(dict(p_row))
+
+                # Mark prior plan versions SUPERSEDED cleanly
+                conn.execute(
+                    """
+                    UPDATE task_plans
+                    SET status = CASE
+                            WHEN status IN ('VALIDATED', 'ACTIVE', 'FENCED') THEN 'SUPERSEDED'
+                            ELSE status
+                        END,
+                        is_active = 0,
+                        superseded_by_plan_id = CASE
+                            WHEN superseded_by_plan_id = '' THEN ?
+                            ELSE superseded_by_plan_id
+                        END,
+                        updated_at = ?
+                    WHERE task_id = ? AND plan_id != ?
+                    """,
+                    (candidate_plan_id, now, parent_task_id, candidate_plan_id),
+                )
+
+                # Insert or promote candidate replacement plan atomically
+                p_str = json.dumps(candidate_plan_data, default=str)
+                rec_str = json.dumps(reconciled_summary or {}, default=str)
+                conn.execute(
+                    """
+                    INSERT INTO task_plans (
+                        plan_id, task_id, version, status, plan_data,
+                        modification_request_id, activated_at, is_active, reconciled_summary_json,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, 'VALIDATED', ?, ?, ?, 1, ?, ?, ?)
+                    ON CONFLICT(plan_id) DO UPDATE SET
+                        version = excluded.version,
+                        status = 'VALIDATED',
+                        plan_data = excluded.plan_data,
+                        modification_request_id = excluded.modification_request_id,
+                        activated_at = excluded.activated_at,
+                        is_active = 1,
+                        reconciled_summary_json = excluded.reconciled_summary_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (candidate_plan_id, parent_task_id, int(candidate_version), p_str, modification_request_id, now, rec_str, now, now),
+                )
+
+                try:
+                    checkpoints = json.loads(p_row["checkpoints"] or "[]")
+                except Exception:
+                    checkpoints = []
+                checkpoints.append({
+                    "checkpoint_id": f"cp_{len(checkpoints) + 1}",
+                    "milestone": "PLAN_SUPERSEDED",
+                    "summary": f"Superseded {prior_plan_id or 'none'} -> {candidate_plan_id} ({reason})",
+                    "timestamp": now,
+                    "metadata": {
+                        "modification_request_id": modification_request_id,
+                        "prior_plan_id": prior_plan_id,
+                        "active_plan_id": candidate_plan_id,
+                        "active_plan_version": int(candidate_version),
+                    },
+                })
+
+                norm_next = str(next_parent_status or "RUNNING").upper().strip()
+                conn.execute(
+                    """
+                    UPDATE canonical_tasks
+                    SET goal = ?,
+                        variables = ?,
+                        constraints = ?,
+                        checkpoints = ?,
+                        status = ?,
+                        current_state = ?,
+                        pending_question = NULL,
+                        waiting_reason = NULL,
+                        pending_user_input = NULL,
+                        waiting_since = NULL,
+                        resumable = 1,
+                        active_plan_id = ?,
+                        active_plan_version = ?,
+                        modification_pending = 0,
+                        pending_modification_id = '',
+                        context_version = context_version + 1,
+                        task_version = task_version + 1,
+                        updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (
+                        updated_goal,
+                        json.dumps(updated_variables, default=str),
+                        json.dumps(list(updated_constraints or []), default=str),
+                        json.dumps(checkpoints, default=str),
+                        norm_next,
+                        norm_next,
+                        candidate_plan_id,
+                        int(candidate_version),
+                        now,
+                        parent_task_id,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",
+                    (norm_next, now, parent_task_id),
+                )
+                # Finalize unclaimed CLAIMED dispatch claims from superseded plans
+                conn.execute(
+                    """
+                    UPDATE task_dispatch_claims
+                    SET status = 'SUPERSEDED', updated_at = ?
+                    WHERE task_id LIKE ? AND status IN ('CLAIMED', 'SUSPENDED_WAITING_APPROVAL')
+                    """,
+                    (now, f"{parent_task_id}:%"),
+                )
+                conn.execute(
+                    """
+                    UPDATE task_modification_requests
+                    SET status = 'REPLACEMENT_ACTIVATED',
+                        result_json = ?,
+                        updated_at = ?
+                    WHERE modification_request_id = ?
+                    """,
+                    (json.dumps(result_payload or {}, default=str), now, modification_request_id),
+                )
+                conn.execute(
+                    "INSERT INTO task_events (task_id, execution_id, event_type, timestamp, payload) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        parent_task_id, "", "PLAN_SUPERSEDED", now,
+                        json.dumps({
+                            "modification_request_id": modification_request_id,
+                            "prior_plan_id": prior_plan_id,
+                            "new_plan_id": candidate_plan_id,
+                            "new_plan_version": int(candidate_version),
+                        }),
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO task_events (task_id, execution_id, event_type, timestamp, payload) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        parent_task_id, "", "PLAN_ACTIVATED", now,
+                        json.dumps({
+                            "modification_request_id": modification_request_id,
+                            "plan_id": candidate_plan_id,
+                            "plan_version": int(candidate_version),
+                            "status": norm_next,
+                        }),
+                    ),
+                )
+                updated_row = conn.execute("SELECT * FROM canonical_tasks WHERE task_id = ? LIMIT 1", (parent_task_id,)).fetchone()
+                updated_state = CanonicalTaskState.from_dict(dict(updated_row)) if updated_row else None
+                return True, "REPLACEMENT_ACTIVATED", updated_state
+
+    def record_modification_outcome_tx(
+        self,
+        *,
+        modification_request_id: str,
+        parent_task_id: str,
+        status: str,
+        next_parent_status: Optional[str] = None,
+        clear_fence: bool = True,
+        preserve_pending_modification_id: bool = False,
+        pending_question: Optional[str] = None,
+        waiting_reason: Optional[str] = None,
+        resumable: bool = True,
+        result_payload: Optional[Dict[str, Any]] = None,
+        event_type: str = "MODIFICATION_OUTCOME",
+    ) -> Optional[CanonicalTaskState]:
+        """Atomically updates modification record and safely parks/fails fenced task without restoring obsolete work."""
+        now = time.time()
+        with self._db_lock:
+            with self._conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                p_row = conn.execute("SELECT * FROM canonical_tasks WHERE task_id = ? LIMIT 1", (parent_task_id,)).fetchone()
+                if p_row is None:
+                    return None
+                p_cur_status = str(p_row["status"] or "")
+                eff_status = next_parent_status
+                if p_cur_status in TERMINAL_TASK_STATES or p_cur_status == "REJECTED":
+                    eff_status = None
+                elif p_cur_status == "OUTCOME_UNKNOWN" and eff_status not in ("OUTCOME_UNKNOWN", None):
+                    eff_status = "OUTCOME_UNKNOWN"
+
+                upd_sql = [
+                    "updated_at = ?",
+                    "task_version = task_version + 1",
+                ]
+                upd_args: List[Any] = [now]
+                if clear_fence:
+                    upd_sql.append("modification_pending = 0")
+                    if preserve_pending_modification_id:
+                        upd_sql.append("pending_modification_id = ?")
+                        upd_args.append(modification_request_id)
+                    else:
+                        upd_sql.append("pending_modification_id = ''")
+                if eff_status:
+                    upd_sql.extend(["status = ?", "current_state = ?"])
+                    upd_args.extend([eff_status, eff_status])
+                    if eff_status in TERMINAL_TASK_STATES:
+                        upd_sql.append("completed_at = COALESCE(completed_at, ?)")
+                        upd_args.append(now)
+                if pending_question is not None:
+                    upd_sql.append("pending_question = ?")
+                    upd_args.append(pending_question)
+                if waiting_reason is not None:
+                    upd_sql.append("waiting_reason = ?")
+                    upd_args.append(waiting_reason)
+                if eff_status == "WAITING_FOR_USER":
+                    upd_sql.extend(["waiting_since = COALESCE(waiting_since, ?)", "resumable = ?"])
+                    upd_args.extend([now, 1 if resumable else 0])
+
+                upd_args.append(parent_task_id)
+                conn.execute(f"UPDATE canonical_tasks SET {', '.join(upd_sql)} WHERE task_id = ?", tuple(upd_args))
+                if eff_status:
+                    conn.execute(
+                        "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ? AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED')",
+                        (eff_status, now, parent_task_id),
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO task_modification_requests (
+                        modification_request_id, task_id, session_id, status,
+                        request_json, result_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, '{}', ?, ?, ?)
+                    ON CONFLICT(modification_request_id) DO UPDATE SET
+                        status = excluded.status,
+                        result_json = excluded.result_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        modification_request_id, parent_task_id, str(p_row["session_id"] or ""),
+                        status, json.dumps(result_payload or {}, default=str), now, now,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO task_events (task_id, execution_id, event_type, timestamp, payload) VALUES (?, ?, ?, ?, ?)",
+                    (parent_task_id, "", event_type, now, json.dumps(result_payload or {}, default=str)),
+                )
+                refreshed = conn.execute("SELECT * FROM canonical_tasks WHERE task_id = ? LIMIT 1", (parent_task_id,)).fetchone()
+                return CanonicalTaskState.from_dict(dict(refreshed)) if refreshed else None
+
+    def get_modification_request(self, modification_request_id: str) -> Optional[Dict[str, Any]]:
+        with self._db_lock:
+            with self._conn() as conn:
+                row = conn.execute(
+                    "SELECT * FROM task_modification_requests WHERE modification_request_id = ? LIMIT 1",
+                    (modification_request_id,),
+                ).fetchone()
+                if not row:
+                    return None
+                d = dict(row)
+                for jf in ("request_json", "result_json"):
+                    try:
+                        d[jf] = json.loads(d.get(jf) or "{}")
+                    except Exception:
+                        d[jf] = {}
+                return d
+
+    def list_modification_requests(self, task_id: str) -> List[Dict[str, Any]]:
+        with self._db_lock:
+            with self._conn() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM task_modification_requests WHERE task_id = ? ORDER BY created_at ASC",
+                    (task_id,),
+                ).fetchall()
+                out = []
+                for row in rows:
+                    d = dict(row)
+                    for jf in ("request_json", "result_json"):
+                        try:
+                            d[jf] = json.loads(d.get(jf) or "{}")
+                        except Exception:
+                            d[jf] = {}
+                    out.append(d)
+                return out
 
     def claim_dispatch(
         self,
@@ -1971,10 +2824,14 @@ class TaskStateStore:
         worker_id: str,
         lease_duration: float = 60.0,
         generation: int = 1,
+        parent_task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        plan_version: Optional[Union[str, int]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Atomically claims execution dispatch for a (task_id, step_id).
         Enforces:
+        - Plan eligibility & modification fencing inside BEGIN IMMEDIATE.
         - Mutual exclusion: only one active worker holds an unexpired lease.
         - Fencing: stale expired leases are timed out and generation monotonically incremented.
         - Idempotency: duplicate claim attempts return None without corrupting state.
@@ -1985,6 +2842,18 @@ class TaskStateStore:
                     # Serialize read/claim across store instances and processes.
                     conn.execute("BEGIN IMMEDIATE")
                     now = time.time()
+                    eff_parent = parent_task_id
+                    if not eff_parent and ":v" in str(task_id):
+                        eff_parent = str(task_id).split(":v", 1)[0]
+                    if eff_parent:
+                        ok_elig, _ = self._check_plan_eligibility_conn(
+                            conn,
+                            parent_task_id=eff_parent,
+                            plan_id=plan_id,
+                            plan_version=plan_version,
+                        )
+                        if not ok_elig:
+                            return None
                     # A lease is a worker-liveness signal, not evidence that an
                     # external action did not happen. Preserve uncertain work.
                     uncertain = conn.execute(
@@ -2207,6 +3076,29 @@ class TaskStateStore:
                     return result
             except Exception as e:
                 logger.error(f"[TaskStateStore] Failed to query nonterminal tasks: {e}")
+                return []
+
+    def get_parent_and_child_execution_attempts(self, parent_task_id: str) -> List[Dict[str, Any]]:
+        """Returns all execution attempts for a parent task and all of its versioned child steps."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute(
+                        """
+                        SELECT attempt_id, task_id, lease_id, approval_id, tool_name, operation,
+                               canonical_resource_id, canonical_arg_digest, status, process_instance_id,
+                               capability_id, capability_token_hash, capability_expires_at_utc,
+                               invoked_at_utc, completed_at_utc, error_type, error_message,
+                               reconciliation_status, reconciled_at_utc
+                        FROM execution_attempts
+                        WHERE task_id = ? OR task_id LIKE ?
+                        ORDER BY invoked_at_utc ASC, attempt_id ASC
+                        """,
+                        (parent_task_id, f"{parent_task_id}:%"),
+                    )
+                    return [dict(r) for r in cur.fetchall()]
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to get parent/child attempts for {parent_task_id}: {e}")
                 return []
 
     def get_task_execution_attempts(self, task_id: str) -> List[Dict[str, Any]]:

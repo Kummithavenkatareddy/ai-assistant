@@ -38,6 +38,7 @@ from orchestration.decision_models import (
 from orchestration.lifecycle.approval_resumption import ApprovalResumptionCoordinator
 from orchestration.lifecycle.cancellation_coordinator import TaskCancellationCoordinator
 from orchestration.lifecycle.context_controller import TaskContextController
+from orchestration.lifecycle.modification_coordinator import PlanModificationCoordinator
 from orchestration.lifecycle.outcome_evaluator import OutcomeEvaluationService
 from orchestration.planning.graph_builder import (
     bind_graph_step_identities,
@@ -75,10 +76,14 @@ class Orchestrator:
         self._verifier_agent = verifier_agent
         self._approval_manager = approval_manager
         self._recovery_lock = threading.RLock()
+        self._shutdown = False
+        self.runtime_generation: Optional[int] = None
+        self._runtime_active_check: Optional[Callable[[], bool]] = None
 
         # Cohesive subordinate coordinators (bound via lambdas so post-init monkeypatches on self take effect)
         self._outcome_evaluator = OutcomeEvaluationService(
             get_task_store=self.get_task_store,
+            is_runtime_stale_fn=self.is_runtime_stale,
         )
         self._approval_resumption = ApprovalResumptionCoordinator(
             get_task_store=self.get_task_store,
@@ -96,6 +101,16 @@ class Orchestrator:
         self._context_controller = TaskContextController(
             get_pending_manager=self._get_pending_manager,
         )
+        self._modification_coordinator = PlanModificationCoordinator(
+            get_task_store=self.get_task_store,
+            get_scheduler=self.get_scheduler,
+            get_approval_manager=self.get_approval_manager,
+            get_pending_manager=self._get_pending_manager,
+            get_planner_agent_fn=self.get_planner_agent,
+            schedule_parent_fn=lambda *a, **kw: self._schedule_parent(*a, **kw),
+            plan_task_graph_fn=lambda *a, **kw: self.plan_task_graph(*a, **kw),
+            is_runtime_stale_fn=self.is_runtime_stale,
+        )
         self._recovery_service = DurableQueueRecoveryService(
             get_task_store=self.get_task_store,
             get_scheduler=self.get_scheduler,
@@ -104,6 +119,42 @@ class Orchestrator:
             schedule_parent_fn=lambda *a, **kw: self._schedule_parent(*a, **kw),
         )
 
+    def bind_runtime_generation(
+        self,
+        generation: int,
+        *,
+        active_check: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        """Bind owning AppRuntime generation so stale callbacks/workers cannot mutate newer runtimes."""
+        self.runtime_generation = int(generation)
+        self._runtime_active_check = active_check
+
+    def is_runtime_stale(self) -> bool:
+        """Return True when this orchestrator is shut down or its owning AppRuntime was superseded."""
+        if self._shutdown:
+            return True
+        if self._runtime_active_check is not None:
+            try:
+                return not bool(self._runtime_active_check())
+            except Exception:
+                return True
+        return False
+
+    def shutdown(self, wait: bool = False) -> None:
+        """Stops orchestrator admission, outcome finalization, and bounded settlement workers."""
+        self._shutdown = True
+        try:
+            self._outcome_evaluator.mark_shutdown()
+        except Exception:
+            pass
+        try:
+            self._modification_coordinator.shutdown(wait=wait)
+        except Exception:
+            pass
+
+    @property
+    def is_shutdown(self) -> bool:
+        return bool(self._shutdown)
     # Compatibility accessors for legacy attribute readers
     @property
     def _retryable_task(self) -> Optional[Dict[str, Any]]:
@@ -185,7 +236,16 @@ class Orchestrator:
         else:
             req = OrchestrationRequest.model_validate(request)
 
+        if self._shutdown:
+            return OrchestrationResponse(
+                task_id=req.task_id,
+                status="REJECTED",
+                accepted=False,
+                message="Orchestrator is shut down; refusing new task admission.",
+            )
+
         store = self.get_task_store()
+        self._outcome_evaluator.record_task_stage(req.task_id, "submitted_mono")
         state = CanonicalTaskState(
             task_id=req.task_id,
             goal=req.goal,
@@ -229,9 +289,11 @@ class Orchestrator:
                     task_id=req.task_id, status=latest.status, accepted=False, message="Task cannot enter planning"
                 )
         try:
+            self._outcome_evaluator.record_task_stage(req.task_id, "planning_started_mono")
             original = _contract_to_task_graph(
                 self.plan_task_graph(req.goal, session_id=req.session_id, request_id=req.task_id)
             )
+            self._outcome_evaluator.record_task_stage(req.task_id, "planning_completed_mono")
             post_plan = store.get_canonical_task(req.task_id)
             if post_plan and post_plan.status == "CANCELLED":
                 store.persist_lifecycle_event(
@@ -281,12 +343,33 @@ class Orchestrator:
                 )
             return self._schedule_parent(req, graph, wait_for_completion, timeout)
         except Exception as exc:
-            logger.exception("Canonical planning/admission failed for %s", req.task_id)
+            from orchestration.planning.planner import OfflinePlanningError
+
             latest = store.get_canonical_task(req.task_id)
             if latest and latest.status == "CANCELLED":
                 return OrchestrationResponse(
                     task_id=req.task_id, accepted=False, status="CANCELLED", message="Task cancelled during planning"
                 )
+            if isinstance(exc, OfflinePlanningError) and getattr(exc, "error_code", "") == "OFFLINE_CLARIFICATION_REQUIRED":
+                clar_q = exc.clarification_question or str(exc)
+                store.transition_canonical_task(
+                    req.task_id,
+                    "WAITING_FOR_USER",
+                    reason="Clarification required for offline planning",
+                    updates={
+                        "pending_question": clar_q,
+                        "waiting_reason": "Clarification required before planning",
+                        "resumable": True,
+                    },
+                )
+                store.persist_lifecycle_event(req.task_id, "CLARIFICATION_REQUIRED", {"question": clar_q})
+                return OrchestrationResponse(
+                    task_id=req.task_id,
+                    accepted=False,
+                    status="WAITING_FOR_USER",
+                    message=clar_q,
+                )
+            logger.exception("Canonical planning/admission failed for %s", req.task_id)
             store.transition_canonical_task(
                 req.task_id, "FAILED", reason=f"Planning/admission failed: {type(exc).__name__}"
             )
@@ -303,7 +386,17 @@ class Orchestrator:
     def _schedule_parent(self, req, graph, wait_for_completion: bool = False, timeout: Optional[float] = None):
         from contracts.agents.orchestration import OrchestrationResponse
 
+        if self.is_runtime_stale():
+            return OrchestrationResponse(
+                task_id=req.task_id,
+                status="CANCELLED",
+                accepted=False,
+                plan_id=getattr(graph, "graph_id", None),
+                message="Skipped scheduling for shutdown or stale runtime generation.",
+            )
+
         scheduler = self.get_scheduler()
+        self._outcome_evaluator.record_task_stage(req.task_id, "scheduled_mono")
         done = threading.Event()
         result: List[Any] = []
 
@@ -491,16 +584,47 @@ class Orchestrator:
             raise KeyError(f"Task '{task_id}' not found")
         return bool(res.get("success"))
 
+    def modify_task_detailed(
+        self,
+        request=None,
+        *,
+        task_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        turn_id: str = "",
+        updated_goal: str = "",
+        variable_updates: Optional[Dict[str, Any]] = None,
+        constraints: Optional[Dict[str, Any]] = None,
+        reason: str = "User task modification",
+        trusted_source: str = "internal",
+        correlation_id: str = "",
+        wait_for_settlement_seconds: float = 0.2,
+    ):
+        return self._modification_coordinator.modify_task_detailed(
+            request,
+            task_id=task_id,
+            session_id=session_id,
+            turn_id=turn_id,
+            updated_goal=updated_goal,
+            variable_updates=variable_updates,
+            constraints=constraints,
+            reason=reason,
+            trusted_source=trusted_source,
+            correlation_id=correlation_id,
+            wait_for_settlement_seconds=wait_for_settlement_seconds,
+        )
+
     def modify_task(
         self,
         task_id: str,
         variable_updates: Dict[str, Any],
         reason: str = "User task modification",
+        session_id: Optional[str] = None,
     ) -> bool:
-        return self._cancellation_coordinator.modify_task(
+        return self._modification_coordinator.modify_task(
             task_id=task_id,
             variable_updates=variable_updates,
             reason=reason,
+            session_id=session_id,
         )
 
     def replan_task(
@@ -508,11 +632,49 @@ class Orchestrator:
         task_id: str,
         reason: str,
         failed_step_id: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        return self._cancellation_coordinator.replan_task(
+        return self._modification_coordinator.replan_task(
             task_id=task_id,
             reason=reason,
             failed_step_id=failed_step_id,
+            session_id=session_id,
+        )
+
+    def continue_task(
+        self,
+        task_id: str,
+        *,
+        session_id: Optional[str] = None,
+        turn_id: str = "",
+        prompt: str = "",
+        wait_for_completion: bool = False,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        return self._modification_coordinator.continue_task(
+            task_id=task_id,
+            session_id=session_id,
+            turn_id=turn_id,
+            prompt=prompt,
+            wait_for_completion=wait_for_completion,
+            timeout=timeout,
+        )
+
+    def resolve_modification_clarification(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        clarification_answer: str,
+        turn_id: str = "",
+        correlation_id: Optional[str] = None,
+    ):
+        return self._modification_coordinator.resolve_modification_clarification(
+            task_id=task_id,
+            session_id=session_id,
+            clarification_answer=clarification_answer,
+            turn_id=turn_id,
+            correlation_id=correlation_id,
         )
 
     # ------------------------------------------------------------------

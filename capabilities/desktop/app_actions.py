@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import shutil
 import subprocess
@@ -23,10 +24,28 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Registry loading
 # ---------------------------------------------------------------------------
-_APPS_JSON = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
-    "config", "apps.json",
-)
+def _resolve_apps_json_path() -> str:
+    """Resolve config/apps.json cleanly across source CWD, frozen bundles, and package layout."""
+    try:
+        from config.settings import CONFIG_DIR  # noqa: PLC0415
+        candidate = os.path.join(CONFIG_DIR, "apps.json")
+        if os.path.exists(candidate):
+            return candidate
+    except Exception:
+        pass
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    candidate = os.path.join(repo_root, "config", "apps.json")
+    if os.path.exists(candidate):
+        return candidate
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = os.path.join(meipass, "config", "apps.json")
+        if os.path.exists(bundled):
+            return bundled
+    return candidate
+
+
+_APPS_JSON = _resolve_apps_json_path()
 
 @dataclass(frozen=True)
 class AppEntry:
@@ -166,6 +185,8 @@ def verify_spotify_readiness(timeout: float = 8.0) -> Tuple[bool, str, Optional[
 
 
 def verify_active_app(target: str, timeout: float = 5.0) -> bool:
+    from core.app_resolver import normalize_app_target
+    target = normalize_app_target(target) or (target or "").strip()
     target_clean = target.lower().strip()
 
     # Spotify-specific readiness check
@@ -252,6 +273,8 @@ def focus_existing_window(target: str) -> bool:
     Checks if a window matching target application is already open.
     If found, restores and brings it to focus using Win32 API, returning True.
     """
+    from core.app_resolver import normalize_app_target
+    target = normalize_app_target(target) or (target or "").strip()
     target_clean = target.lower().strip()
     title_map = {
         "chrome": ["chrome", "google chrome"],
@@ -399,6 +422,8 @@ def open_app(target: str, retry_policy: Optional[RetryPolicy] = None, check_wind
     Launch or focus a Windows application. Resolves via AppResolver,
     verifies via process handle checks, and retries on failures.
     """
+    from core.app_resolver import normalize_app_target
+    target = normalize_app_target(target) or (target or "").strip()
     target_clean = target.lower().strip()
     logger.info(f"[app_actions] open_app called with target='{target}', target_clean='{target_clean}'")
 

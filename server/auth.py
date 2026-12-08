@@ -29,6 +29,16 @@ def get_session_token() -> Optional[str]:
     return _session_token
 
 
+def resolve_server_user_id(token: Optional[str] = None) -> str:
+    """Returns the authoritative server-established user identity for desktop IPC.
+
+    Client-supplied payload ``user_id`` fields must never grant cross-user
+    authority over memories, pending interactions, or tasks.
+    """
+    env_uid = (os.getenv("SAM_SERVER_USER_ID") or "").strip()
+    return env_uid or "default_user"
+
+
 def verify_token(
     request: Request,
     api_key: Optional[str] = Security(api_key_header),

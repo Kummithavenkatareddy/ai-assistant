@@ -335,6 +335,39 @@ export async function cancelTask(
 }
 
 
+export async function modifyTask(
+  taskId: string,
+  payload: {
+    updated_goal?: string;
+    updated_parameters?: Record<string, any>;
+    updated_constraints?: string[];
+    reason?: string;
+    session_id?: string;
+  }
+): Promise<{
+  task_id: string;
+  modification_request_id: string;
+  accepted: boolean;
+  status: string;
+  active_plan_id?: string | null;
+  active_plan_version?: number | null;
+  waiting_for_settlement?: boolean;
+  clarification_question?: string | null;
+  blocked_by_uncertainty?: boolean;
+  preserved_step_ids?: string[];
+  superseded_step_ids?: string[];
+  invalidated_approval_ids?: string[];
+  message: string;
+}> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/tasks/${encodeURIComponent(taskId)}/modify`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`Failed to modify task: ${res.statusText}`);
+  return res.json();
+}
+
+
 
 export interface AgentPoolWorker {
   agent_id: string;

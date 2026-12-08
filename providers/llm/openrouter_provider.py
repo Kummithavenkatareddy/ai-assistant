@@ -2,9 +2,41 @@ import os
 import base64
 import io
 import requests
+from requests.adapters import HTTPAdapter
+import threading
 from typing import Optional, Dict, Any, List
 from logs.logger import logger
 from providers.llm.base import BaseProvider
+
+_ORIG_REQUESTS_POST = requests.post
+_SHARED_HTTP_SESSION: Optional[requests.Session] = None
+_SESSION_LOCK = threading.Lock()
+
+
+def get_openrouter_http_session() -> requests.Session:
+    """Return a shared pooled HTTP session for OpenRouter connection reuse."""
+    global _SHARED_HTTP_SESSION
+    with _SESSION_LOCK:
+        if _SHARED_HTTP_SESSION is None:
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _SHARED_HTTP_SESSION = sess
+        return _SHARED_HTTP_SESSION
+
+
+def close_openrouter_http_session() -> None:
+    """Close and clear the shared OpenRouter HTTP session."""
+    global _SHARED_HTTP_SESSION
+    with _SESSION_LOCK:
+        sess = _SHARED_HTTP_SESSION
+        _SHARED_HTTP_SESSION = None
+    if sess is not None:
+        try:
+            sess.close()
+        except Exception:
+            pass
 
 import json
 import time
@@ -76,6 +108,16 @@ class OpenRouterProvider(BaseProvider):
             "X-Title": "sam Assistant"
         }
 
+    def close(self) -> None:
+        """Close pooled HTTP transport session cleanly."""
+        close_openrouter_http_session()
+
+    def _http_post(self, url: str, *, headers: Dict[str, str], json: Dict[str, Any], timeout: Any, stream: bool = False):
+        # Preserve unittest.mock.patch("providers.llm.openrouter_provider.requests.post") cleanly.
+        if requests.post is not _ORIG_REQUESTS_POST:
+            return requests.post(url, headers=headers, json=json, timeout=timeout, stream=stream)
+        return get_openrouter_http_session().post(url, headers=headers, json=json, timeout=timeout, stream=stream)
+
     def chat(
         self,
         prompt: str,
@@ -124,24 +166,48 @@ class OpenRouterProvider(BaseProvider):
 
             logger.info(f"[OpenRouterProvider] Querying OpenRouter chat completions ({model_name})...")
 
+            cancel_tok = kwargs.get("cancellation_token")
+            if cancel_tok and getattr(cancel_tok, "is_cancelled", False):
+                return {
+                    "text": "",
+                    "model": model_name,
+                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                    "streamed": False,
+                    "cancelled": True,
+                }
+
             # Try streaming mode first if requested
             if enable_stream:
                 try:
                     payload["stream"] = True
-                    resp = requests.post(
+                    req_timeout = kwargs.get("timeout", (3.5, 10.0))
+                    resp = self._http_post(
                         url,
                         headers=headers,
                         json=payload,
-                        timeout=kwargs.get("timeout", (3.5, 12.0)),
+                        timeout=req_timeout,
                         stream=True,
                     )
                     resp.raise_for_status()
 
                     accumulated_content: List[str] = []
                     first_token_marked = False
+                    on_text_chunk = kwargs.get("on_text_chunk")
                     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
                     for line in resp.iter_lines():
+                        if cancel_tok and getattr(cancel_tok, "is_cancelled", False):
+                            try:
+                                resp.close()
+                            except Exception:
+                                pass
+                            return {
+                                "text": "".join(accumulated_content).strip(),
+                                "model": model_name,
+                                "usage": usage,
+                                "streamed": True,
+                                "cancelled": True,
+                            }
                         if not line:
                             continue
                         line_str = line.decode("utf-8") if isinstance(line, bytes) else str(line)
@@ -167,6 +233,11 @@ class OpenRouterProvider(BaseProvider):
                                             except Exception:
                                                 pass
                                     accumulated_content.append(token)
+                                    if callable(on_text_chunk):
+                                        try:
+                                            on_text_chunk(token)
+                                        except Exception:
+                                            pass
                                 # Claude extended-thinking: content may be a list of typed blocks
                                 elif isinstance(token, list):
                                     for block in token:
@@ -182,6 +253,11 @@ class OpenRouterProvider(BaseProvider):
                                                         except Exception:
                                                             pass
                                                 accumulated_content.append(t)
+                                                if callable(on_text_chunk):
+                                                    try:
+                                                        on_text_chunk(t)
+                                                    except Exception:
+                                                        pass
                             if chunk.get("usage"):
                                 usage = chunk.get("usage")
                         except Exception:
@@ -199,13 +275,38 @@ class OpenRouterProvider(BaseProvider):
                         logger.warning(f"[OpenRouterProvider] Streaming returned empty response for {model_name}. Retrying non-streaming...")
                 except requests.exceptions.HTTPError:
                     raise
+                except requests.exceptions.Timeout:
+                    raise
                 except Exception as stream_err:
+                    if cancel_tok and getattr(cancel_tok, "is_cancelled", False):
+                        return {
+                            "text": "",
+                            "model": model_name,
+                            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                            "streamed": True,
+                            "cancelled": True,
+                        }
                     logger.debug(f"[OpenRouterProvider] Streaming error ({model_name}): {stream_err}. Falling back to standard...")
+
+            if cancel_tok and getattr(cancel_tok, "is_cancelled", False):
+                return {
+                    "text": "",
+                    "model": model_name,
+                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                    "streamed": False,
+                    "cancelled": True,
+                }
 
             # Fallback or standard non-streaming
             try:
                 payload["stream"] = False
-                response = requests.post(url, headers=headers, json=payload, timeout=kwargs.get("timeout", (3.5, 10.0)))
+                response = self._http_post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=kwargs.get("timeout", (3.5, 10.0)),
+                    stream=False,
+                )
                 response.raise_for_status()
 
                 data = response.json()

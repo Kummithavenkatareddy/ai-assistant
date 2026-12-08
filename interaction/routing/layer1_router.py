@@ -28,7 +28,7 @@ from typing import Optional, Dict, Any, List
 
 from logs.logger import logger
 from events.state import emit_event
-from contracts.decision_routing import InteractionType, InteractionDecision
+from contracts.decision_routing import InteractionType, InteractionDecision, KNOWN_APP_NAMES
 from interaction.sessions.context import SessionContext, TurnContext
 from interaction.routing.laya_classifier import LayaIntentClassifier, get_laya_classifier
 from interaction.routing.pending_resolver import PendingInteractionResolver, get_pending_interaction_resolver
@@ -68,18 +68,20 @@ def normalize_addressing(text: str) -> str:
     return clean
 
 _CONTROL_PATTERNS = [
-    re.compile(r"^\b(stop|cancel|abort|halt|pause|terminate|kill)\b", re.IGNORECASE),
+    re.compile(r"^\b(stop|cancel|abort|halt|pause|resume|unpause|terminate|kill)\b", re.IGNORECASE),
     re.compile(r"^\b(never\s*mind|nevermind|forget\s*it|don'?t\s*do\s*that)\b", re.IGNORECASE),
     re.compile(r"^\b(cancel\s*(?:that|this|it|the\s*task|task)?)\b", re.IGNORECASE),
     re.compile(r"^\b(stop\s*(?:that|this|it|talking|listening|the\s*task|task)?)\b", re.IGNORECASE),
     re.compile(r"^\b(be\s*quiet|shut\s*up|quiet|silence)\b", re.IGNORECASE),
     re.compile(r"^\b(hold\s*on|wait\s*(?:a\s*(?:minute|sec|second))?)\b", re.IGNORECASE),
+    re.compile(r"^\b(keep\s+going|go\s+on|carry\s+on|next\s+step|continue(?:\s+(?:that|this|the)\s+task|\s+to\s+the\s+next\s+step)?|proceed(?:\s+to\s+the\s+next\s+step)?)\b$", re.IGNORECASE),
     re.compile(r"^\b(new\s*request|new\s*task|start\s*over|different\s*request|start\s*a\s*new\s*request)\b", re.IGNORECASE),
 ]
 
 _GREETING_PATTERNS = [
     re.compile(r"^\b(hi+|hello+|hey+|howdy|greetings|good\s+(?:morning|afternoon|evening|day|night))\b", re.IGNORECASE),
-    re.compile(r"^\b(how\s+are\s+you|how'?s\s+it\s+going|what'?s\s+up|sup|who\s+are\s+you)\b", re.IGNORECASE),
+    re.compile(r"^\b(how\s+are\s+you|how'?s\s+it\s+going|what'?s\s+up|sup|who\s+are\s+you|what\s+can\s+you\s+do)\b", re.IGNORECASE),
+    re.compile(r"^\b(are\s+you\s+(?:listening|there|awake|ready|online)|can\s+you\s+hear\s+me|do\s+you\s+hear\s+me)\b", re.IGNORECASE),
     re.compile(r"^\b(thank\s+you|thanks|nice\s+to\s+meet\s+you|you'?re\s+awesome|good\s+job)\b", re.IGNORECASE),
     re.compile(r"^\b(tell\s+me\s+a\s+joke|make\s+me\s+laugh|give\s+me\s+a\s+quote)\b", re.IGNORECASE),
 ]
@@ -103,11 +105,7 @@ _INFORMATIONAL_CHAT_PATTERNS = [
     re.compile(r"^(?:what\s+time|what\s+day|what\s+date|when\s+is)\b", re.IGNORECASE),
 ]
 
-_KNOWN_APP_NAMES = {
-    "chrome", "google chrome", "browser", "spotify", "vscode", "vs code", "visual studio code",
-    "notepad", "calculator", "calc", "whatsapp", "file explorer", "explorer", "word",
-    "excel", "powerpoint", "paint", "terminal", "powershell", "cmd"
-}
+_KNOWN_APP_NAMES = KNOWN_APP_NAMES
 
 
 def _normalize_text(text: str) -> str:
@@ -363,10 +361,15 @@ class Layer1IntentRouter:
             return decision
 
         # ------------------------------------------------------------------
-        # Level 4: Laya System 1 Decision Engine
+        # Level 4: Laya System 1 Decision Engine (never cold-block live turns)
         # ------------------------------------------------------------------
+        injected_laya = self._laya_classifier is not None
         laya = self._laya_classifier or get_laya_classifier()
-        if not getattr(laya, "_load_error", None):
+        laya_eligible = injected_laya or (
+            getattr(laya, "is_available", False)
+            and (not hasattr(laya, "is_live_voice_enabled") or laya.is_live_voice_enabled())
+        )
+        if laya_eligible and not getattr(laya, "_load_error", None):
             try:
                 laya_res = laya.classify(
                     text=norm_text or raw_trimmed,

@@ -346,6 +346,57 @@ def _apply_phase9d_approval_binding_columns(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ta_session ON trusted_approvals(session_id)")
 
 
+def _apply_phase9e_plan_versioning_and_modifications(conn: sqlite3.Connection) -> None:
+    ct_cols = get_table_columns(conn, "canonical_tasks")
+    if ct_cols:
+        ct_needed = {
+            "active_plan_id": "TEXT NOT NULL DEFAULT ''",
+            "active_plan_version": "INTEGER NOT NULL DEFAULT 0",
+            "modification_pending": "INTEGER NOT NULL DEFAULT 0",
+            "pending_modification_id": "TEXT NOT NULL DEFAULT ''",
+        }
+        for col_name, col_def in ct_needed.items():
+            if col_name not in ct_cols:
+                conn.execute(f"ALTER TABLE canonical_tasks ADD COLUMN {col_name} {col_def}")
+
+    tp_cols = get_table_columns(conn, "task_plans")
+    if tp_cols:
+        tp_needed = {
+            "superseded_by_plan_id": "TEXT NOT NULL DEFAULT ''",
+            "modification_request_id": "TEXT NOT NULL DEFAULT ''",
+            "fenced_at": "REAL",
+            "activated_at": "REAL",
+            "is_active": "INTEGER NOT NULL DEFAULT 0",
+            "reconciled_summary_json": "TEXT NOT NULL DEFAULT '{}'",
+        }
+        for col_name, col_def in tp_needed.items():
+            if col_name not in tp_cols:
+                conn.execute(f"ALTER TABLE task_plans ADD COLUMN {col_name} {col_def}")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_tp_one_active_per_task "
+            "ON task_plans(task_id) WHERE is_active = 1"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tp_task_version ON task_plans(task_id, version)")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_modification_requests (
+            modification_request_id TEXT PRIMARY KEY,
+            task_id                 TEXT NOT NULL,
+            session_id              TEXT NOT NULL DEFAULT '',
+            expected_plan_id        TEXT,
+            expected_plan_version   INTEGER,
+            status                  TEXT NOT NULL,
+            request_json            TEXT NOT NULL DEFAULT '{}',
+            result_json             TEXT NOT NULL DEFAULT '{}',
+            created_at              REAL NOT NULL,
+            updated_at              REAL NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tmr_task ON task_modification_requests(task_id)")
+
+
 TASK_APPROVAL_MIGRATIONS = (
     MigrationSpec(
         migration_id="001_task_approval_base_tables",
@@ -370,6 +421,12 @@ TASK_APPROVAL_MIGRATIONS = (
         logical_domain="task_approval",
         description="Ensure trusted_approvals carries Phase 9D parent/step/plan bindings and indexes",
         apply=_apply_phase9d_approval_binding_columns,
+    ),
+    MigrationSpec(
+        migration_id="005_phase9e_plan_versioning_and_modifications",
+        logical_domain="task_approval",
+        description="Add single active plan invariant, fencing columns, and modification request durability",
+        apply=_apply_phase9e_plan_versioning_and_modifications,
     ),
 )
 

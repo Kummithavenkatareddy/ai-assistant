@@ -156,12 +156,14 @@ _COMMAND_PATTERNS = [
 # Follow-up patterns (short continuations in active conversation)
 _FOLLOW_UP_PATTERNS = [
     re.compile(r"^(?:and|also|what\s+about|how\s+about|or)\b", re.IGNORECASE),
-    re.compile(r"^(?:yes|no|yeah|yep|nope|sure|okay|ok|right|correct|exactly)\s*[.!?]?\s*$", re.IGNORECASE),
+    re.compile(r"^(?:yes|no|yeah|yep|nope|sure|okay|ok|right|correct|exactly|continue|proceed|resume)\s*[.!?]?\s*$", re.IGNORECASE),
     re.compile(r"^(?:do\s+(?:it|that)|try\s+(?:it|that|again)|send\s+it|open\s+it|close\s+it|"
                r"show\s+(?:it|me|that)|tell\s+me|go\s+ahead|never\s*mind|cancel\s+(?:it|that))\s*[.!?]?\s*$",
                re.IGNORECASE),
-    re.compile(r"^(?:the\s+)?(?:next|previous|last|first|other|same)\s+(?:one|thing|option)\s*[.!?]?\s*$",
+    re.compile(r"^(?:the\s+)?(?:next|previous|last|first|other|same)\s+(?:one|thing|option|step)\s*[.!?]?\s*$",
                re.IGNORECASE),
+    re.compile(r"^(?:next\s+step|stop\s+talking|stop\s+speaking|stop|wait|hold\s+on)\s*[.!?]?\s*$", re.IGNORECASE),
+    re.compile(r"^(?:are\s+you\s+)?still\s+(?:listening|there)\s*[.!?]?\s*$", re.IGNORECASE),
     re.compile(r"^(?:this|that)\s+one\s*[.!?]?\s*$", re.IGNORECASE),
     re.compile(r"^(?:now|then|next|so)\s+(?:play|search|open|launch|start|show|find|do|try|give|tell)\b", re.IGNORECASE),
     re.compile(r"^play\s+this(?:\s+one)?\b", re.IGNORECASE),
@@ -304,6 +306,20 @@ class IntentionalSpeechGate:
                 # Mild penalty even with some signals
                 score += self.config.weight_low_quality_penalty * 0.5
                 reasons.append("mild_casual_penalty")
+
+        # --- Signal E2: Active continuous-session coherent speech ---
+        # Once wakeword has activated a session, natural statements and multi-word
+        # follow-ups ("tell me more", "I'm so happy to be here", "today's news in chrome")
+        # should be accepted unless clearly ambient filler noise.
+        words_alpha = [w for w in re.findall(r"[A-Za-z0-9']+", clean) if len(w) >= 1]
+        is_coherent_conversational = (
+            (is_active_session or is_waiting)
+            and not is_casual
+            and (len(words_alpha) >= 2 or is_command or is_follow_up or is_pending_response)
+        )
+        if is_coherent_conversational and score < self.config.accept_threshold:
+            score = self.config.accept_threshold
+            reasons.append("active_session_conversational")
 
         # --- Clamp and round score (avoid float imprecision at boundaries) ---
         score = round(max(0.0, min(1.0, score)), 3)

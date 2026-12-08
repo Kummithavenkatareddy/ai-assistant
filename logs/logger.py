@@ -38,8 +38,26 @@ formatter = logging.Formatter(
     "%(asctime)s [%(levelname)s] [%(request_id)s] (%(filename)s:%(lineno)d): %(message)s"
 )
 
+class SafeStreamHandler(logging.StreamHandler):
+    """StreamHandler that degrades safely when captured streams close during teardown."""
+
+    def emit(self, record):
+        stream = self.stream
+        if stream is not None and getattr(stream, "closed", False):
+            import sys
+            fallback = getattr(sys, "stderr", None)
+            if fallback is None or getattr(fallback, "closed", False):
+                return
+            self.stream = fallback
+        try:
+            super().emit(record)
+        except ValueError:
+            # Raised if stream closes concurrently inside another thread's teardown
+            return
+
+
 # Stream Handler (Console) - Logs INFO and above
-console_handler = logging.StreamHandler()
+console_handler = SafeStreamHandler()
 console_handler.setLevel(logging.INFO)
 console_handler.setFormatter(formatter)
 

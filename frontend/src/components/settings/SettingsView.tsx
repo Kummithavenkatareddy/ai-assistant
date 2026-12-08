@@ -1,5 +1,15 @@
 import React, { useState, useEffect, useCallback } from "react";
-import { fetchSettings, updateSettings } from "../../services/api";
+import { fetchSettings, updateSettings, fetchMicrophoneStatus } from "../../services/api";
+import {
+  audioInputManager,
+  AudioCaptureDiagnostics,
+  AudioInputError,
+  AudioInputLifecycleState,
+  AudioInputTelemetry,
+  AudioSignalDiagnostics,
+  isBrowserAudioDeviceAlias,
+  isVirtualAudioDeviceLabel,
+} from "../../services/audio/AudioInputManager";
 import { Settings, Save, RefreshCw, CheckCircle2, AlertCircle, Volume2, Mic, Bot } from "lucide-react";
 
 export const SettingsView: React.FC = () => {
@@ -7,6 +17,19 @@ export const SettingsView: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
   const [message, setMessage] = useState<{ text: string; type: "success" | "error" } | null>(null);
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() => audioInputManager.getSelectedDeviceId());
+  const [micLifecycle, setMicLifecycle] = useState<AudioInputLifecycleState>(() => audioInputManager.getState());
+  const [micError, setMicError] = useState<AudioInputError>(() => audioInputManager.getError());
+  const [micTelemetry, setMicTelemetry] = useState<AudioInputTelemetry>({
+    rms: 0,
+    peak: 0,
+    normalizedLevel: 0,
+    isSpeech: false,
+  });
+  const [captureDiag, setCaptureDiag] = useState<AudioCaptureDiagnostics>(() => audioInputManager.getCaptureDiagnostics());
+  const [signalDiag, setSignalDiag] = useState<AudioSignalDiagnostics | null>(() => audioInputManager.getSignalDiagnostics());
+  const [backendMicDevice, setBackendMicDevice] = useState<string>("");
 
   const loadSettings = useCallback(async () => {
     try {
@@ -20,9 +43,38 @@ export const SettingsView: React.FC = () => {
     }
   }, []);
 
+  const refreshAudioHardware = useCallback(async () => {
+    const devs = await audioInputManager.enumerateDevices();
+    setDevices(devs);
+    setSelectedDeviceId(audioInputManager.getSelectedDeviceId());
+    setCaptureDiag(audioInputManager.getCaptureDiagnostics());
+    setSignalDiag(audioInputManager.getSignalDiagnostics());
+    try {
+      const st = await fetchMicrophoneStatus();
+      setBackendMicDevice(st?.device_name || "");
+    } catch {
+      // Ignore if backend is offline
+    }
+  }, []);
+
   useEffect(() => {
     loadSettings();
-  }, [loadSettings]);
+    refreshAudioHardware();
+    const unsubState = audioInputManager.subscribeState((st, err) => {
+      setMicLifecycle(st);
+      setMicError(err);
+      setCaptureDiag(audioInputManager.getCaptureDiagnostics());
+    });
+    const unsubTel = audioInputManager.subscribeTelemetry((t) => {
+      setMicTelemetry(t);
+      setSignalDiag(audioInputManager.getSignalDiagnostics());
+      setCaptureDiag(audioInputManager.getCaptureDiagnostics());
+    });
+    return () => {
+      unsubState();
+      unsubTel();
+    };
+  }, [loadSettings, refreshAudioHardware]);
 
   const handleSave = async () => {
     setSaving(true);
@@ -151,9 +203,93 @@ export const SettingsView: React.FC = () => {
             </div>
 
             <div>
-              <label className="text-sam-text-muted block mb-1">Audio Device Policy</label>
-              <div className="p-2 bg-graphite-950 border border-graphite-750 rounded text-sam-text-secondary text-[11px]">
-                AudioInputRuntime (Hardware Exclusive)
+              <label className="text-sam-text-muted block mb-1">Microphone Device Selection</label>
+              <div className="flex items-center gap-2">
+                <select
+                  value={selectedDeviceId}
+                  onChange={async (e) => {
+                    const nextId = e.target.value;
+                    setSelectedDeviceId(nextId);
+                    await audioInputManager.selectDevice(nextId);
+                    await refreshAudioHardware();
+                  }}
+                  aria-label="Microphone Device Selection"
+                  className="flex-1 bg-graphite-950 border border-graphite-700 rounded p-2 text-sam-text-primary focus:border-muted-blue-500 outline-none"
+                >
+                  <option value="">Auto (Prefer Physical Microphone)</option>
+                  {devices.map((d, idx) => {
+                    const label = d.label || `Microphone ${idx + 1}`;
+                    const virt = isVirtualAudioDeviceLabel(label) ? " [Virtual]" : "";
+                    const alias = isBrowserAudioDeviceAlias(d.deviceId, label) ? " [OS Alias]" : "";
+                    return (
+                      <option key={d.deviceId || idx} value={d.deviceId}>
+                        {label}{virt}{alias}
+                      </option>
+                    );
+                  })}
+                </select>
+                <button
+                  type="button"
+                  onClick={refreshAudioHardware}
+                  className="p-2 rounded bg-graphite-850 hover:bg-graphite-800 border border-graphite-700 text-sam-text-secondary"
+                  title="Refresh microphone devices"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="mt-2 p-2 bg-graphite-950 border border-graphite-800 rounded space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between text-sam-text-secondary">
+                  <span>Active Capture ({captureDiag.selectionPolicy}):</span>
+                  <span className={captureDiag.isVirtualDevice ? "text-amber-300" : "text-emerald-300"}>
+                    {captureDiag.deviceLabel || backendMicDevice || "Not capturing yet"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-sam-text-muted">
+                  <span>Stream Format:</span>
+                  <span>
+                    {captureDiag.trackSampleRate || captureDiag.contextSampleRate || "—"} Hz ·{" "}
+                    {captureDiag.trackChannelCount ?? "—"} ch · {captureDiag.trackReadyState} · gen#{captureDiag.captureGeneration}
+                    {captureDiag.trackMuted ? " (MUTED BY OS)" : ""}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-sam-text-muted">
+                  <span>Signal (PCM16 RMS / Peak):</span>
+                  <span>
+                    {(signalDiag?.pcmRms ?? micTelemetry.rms).toFixed(4)} / {(signalDiag?.pcmPeak ?? micTelemetry.peak).toFixed(4)}
+                  </span>
+                </div>
+                <div className="w-full h-1.5 bg-graphite-850 rounded overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-75 ${micTelemetry.isSpeech ? "bg-emerald-400" : "bg-muted-blue-500"}`}
+                    style={{ width: `${Math.min(100, Math.round((micTelemetry.normalizedLevel || 0) * 100))}%` }}
+                  />
+                </div>
+                {(micError || captureDiag.isVirtualDevice || micLifecycle !== "LISTENING") && (
+                  <div className="text-amber-300 flex items-center justify-between gap-2 pt-0.5">
+                    <span>
+                      {micError
+                        ? `Mic error: ${micError} (${micLifecycle})`
+                        : captureDiag.isVirtualDevice
+                        ? captureDiag.explicitSelection
+                          ? "Virtual microphone explicitly selected by user."
+                          : "Virtual fallback microphone active — connect or select a physical microphone."
+                        : `Microphone status: ${micLifecycle}`}
+                    </span>
+                    {micLifecycle !== "LISTENING" && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await audioInputManager.requestPermission();
+                          await audioInputManager.startListening();
+                          await refreshAudioHardware();
+                        }}
+                        className="px-2 py-0.5 rounded bg-muted-blue-600 text-white text-[10px]"
+                      >
+                        Enable Mic
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           </div>

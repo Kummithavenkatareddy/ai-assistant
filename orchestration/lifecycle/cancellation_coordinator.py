@@ -247,6 +247,10 @@ class TaskCancellationCoordinator:
 
         has_flight = getattr(sched, "has_in_flight_for_parent", None) if sched else None
         if has_flight and has_flight(clean_id):
+            store.persist_lifecycle_event(clean_id, "TASK_CANCELLATION_REQUESTED", {
+                "reason": reason,
+                "status": "CANCELLATION_PENDING",
+            })
             emit_event("TASK_CANCELLATION_REQUESTED", {
                 "task_id": clean_id,
                 "reason": reason,
@@ -301,29 +305,21 @@ class TaskCancellationCoordinator:
         variable_updates: Dict[str, Any],
         reason: str = "User task modification",
     ) -> bool:
-        """Applies task modifications with live-execution / OUTCOME_UNKNOWN safety guards."""
-        store = self._get_task_store()
-        task = store.get_canonical_task(task_id)
-        if not task or task.status == "OUTCOME_UNKNOWN":
-            return False
-        attempts = list(store.get_task_execution_attempts(task_id))
-        sched = self._get_scheduler()
-        if sched and hasattr(sched, "has_in_flight_for_parent") and sched.has_in_flight_for_parent(task_id):
-            logger.warning(f"[CancellationCoordinator] Rejecting live modification for executing task '{task_id}'.")
-            return False
-        if any(a.get("status") in ("INVOKING", "OUTCOME_UNKNOWN") for a in attempts):
-            logger.warning(f"[CancellationCoordinator] Rejecting modification for task '{task_id}' with INVOKING/OUTCOME_UNKNOWN attempt.")
-            return False
+        """Applies task modifications cleanly via PlanModificationCoordinator."""
+        from orchestration.lifecycle.modification_coordinator import PlanModificationCoordinator
 
-        modified = store.modify_canonical_task(
+        coordinator = PlanModificationCoordinator(
+            get_task_store=self._get_task_store,
+            get_scheduler=self._get_scheduler,
+            get_approval_manager=self._get_approval_manager,
+            get_pending_manager=self._get_pending_manager,
+            plan_task_graph_fn=self._plan_task_graph,
+        )
+        return coordinator.modify_task(
             task_id=task_id,
             variable_updates=variable_updates,
-            invalidate_milestones=True,
             reason=reason,
         )
-        if modified:
-            self.replan_task(task_id=task_id, reason=f"Modification: {reason}")
-        return bool(modified)
 
     def replan_task(
         self,
@@ -331,43 +327,18 @@ class TaskCancellationCoordinator:
         reason: str,
         failed_step_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Produces a new validated plan version for a task while superseding the prior plan."""
-        from core.system_events.event_types import SystemEventType
+        """Produces a new validated plan version for a task via PlanModificationCoordinator."""
+        from orchestration.lifecycle.modification_coordinator import PlanModificationCoordinator
 
-        store = self._get_task_store()
-        task = store.get_canonical_task(task_id)
-        if not task:
-            return None
-
-        current_plan_info = store.get_latest_task_plan(task_id)
-        current_version = current_plan_info["version"] if current_plan_info else 1
-        new_version = current_version + 1
-
-        emit_event(SystemEventType.ORCHESTRATOR_REPLAN_REQUESTED, {
-            "task_id": task_id,
-            "current_version": current_version,
-            "new_version": new_version,
-            "reason": reason,
-        })
-
-        if current_plan_info:
-            store.update_task_plan_status(current_plan_info["plan_id"], "SUPERSEDED")
-
-        new_graph = self._plan_task_graph(
-            task.goal, session_id=task.session_id, request_id=f"replan_{task_id}_{new_version}"
+        coordinator = PlanModificationCoordinator(
+            get_task_store=self._get_task_store,
+            get_scheduler=self._get_scheduler,
+            get_approval_manager=self._get_approval_manager,
+            get_pending_manager=self._get_pending_manager,
+            plan_task_graph_fn=self._plan_task_graph,
         )
-        new_plan_id = f"plan_{task_id}_v{new_version}"
-        plan_data = new_graph.to_dict() if hasattr(new_graph, "to_dict") else {}
-        store.save_task_plan(
-            plan_id=new_plan_id,
+        return coordinator.replan_task(
             task_id=task_id,
-            version=new_version,
-            plan_data=plan_data,
-            status="VALIDATED",
+            reason=reason,
+            failed_step_id=failed_step_id,
         )
-        return {
-            "plan_id": new_plan_id,
-            "version": new_version,
-            "task_id": task_id,
-            "status": "VALIDATED",
-        }

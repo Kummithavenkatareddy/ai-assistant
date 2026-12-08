@@ -39,16 +39,28 @@ class AgentCapacityExceededError(TimeoutError):
 class BoundedAgentCallRunner:
     """Bounded worker pool and cooperative wait barrier for synchronous agent calls."""
 
-    def __init__(self, max_workers: int = 4, max_in_flight: int = 8) -> None:
+    def __init__(
+        self,
+        max_workers: int = 4,
+        max_in_flight: int = 8,
+        interactive_reserved_slots: Optional[int] = None,
+    ) -> None:
         self.max_workers = max(1, int(max_workers))
         self.max_in_flight = max(self.max_workers, int(max_in_flight))
+        default_reserved = 2 if self.max_in_flight >= 6 else 0
+        raw_reserved = default_reserved if interactive_reserved_slots is None else int(interactive_reserved_slots)
+        self.interactive_reserved_slots = max(0, min(self.max_in_flight - 1, raw_reserved))
         self._lock = threading.RLock()
         self._semaphore = threading.BoundedSemaphore(self.max_in_flight)
+        self._background_limit = max(1, self.max_in_flight - self.interactive_reserved_slots)
+        self._background_semaphore = threading.BoundedSemaphore(self._background_limit)
         self._executor = ThreadPoolExecutor(
             max_workers=self.max_workers,
             thread_name_prefix="sam-agent-call",
         )
         self._active_in_flight = 0
+        self._background_in_flight = 0
+        self._interactive_in_flight = 0
         self._stale_timed_out_count = 0
         self._late_discarded_count = 0
         self._shutdown = False
@@ -80,8 +92,9 @@ class BoundedAgentCallRunner:
         timeout_s: float = 30.0,
         cancellation_token: Optional[Any] = None,
         operation_name: str = "agent_call",
+        priority: Optional[str] = None,
     ) -> T:
-        """Executes ``fn`` in a bounded pool with cooperative cancellation and timeout."""
+        """Executes ``fn`` in a bounded pool with cooperative cancellation, timeout, and interactive priority."""
         if cancellation_token is not None and getattr(cancellation_token, "is_cancelled", False):
             reason = getattr(cancellation_token, "cancellation_reason", "") or "Cancelled before model invocation"
             raise CancellationError(f"{operation_name} cancelled: {reason}")
@@ -90,9 +103,24 @@ class BoundedAgentCallRunner:
             if self._shutdown:
                 raise RuntimeError(f"BoundedAgentCallRunner is shut down (cannot run {operation_name})")
 
+        norm_priority = (priority or ("interactive" if operation_name.startswith("MainAgent") else "background")).strip().lower()
+        is_interactive = norm_priority == "interactive"
+
         effective_timeout = max(0.05, float(timeout_s or 30.0))
-        acquired = self._semaphore.acquire(blocking=True, timeout=min(0.2, effective_timeout))
+        wait_cap = min(0.2, effective_timeout)
+        bg_acquired = False
+        if not is_interactive:
+            bg_acquired = self._background_semaphore.acquire(blocking=True, timeout=wait_cap)
+            if not bg_acquired:
+                raise AgentCapacityExceededError(
+                    f"Background agent concurrency reserved capacity reached "
+                    f"({self._background_limit} background / {self.max_in_flight} total) for '{operation_name}'"
+                )
+
+        acquired = self._semaphore.acquire(blocking=True, timeout=wait_cap)
         if not acquired:
+            if bg_acquired:
+                self._background_semaphore.release()
             raise AgentCapacityExceededError(
                 f"Agent concurrency capacity exhausted ({self.max_in_flight} in-flight) for '{operation_name}'"
             )
@@ -114,6 +142,10 @@ class BoundedAgentCallRunner:
         def _worker_wrapper() -> None:
             with self._lock:
                 self._active_in_flight += 1
+                if is_interactive:
+                    self._interactive_in_flight += 1
+                else:
+                    self._background_in_flight += 1
             try:
                 if expired_or_cancelled.is_set() or (
                     cancellation_token is not None and getattr(cancellation_token, "is_cancelled", False)
@@ -138,7 +170,13 @@ class BoundedAgentCallRunner:
             finally:
                 with self._lock:
                     self._active_in_flight = max(0, self._active_in_flight - 1)
+                    if is_interactive:
+                        self._interactive_in_flight = max(0, self._interactive_in_flight - 1)
+                    else:
+                        self._background_in_flight = max(0, self._background_in_flight - 1)
                 self._semaphore.release()
+                if bg_acquired:
+                    self._background_semaphore.release()
                 wake_event.set()
 
         try:
@@ -146,6 +184,8 @@ class BoundedAgentCallRunner:
             future: Future = self._executor.submit(ctx.run, _worker_wrapper)
         except Exception:
             self._semaphore.release()
+            if bg_acquired:
+                self._background_semaphore.release()
             raise
 
         finished = wake_event.wait(timeout=effective_timeout)
@@ -181,6 +221,7 @@ class BoundedAgentCallRunner:
         timeout_s: float = 30.0,
         cancellation_token: Optional[Any] = None,
         operation_name: str = "agent_coro",
+        priority: Optional[str] = None,
     ) -> Any:
         """Runs an async coroutine safely from synchronous callers without unbounded executors."""
         if cancellation_token is not None and getattr(cancellation_token, "is_cancelled", False):
@@ -201,6 +242,7 @@ class BoundedAgentCallRunner:
             timeout_s=timeout_s,
             cancellation_token=cancellation_token,
             operation_name=operation_name,
+            priority=priority,
         )
 
     def shutdown(self, wait: bool = False, cancel_futures: bool = True) -> None:

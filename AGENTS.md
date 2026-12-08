@@ -120,5 +120,15 @@ Do not introduce a competing agent framework, scheduler, orchestrator, task stor
 
 ## 4. Phase 9R-C Revised Consolidation Sequence & Corrections
 
-- Active sequence: `9R-C0`..`9R-C7` (complete) -> `9R-C8` (complete: modular domain capabilities, driver/verifier isolation, registration boundary & C7 follow-ups) -> `9R-C9` (frontend, packaging, tests, shim deletion & docs) -> `9R-D` (final acceptance). Phase `9E` remains paused.
+- Active sequence: `9R-C0`..`9R-C7` (complete) -> `9R-C8` (complete: modular domain capabilities, driver/verifier isolation, registration boundary & C7 follow-ups) -> `9R-C9` (frontend, packaging, tests, shim deletion & docs) -> `9R-D` -> `9R-FC` -> `9E` -> `9F` -> `9G` (impact-based testing & continuous voice readiness).
 - Target boundary corrections applied for future batches: `bootstrap/` owns concrete capability registration; `execution/` and `capabilities/` avoid mutual concrete coupling; `orchestration/` and `interaction/` communicate via narrow contracts without circular init; `EventBus` and telemetry `StateStore` stay separate; `contracts/` is top-level runtime-neutral (all 8 lazy inside-method runtime imports eliminated in `9R-C3`; `BaseTool` split complete); `terminal` is its own capability (`capabilities/terminal/`).
+
+## 5. Mandatory Testing Governance & Impact-Based Selection Policy (Phase 9G+)
+
+Per owner directive (effective Phase `9G+`; see [docs/TESTING.md](docs/TESTING.md) and `scripts/select_tests.py`):
+
+1. **No Automatic Full Regression (`pytest tests/`):** Do NOT run the full offline backend test suite automatically for implementation phases, ordinary edits, pre-edit baselines, or post-edit gates. Full regression (`T5`) is reserved strictly for explicitly authorized release/major integration gates.
+2. **Default Focused Tiers (`T0`–`T3`):** Select and execute only modified modules, transitive dependents, affected security/persistence/orchestration invariants, and impacted frontend Vitest/build checks using `scripts/select_tests.py` (`--files`, `--changed`, `--base`, `--subsystem`, `--tier`, `--preview`, `--run`).
+3. **Escalation on Foundational Changes:** Changes to `contracts/`, `bootstrap/`, `persistence/`, `security/`, `execution/tools/calling_layer.py`, `execution/tools/base.py`, or shared test fixtures must automatically widen selection to `T3` critical invariants and explicitly report any uncertainty.
+4. **Honest Evidence Reporting:** Always report the exact subset of newly executed tests and keep historical full-suite results (`1,944 passed` baseline in `scratch/pytest_9f_final.xml`) strictly separated as historical context—never imply unexecuted tests were re-run.
+5. **Preserve Assertions & Avoid Unnecessary Model Init:** Never delete existing behavioral test coverage or add `skip`/`xfail` to buy speed; deterministic offline suites (`TESTING=1`) must avoid loading real model weights (`Laya`, `Qwen`, `Whisper`, `Kokoro`, OpenVINO) unless specifically testing model inference under `T4`.

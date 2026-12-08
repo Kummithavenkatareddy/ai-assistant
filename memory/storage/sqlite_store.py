@@ -81,39 +81,42 @@ class AuthoritativeMemoryStore:
                 ensure_authoritative_memory_schema(conn, lock=self._db_lock)
                 logger.info(f"[MemoryStore] Authoritative DB ready at {self.db_path}")
 
+    def _insert_with_conn(self, conn, item: MemoryItem) -> None:
+        conn.execute("""
+            INSERT INTO persistent_memories (
+                memory_id, memory_type, key, value, content, entity_id, user_id,
+                source, confidence, importance, created_at, updated_at, last_accessed_at,
+                access_count, status, version, embedding_version, sensitivity,
+                superseded_by, metadata
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            item.memory_id,
+            item.memory_type.value,
+            item.key,
+            item.value,
+            item.content,
+            item.entity_id,
+            item.user_id,
+            item.source,
+            item.confidence,
+            item.importance,
+            item.created_at,
+            item.updated_at,
+            item.last_accessed_at,
+            item.access_count,
+            item.status.value,
+            item.version,
+            item.embedding_version,
+            item.sensitivity.value,
+            item.superseded_by,
+            json.dumps(item.metadata),
+        ))
+
     def insert(self, item: MemoryItem) -> MemoryItem:
         """Inserts a new memory item into SQLite."""
         with self._db_lock:
             with self._conn() as conn:
-                conn.execute("""
-                    INSERT INTO persistent_memories (
-                        memory_id, memory_type, key, value, content, entity_id, user_id,
-                        source, confidence, importance, created_at, updated_at, last_accessed_at,
-                        access_count, status, version, embedding_version, sensitivity,
-                        superseded_by, metadata
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    item.memory_id,
-                    item.memory_type.value,
-                    item.key,
-                    item.value,
-                    item.content,
-                    item.entity_id,
-                    item.user_id,
-                    item.source,
-                    item.confidence,
-                    item.importance,
-                    item.created_at,
-                    item.updated_at,
-                    item.last_accessed_at,
-                    item.access_count,
-                    item.status.value,
-                    item.version,
-                    item.embedding_version,
-                    item.sensitivity.value,
-                    item.superseded_by,
-                    json.dumps(item.metadata),
-                ))
+                self._insert_with_conn(conn, item)
             logger.info(f"[MemoryStore] Inserted memory_id={item.memory_id} type={item.memory_type.value} key={item.key!r}")
             return item
 
@@ -254,6 +257,44 @@ class AuthoritativeMemoryStore:
                 """, (new_memory_id, time.time(), old_memory_id))
             logger.info(f"[MemoryStore] Marked memory_id={old_memory_id} SUPERSEDED by {new_memory_id}")
             return True
+
+    def replace_superseded_atomic(self, old_memory_id: str, new_item: MemoryItem) -> MemoryItem:
+        """Atomically supersedes an active memory record and inserts its replacement in one SQLite transaction."""
+        now = time.time()
+        with self._db_lock:
+            with self._conn() as conn:
+                cur = conn.execute(
+                    "SELECT memory_id, key, user_id, status FROM persistent_memories WHERE memory_id = ?",
+                    (old_memory_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise ValueError(f"Expected active memory '{old_memory_id}' not found")
+                if str(row["status"]) != MemoryStatus.ACTIVE.value:
+                    raise ValueError(f"Expected memory '{old_memory_id}' is not ACTIVE (status={row['status']})")
+                if str(row["user_id"]) != new_item.user_id or str(row["key"]) != new_item.key:
+                    raise ValueError(
+                        f"Cross-category or cross-user supersession blocked: "
+                        f"old=({row['user_id']}, {row['key']!r}) != new=({new_item.user_id}, {new_item.key!r})"
+                    )
+                upd = conn.execute(
+                    """
+                    UPDATE persistent_memories SET
+                        status = 'SUPERSEDED',
+                        superseded_by = ?,
+                        updated_at = ?
+                    WHERE memory_id = ? AND status = 'ACTIVE'
+                    """,
+                    (new_item.memory_id, now, old_memory_id),
+                )
+                if upd.rowcount != 1:
+                    raise RuntimeError(f"Failed atomic supersede transition for '{old_memory_id}'")
+                self._insert_with_conn(conn, new_item)
+            logger.info(
+                f"[MemoryStore] Atomically superseded memory_id={old_memory_id} "
+                f"with {new_item.memory_id} key={new_item.key!r}"
+            )
+            return new_item
 
     def delete(self, memory_id: str, hard: bool = False) -> bool:
         """Deletes a memory item (soft-delete by default, recording tombstone)."""

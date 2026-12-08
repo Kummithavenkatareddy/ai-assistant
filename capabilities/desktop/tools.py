@@ -53,7 +53,8 @@ class DesktopOpenAppTool(BaseTool):
         context: Optional[Any] = None,
         cancellation_token: Optional[Any] = None,
     ) -> ActionResult:
-        app_name = (params.get("app_name") or params.get("target") or "").strip()
+        from core.app_resolver import normalize_app_target
+        app_name = normalize_app_target(params.get("app_name") or params.get("target") or "")
         if not app_name:
             return ActionResult.execution_failure(
                 action="desktop.open_app",
@@ -88,7 +89,8 @@ class DesktopOpenAppTool(BaseTool):
         result: ActionResult,
         context: Optional[Any] = None,
     ) -> ActionResult:
-        app_name = (params.get("app_name") or params.get("target") or "").strip()
+        from core.app_resolver import normalize_app_target
+        app_name = normalize_app_target(params.get("app_name") or params.get("target") or "")
         if app_name:
             try:
                 from capabilities.desktop.app_actions import verify_active_app

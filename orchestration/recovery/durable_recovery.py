@@ -69,16 +69,28 @@ class DurableQueueRecoveryService:
             if parent.status in ("OUTCOME_UNKNOWN", "PAUSED"):
                 continue
             events = store.get_task_events(tid, limit=100000)
-            plan = store.get_latest_task_plan(tid)
+            all_plans = store.list_task_plans(tid) if hasattr(store, "list_task_plans") else []
+            plan = (
+                (store.get_active_task_plan(tid) if hasattr(store, "get_active_task_plan") else None)
+                or store.get_latest_task_plan(tid)
+            )
             task_approvals = am.get_approvals_for_parent_or_task(tid) if hasattr(am, "get_approvals_for_parent_or_task") else []
-            if parent.status == "WAITING_FOR_USER" and (not task_approvals or not plan):
+            if parent.status == "WAITING_FOR_USER" and getattr(parent, "pending_modification_id", "") and not getattr(parent, "modification_pending", False):
+                mod_rec = store.get_modification_request(parent.pending_modification_id) if hasattr(store, "get_modification_request") else None
+                if mod_rec and str(mod_rec.get("status", "")).upper() == "CLARIFICATION_REQUIRED":
+                    # Preserve open modification clarification + fenced prior plan cleanly across restart
+                    continue
+            if parent.status == "WAITING_FOR_USER" and not getattr(parent, "modification_pending", False) and (not task_approvals or not plan):
                 continue
 
             admission = next((event["payload"] for event in events if event["event_type"] == "REQUEST_ACCEPTED"), None)
             try:
                 if admission is None:
                     raise ValueError("Missing durable admission")
-                req = OrchestrationRequest.from_dict(admission)
+                req_payload = dict(admission)
+                if parent.goal and req_payload.get("goal") != parent.goal:
+                    req_payload["goal"] = parent.goal
+                req = OrchestrationRequest.from_dict(req_payload)
                 if not req.goal.strip() or req.task_id != tid or req.session_id != parent.session_id:
                     raise ValueError("Invalid durable admission identity or goal")
             except (ValidationError, ValueError, TypeError):
@@ -112,7 +124,7 @@ class DurableQueueRecoveryService:
             if plan and scheduler.inspect_graph(plan["plan_id"]) is not None:
                 continue
 
-            if parent.status == "WAITING_FOR_USER":
+            if parent.status in ("WAITING_FOR_USER", "WAITING_FOR_APPROVAL") and not getattr(parent, "modification_pending", False):
                 if not task_approvals or not plan:
                     continue
                 data_tmp = plan.get("plan_data") or {}
@@ -135,7 +147,7 @@ class DurableQueueRecoveryService:
                     or any(r.get("outcome") == "OUTCOME_UNKNOWN" for r in reports_w.values())
                 ):
                     store.transition_canonical_task(
-                        tid, "OUTCOME_UNKNOWN", from_state="WAITING_FOR_USER",
+                        tid, "OUTCOME_UNKNOWN", from_state=parent.status,
                         reason="Recovery preserved uncertain invocation",
                     )
                     store.persist_lifecycle_event(tid, "RECOVERY_APPLIED", {"action": "PRESERVED_OUTCOME_UNKNOWN"})
@@ -169,7 +181,7 @@ class DurableQueueRecoveryService:
                 )
                 if has_expired_unhandled and not has_crash_revoked_pending:
                     store.transition_canonical_task(
-                        tid, "EXPIRED", from_state="WAITING_FOR_USER",
+                        tid, "EXPIRED", from_state=parent.status,
                         reason="Pending human approval expired before recovery",
                     )
                     store.persist_lifecycle_event(tid, "RECOVERY_APPLIED", {"action": "EXPIRED_PENDING_APPROVAL"})
@@ -179,6 +191,62 @@ class DurableQueueRecoveryService:
                     continue
 
             try:
+                # Aggregate attempts & events across ALL prior/active plans so uncertain side effects
+                # on any fenced/superseded version are never overlooked after restart.
+                all_attempts = list(store.get_task_execution_attempts(tid))
+                for p_row in all_plans:
+                    for step in ((p_row.get("plan_data") or {}).get("tasks") or []):
+                        all_attempts.extend(store.get_task_execution_attempts(step["task_id"]))
+                all_invoking_global = {
+                    (ev["payload"].get("plan_id"), ev["payload"].get("child_task_id"))
+                    for ev in events
+                    if ev["event_type"] == "STEP_INVOKING"
+                }
+                all_reports_global = {
+                    (ev["payload"].get("plan_id"), ev["payload"].get("child_task_id")): ev["payload"].get("report", {})
+                    for ev in events
+                    if ev["event_type"] == "EXECUTION_REPORT"
+                }
+                has_global_unknown = (
+                    bool(all_invoking_global - all_reports_global.keys())
+                    or any(a.get("status") in ("INVOKING", "OUTCOME_UNKNOWN") for a in all_attempts)
+                    or any(rep.get("outcome") == "OUTCOME_UNKNOWN" for rep in all_reports_global.values())
+                )
+
+                # Phase 9E: Interrupted modification/fencing before replacement activation
+                if getattr(parent, "modification_pending", False) or (
+                    plan is not None and plan.get("status") in ("FENCED", "SUPERSEDED", "CANDIDATE")
+                ):
+                    if has_global_unknown:
+                        store.transition_canonical_task(
+                            tid,
+                            "OUTCOME_UNKNOWN",
+                            reason="Recovery preserved uncertain invocation during plan modification",
+                            updates={
+                                "modification_pending": False,
+                                "pending_modification_id": "",
+                                "resumable": False,
+                            },
+                        )
+                        action = "PRESERVED_OUTCOME_UNKNOWN"
+                    else:
+                        store.transition_canonical_task(
+                            tid,
+                            "WAITING_FOR_USER",
+                            reason="Interrupted plan modification parked safely without reactivating fenced plan",
+                            updates={
+                                "modification_pending": False,
+                                "pending_modification_id": getattr(parent, "pending_modification_id", "") or "",
+                                "pending_question": "The task update was interrupted before activation. Please confirm or resend your update.",
+                                "waiting_reason": "Interrupted plan modification requires user confirmation",
+                                "resumable": True,
+                            },
+                        )
+                        action = "INTERRUPTED_MODIFICATION_PARKED"
+                    store.persist_lifecycle_event(tid, "RECOVERY_APPLIED", {"action": action})
+                    recovered.append({"task_id": tid, "action": action})
+                    continue
+
                 if not plan:
                     if parent.status not in ("CREATED", "QUEUED", "PLANNING"):
                         raise ValueError("Active parent has no durable plan")
@@ -209,10 +277,12 @@ class DurableQueueRecoveryService:
                     attempts = list(store.get_task_execution_attempts(tid))
                     for step in data["tasks"]:
                         attempts.extend(store.get_task_execution_attempts(step["task_id"]))
-                    unknown = bool(invoking - all_reports.keys()) or any(
-                        attempt["status"] in ("INVOKING", "OUTCOME_UNKNOWN") for attempt in attempts
+                    unknown = (
+                        has_global_unknown
+                        or bool(invoking - all_reports.keys())
+                        or any(attempt["status"] in ("INVOKING", "OUTCOME_UNKNOWN") for attempt in attempts)
+                        or any(report["outcome"] == "OUTCOME_UNKNOWN" for report in all_reports.values())
                     )
-                    unknown = unknown or any(report["outcome"] == "OUTCOME_UNKNOWN" for report in all_reports.values())
                     if unknown:
                         store.transition_canonical_task(
                             tid, "OUTCOME_UNKNOWN", reason="Recovery preserved uncertain invocation"
@@ -256,6 +326,20 @@ class DurableQueueRecoveryService:
                                     result = scheduler._verify_assigned_step(child, result)
                                 child.result = result
                                 child.transition_to(TaskStatus.COMPLETED if result.verified else TaskStatus.FAILED, force=True)
+                            elif (step.get("input_context") or {}).get("preserved_verified") is True or step.get("status") == "COMPLETED":
+                                from contracts.action_result import ActionResult
+                                child.verified = True
+                                child.result = ActionResult(
+                                    success=True,
+                                    action=child.tool_name or child.goal,
+                                    data={},
+                                    message="Preserved verified completed step",
+                                    verified=True,
+                                    verification_status="VERIFIED",
+                                    task_id=child.task_id,
+                                    tool_name=child.tool_name,
+                                )
+                                child.transition_to(TaskStatus.COMPLETED, force=True)
                             elif child.task_id in approved_by_child:
                                 child.confirmation_state = "CONFIRMED"
                                 child.execution_context["approved_approval_id"] = approved_by_child[child.task_id]["approval_id"]
@@ -269,7 +353,7 @@ class DurableQueueRecoveryService:
                         current = store.get_canonical_task(tid)
                         if not current or current.status in ("CANCELLED", "COMPLETED", "FAILED", "EXPIRED", "PARTIALLY_COMPLETED", "OUTCOME_UNKNOWN"):
                             continue
-                        if current.status in ("PLANNING", "VERIFYING", "RECOVERING", "WAITING_FOR_USER"):
+                        if current.status in ("PLANNING", "VERIFYING", "RECOVERING", "WAITING_FOR_USER", "WAITING_FOR_APPROVAL"):
                             store.transition_canonical_task(tid, "RUNNING", from_state=current.status, reason="Recover original plan")
                         self._schedule_parent(req, graph)
                         action = "PLAN_RESUMED"
@@ -280,3 +364,68 @@ class DurableQueueRecoveryService:
                 raise RuntimeError(f"Recovery failed for {tid}") from exc
 
         return {"recovered_count": len(recovered), "tasks": recovered}
+
+
+def inspect_parked_historical_tasks(
+    task_store: Any = None,
+    stale_after_seconds: float = 3600.0,
+) -> Dict[str, Any]:
+    """
+    Read-only diagnostic inspection of parked WAITING_FOR_USER / recovery-parked
+    historical tasks without mutating or deleting SQLite rows.
+    """
+    store = task_store
+    if store is None:
+        from persistence.task_state_store import get_task_state_store  # noqa: PLC0415
+        store = get_task_state_store()
+
+    now_utc = time.time()
+    active_items = list(store.get_active_tasks() or [])
+    parked: List[Dict[str, Any]] = []
+    live_waiting: List[Dict[str, Any]] = []
+
+    for rec in active_items:
+        if getattr(rec, "parent_task_id", None):
+            continue
+        status = str(getattr(rec, "status", "") or "").upper()
+        if status not in ("WAITING_FOR_USER", "WAITING_FOR_APPROVAL", "OUTCOME_UNKNOWN"):
+            continue
+        updated_at = float(
+            getattr(rec, "waiting_since", None)
+            or getattr(rec, "updated_at_utc", None)
+            or getattr(rec, "updated_at", None)
+            or getattr(rec, "created_at_utc", None)
+            or getattr(rec, "created_at", None)
+            or now_utc
+        )
+        age_sec = max(0.0, now_utc - updated_at)
+        waiting_reason = str(getattr(rec, "waiting_reason", "") or getattr(rec, "pending_question", "") or "")
+        is_recovery_parked = (
+            "recovery requires review" in waiting_reason.lower()
+            or "interrupted" in waiting_reason.lower()
+            or status == "OUTCOME_UNKNOWN"
+        )
+        is_stale = age_sec >= float(stale_after_seconds)
+        entry = {
+            "task_id": rec.task_id,
+            "session_id": getattr(rec, "session_id", ""),
+            "status": status,
+            "goal": getattr(rec, "goal", ""),
+            "waiting_reason": waiting_reason,
+            "age_seconds": round(age_sec, 1),
+            "is_recovery_parked": is_recovery_parked,
+            "is_stale": is_stale,
+        }
+        if is_recovery_parked or is_stale:
+            parked.append(entry)
+        else:
+            live_waiting.append(entry)
+
+    return {
+        "total_active_non_terminal": len([r for r in active_items if not getattr(r, "parent_task_id", None)]),
+        "parked_historical_count": len(parked),
+        "live_waiting_count": len(live_waiting),
+        "parked_tasks": parked,
+        "live_waiting_tasks": live_waiting,
+        "read_only": True,
+    }

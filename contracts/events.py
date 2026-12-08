@@ -74,6 +74,29 @@ class EventEnvelope:
         }
 
 
+def extract_event_payload(data: Any) -> Dict[str, Any]:
+    """Unwrap emit_event() envelope payloads cleanly while supporting flat bus dicts.
+
+    emit_event() wraps business fields under ``data["data"]`` alongside top-level
+    envelope metadata (``event``, ``state``, ``timestamp``, ``request_id``).
+    Consumers expecting inner fields like ``task_id``, ``correlation_id``,
+    ``outcome``, ``turn_id``, or ``status`` MUST read the unwrapped inner dict
+    first and only fall back to non-envelope top-level fields when missing.
+    """
+    if not isinstance(data, dict):
+        return {}
+    inner = data.get("data")
+    if isinstance(inner, dict):
+        merged = dict(inner)
+        for key in ("request_id", "correlation_id", "session_id", "turn_id", "task_id", "timestamp"):
+            if key not in merged or merged.get(key) in (None, ""):
+                val = data.get(key)
+                if val not in (None, ""):
+                    merged[key] = val
+        return merged
+    return dict(data)
+
+
 @dataclass(frozen=True)
 class TaskActivityProjection:
     """Read-only projection summarizing durable task state for UI and polling."""
@@ -97,6 +120,11 @@ class TaskActivityProjection:
     step_index: Optional[int] = None
     step_count: Optional[int] = None
     verification_state: str = "unknown"
+    active_plan_id: Optional[str] = None
+    active_plan_version: int = 0
+    modification_pending: bool = False
+    modification_status: Optional[str] = None
+    is_parked_historical: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -119,6 +147,11 @@ class TaskActivityProjection:
             "step_index": self.step_index,
             "step_count": self.step_count,
             "verification_state": self.verification_state,
+            "active_plan_id": self.active_plan_id,
+            "active_plan_version": self.active_plan_version,
+            "modification_pending": self.modification_pending,
+            "modification_status": self.modification_status,
+            "is_parked_historical": self.is_parked_historical,
         }
 
 

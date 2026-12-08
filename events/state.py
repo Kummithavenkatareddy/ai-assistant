@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterator, Optional
 
+from contracts.events import extract_event_payload
 from events.bus import EventBus, get_event_bus
 
 logger = logging.getLogger("sam")
@@ -266,6 +267,7 @@ __all__ = [
     "audio_frames_received",
     "emit_chain_event",
     "emit_event",
+    "extract_event_payload",
     "get_audio_frames_received",
     "get_runtime_dimensions",
     "get_system_state",

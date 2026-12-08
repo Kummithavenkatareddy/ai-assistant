@@ -73,6 +73,17 @@ class TaskOwnershipResolver:
         self.index = get_task_context_index()
 
     @staticmethod
+    def _is_explicit_continue_phrase(text: str) -> bool:
+        """Detects explicit continuation directives like 'keep going', 'continue', 'next step'."""
+        clean = (text or "").strip().lower().rstrip(".,!?…")
+        return bool(
+            re.fullmatch(
+                r"(?:keep\s+going|go\s+on|carry\s+on|next\s+step|continue(?:\s+(?:that|this|the)\s+task|\s+to\s+the\s+next\s+step)?|proceed(?:\s+to\s+the\s+next\s+step)?|resume(?:\s+(?:that|this|the)\s+task)?)",
+                clean,
+            )
+        )
+
+    @staticmethod
     def _is_continuation_fragment(text: str) -> bool:
         """
         Determines whether the input is a discourse continuation fragment without a standalone command.
@@ -193,6 +204,53 @@ class TaskOwnershipResolver:
                 decision=OwnershipDecision.NO_MATCH,
                 reason="NO_ACTIVE_VALID_CANDIDATES"
             )
+
+        if self._is_explicit_continue_phrase(clean):
+            # Never treat a bare continuation phrase ("Continue.") as supplying a
+            # missing slot answer or bypassing a confirmation/approval gate.
+            def _is_waiting_candidate(cand: Any) -> bool:
+                c_status = (getattr(cand, "status", "") or getattr(cand, "current_state", "") or "").upper()
+                return bool(
+                    getattr(cand, "waiting_for", None)
+                    or getattr(cand, "missing_slots", None)
+                    or c_status in (
+                        "WAITING_FOR_USER",
+                        "WAITING_FOR_CONTACT_SELECTION",
+                        "WAITING_FOR_CONFIRMATION",
+                        "WAITING_FOR_APPROVAL",
+                    )
+                )
+
+            non_waiting = [c for c in valid_candidates if not _is_waiting_candidate(c)]
+            if non_waiting:
+                if len(non_waiting) > 1:
+                    amb_ids = [
+                        getattr(c, "task_id", "") or getattr(c, "goal_id", "")
+                        for c in non_waiting
+                    ]
+                    return OwnershipResolutionResult(
+                        decision=OwnershipDecision.CLARIFICATION_REQUIRED,
+                        candidate_task_ids=amb_ids,
+                        confidence=0.5,
+                        reason="AMBIGUOUS_CONTINUATION_MULTIPLE_ACTIVE_TASKS",
+                        clarification_question="Multiple tasks are active. Which task would you like to continue?",
+                    )
+                only_cand = non_waiting[0]
+                cand_tid = getattr(only_cand, "task_id", "") or f"task_{getattr(only_cand, 'goal_id', 'unknown')[:8]}"
+                cand_gid = getattr(only_cand, "goal_id", "") or cand_tid
+                return OwnershipResolutionResult(
+                    decision=OwnershipDecision.CONTINUE_TASK,
+                    target_task_id=cand_tid,
+                    target_goal_id=cand_gid,
+                    filled_slots={"continuation_command": clean},
+                    matched_slot="continuation",
+                    slot_type="CONTINUATION_COMMAND",
+                    extracted_value=clean,
+                    confidence=0.95,
+                    evidence_score=0.95,
+                    candidate_task_ids=[cand_tid],
+                    reason="EXPLICIT_SEMANTIC_CONTINUATION",
+                )
 
         # Check if the input is a discourse continuation fragment (e.g. "and", "then", "also", "and then")
         # When an active task/goal is in flight, continuation fragments should remain associated with the
