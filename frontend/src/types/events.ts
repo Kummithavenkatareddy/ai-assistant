@@ -106,6 +106,7 @@ export interface WebSocketEventMessage {
   };
   conversation?: any[];
   pending_approvals?: any[];
+  browser_interactions?: any[];
   initial_greeting_released?: boolean;
   listening?: boolean;
   device_name?: string;
@@ -117,6 +118,7 @@ export interface WebSocketEventMessage {
   runtime_instance_id?: string;
   approval_id?: string;
   confirmation_id?: string;
+  interaction_id?: string;
   outcome?: string;
   message?: string;
   error_code?: string;

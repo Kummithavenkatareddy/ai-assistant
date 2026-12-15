@@ -9,6 +9,7 @@ Never blindly retries stale element locators on a mutated DOM.
 
 from __future__ import annotations
 
+import re
 from enum import Enum, auto
 from typing import Optional, Dict, Any, Tuple
 from dataclasses import dataclass
@@ -78,29 +79,65 @@ class BrowserRecoveryManager:
                 can_continue=False,
             )
 
-        # 2. Check for unexpected blocking modal / dialog
-        if current_observation.dialogs or any("modal" in el.role for el in current_observation.interactive_elements):
+        # 2. Check for unauthorized file chooser interruption
+        if "file_chooser" in error.lower() or "filechooser" in error.lower() or "upload" in error.lower():
+            return RecoveryDecision(
+                strategy=RecoveryStrategy.ASK_USER,
+                reason="File upload / file chooser requires explicit user authorization.",
+                can_continue=False,
+            )
+
+        # 3. Check for genuine unexpected modal / dialog or non-button voice overlay (never treat skip-to-content links or generic occlusion as dialogs)
+        has_real_dialog = bool(
+            current_observation.dialogs
+            or any(
+                str(getattr(el, "role", "") or "").lower() in ("dialog", "alertdialog")
+                for el in current_observation.interactive_elements
+            )
+        )
+        err_low = str(error or "").lower()
+        is_voice_overlay_occl = "spch" in err_low or "overlay" in err_low
+        if has_real_dialog:
             close_btn = None
             for el in current_observation.interactive_elements:
-                desc = (el.text or el.name or el.label or "").lower()
-                if any(w in desc for w in ("close", "dismiss", "got it", "accept", "ok")):
+                if not getattr(el, "visible", True) or not getattr(el, "enabled", True):
+                    continue
+                role_l = str(getattr(el, "role", "") or "").lower()
+                if role_l == "link":
+                    continue
+                desc = f"{el.text} {el.name} {el.label} {(el.attributes or {}).get('aria-label', '')}".lower().strip()
+                if any(nav in desc for nav in ("skip to main", "skip to content", "skip navigation", "skip to results", "skip links")):
+                    continue
+                pctx_l = str(getattr(el, "parent_context", "") or "").lower()
+                in_dlg = any(k in pctx_l for k in ("dialog", "modal", "alert", "overlay", "popup", "spch"))
+                if not in_dlg and role_l != "button":
+                    continue
+                if re.search(r"\b(?:close|dismiss|got it|no thanks|cancel)\b", desc) and len(desc) <= 45:
                     close_btn = el
                     break
             if close_btn:
-                logger.info(f"[BROWSER_RECOVERY] Dismissing blocking dialog via '{close_btn.element_id}'")
+                logger.info(f"[BROWSER_RECOVERY] Dismissing blocking overlay/dialog via '{close_btn.element_id}'")
                 return RecoveryDecision(
                     strategy=RecoveryStrategy.DISMISS_DIALOG,
                     action=BrowserAction(action=BrowserActionType.CLICK, target=close_btn.element_id),
-                    reason="Dismiss blocking dialog",
+                    reason="Dismiss blocking overlay or dialog safely",
                     can_continue=True,
                 )
+        if "element_occluded" in err_low and is_voice_overlay_occl:
+            logger.info("[BROWSER_RECOVERY] Occlusion caused by interactive overlay without safe close button; dispatching Escape.")
+            return RecoveryDecision(
+                strategy=RecoveryStrategy.DISMISS_DIALOG,
+                action=BrowserAction(action=BrowserActionType.PRESS_KEY, value="Escape"),
+                reason="Dismiss obstructing page overlay with Escape key",
+                can_continue=True,
+            )
 
-        # 3. DOM mutation / stale element reference
-        if "stale" in error.lower() or "not found" in error.lower():
-            logger.info("[BROWSER_RECOVERY] Stale element detected. Scheduling re-observation and re-planning.")
+        # 4. DOM mutation / stale / detached frame / ambiguous element reference
+        if any(k in error.lower() for k in ("stale", "not found", "detached", "ambiguous", "document_changed", "element_occluded")):
+            logger.info(f"[BROWSER_RECOVERY] Recoverable grounding issue ({error[:80]}). Scheduling re-observation and re-planning.")
             return RecoveryDecision(
                 strategy=RecoveryStrategy.REOBSERVE_AND_REPLAN,
-                reason="Re-observe DOM to resolve updated element references",
+                reason="Re-observe DOM to resolve updated element references or state",
                 can_continue=True,
             )
 

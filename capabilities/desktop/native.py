@@ -455,10 +455,13 @@ class AppLaunchAutomation(AutomationCapability):
                 message=f"Launched/Focused {target}",
                 data={"target": target},
             )
+        err_msg = res.get("error") or res.get("failure_reason") or f"Failed to launch/focus {target}"
+        err_type = res.get("error_type") or "AppLaunchError"
         return ActionResult.execution_failure(
             action=action.action_type,
-            error=res.get("failure_reason", f"Failed to launch/focus {target}"),
-            error_type="AppLaunchError",
+            error=err_msg,
+            error_type=err_type,
+            retryable=bool(res.get("retryable", False)) if "Invalid" not in str(err_type) else False,
         )
 
 

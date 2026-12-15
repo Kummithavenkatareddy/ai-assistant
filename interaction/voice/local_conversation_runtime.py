@@ -116,6 +116,15 @@ class LocalConversationRuntime:
         self._is_loaded = False
         self._is_initializing = False
         self._lock = threading.Lock()
+        self._inference_cond = threading.Condition()
+        self._pipeline_busy = False
+        self._active_generations = 0
+        self._queued_generations = 0
+        self._max_queued_generations = 2
+        self._rejected_busy_count = 0
+        self._overlap_timeout_count = 0
+        self._cancelled_generations = 0
+        self._active_cancel_token: Optional[CancellationToken] = None
         self._load_duration_sec: float = 0.0
         self._last_error: Optional[str] = None
         self._last_generation_ms: float = 0.0
@@ -145,6 +154,14 @@ class LocalConversationRuntime:
 
     def get_status(self) -> Dict[str, Any]:
         """Returns non-blocking conversational runtime status and timing telemetry."""
+        with self._inference_cond:
+            busy = self._pipeline_busy
+            active = self._active_generations
+            queued = self._queued_generations
+            max_queued = self._max_queued_generations
+            rejected_busy = self._rejected_busy_count
+            overlap_timeouts = self._overlap_timeout_count
+            cancelled_gens = self._cancelled_generations
         return {
             "model_name": self.model_name,
             "requested_device": self.requested_device,
@@ -155,8 +172,32 @@ class LocalConversationRuntime:
             "load_duration_sec": round(self._load_duration_sec, 3),
             "last_generation_ms": round(self._last_generation_ms, 2),
             "generation_count": self._generation_count,
+            "pipeline_busy": busy,
+            "active_generations": active,
+            "queued_generations": queued,
+            "max_queued_generations": max_queued,
+            "rejected_busy_count": rejected_busy,
+            "overlap_timeout_count": overlap_timeouts,
+            "cancelled_generations": cancelled_gens,
             "last_error": self._last_error,
         }
+
+    def drain_active_generation(self, timeout_s: float = 2.0) -> bool:
+        """Cancels any active generation token and waits boundedly for pipeline release."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._inference_cond:
+            tok = self._active_cancel_token
+            if tok is not None and hasattr(tok, "cancel") and not getattr(tok, "is_cancelled", False):
+                try:
+                    tok.cancel("OpenVINO pipeline drain requested")
+                except Exception:
+                    pass
+            while self._pipeline_busy:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._inference_cond.wait(timeout=min(0.05, rem))
+            return True
 
     def warmup_async(self, reason: str = "wake_activation") -> bool:
         """Starts non-blocking background initialization once without stalling audio capture."""
@@ -366,9 +407,12 @@ class LocalConversationRuntime:
         temperature: float = 0.3,
         cancellation_token: Optional[CancellationToken] = None,
         streamer_callback: Optional[Callable[[str], None]] = None,
+        wait_timeout: Optional[float] = None,
     ) -> str:
         """
         Executes text generation using the resident OpenVINO model.
+        Serializes pipeline access with a bounded wait queue so overlapping caller
+        timeouts never invoke OpenVINO ContinuousBatchingPipeline concurrently.
         Cooperatively halts and returns empty text if cancelled.
         """
         if not self.is_ready():
@@ -379,12 +423,55 @@ class LocalConversationRuntime:
                 )
 
         if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+            with self._inference_cond:
+                self._cancelled_generations += 1
             logger.info("[LocalConversationRuntime] Generation skipped due to prior cancellation.")
             emit_event("LOCAL_CONVERSATION_GENERATION_CANCELLED", {
                 "model": self.model_name,
                 "reason": cancellation_token.cancellation_reason,
             })
             return ""
+
+        wait_budget_s = float(wait_timeout if wait_timeout is not None else 2.5)
+        wait_deadline = time.monotonic() + max(0.0, wait_budget_s)
+        with self._inference_cond:
+            if self._pipeline_busy:
+                if self._queued_generations >= self._max_queued_generations:
+                    self._rejected_busy_count += 1
+                    raise LocalInferenceError(
+                        f"Local OpenVINO pipeline queue full (queued={self._queued_generations}/{self._max_queued_generations})."
+                    )
+                self._queued_generations += 1
+                try:
+                    while self._pipeline_busy:
+                        if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+                            self._cancelled_generations += 1
+                            emit_event("LOCAL_CONVERSATION_GENERATION_CANCELLED", {
+                                "model": self.model_name,
+                                "reason": cancellation_token.cancellation_reason,
+                            })
+                            return ""
+                        rem = wait_deadline - time.monotonic()
+                        if rem <= 0:
+                            self._overlap_timeout_count += 1
+                            raise LocalInferenceError(
+                                "Local OpenVINO pipeline busy draining prior generation; refusing concurrent inference."
+                            )
+                        self._inference_cond.wait(timeout=min(0.05, rem))
+                finally:
+                    self._queued_generations = max(0, self._queued_generations - 1)
+
+            if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+                self._cancelled_generations += 1
+                emit_event("LOCAL_CONVERSATION_GENERATION_CANCELLED", {
+                    "model": self.model_name,
+                    "reason": cancellation_token.cancellation_reason,
+                })
+                return ""
+
+            self._pipeline_busy = True
+            self._active_generations += 1
+            self._active_cancel_token = cancellation_token
 
         t0 = time.time()
         emit_event("LOCAL_CONVERSATION_GENERATION_STARTED", {
@@ -414,51 +501,62 @@ class LocalConversationRuntime:
             return False
 
         try:
-            import openvino_genai as ov_genai
-            config = ov_genai.GenerationConfig()
-            config.max_new_tokens = max_new_tokens
-            config.temperature = temperature
-            config.do_sample = temperature > 0.0
+            try:
+                import openvino_genai as ov_genai
+                config = ov_genai.GenerationConfig()
+                config.max_new_tokens = max_new_tokens
+                config.temperature = temperature
+                config.do_sample = temperature > 0.0
 
-            result = self._pipeline.generate(
-                full_input,
-                generation_config=config,
-                streamer=_streaming_callback,
-            )
-            raw_text = str(result)
-        except Exception as gen_err:
+                result = self._pipeline.generate(
+                    full_input,
+                    generation_config=config,
+                    streamer=_streaming_callback,
+                )
+                raw_text = str(result)
+            except Exception as gen_err:
+                if cancelled or (cancellation_token and getattr(cancellation_token, "is_cancelled", False)):
+                    with self._inference_cond:
+                        self._cancelled_generations += 1
+                    logger.info("[LocalConversationRuntime] Generation aborted on cancellation.")
+                    emit_event("LOCAL_CONVERSATION_GENERATION_CANCELLED", {
+                        "model": self.model_name,
+                        "reason": "cancellation_requested",
+                    })
+                    return ""
+                logger.error(f"[LocalConversationRuntime] Inference error: {gen_err}")
+                raise LocalInferenceError(f"Inference failed on '{self.model_name}': {gen_err}") from gen_err
+
             if cancelled or (cancellation_token and getattr(cancellation_token, "is_cancelled", False)):
-                logger.info("[LocalConversationRuntime] Generation aborted on cancellation.")
+                with self._inference_cond:
+                    self._cancelled_generations += 1
+                logger.info("[LocalConversationRuntime] Generation cancelled mid-stream.")
                 emit_event("LOCAL_CONVERSATION_GENERATION_CANCELLED", {
                     "model": self.model_name,
                     "reason": "cancellation_requested",
                 })
                 return ""
-            logger.error(f"[LocalConversationRuntime] Inference error: {gen_err}")
-            raise LocalInferenceError(f"Inference failed on '{self.model_name}': {gen_err}") from gen_err
 
-        if cancelled or (cancellation_token and getattr(cancellation_token, "is_cancelled", False)):
-            logger.info("[LocalConversationRuntime] Generation cancelled mid-stream.")
-            emit_event("LOCAL_CONVERSATION_GENERATION_CANCELLED", {
+            # Post-process for speech
+            clean_text = clean_speech_output(raw_text)
+            duration_ms = (time.time() - t0) * 1000
+            self._last_generation_ms = duration_ms
+            self._generation_count += 1
+
+            emit_event("LOCAL_CONVERSATION_GENERATION_COMPLETED", {
                 "model": self.model_name,
-                "reason": "cancellation_requested",
+                "device": self.active_device,
+                "latency_ms": duration_ms,
+                "output_length": len(clean_text),
             })
-            return ""
 
-        # Post-process for speech
-        clean_text = clean_speech_output(raw_text)
-        duration_ms = (time.time() - t0) * 1000
-        self._last_generation_ms = duration_ms
-        self._generation_count += 1
-
-        emit_event("LOCAL_CONVERSATION_GENERATION_COMPLETED", {
-            "model": self.model_name,
-            "device": self.active_device,
-            "latency_ms": duration_ms,
-            "output_length": len(clean_text),
-        })
-
-        return clean_text
+            return clean_text
+        finally:
+            with self._inference_cond:
+                self._pipeline_busy = False
+                self._active_generations = max(0, self._active_generations - 1)
+                self._active_cancel_token = None
+                self._inference_cond.notify_all()
 
     def smoke_test(self, test_prompt: str = "Explain what an event loop is in simple terms.") -> str:
         """Interactive/CLI smoke test verifying model residency and inference."""

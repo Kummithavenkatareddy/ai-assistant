@@ -11,6 +11,7 @@ import hashlib
 import mimetypes
 from typing import List, Dict, Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, Field
 
 from logs.logger import logger
 from events.state import (
@@ -635,10 +636,19 @@ def list_tasks(
     c_tasks = store.list_canonical_tasks(status=status, session_id=session_id, limit=limit)
     items = []
     for t in c_tasks:
+        b_ctx = None
+        tv = getattr(t, "variables", None)
+        bt_id = (tv.get("browser_task_id") if isinstance(tv, dict) else None) or (t.task_id if str(t.task_id).startswith("btask_") else None)
+        if bt_id and hasattr(store, "load_browser_task_context"):
+            try:
+                b_ctx = store.load_browser_task_context(str(bt_id))
+            except Exception:
+                b_ctx = None
         proj = project_task_summary(
             t,
             store.get_latest_task_plan(t.task_id) if t.status == "RUNNING" else None,
             live_approval_task_ids=live_approval_ids,
+            browser_context=b_ctx,
         )
         if status and status.upper().strip() == "ACTIVE" and not include_parked and proj.is_parked_historical:
             continue
@@ -722,6 +732,21 @@ def get_task_detail(
         for m in mods
     ]
 
+    from events.projections.tasks import sanitize_browser_progress
+    tv = t.variables if isinstance(t.variables, dict) else {}
+    bt_id = tv.get("browser_task_id") or (t.task_id if str(t.task_id).startswith("btask_") else None)
+    b_ctx = None
+    if bt_id and hasattr(store, "load_browser_task_context"):
+        try:
+            b_ctx = store.load_browser_task_context(str(bt_id))
+        except Exception:
+            b_ctx = None
+    b_prog = sanitize_browser_progress(
+        b_ctx
+        or tv.get("browser_progress")
+        or (t.recovery_state.get("browser_progress") if isinstance(t.recovery_state, dict) else None)
+    )
+
     return TaskDetailResponse(
         task_id=t.task_id,
         session_id=t.session_id or "default_session",
@@ -748,6 +773,7 @@ def get_task_detail(
         pending_modification_id=getattr(t, "pending_modification_id", None),
         plan_history=sanitized_plans,
         modifications=sanitized_mods,
+        browser_progress=b_prog,
     )
 
 
@@ -1026,6 +1052,138 @@ def set_microphone_status(req: MicrophoneControlRequest) -> MicrophoneStatusResp
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to update microphone state: {e}"
         )
+
+
+class BrowserInteractionResolveRequest(BaseModel):
+    interaction_id: str = Field(default="")
+    task_id: str = Field(default="")
+    profile_id: Optional[str] = Field(default=None)
+    remember_preference: bool = Field(default=False)
+    user_response: str = Field(default="Done")
+
+
+@router.get("/api/browser/interactions/pending", dependencies=[Depends(verify_token)])
+def get_pending_browser_interactions(
+    session_id: Optional[str] = Query(None, description="Optional session filter"),
+) -> Dict[str, Any]:
+    """Lists unresolved browser PendingInteractions and configured SAM browser profiles."""
+    from capabilities.browser.drivers.browser_lifecycle import list_pending_browser_interactions_and_profiles
+
+    return list_pending_browser_interactions_and_profiles(session_id=session_id)
+
+
+class BrowserPreferencesRequest(BaseModel):
+    preferred_profile_id: Optional[str] = Field(default=None)
+    browser_visibility: Optional[str] = Field(default=None)
+    create_profile_id: Optional[str] = Field(default=None)
+    create_display_name: Optional[str] = Field(default=None)
+    execution_visualization: Optional[Dict[str, Any]] = Field(default=None)
+
+
+class BrowserFocusRequest(BaseModel):
+    instance_id: Optional[str] = Field(default=None)
+    title_hint: Optional[str] = Field(default=None)
+
+
+@router.get("/api/browser/preferences", dependencies=[Depends(verify_token)])
+def get_browser_preferences() -> Dict[str, Any]:
+    """Returns persisted SAM browser profile registry and execution visibility preference."""
+    from capabilities.browser.drivers.browser_lifecycle import SAMBrowserProfileStore
+
+    store = SAMBrowserProfileStore()
+    return {
+        "profiles": [p.to_dict() for p in store.list_profiles(ensure_default=True)],
+        "preferred_profile_id": store.get_preferred_profile_id(),
+        "browser_visibility": store.get_visibility_preference(),
+        "execution_visualization": store.get_visualization_preferences(),
+    }
+
+
+@router.post("/api/browser/preferences", dependencies=[Depends(verify_token)])
+def update_browser_preferences(req: BrowserPreferencesRequest) -> Dict[str, Any]:
+    """Updates preferred automation profile or browser visibility ('visible' vs 'background')."""
+    from capabilities.browser.drivers.browser_lifecycle import SAMBrowserProfileStore
+
+    store = SAMBrowserProfileStore()
+    if req.create_profile_id:
+        store.ensure_profile(
+            profile_id=req.create_profile_id,
+            display_name=req.create_display_name,
+            set_as_preferred=bool(req.preferred_profile_id == req.create_profile_id),
+        )
+    if req.preferred_profile_id is not None:
+        if req.preferred_profile_id == "":
+            store.set_preferred_profile(None)
+        elif not store.set_preferred_profile(req.preferred_profile_id):
+            raise HTTPException(status_code=404, detail=f"Browser profile '{req.preferred_profile_id}' not found.")
+    if req.browser_visibility is not None:
+        store.set_visibility_preference(req.browser_visibility)
+    if req.execution_visualization is not None:
+        store.set_visualization_preferences(req.execution_visualization)
+    return {
+        "success": True,
+        "profiles": [p.to_dict() for p in store.list_profiles(ensure_default=True)],
+        "preferred_profile_id": store.get_preferred_profile_id(),
+        "browser_visibility": store.get_visibility_preference(),
+        "execution_visualization": store.get_visualization_preferences(),
+    }
+
+
+@router.post("/api/browser/focus", dependencies=[Depends(verify_token)])
+def focus_active_browser_window(req: Optional[BrowserFocusRequest] = None) -> Dict[str, Any]:
+    """Explicitly activates the SAM-owned Chrome tab/window and reports verified foreground status."""
+    from capabilities.browser.drivers.browser_lifecycle import focus_managed_browser_window
+    from capabilities.browser.drivers.controller import BrowserController
+
+    ctrl = BrowserController.get()
+    page = None
+    try:
+        if getattr(ctrl, "_started", False) and ctrl.is_connected():
+            page = ctrl.run_on_thread(ctrl._get_active_page)
+    except Exception:
+        page = None
+    return focus_managed_browser_window(
+        instance_id=req.instance_id if req else None,
+        title_hint=req.title_hint if req else None,
+        page=page,
+        controller=ctrl,
+    )
+
+
+@router.post("/api/browser/interactions/resolve", dependencies=[Depends(verify_token)])
+def resolve_browser_interaction(req: BrowserInteractionResolveRequest) -> Dict[str, Any]:
+    """Resolves a pending browser profile-selection or manual user pause and updates remembered profile."""
+    from capabilities.browser.drivers.browser_lifecycle import resolve_pending_browser_interaction
+    from orchestration.orchestrator import get_orchestrator
+
+    sched = None
+    try:
+        orch = get_orchestrator()
+        sched = orch.get_scheduler() if orch is not None and hasattr(orch, "get_scheduler") else None
+    except Exception:
+        sched = None
+
+    payload = resolve_pending_browser_interaction(
+        interaction_id=req.interaction_id,
+        task_id=req.task_id,
+        profile_id=req.profile_id,
+        remember_preference=req.remember_preference,
+        user_response=req.user_response,
+        scheduler=sched,
+    )
+    try:
+        from server.ws import ws_manager
+        ws_manager.schedule_broadcast({
+            "type": "BROWSER_INTERACTION_RESOLVED",
+            "interaction_id": payload["interaction_id"],
+            "task_id": payload["task_id"],
+            "profile_id": req.profile_id,
+            "user_response": req.user_response,
+            "timestamp": time.time(),
+        })
+    except Exception:
+        pass
+    return payload
 
 
 

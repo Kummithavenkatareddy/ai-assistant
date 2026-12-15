@@ -58,6 +58,66 @@ def get_browser_capability() -> ApplicationCapability:
         verification_strategy="dom_result_check",
     ))
     chrome.register_action(CapabilityActionSpec(
+        action_name="inspect_session",
+        description="Inspect managed browser sessions, Chrome CDP readiness, and available profiles",
+        output_fields=["connected", "browser_session_id", "profiles", "tabs"],
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="dom_result_check",
+        tool_name="browser.inspect_session",
+    ))
+    chrome.register_action(CapabilityActionSpec(
+        action_name="observe",
+        description="Observe bounded interactive DOM elements, frames, shadow DOM, dialogs, and page state",
+        output_fields=["observation_id", "document_id", "url", "title", "elements_count"],
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="dom_result_check",
+        tool_name="browser.observe",
+    ))
+    chrome.register_action(CapabilityActionSpec(
+        action_name="tab",
+        description="List, create, switch, or close tabs in the managed browser session",
+        required_inputs=["operation"],
+        output_fields=["operation", "active_tab_id", "tabs"],
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="dom_result_check",
+        tool_name="browser.tab",
+    ))
+    chrome.register_action(CapabilityActionSpec(
+        action_name="scroll",
+        description="Scroll the active browser page or container",
+        output_fields=["direction", "amount"],
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="dom_result_check",
+        tool_name="browser.scroll",
+    ))
+    chrome.register_action(CapabilityActionSpec(
+        action_name="click",
+        description="Click an observed interactive element in the active browser page",
+        required_inputs=["target"],
+        output_fields=["target", "observation_id", "document_id"],
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="dom_result_check",
+        tool_name="browser.click",
+    ))
+    chrome.register_action(CapabilityActionSpec(
+        action_name="type",
+        description="Type text into an observed editable field in the active browser page",
+        required_inputs=["target"],
+        output_fields=["target", "text", "observation_id", "document_id"],
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="dom_result_check",
+        tool_name="browser.type",
+    ))
+    chrome.register_action(CapabilityActionSpec(
+        action_name="select",
+        description="Select an option or date in an observed browser control",
+        required_inputs=["target", "value"],
+        output_fields=["target", "value", "observation_id", "document_id"],
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="dom_result_check",
+        tool_name="browser.select",
+    ))
+    chrome.register_action(CapabilityActionSpec(
         action_name="close",
         description="Close the browser window",
         executor_delegate="AgentHarness",

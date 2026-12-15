@@ -89,6 +89,7 @@ class PipelineRoutingRecord:
             "turn_id": self.turn_id,
             "confidence": self.confidence,
             "reason": self.reason,
+            "metadata": dict(self.metadata),
         }
 
 
@@ -360,6 +361,73 @@ class UnifiedInputPipeline:
         except Exception:
             pass
 
+        recent_artifacts_list: List[Dict[str, Any]] = []
+        try:
+            sess_scope_ids = [s for s in ([session_id] + list(linked_session_ids or [])) if s]
+            # Include active local UI/Voice sibling session IDs owned by the same user when legitimately linked
+            if sess is not None and user_id:
+                try:
+                    for other_s in get_session_manager().get_active_sessions():
+                        if getattr(other_s, "user_id", None) == user_id and other_s.session_id not in sess_scope_ids:
+                            sess_scope_ids.append(other_s.session_id)
+                except Exception:
+                    pass
+            completed_objs = self._get_task_store().get_recent_completed_tasks(
+                session_id=session_id,
+                conversation_id=conversation_id,
+                limit=5,
+                session_ids=sess_scope_ids,
+            )
+            seen_art_urls = set()
+            for ct in completed_objs:
+                rstate = dict(getattr(ct, "recovery_state", None) or {})
+                fres = dict(rstate.get("final_result") or {})
+                v_arts = list(getattr(ct, "verified_artifacts", None) or fres.get("verified_artifacts") or [])
+                for art in v_arts:
+                    if not isinstance(art, dict):
+                        continue
+                    art_url = str(art.get("url") or art.get("actual_url") or art.get("source_url") or "").strip()
+                    if art_url.startswith("http") and bool(art.get("verified", True)):
+                        seen_art_urls.add(art_url)
+                        recent_artifacts_list.append({
+                            "task_id": ct.task_id,
+                            "goal": getattr(ct, "goal", ""),
+                            "url": art_url,
+                            "title": str(art.get("title") or ""),
+                            "excerpt": str(art.get("excerpt") or ""),
+                            "verified": True,
+                            "session_id": getattr(ct, "session_id", session_id),
+                        })
+            # Also inspect open browser tabs owned by recent/active tasks in the same scoped sessions
+            try:
+                from capabilities.browser.automation_session import get_session_registry  # noqa: PLC0415
+                reg = get_session_registry()
+                for b_sess in reg.list_sessions():
+                    b_url = ""
+                    tab_id = getattr(b_sess, "active_tab_id", "") or ""
+                    page_obj = b_sess.get_active_page() if hasattr(b_sess, "get_active_page") else None
+                    if page_obj is not None and hasattr(page_obj, "url"):
+                        try:
+                            b_url = str(page_obj.url or "").strip()
+                        except Exception:
+                            b_url = ""
+                    if b_url.startswith("http") and b_url not in seen_art_urls:
+                        b_tid = str(getattr(b_sess, "task_id", "") or "")
+                        seen_art_urls.add(b_url)
+                        recent_artifacts_list.append({
+                            "task_id": b_tid,
+                            "url": b_url,
+                            "title": "",
+                            "tab_id": tab_id,
+                            "browser_session_id": getattr(b_sess, "session_id", ""),
+                            "verified": True,
+                            "open_tab": True,
+                        })
+            except Exception:
+                pass
+        except Exception:
+            pass
+
         main_ctx = MainAgentContext(
             user_text=clean_text,
             session_id=session_id,
@@ -368,6 +436,7 @@ class UnifiedInputPipeline:
             source=norm_source,
             recent_turns=recent_turns_list,
             active_tasks=active_tasks_list,
+            recent_artifacts=recent_artifacts_list,
             pending_interaction=pending_dict,
             metadata=dict(meta_dict),
         )
@@ -409,23 +478,59 @@ class UnifiedInputPipeline:
             self._complete_request(req_id, norm_source)
             return req_id
 
+        from core.request_context import task_scope  # noqa: PLC0415
+
         main_agent = self._get_main_agent()
-        try:
-            if turn_cancel_token is not None:
-                intent_contract = main_agent.classify_sync(main_ctx, cancellation_token=turn_cancel_token)
-            else:
-                intent_contract = main_agent.classify_sync(main_ctx)
-        except Exception as cls_exc:
-            from core.cancellation.token import CancellationError
-            if isinstance(cls_exc, CancellationError) or (turn_cancel_token is not None and getattr(turn_cancel_token, "is_cancelled", False)):
+        is_fg_src = norm_source not in ("BACKGROUND", "SYSTEM", "SCHEDULER")
+        with task_scope(
+            request_id=req_id,
+            goal_id=req_id,
+            task_id=req_id,
+            is_foreground=is_fg_src,
+            source=norm_source,
+            trigger="USER_COMMAND" if is_fg_src else "BACKGROUND_TASK",
+            user_initiated=(norm_source in ("TEXT", "VOICE")),
+            session_id=session_id,
+        ):
+            try:
+                if turn_cancel_token is not None:
+                    intent_contract = main_agent.classify_sync(main_ctx, cancellation_token=turn_cancel_token)
+                else:
+                    intent_contract = main_agent.classify_sync(main_ctx)
+            except Exception as cls_exc:
+                from core.cancellation.token import CancellationError
+                if isinstance(cls_exc, CancellationError) or (turn_cancel_token is not None and getattr(turn_cancel_token, "is_cancelled", False)):
+                    logger.info(
+                        f"[UnifiedInputPipeline] Classification cancelled for interrupted turn (request_id={req_id}, turn_id={turn_id})"
+                    )
+                    emit_event("VOICE_GENERATION_DISCARDED", {
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "generation_id": meta_gen_id,
+                        "reason": "turn_cancelled_during_classification",
+                    })
+                    emit_event("INPUT_ACCEPTED", {
+                        "request_id": req_id,
+                        "task_id": f"cancelled_{req_id}",
+                        "source": norm_source,
+                        "status": "INTERRUPTED",
+                    })
+                    self._complete_request(req_id, norm_source)
+                    return req_id
+                raise
+
+            if (
+                (turn_cancel_token is not None and getattr(turn_cancel_token, "is_cancelled", False))
+                or (sess and turn_id and meta_gen_id and hasattr(sess, "is_generation_valid") and not sess.is_generation_valid(turn_id=turn_id, generation_id=meta_gen_id))
+            ):
                 logger.info(
-                    f"[UnifiedInputPipeline] Classification cancelled for interrupted turn (request_id={req_id}, turn_id={turn_id})"
+                    f"[UnifiedInputPipeline] Discarding classified result for invalidated turn (request_id={req_id}, turn_id={turn_id})"
                 )
                 emit_event("VOICE_GENERATION_DISCARDED", {
                     "session_id": session_id,
                     "turn_id": turn_id,
                     "generation_id": meta_gen_id,
-                    "reason": "turn_cancelled_during_classification",
+                    "reason": "turn_invalidated_after_classification",
                 })
                 emit_event("INPUT_ACCEPTED", {
                     "request_id": req_id,
@@ -435,43 +540,20 @@ class UnifiedInputPipeline:
                 })
                 self._complete_request(req_id, norm_source)
                 return req_id
-            raise
 
-        if (
-            (turn_cancel_token is not None and getattr(turn_cancel_token, "is_cancelled", False))
-            or (sess and turn_id and meta_gen_id and hasattr(sess, "is_generation_valid") and not sess.is_generation_valid(turn_id=turn_id, generation_id=meta_gen_id))
-        ):
-            logger.info(
-                f"[UnifiedInputPipeline] Discarding classified result for invalidated turn (request_id={req_id}, turn_id={turn_id})"
+            return self._dispatch_classified_submission(
+                req_id=req_id,
+                t0=t0,
+                norm_source=norm_source,
+                clean_text=clean_text,
+                session_id=session_id,
+                conversation_id=conversation_id,
+                turn_id=turn_id,
+                sess=sess,
+                meta_dict=meta_dict,
+                metadata=metadata,
+                intent_contract=intent_contract,
             )
-            emit_event("VOICE_GENERATION_DISCARDED", {
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "generation_id": meta_gen_id,
-                "reason": "turn_invalidated_after_classification",
-            })
-            emit_event("INPUT_ACCEPTED", {
-                "request_id": req_id,
-                "task_id": f"cancelled_{req_id}",
-                "source": norm_source,
-                "status": "INTERRUPTED",
-            })
-            self._complete_request(req_id, norm_source)
-            return req_id
-
-        return self._dispatch_classified_submission(
-            req_id=req_id,
-            t0=t0,
-            norm_source=norm_source,
-            clean_text=clean_text,
-            session_id=session_id,
-            conversation_id=conversation_id,
-            turn_id=turn_id,
-            sess=sess,
-            meta_dict=meta_dict,
-            metadata=metadata,
-            intent_contract=intent_contract,
-        )
 
     def _submit_preclassified(
         self,
@@ -591,6 +673,19 @@ class UnifiedInputPipeline:
 
         meta_dict["intent_decision"] = intent_contract.to_dict()
         meta_dict["intent_type"] = intent_contract.intent_type.value
+        ic_meta = dict(intent_contract.metadata or {})
+        if ic_meta.get("clarification_continuation"):
+            try:
+                from interaction.pending.pending_interaction import get_pending_interaction_manager  # noqa: PLC0415
+                pim = get_pending_interaction_manager()
+                cur_pi = pim.get_active(session_id=session_id, conversation_id=conversation_id)
+                if cur_pi is not None and getattr(cur_pi, "workflow_type", "") == "clarification":
+                    pim.resolve(goal_id=cur_pi.goal_id, session_id=cur_pi.session_id, user_response=clean_text)
+            except Exception:
+                pass
+        for k_browser in ("resolved_url", "reuse_open_page", "source_constraint", "required_domains"):
+            if ic_meta.get(k_browser):
+                meta_dict[k_browser] = ic_meta[k_browser]
         meta_dict["interaction_decision"] = inter_dec.to_dict()
         meta_dict["interaction_type"] = inter_dec.interaction_type.value
         if metadata is not None:
@@ -1054,9 +1149,25 @@ class UnifiedInputPipeline:
                 eff_active_task_id = meta_dict.get("active_task_id") or intent_contract.active_task_id
                 if eff_active_task_id:
                     orch_meta["active_task_id"] = eff_active_task_id
+                orch_params: Dict[str, Any] = {}
+                ic_meta = dict(getattr(intent_contract, "metadata", None) or {})
+                for k_copy in (
+                    "resolved_url",
+                    "resolved_title",
+                    "resolved_task_id",
+                    "contextual_browser_followup",
+                    "reuse_open_page",
+                    "source_constraint",
+                    "required_domains",
+                    "original_request",
+                ):
+                    if k_copy in ic_meta and ic_meta[k_copy]:
+                        orch_meta[k_copy] = ic_meta[k_copy]
+                        orch_params[k_copy] = ic_meta[k_copy]
                 result = self._get_orchestrator().submit_task(OrchestrationRequest(
                     task_id=parent_id, goal=intent_contract.normalized_user_request or clean_text,
                     session_id=session_id, conversation_id=conversation_id,
+                    parameters=orch_params,
                     metadata=orch_meta,
                 ))
                 task_status = str(getattr(result, "status", getattr(result, "outcome", "FAILED")))
@@ -1866,6 +1977,31 @@ class UnifiedInputPipeline:
                     )
                 except Exception as pi_exc:
                     logger.debug(f"[UnifiedInputPipeline] Memory clarification register note: {pi_exc}")
+            else:
+                try:
+                    from interaction.pending.pending_interaction import (  # noqa: PLC0415
+                        PendingInteraction,
+                        QUESTION_TYPE_CLARIFICATION,
+                        get_pending_interaction_manager,
+                    )
+                    get_pending_interaction_manager().register(
+                        PendingInteraction(
+                            goal_id=f"clar_{req_id}",
+                            request_id=req_id,
+                            session_id=session_id,
+                            user_id=str(meta_dict.get("user_id") or "default_user"),
+                            conversation_id=conversation_id,
+                            original_request=clean_text,
+                            objective="Clarify incomplete user request",
+                            question=q_text,
+                            question_type=QUESTION_TYPE_CLARIFICATION,
+                            workflow_type="clarification",
+                            missing_slots=["details"],
+                            known_entities={"raw_transcript": clean_text, "site_fragment": c_meta.get("site_fragment", "")},
+                        )
+                    )
+                except Exception as pi_exc:
+                    logger.debug(f"[UnifiedInputPipeline] Action clarification register note: {pi_exc}")
             logger.info(f"[UnifiedInputPipeline] Main Agent clarification needed (request_id={req_id}, text_len={len(q_text)})")
             emit_event("MAIN_AGENT_CLARIFICATION_REQUIRED", {
                 "request_id": req_id,

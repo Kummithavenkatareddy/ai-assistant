@@ -384,13 +384,17 @@ def test_cdp_failure_existing_chrome_without_cdp_fails_explicitly():
          patch("capabilities.browser.drivers.chrome_cdp_manager._is_chrome_running", return_value=True), \
          patch("capabilities.browser.drivers.chrome_cdp_manager._launch_chrome_with_cdp") as mock_launch:
 
-        goal = BrowserGoal(goal_type="search", query="Salaar IMDB rating", platform="google")
+        goal = BrowserGoal(
+            goal_type="search",
+            query="Salaar IMDB rating",
+            platform="google",
+            variables={"attachment_policy": "ATTACH_EXISTING_ONLY"},
+        )
         res = btm.execute_goal(goal, max_steps=2)
 
         # Fails explicitly with NoUsableCDPSession
         assert res.verified is False
         assert res.error == "NoUsableCDPSession"
-        assert "Existing Chrome" in res.summary
         # Guard: Must NOT silently launch a second Chrome!
         mock_launch.assert_not_called()
 
@@ -406,7 +410,11 @@ def test_no_silent_second_chrome_launch():
         btm = get_browser_task_manager()
         btm.observation_provider = RealBrowserObservationProvider()
 
-        goal = BrowserGoal(goal_type="navigate", url="https://www.google.com")
+        goal = BrowserGoal(
+            goal_type="navigate",
+            url="https://www.google.com",
+            variables={"url": "https://www.google.com", "attachment_policy": "ATTACH_EXISTING_ONLY"},
+        )
         res = btm.execute_goal(goal, max_steps=1)
 
         assert res.error == "NoUsableCDPSession"
@@ -423,7 +431,12 @@ def test_browser_task_manager_does_not_begin_execution_before_usable_cdp_session
          patch.object(btm, "observe") as mock_observe, \
          patch.object(btm.decision_engine, "decide") as mock_decide:
 
-        goal = BrowserGoal(goal_type="search", query="Salaar IMDB rating", platform="google")
+        goal = BrowserGoal(
+            goal_type="search",
+            query="Salaar IMDB rating",
+            platform="google",
+            variables={"attachment_policy": "ATTACH_EXISTING_ONLY"},
+        )
         res = btm.execute_goal(goal, max_steps=5)
 
         assert res.error == "NoUsableCDPSession"

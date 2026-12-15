@@ -1,0 +1,28 @@
+SAM • B.E. in AI&ML • 2026–27
+Information for the final submission
+
+Confirmed from the two presentation decks and the project instructions
+  Bangalore Institute of Technology, Bengaluru
+  Department of Artificial Intelligence & Machine Learning
+  SAM – A Modular Agentic Framework for OS-Level Task Automation
+  V Semester, 2024 batch, PID 17
+  Akepati Spurthi — 1BI24AI004
+  Kummitha Venkata Reddy — 1BI24AI030
+  Dr. Kempanna M — Associate Professor and Head of Department
+
+Department-supplied pages
+[ ] Replace the first reserved page with the department’s cover, including the official crest and prescribed course or degree wording.
+[ ] Replace the second reserved page with the department’s unsigned certificate. Obtain instructions from BIT for the signature blocks if the guide and HOD are the same person.
+[ ] Leave signature, place and date entries for the responsible signatories. The report has no approval status.
+
+Experimental work
+[ ] Follow Testing-results.txt and complete Tables 6.1–6.4 from a declared experiment.
+[ ] Confirm the exact build and model configuration for the final report. The manuscript describes a working tree with changes beyond its base revision.
+[ ] Replace highlighted fields with measured observations and anonymised evidence. Revise the abstract and conclusion only after reviewing the results.
+
+If applicable
+[ ] Add any evidenced publication, patent, event or competition result with its official title, date, team details and supporting record. Otherwise retain the current statement.
+
+Final document check
+[ ] Keep the section break after the list of tables when replacing preliminary pages. Refresh the contents and both lists, then re-export and inspect the PDF after changes.
+[ ] Check any additional department-specific instructions when the official pages arrive. The supplied written formatting requirements governed this version.

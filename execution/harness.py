@@ -244,15 +244,26 @@ def classify_failure(
     if "api key" in msg_low or "quota" in msg_low or "rate limit" in msg_low or "provider" in msg_low or "gemini" in msg_low:
         return FailureClassification.PROVIDER_FAILURE
 
-    # 5. Invalid Action (syntax, malformed JSON, stale or unknown element ID, task mismatch)
+    # 5. Invalid Action (syntax, malformed JSON, stale or unknown element ID, invalid target, task mismatch)
     if (
         "malformed" in msg_low
         or "unknown_action" in msg_low
         or "unknown tool" in msg_low
         or "unknown operation" in msg_low
+        or "invalid target" in msg_low
+        or "website/browser request" in msg_low
+        or "unsupported capability" in msg_low
+        or "could not launch or focus" in msg_low
         or "stale" in msg_low
         or "task mismatch" in msg_low
         or "json" in msg_low
+        or "attributeerror" in msg_low
+        or "object has no attribute" in msg_low
+        or "typeerror" in msg_low
+        or "unexpected keyword argument" in msg_low
+        or "keyerror" in msg_low
+        or "nameerror" in msg_low
+        or "unboundlocalerror" in msg_low
         or stage == "validation"
     ):
         return FailureClassification.INVALID_ACTION

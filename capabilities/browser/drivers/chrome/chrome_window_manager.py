@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 import ctypes
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 from logs.logger import logger
 
 try:
@@ -215,6 +215,91 @@ class ChromeWindowManager:
                 return w
 
         return windows[0]
+
+    def _resolve_owned_pids(self, root_pid: int) -> set[int]:
+        """Collects root_pid and all its descendant PIDs (owned Chrome browser + renderers)."""
+        pids: set[int] = {int(root_pid)}
+        if HAS_PSUTIL:
+            try:
+                proc = psutil.Process(int(root_pid))
+                for child in proc.children(recursive=True):
+                    pids.add(int(child.pid))
+            except Exception:
+                pass
+        return pids
+
+    def focus_owned_chrome(
+        self,
+        *,
+        owned_pid: Optional[int] = None,
+        title_hint: Optional[str] = None,
+        timeout: float = 2.0,
+    ) -> dict[str, Any]:
+        """
+        Safely brings ONLY an owned Chrome window forward, restoring if minimized,
+        and verifies actual Windows foreground HWND identity. Never touches unrelated Chrome windows.
+        """
+        windows = self.enumerate_chrome_windows()
+        target: Optional[ChromeWindowInfo] = None
+        allowed_pids: Optional[set[int]] = self._resolve_owned_pids(owned_pid) if (owned_pid and owned_pid > 0) else None
+
+        if allowed_pids is not None:
+            owned_wins = [w for w in windows if w.pid in allowed_pids]
+            if not owned_wins and title_hint:
+                hint_low = title_hint.strip().lower()
+                owned_wins = [w for w in windows if hint_low and hint_low in (w.title or "").lower()]
+            if owned_wins:
+                for w in owned_wins:
+                    if not w.is_iconic and w.title and "Who's using Chrome?" not in w.title:
+                        target = w
+                        break
+                if target is None:
+                    target = owned_wins[0]
+        elif title_hint:
+            hint_low = title_hint.strip().lower()
+            for w in windows:
+                if hint_low and hint_low in (w.title or "").lower():
+                    target = w
+                    break
+
+        if target is None:
+            return {
+                "verified": False,
+                "status": self.CHROME_NOT_FOUND,
+                "target_hwnd": 0,
+                "actual_foreground_hwnd": self.get_foreground_hwnd(),
+                "target_pid": owned_pid or 0,
+                "title": "",
+                "reason": "Owned Chrome window not found (personal Chrome windows left untouched).",
+            }
+
+        was_iconic = bool(target.is_iconic)
+        res_code = self.focus_chrome(hwnd=target.hwnd, timeout=timeout)
+        actual_fg = self.get_foreground_hwnd()
+        fg_pid = 0
+        if actual_fg and HAS_WIN32 and win32process:
+            try:
+                _, fg_pid = win32process.GetWindowThreadProcessId(actual_fg)
+            except Exception:
+                fg_pid = 0
+        verified = bool(
+            actual_fg == target.hwnd
+            or (allowed_pids is not None and fg_pid in allowed_pids)
+        )
+        return {
+            "verified": verified,
+            "status": self.FOCUS_SUCCESS if verified else res_code,
+            "target_hwnd": int(target.hwnd),
+            "actual_foreground_hwnd": int(actual_fg or 0),
+            "target_pid": int(target.pid),
+            "was_minimized": was_iconic,
+            "title": target.title,
+            "reason": (
+                f"Focused owned Chrome HWND={target.hwnd} (minimized_restored={was_iconic})"
+                if verified
+                else f"Foreground focus denied or preempted (target_hwnd={target.hwnd}, actual_hwnd={actual_fg})"
+            ),
+        }
 
     def focus_chrome(self, hwnd: Optional[int] = None, timeout: float = 2.0) -> str:
         """

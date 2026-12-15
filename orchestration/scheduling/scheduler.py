@@ -5,6 +5,7 @@ Orchestrates dependency-aware, resource-arbitrated, parallel task execution.
 
 from __future__ import annotations
 from collections import OrderedDict
+import contextvars
 import threading
 import time
 import uuid
@@ -943,8 +944,9 @@ class DeterministicScheduler(IScheduler):
                 self._emit_event(SystemEventType.TASK_READY, task, {})
                 self._in_flight_tasks.add(task.task_id)
 
-                # Submit to worker pool
-                future = self._executor.submit(self._execute_task_worker, task)
+                # Submit to worker pool preserving RequestContext ContextVars
+                _submit_ctx = contextvars.copy_context()
+                future = self._executor.submit(_submit_ctx.run, self._execute_task_worker, task)
                 self._active_futures[task.task_id] = future
 
             # Check if entire graph has reached terminal state
@@ -964,6 +966,21 @@ class DeterministicScheduler(IScheduler):
         timeout_timer: Optional[threading.Timer] = None
         dispatch_claim: Optional[Dict[str, Any]] = None
         assigned_worker_id: Optional[str] = None
+        _ctx_scope = None
+        try:
+            from core.request_context import get_request_metadata, task_scope
+            _rmeta = get_request_metadata()
+            if (not _rmeta.get("session_id") and task.session_id) or (task.turn_id and _rmeta.get("source") in (None, "")):
+                _id_ctx = task.input_context if isinstance(task.input_context, dict) else {}
+                _ctx_scope = task_scope(
+                    request_id=str(_id_ctx.get("correlation_id") or "") or None,
+                    task_id=task.parent_task_id or task.task_id,
+                    session_id=task.session_id or None,
+                    source=str(_rmeta.get("source") or _id_ctx.get("source") or "TEXT"),
+                )
+                _ctx_scope.__enter__()
+        except Exception:
+            _ctx_scope = None
 
         try:
             assigned_worker_id = self._claim_worker_slot(task)
@@ -1375,10 +1392,18 @@ class DeterministicScheduler(IScheduler):
                     "SecurityPermissionDenied",
                     "SecurityViolationError",
                     "InvalidArgumentsError",
+                    "InvalidTargetError",
+                    "InvalidParameterError",
                     "ValidationError",
                     "ValueError",
                     "MissingInputError",
                     "CapabilityUnavailableError",
+                    "UnsupportedCapabilityError",
+                    "AppLaunchError",
+                    "NoUsableCDPSession",
+                    "CHROME_EXECUTABLE_NOT_FOUND",
+                    "DEFAULT_USER_DATA_DIR_FORBIDDEN",
+                    "PROFILE_SELECTION_REQUIRED",
                     "CancelledError",
                     "ToolNotFoundError",
                     "UnknownToolError",
@@ -1391,6 +1416,16 @@ class DeterministicScheduler(IScheduler):
                     "ApprovalBindingMismatchError",
                     "ApprovalRejectedError",
                     "ApprovalExpiredError",
+                    "AttributeError",
+                    "TypeError",
+                    "KeyError",
+                    "NameError",
+                    "IndexError",
+                    "UnboundLocalError",
+                    "ImportError",
+                    "NotImplementedError",
+                    "AssertionError",
+                    "InternalError",
                 }
                 if (
                     res.error_type in non_retryable_errors
@@ -1463,6 +1498,12 @@ class DeterministicScheduler(IScheduler):
 
             if graph_id:
                 self._evaluate_and_dispatch(graph_id)
+
+            if _ctx_scope is not None:
+                try:
+                    _ctx_scope.__exit__(None, None, None)
+                except Exception:
+                    pass
 
     def _handle_task_outcome(
         self,

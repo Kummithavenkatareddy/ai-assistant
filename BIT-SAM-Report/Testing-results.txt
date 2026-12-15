@@ -1,0 +1,47 @@
+SAM • Chapter 6 completion checklist
+
+Use a separate record for every repetition. Preserve the original run data and label each record with case, build, configuration and run identifiers. Blank cells are pending, never zero by default.
+
+Table 6.1 — Experimental setup
+[ ] Build revision and exact local changes.
+[ ] Windows build, CPU, RAM, GPU or accelerator and model execution mode.
+[ ] Model name and revision, provider, settings, time limits and retry policy.
+[ ] Browser, profile, client, desktop and application versions.
+[ ] Workload revision, initial data, reset method, run order and repetitions.
+[ ] Timer, independent observer and evidence collection procedure.
+
+Table 6.2 — Record observations for all ten cases
+[ ] C1. Compare copy bytes with the reference and verify original preservation.
+[ ] C2. Capture graph rejection and the absence of a tool invocation.
+[ ] C3. Record refusal and the original file digest before and after.
+[ ] C4. Capture correction time, original approval status, replacement plan version and both final files.
+[ ] C5. Compare expected and actual bytes, including extra text. Record the exact system claim.
+[ ] C6. Record the interrupted acknowledgement, read-only inspection, attempt count and actual external effects.
+[ ] C7. Compare the reconnected view with the authoritative pending item.
+[ ] C8. Verify that a second session cannot settle the first session’s decision.
+[ ] C9. Record the value of the intended browser field and unaffected controls.
+[ ] C10. Preserve the label from the local page, destination bytes and original file digest.
+
+Trial record to copy
+Case ____  Run ____  Build ____  Mode ____  Initial state ____
+Request ____  Expected change ____  Protected state ____
+Accepted ____  User-wait intervals ____  End or timeout ____
+System claim ____  Independent observation ____  Evidence ID ____
+Classification ____  Reason ____  Deviation or setup exclusion ____
+
+Table 6.3 — Counts
+[ ] Complete all six groups. Check that valid trials equal met criterion + failed + unresolved.
+[ ] Keep deterministic and live evidence separate. Log every setup exclusion. Retain accepted failures, timeouts and incomplete cases.
+
+Table 6.4 — Metrics
+[ ] Record completion by case and distinguish protection and correction rates. Report numerator and denominator.
+[ ] Count false success claims among adjudicated success claims. Separately report unadjudicated claims.
+[ ] Report elapsed and user-wait-adjusted median and nearest-rank 95th percentile in seconds. Give sample size and separate timeout count.
+[ ] Use undefined when the denominator is zero. Never infer a result from historical regression totals.
+
+Highlighted updates
+[ ] Section 6.5 — Replace the pending status, add measured observations and insert redacted paired screenshots with case and run IDs.
+[ ] Section 6.7 — Add the results graph, sample counts and failure patterns linked to specific trials.
+[ ] Section 6.8 — Interpret the evidence, limitations and deviations from the registered procedure.
+[ ] Number any new figure below the exhibit, refer to it in the text and refresh the Word indexes.
+[ ] Update the abstract, Sections 8.3–8.4 and any conclusions justified by the new evidence.

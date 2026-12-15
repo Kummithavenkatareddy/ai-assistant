@@ -96,9 +96,14 @@ def test_production_fails_closed_when_cdp_unavailable():
 
 
 def test_production_execute_goal_fails_closed_on_cdp_failure():
-    """Assertion 4B: execute_goal fails with NoUsableCDPSession and never fabricates synthetic HTML."""
+    """Assertion 4B: execute_goal fails with NoUsableCDPSession and never fabricates synthetic HTML when attachment fails."""
     btm = BrowserTaskManager(observation_provider=RealBrowserObservationProvider())
-    goal = BrowserGoal(goal_type="search", query="Bangalore buses", platform="abhibus")
+    goal = BrowserGoal(
+        goal_type="search",
+        query="Bangalore buses",
+        platform="abhibus",
+        variables={"attachment_policy": "ATTACH_EXISTING_ONLY"},
+    )
 
     with patch("capabilities.browser.drivers.chrome_cdp_manager._probe_cdp", return_value=None), \
          patch("capabilities.browser.drivers.chrome_cdp_manager._is_chrome_running", return_value=True):
@@ -211,7 +216,11 @@ def test_no_second_browser_launched_when_existing_chrome_lacks_cdp():
     from capabilities.browser.drivers.chrome_cdp_manager import _launch_chrome_with_cdp
 
     btm = BrowserTaskManager(observation_provider=RealBrowserObservationProvider())
-    goal = BrowserGoal(goal_type="navigate", url="https://example.com")
+    goal = BrowserGoal(
+        goal_type="navigate",
+        url="https://example.com",
+        variables={"url": "https://example.com", "attachment_policy": "ATTACH_EXISTING_ONLY"},
+    )
 
     with patch("capabilities.browser.drivers.chrome_cdp_manager._probe_cdp", return_value=None), \
          patch("capabilities.browser.drivers.chrome_cdp_manager._is_chrome_running", return_value=True), \

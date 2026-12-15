@@ -283,8 +283,62 @@ def get_dom_overlay() -> BrowserDOMOverlay:
     return _global_overlay
 
 
+def highlight_rect_cdp(
+    page: Any,
+    rect: dict[str, Any],
+    *,
+    color: Optional[dict[str, Any]] = None,
+    outline_color: Optional[dict[str, Any]] = None,
+    hide_before_screenshot: bool = False,
+) -> bool:
+    """
+    Out-of-DOM visual highlighting via Chromium DevTools Protocol ``Overlay.highlightRect``
+    (zero page DOM mutation). Optionally hides highlight before clean capture.
+    """
+    if page is None or not isinstance(rect, dict):
+        return False
+    try:
+        x = int(round(float(rect.get("x", 0))))
+        y = int(round(float(rect.get("y", 0))))
+        w = max(1, int(round(float(rect.get("width", rect.get("w", 1))))))
+        h = max(1, int(round(float(rect.get("height", rect.get("h", 1))))))
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("Overlay.enable")
+        cdp.send(
+            "Overlay.highlightRect",
+            {
+                "x": x,
+                "y": y,
+                "width": w,
+                "height": h,
+                "color": color or {"r": 255, "g": 115, "b": 0, "a": 0.25},
+                "outlineColor": outline_color or {"r": 255, "g": 115, "b": 0, "a": 0.95},
+            },
+        )
+        if hide_before_screenshot:
+            cdp.send("Overlay.hideHighlight")
+        return True
+    except Exception as exc:
+        logger.debug(f"[BROWSER_DOM] CDP Overlay.highlightRect unavailable: {exc}")
+        return False
+
+
+def hide_highlight_cdp(page: Any) -> bool:
+    """Clears active CDP out-of-DOM highlights before screenshot capture or exit."""
+    if page is None:
+        return False
+    try:
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("Overlay.hideHighlight")
+        return True
+    except Exception:
+        return False
+
+
 __all__ = [
     "OverlayState",
     "BrowserDOMOverlay",
     "get_dom_overlay",
+    "highlight_rect_cdp",
+    "hide_highlight_cdp",
 ]

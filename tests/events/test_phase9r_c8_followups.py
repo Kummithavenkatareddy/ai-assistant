@@ -65,7 +65,7 @@ def test_isolated_runtime_shutdown_does_not_clobber_other_runtime_memory(tmp_pat
 
 
 def test_conversation_session_discards_stale_turn_across_lock_free_gap():
-    """If barge-in or stop occurs while lock is released during L1 routing, stale turn must not submit to pipeline."""
+    """If barge-in or stop occurs across a lock-free gap before pipeline submission, stale turn must not submit."""
     submitted = []
     fake_stt = MagicMock()
     fake_stt.get_provider.return_value = SimpleNamespace(name="fake_stt", transcribe=lambda _arr: "open notepad please")
@@ -77,15 +77,15 @@ def test_conversation_session_discards_stale_turn_across_lock_free_gap():
     sess.state = ConversationSessionState.ACTIVE_LISTENING
     sess._is_active = True
 
-    def _interrupt_during_l1(*args, **kwargs):
+    orig_create_turn = sess.session_context.create_turn
+
+    def _interrupt_across_lock_free_gap(*args, **kwargs):
+        res = orig_create_turn(*args, **kwargs)
         sess.stop()
-        return SimpleNamespace(
-            interaction_type=SimpleNamespace(value="NEW_TASK"),
-            to_dict=lambda: {"interaction_type": "NEW_TASK"},
-        )
+        return res
 
     try:
-        with patch("interaction.routing.layer1_router.Layer1IntentRouter.classify", side_effect=_interrupt_during_l1):
+        with patch.object(sess.session_context, "create_turn", side_effect=_interrupt_across_lock_free_gap):
             sess._process_turn_async(np.ones(1600, dtype=np.float32) * 0.2)
         assert submitted == []
     finally:

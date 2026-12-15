@@ -1205,7 +1205,10 @@ class PlanModificationCoordinator:
                 if missing_param
                 else (
                     None
-                    if str(getattr(mod_req, "trusted_source", "") or "").upper() == "CLARIFICATION_ANSWER"
+                    if (
+                        str(getattr(mod_req, "trusted_source", "") or "").upper() == "CLARIFICATION_ANSWER"
+                        or (bool(target_tid) and bool(prior_plan) and bool(mod_req.updated_parameters))
+                    )
                     else _detect_offline_missing_parameter_clarification(mod_req.reason or "")
                 )
             )
@@ -1932,7 +1935,11 @@ class PlanModificationCoordinator:
                     tool_arguments=dict(step.get("tool_arguments") or {}),
                     input_context=dict(step.get("input_context") or {}),
                     required_resources=list(step.get("required_resources") or []),
-                    timeout=float(step.get("timeout") or 30.0),
+                    timeout=float(
+                        step.get("timeout")
+                        or (step.get("input_context") or {}).get("timeout")
+                        or (180.0 if step.get("tool_name") == "browser.perform_web_task" else 30.0)
+                    ),
                     retry_policy={"max_retries": 0},
                 )
                 if (

@@ -1,0 +1,19 @@
+SAM — Guide-review copy • 15 December 2026
+
+Scope
+The Word file and preview contain 42 A4 pages. The department’s cover and certificate have reserved positions i and ii. The written BIT requirements supplied in the request governed this version. There was no separate BIT layout image among the retrieved materials. No official signatures or approvals were created.
+
+Document checks
+• Verified two sections, lowercase Roman i–ix and Arabic 1–33. Checked the page label on every exported page.
+• Verified 210 × 297 mm paper within Word’s rounding precision. Left margin 1.25 in, right 1 in, top and bottom 0.75 in.
+• Normal style uses 12 pt Times New Roman at 1.5 lines. Chapter labels are 16 pt left, chapter titles 18 pt bold centred, sections 16 pt bold and subsections 14 pt bold. The PDF uses Times New Roman for visible text. Word also embeds Cambria for whitespace in index fields.
+• Checked right-aligned project title in the main section, department at left, academic year centred and page field at right in the footer.
+• Checked 8 chapters, 54 mandatory sections, 21 subsections, 10 editable tables, 5 inline figures and 13 references. Confirmed the citation order [1]–[13] and agreement with the standalone bibliography.
+• Microsoft Word refreshed all three indexes and exported the PDF. Compared 104 index entries with their destination pages. All matched. The 15 captions use Word sequence fields, with chapter prefixes in the caption text. Recheck the prefix and prose references if moving an exhibit across chapters.
+• Inspected all 42 rendered pages. Adjusted the decision-flow label, screenshot crop and index spacing. Reviewed the revised pages and verified that the other pages were unchanged after the last wording revision. No unwanted blank pages, clipped diagrams or split tables were observed.
+• The diagrams are high-resolution inline pictures. The source archive provides four editable SVG files. Figure 5.1 uses an existing local browser fixture screenshot with a reversible Word crop.
+
+Evidence boundaries
+The current code and proposal were compared. Hardware figures are proposal estimates. The project uses SAM orchestration with PydanticAI, with local ChromaDB support. Active test hardware, models and versions remain to be recorded.
+No SAM application tests or benchmarks were executed for this report. Historical test outputs are excluded from the results. Chapter 6 provides ten planned cases, six highlighted update prompts and 45 empty cells in Tables 6.1–6.4. No performance scores are claimed.
+Before formal submission, insert the department pages, record actual trials, review the conclusions and obtain the guide’s review. Recheck the indexes and pagination after any replacement.

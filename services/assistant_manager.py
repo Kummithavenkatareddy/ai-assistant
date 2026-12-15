@@ -282,12 +282,13 @@ class AssistantManager:
                 f"[VOICE] STT={effective_stt['provider']}_{effective_stt['device']}\n"
                 f"[VOICE] TTS=KOKORO"
             )
-            # 1. TTSRuntime & Kokoro Initialization & Readiness (plus non-blocking short wake-cue cache)
+            # 1. TTSRuntime & Kokoro Initialization & Readiness (sequential before STT NPU load to avoid CPU/GIL contention)
             try:
                 from services.tts_service import get_tts_service
                 tts_svc = get_tts_service()
-                rt = tts_svc.runtime  # Ensures TTSRuntime and Kokoro are primed
+                rt = tts_svc.runtime  # Ensures TTSRuntime is created
                 if os.environ.get("TESTING", "").strip() != "1":
+                    rt._ensure_kokoro()
                     threading.Thread(
                         target=rt.warmup_wake_cues,
                         daemon=True,

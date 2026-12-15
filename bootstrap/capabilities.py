@@ -28,6 +28,10 @@ def create_default_tool_registry(*, wire_global_defaults: bool = True) -> ToolRe
         BrowserClickTool,
         BrowserTypeTool,
         BrowserSelectTool,
+        BrowserInspectSessionTool,
+        BrowserObserveTool,
+        BrowserTabTool,
+        BrowserScrollTool,
     )
     from capabilities.utilities.weather import WeatherQueryTool
     from capabilities.terminal.tools import TerminalExecuteTool
@@ -72,6 +76,10 @@ def create_default_tool_registry(*, wire_global_defaults: bool = True) -> ToolRe
     registry.register(BrowserClickTool())
     registry.register(BrowserTypeTool())
     registry.register(BrowserSelectTool())
+    registry.register(BrowserInspectSessionTool())
+    registry.register(BrowserObserveTool())
+    registry.register(BrowserTabTool())
+    registry.register(BrowserScrollTool())
 
     # Utilities
     registry.register(WeatherQueryTool())
@@ -168,7 +176,23 @@ def register_builtin_verifiers(verif_registry: Optional[object] = None) -> None:
     for key in ("whatsapp", "whatsapp.send_message", "whatsapp.search_contact", "whatsapp.open"):
         reg.register_verifier(key, whatsapp_verifier)
 
-    for key in ("chrome", "browser", "browser.open", "browser.search", "google", "edge"):
+    for key in (
+        "chrome",
+        "browser",
+        "browser.open",
+        "browser.search",
+        "browser.inspect_session",
+        "browser.observe",
+        "browser.tab",
+        "browser.scroll",
+        "browser.click",
+        "browser.type",
+        "browser.select",
+        "browser.extract_results",
+        "browser.perform_web_task",
+        "google",
+        "edge",
+    ):
         reg.register_verifier(key, browser_verifier)
 
     for key in ("terminal", "terminal.execute"):
@@ -216,6 +240,10 @@ _LAZY_TOOL_EXPORTS = {
     "BrowserClickTool": "capabilities.browser.tools",
     "BrowserTypeTool": "capabilities.browser.tools",
     "BrowserSelectTool": "capabilities.browser.tools",
+    "BrowserInspectSessionTool": "capabilities.browser.tools",
+    "BrowserObserveTool": "capabilities.browser.tools",
+    "BrowserTabTool": "capabilities.browser.tools",
+    "BrowserScrollTool": "capabilities.browser.tools",
     "WeatherQueryTool": "capabilities.utilities.weather",
     "TerminalExecuteTool": "capabilities.terminal.tools",
     "FileListTool": "capabilities.filesystem.tools",

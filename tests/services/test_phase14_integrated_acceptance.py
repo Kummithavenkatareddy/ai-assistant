@@ -374,7 +374,8 @@ def test_wp2_and_wp3_catalogue_expansion_and_reported_speech_guard(iso14):
     pruned = pa.build_tool_catalogue(goal="Check weather in Pune")
     assert [t["name"] for t in pruned] == ["weather.query"]
     expanded = pa.expand_tool_catalogue()
-    assert len(expanded) == len(reg.list_executable_tools()) == 29
+    # 29 baseline tools (Phase 14) + 4 WP4 trusted browser primitives (Phase 15) = 33
+    assert len(expanded) == len(reg.list_executable_tools()) == 33
 
     # Fail-closed default on ToolContract without explicit permission_level
     t_def = _ControlledTool.__bases__[0]  # BaseTool

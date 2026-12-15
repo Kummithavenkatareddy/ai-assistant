@@ -162,6 +162,51 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
                 </div>
               )}
 
+              {detail?.browser_progress && (
+                <div className="p-3 bg-graphite-950 border border-graphite-700 rounded space-y-2 text-xs font-mono">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-bold uppercase text-muted-blue-400">
+                      Browser Automation Progress
+                    </span>
+                    {detail.browser_progress.state && (
+                      <span className="text-[10px] text-sam-text-muted uppercase">
+                        {detail.browser_progress.state}
+                      </span>
+                    )}
+                  </div>
+                  {detail.browser_progress.current_milestone && (
+                    <div className="text-sam-text-primary">
+                      Current Milestone: <span className="text-muted-blue-300">{detail.browser_progress.current_milestone}</span>
+                    </div>
+                  )}
+                  {detail.browser_progress.safe_url && (
+                    <div className="text-[11px] text-sam-text-muted truncate">
+                      Page: {detail.browser_progress.safe_url}
+                    </div>
+                  )}
+                  {detail.browser_progress.completed_milestones && detail.browser_progress.completed_milestones.length > 0 && (
+                    <div className="text-[11px] text-emerald-300">
+                      Completed: {detail.browser_progress.completed_milestones.join(" -> ")}
+                    </div>
+                  )}
+                  {detail.browser_progress.pending_milestones && detail.browser_progress.pending_milestones.length > 0 && (
+                    <div className="text-[11px] text-sam-text-muted">
+                      Remaining: {detail.browser_progress.pending_milestones.join(" -> ")}
+                    </div>
+                  )}
+                  {detail.browser_progress.paused_reason && (
+                    <div className="text-[11px] text-amber-300">
+                      Paused Reason: {detail.browser_progress.paused_reason}
+                    </div>
+                  )}
+                  {detail.browser_progress.verified_summary && (
+                    <div className="text-[11px] text-emerald-200">
+                      Verified Summary: {detail.browser_progress.verified_summary}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Status-Specific Attention Banners */}
               {detail?.status === "WAITING_FOR_USER" && (
                 <div className="p-3 bg-status-warning-bg border border-status-warning-border rounded text-xs font-mono text-amber-300 flex items-start gap-2">

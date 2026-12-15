@@ -87,11 +87,18 @@ class OutcomeEvaluationService:
             if not r.success or r.get("verification_status") == "FAILED"
         ]
         collected_artifacts: List[Dict[str, Any]] = []
+        verified_urls: List[str] = []
+        total_facts = 0
         for tid in verified:
             step_res = results[tid]
             sdata = step_res.data if isinstance(getattr(step_res, "data", None), dict) else {}
             if isinstance(sdata.get("artifacts"), list):
-                collected_artifacts.extend(a for a in sdata["artifacts"] if isinstance(a, dict))
+                for a in sdata["artifacts"]:
+                    if isinstance(a, dict):
+                        collected_artifacts.append(a)
+                        u = str(a.get("url") or a.get("actual_url") or a.get("source_url") or "").strip()
+                        if u and u not in verified_urls:
+                            verified_urls.append(u)
             elif isinstance(sdata.get("artifact"), dict):
                 collected_artifacts.append(sdata["artifact"])
             elif "buses" in sdata:
@@ -99,6 +106,26 @@ class OutcomeEvaluationService:
                     "artifact_type": "structured_bus_results",
                     "task_id": tid,
                     "data": sdata,
+                })
+            # Propagate browser destination/extraction artifacts cleanly (WP2/WP3)
+            b_url = str(sdata.get("actual_url") or sdata.get("url") or "").strip()
+            if b_url.startswith("http") and not any(
+                isinstance(a, dict) and a.get("url") == b_url and a.get("task_id") == tid
+                for a in collected_artifacts
+            ):
+                facts = list(sdata.get("collected_facts") or [])
+                total_facts += len(facts)
+                if b_url not in verified_urls:
+                    verified_urls.append(b_url)
+                collected_artifacts.append({
+                    "artifact_type": "browser_page",
+                    "task_id": tid,
+                    "url": b_url,
+                    "title": str(sdata.get("title") or ""),
+                    "excerpt": str(sdata.get("excerpt") or "")[:600],
+                    "facts_count": len(facts),
+                    "goal_criteria_verified": bool(sdata.get("goal_criteria_verified", True)),
+                    "verified": True,
                 })
 
         if unknown:
@@ -113,14 +140,41 @@ class OutcomeEvaluationService:
             outcome = FinalTaskOutcome.WAITING_FOR_USER
 
         step_summaries: List[str] = []
+        errors_by_step: Dict[str, Any] = {}
+        primary_error = ""
+        primary_error_type = ""
         if outcome in (FinalTaskOutcome.COMPLETED, FinalTaskOutcome.PARTIALLY_COMPLETED):
             for tid in verified:
                 sres = results[tid]
                 sdata = sres.data if isinstance(getattr(sres, "data", None), dict) else {}
-                msg = str(sdata.get("summary") or getattr(sres, "message", "") or "").strip()
+                msg = str(sdata.get("answer") or sdata.get("summary") or getattr(sres, "message", "") or "").strip()
                 if msg and msg not in step_summaries:
                     step_summaries.append(msg)
-        summary_text = " ".join(step_summaries) if step_summaries else f"Task outcome: {outcome.value}"
+        for tid in failed:
+            fres = results[tid]
+            ferr = str(getattr(fres, "error", None) or getattr(fres, "failure_reason", None) or getattr(fres, "message", None) or "").strip()
+            ferr_type = str(getattr(fres, "error_type", None) or getattr(fres, "error_code", None) or "").strip()
+            if ferr:
+                errors_by_step[tid] = {"error": ferr, "error_type": ferr_type or "ExecutionError"}
+                if not primary_error:
+                    primary_error = ferr
+                    primary_error_type = ferr_type or "ExecutionError"
+        error_details_payload: Optional[Dict[str, Any]] = None
+        if failed or primary_error:
+            error_details_payload = {
+                "failed_steps": list(failed),
+                "primary_error": primary_error or "Task step failed verification or execution.",
+                "error_type": primary_error_type or "ExecutionError",
+                "errors_by_step": errors_by_step,
+            }
+        if step_summaries:
+            summary_text = " ".join(step_summaries)
+        elif outcome == FinalTaskOutcome.FAILED and primary_error:
+            summary_text = f"Task failed: {primary_error}"
+        elif outcome == FinalTaskOutcome.OUTCOME_UNKNOWN:
+            summary_text = primary_error or "Task outcome uncertain; automatic replay prevented."
+        else:
+            summary_text = f"Task outcome: {outcome.value}"
 
         current = store.get_canonical_task(req.task_id)
         now_wall = time.time()
@@ -151,6 +205,15 @@ class OutcomeEvaluationService:
         if sched_mono is not None:
             stage_timings_ms["execution_and_verification_ms"] = round(max(0.0, (now_mono - sched_mono) * 1000.0), 2)
 
+        verif_summary = {
+            "total_steps": len(expected),
+            "verified_steps": len(verified),
+            "failed_steps": len(failed),
+            "verified_urls": verified_urls,
+            "collected_facts_count": total_facts,
+            "verified_artifacts_count": len(collected_artifacts),
+        }
+
         final = FinalTaskResult(
             task_id=req.task_id,
             session_id=req.session_id,
@@ -161,6 +224,8 @@ class OutcomeEvaluationService:
             completed_steps=verified,
             failed_steps=failed,
             verified_artifacts=collected_artifacts,
+            verification_summary=verif_summary,
+            error_details=error_details_payload,
             started_at_utc=started_at_utc,
             completed_at_utc=completed_at_utc,
             duration_seconds=round(total_dur_s, 4),
@@ -247,6 +312,25 @@ class OutcomeEvaluationService:
             }
             sequence = store.persist_lifecycle_event(req.task_id, "PARENT_FINALIZED", payload)
             emit_event("ORCHESTRATOR_TASK_FINALIZED", {**payload, "sequence": sequence})
+            req_source = str((getattr(req, "metadata", None) or {}).get("source") or "").upper().strip()
+            if req_source == "TEXT" and final.outcome.value in ("COMPLETED", "FAILED", "PARTIALLY_COMPLETED", "OUTCOME_UNKNOWN"):
+                try:
+                    from events.user_stream import emit_user_event  # noqa: PLC0415
+                    emit_user_event(
+                        "SAM_RESPONSE",
+                        final.summary or f"Task {final.outcome.value.lower()}",
+                        metadata={
+                            "task_id": req.task_id,
+                            "request_id": payload["correlation_id"],
+                            "session_id": req.session_id,
+                            "outcome": final.outcome.value,
+                            "source": "TEXT",
+                            "error_details": error_details_payload,
+                        },
+                        session_id=req.session_id,
+                    )
+                except Exception:
+                    pass
             with self._timings_lock:
                 self._task_timings.pop(req.task_id, None)
         return final

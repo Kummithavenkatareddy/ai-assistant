@@ -193,6 +193,7 @@ class TaskSummaryItem(BaseModel):
     modification_pending: bool = False
     modification_status: Optional[str] = None
     is_parked_historical: bool = False
+    browser_progress: Optional[Dict[str, Any]] = None
 
 
 class TaskListResponse(BaseModel):
@@ -226,6 +227,7 @@ class TaskDetailResponse(BaseModel):
     pending_modification_id: Optional[str] = None
     plan_history: List[Dict[str, Any]] = Field(default_factory=list)
     modifications: List[Dict[str, Any]] = Field(default_factory=list)
+    browser_progress: Optional[Dict[str, Any]] = None
 
 
 class TaskEventItem(BaseModel):

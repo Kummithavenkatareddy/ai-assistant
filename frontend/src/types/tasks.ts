@@ -15,6 +15,18 @@ export type TaskStatus =
   | "PARTIALLY_COMPLETED"
   | "OUTCOME_UNKNOWN";
 
+export interface BrowserTaskProgress {
+  current_milestone?: string | null;
+  completed_milestones?: string[];
+  pending_milestones?: string[];
+  state?: string | null;
+  paused_reason?: string | null;
+  safe_url?: string | null;
+  verified_actions_count?: number;
+  collected_facts_count?: number;
+  verified_summary?: string | null;
+}
+
 export interface CanonicalTaskItem {
   task_version?: number;
   context_version?: number;
@@ -30,6 +42,7 @@ export interface CanonicalTaskItem {
   modification_pending?: boolean;
   modification_status?: string | null;
   is_parked_historical?: boolean;
+  browser_progress?: BrowserTaskProgress | null;
   task_id: string;
   session_id: string;
   goal: string;

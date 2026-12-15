@@ -559,10 +559,10 @@ Respond ONLY with a valid JSON object in the following format:
             applications = json.dumps(res.get("applications", list(episode.apps_used)))
             project = res.get("project", active_project)
             websites = json.dumps(res.get("websites", list(episode.urls_visited)))
-            topic = res.get("topic", "")
-            importance = int(res.get("importance", 5))
-            emotion = res.get("emotion", "neutral")
-            follow_up = res.get("follow_up", "")
+            topic = str(res.get("topic") or "")
+            importance = int(res.get("importance") or 5)
+            emotion = str(res.get("emotion") or "neutral")
+            follow_up = str(res.get("follow_up") or "")
             
             text_to_embed = f"Summary: {summary}. Topic: {topic}. Project: {project}."
             if res.get("people"):

@@ -314,7 +314,7 @@ def build_runtime(
                 tool_calling_layer = scheduler.tool_calling_layer
                 tool_registry = tool_calling_layer.registry
                 approval_manager.set_tool_defaults_resolver(build_tool_defaults_resolver(tool_registry))
-                main_agent = MainAgent(task_store=task_store, call_runner=agent_runner)
+                main_agent = MainAgent(task_store=task_store, call_runner=agent_runner, approval_manager=approval_manager)
                 planner_agent = existing_orch.get_planner_agent() if getattr(existing_orch, "_planner_agent", None) else PydanticAIPlannerAgent(tool_registry=tool_registry, call_runner=agent_runner)
                 execution_agent = getattr(scheduler, "execution_agent", None) or ExecutionAgent(registry=tool_registry, calling_layer=tool_calling_layer, call_runner=agent_runner)
                 verifier_agent = getattr(scheduler, "verifier_agent", None) or VerifierAgent()
@@ -332,7 +332,7 @@ def build_runtime(
                 )
 
                 # 5. Four Canonical General-Purpose Agents (owned explicitly by runtime)
-                main_agent = MainAgent(task_store=task_store, call_runner=agent_runner)
+                main_agent = MainAgent(task_store=task_store, call_runner=agent_runner, approval_manager=approval_manager)
                 planner_agent = PydanticAIPlannerAgent(tool_registry=tool_registry, call_runner=agent_runner)
                 execution_agent = ExecutionAgent(registry=tool_registry, calling_layer=tool_calling_layer, call_runner=agent_runner)
                 verifier_agent = VerifierAgent()
@@ -414,6 +414,19 @@ def build_runtime(
                 reset_approval_manager(approval_manager)
                 set_tool_registry(tool_registry)
                 set_tool_calling_layer(tool_calling_layer)
+                try:
+                    from capabilities.browser.task_manager import BrowserTaskManager
+                    BrowserTaskManager.get_instance().set_tool_calling_layer(tool_calling_layer)
+                except Exception as _btm_err:
+                    logger.warning(f"[Bootstrap] BrowserTaskManager ToolCallingLayer binding notice: {_btm_err}")
+                try:
+                    from capabilities.browser.drivers.browser_lifecycle import register_browser_scheduler_callbacks
+                    register_browser_scheduler_callbacks(
+                        confirm_fn=getattr(scheduler, "confirm_task", None),
+                        reject_fn=getattr(scheduler, "reject_task", None),
+                    )
+                except Exception as _bl_err:
+                    logger.warning(f"[Bootstrap] Browser scheduler callback wiring notice: {_bl_err}")
                 set_main_agent(main_agent)
                 set_planner_agent(planner_agent)
                 set_execution_agent(execution_agent)

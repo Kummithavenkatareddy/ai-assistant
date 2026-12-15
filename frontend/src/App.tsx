@@ -3,6 +3,10 @@ import { Header } from "./components/common/Header";
 import { MessageList } from "./components/conversation/MessageList";
 import { PromptInput } from "./components/conversation/PromptInput";
 import { ApprovalCard } from "./components/approvals/ApprovalCard";
+import {
+  BrowserInteractionCard,
+  BrowserPendingInteraction,
+} from "./components/approvals/BrowserInteractionCard";
 import { ActivityTimeline } from "./components/timeline/ActivityTimeline";
 import { SystemDiagnostics } from "./components/diagnostics/SystemDiagnostics";
 import { TaskList } from "./components/tasks/TaskList";
@@ -19,7 +23,14 @@ import { reconcileApprovalsOnSupersession } from "./state/approvalState";
 import { useWebSocket } from "./hooks/useWebSocket";
 import { UserEventPayload, WebSocketEventMessage } from "./types/events";
 import { PendingApproval } from "./types/approvals";
-import { fetchPendingApprovals, ensureApiReady, scopeFiles, getFileMetadata } from "./services/api";
+import {
+  fetchPendingApprovals,
+  fetchPendingBrowserInteractions,
+  resolveBrowserInteraction,
+  ensureApiReady,
+  scopeFiles,
+  getFileMetadata,
+} from "./services/api";
 import { openNativeFileDialog } from "./services/tauriBridge";
 import { audioInputManager, AudioInputLifecycleState, AudioInputError } from "./services/audio/AudioInputManager";
 import { audioPlaybackManager, PlaybackState } from "./services/audio/AudioPlaybackManager";
@@ -48,6 +59,7 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<string>("SAM");
   const [events, setEvents] = useState<UserEventPayload[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+  const [browserInteractions, setBrowserInteractions] = useState<BrowserPendingInteraction[]>([]);
   const [isResolving, setIsResolving] = useState<boolean>(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [taskRefreshTrigger, setTaskRefreshTrigger] = useState<number>(0);
@@ -76,11 +88,17 @@ export const App: React.FC = () => {
   const [dockInputText, setDockInputText] = useState<string>("");
   const [dockAttachments, setDockAttachments] = useState<DockAttachment[]>([]);
 
-  // Poll for existing pending approvals on mount
+  // Poll for existing pending approvals & browser interactions on mount
   const checkPendingApprovals = useCallback(async () => {
     try {
-      const pending = await fetchPendingApprovals();
+      const [pending, browserPending] = await Promise.all([
+        fetchPendingApprovals(),
+        fetchPendingBrowserInteractions().catch(() => ({ interactions: [] })),
+      ]);
       setPendingApprovals(pending);
+      if (Array.isArray(browserPending?.interactions)) {
+        setBrowserInteractions(browserPending.interactions);
+      }
     } catch {
       // Backend may be starting
     }
@@ -346,6 +364,49 @@ export const App: React.FC = () => {
       if (Array.isArray(msg.pending_approvals)) {
         setPendingApprovals(msg.pending_approvals);
       }
+      if (Array.isArray(msg.browser_interactions)) {
+        setBrowserInteractions(msg.browser_interactions);
+      }
+      return;
+    }
+
+    if (msg.type === "BROWSER_PROFILE_SELECTION_REQUIRED" || msg.type === "BROWSER_INTERACTION_REQUIRED") {
+      const data = msg.data || msg;
+      const qType = String(
+        data.question_type ||
+          (msg.type === "BROWSER_PROFILE_SELECTION_REQUIRED" ? "PROFILE_SELECTION" : "HUMAN_VERIFICATION")
+      );
+      const item: BrowserPendingInteraction = {
+        interaction_id: String(data.interaction_id || data.task_id || `pi_${Date.now()}`),
+        task_id: String(data.task_id || msg.task_id || ""),
+        question_type: qType,
+        question: String(
+          data.question ||
+            (qType === "PROFILE_SELECTION"
+              ? "Multiple browser profiles exist. Choose an automation profile to continue."
+              : "Complete the required browser action in Chrome, then click Completed & Resume.")
+        ),
+        candidates: Array.isArray(data.candidates) ? data.candidates : [],
+        metadata: {
+          url: data.url,
+          title: data.title,
+          profile_id: data.profile_id,
+          browser_task_id: data.browser_task_id,
+        },
+      };
+      setBrowserInteractions((prev) =>
+        prev.some((b) => b.interaction_id === item.interaction_id) ? prev : [...prev, item]
+      );
+      return;
+    }
+
+    if (msg.type === "BROWSER_INTERACTION_RESOLVED") {
+      const resolvedId = String(msg.interaction_id || msg.task_id || "");
+      setBrowserInteractions((prev) =>
+        prev.filter((b) => b.interaction_id !== resolvedId && b.task_id !== resolvedId)
+      );
+      setIsResolving(false);
+      checkPendingApprovals();
       return;
     }
 
@@ -702,6 +763,29 @@ export const App: React.FC = () => {
     });
   };
 
+  const handleResolveBrowserInteraction = async (payload: {
+    interaction_id: string;
+    task_id: string;
+    profile_id?: string;
+    remember_preference?: boolean;
+    user_response: string;
+  }) => {
+    setIsResolving(true);
+    try {
+      await resolveBrowserInteraction(payload);
+    } catch {
+      sendMessage({
+        type: "RESOLVE_BROWSER_INTERACTION",
+        ...payload,
+      });
+    } finally {
+      setBrowserInteractions((prev) =>
+        prev.filter((b) => b.interaction_id !== payload.interaction_id && b.task_id !== payload.task_id)
+      );
+      setIsResolving(false);
+    }
+  };
+
   // Derive authentic Voice State
   const deriveVoiceState = (): VoiceState => {
     if (status !== "CONNECTED") return "DISCONNECTED";
@@ -768,7 +852,7 @@ export const App: React.FC = () => {
         systemState={systemState}
         activeTab={activeTab}
         setActiveTab={setActiveTab}
-        pendingApprovalsCount={pendingApprovals.length}
+        pendingApprovalsCount={pendingApprovals.length + browserInteractions.length}
       />
 
       {/* Main Tab Views */}
@@ -780,18 +864,26 @@ export const App: React.FC = () => {
 
             {/* FULL-SCREEN CENTRAL ORB STAGE (Never compressed by drawer) */}
             <div className="w-full h-full flex flex-col items-center justify-between relative p-6 overflow-hidden z-10">
-              {/* Prominent Pending Approvals Alert Bar */}
-              {pendingApprovals.length > 0 && (
+              {/* Prominent Pending Approvals & Browser Interactions Alert Bar */}
+              {(pendingApprovals.length > 0 || browserInteractions.length > 0) && (
                 <div className="w-full max-w-2xl p-3 bg-status-warning-bg border border-status-warning-border rounded-xl space-y-2 z-10 shadow-lg">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
                       <ShieldAlert className="w-4 h-4 text-amber-400" />
-                      Action Required: {pendingApprovals.length} Pending Approval
+                      Action Required: {pendingApprovals.length + browserInteractions.length} Pending
                     </span>
                     <span className="text-[10px] font-mono text-amber-300">
                       Authoritative Authorization
                     </span>
                   </div>
+                  {browserInteractions.map((bItem) => (
+                    <BrowserInteractionCard
+                      key={bItem.interaction_id}
+                      interaction={bItem}
+                      onResolve={handleResolveBrowserInteraction}
+                      isResolving={isResolving}
+                    />
+                  ))}
                   {pendingApprovals.map((appr) => (
                     <ApprovalCard
                       key={appr.approval_id}

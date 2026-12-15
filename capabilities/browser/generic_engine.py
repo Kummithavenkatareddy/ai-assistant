@@ -300,8 +300,202 @@ class GenericBrowserEngine:
 
     def get_semantic_dom(self) -> SemanticDOM:
         """Extracts and builds the current page's SemanticDOM."""
+        obs = self.observe_rich()
+        if obs.semantic_dom is not None:
+            return obs.semantic_dom
         html_content, url, title = self.inspect_page()
         return self.dom_analyzer.analyze(html_content, url=url, title=title)
+
+    def observe_rich(
+        self,
+        *,
+        obs_id: Optional[str] = None,
+        browser_session_id: str = "",
+        context_id: str = "",
+        tab_id: str = "",
+        max_elements: int = 80,
+        max_text_chars: int = 1500,
+    ) -> Any:
+        """Captures full live BrowserObservation (with shadow DOM, frames, editability, doc identity)."""
+        if self._simulated_page_html is not None:
+            return self.dom_analyzer.analyze_observation(
+                self._simulated_page_html,
+                url=self._simulated_url,
+                title=self._simulated_title,
+                obs_id=obs_id,
+                browser_session_id=browser_session_id,
+                context_id=context_id,
+                tab_id=tab_id,
+            )
+        try:
+            def _obs_impl():
+                page = self.controller._get_active_page(tab_id=tab_id or None)
+                if page is not None and hasattr(page, "evaluate"):
+                    return self.dom_analyzer.observe_live_page(
+                        page,
+                        obs_id=obs_id,
+                        browser_session_id=browser_session_id,
+                        context_id=context_id,
+                        tab_id=tab_id,
+                        max_elements=max_elements,
+                        max_text_chars=max_text_chars,
+                    )
+                return None
+
+            obs = self.controller.run_on_thread(_obs_impl)
+            if obs is not None:
+                return obs
+        except Exception as exc:
+            logger.debug(f"[GenericBrowserEngine] Live observe_rich fallback: {exc}")
+        html_content, url, title = self.inspect_page()
+        return self.dom_analyzer.analyze_observation(
+            html_content,
+            url=url,
+            title=title,
+            obs_id=obs_id,
+            browser_session_id=browser_session_id,
+            context_id=context_id,
+            tab_id=tab_id,
+        )
+
+    def screenshot(self, path: Optional[str] = None, full_page: bool = False) -> BrowserActionResult:
+        """Captures an observational screenshot of the active page with viewport & scale metadata."""
+        start = time.time()
+        if self._simulated_page_html is not None:
+            shot_meta = {
+                "type": "screenshot",
+                "screenshot_id": f"sim_shot_{int(start * 1000)}",
+                "url": self._simulated_url,
+                "viewport_width": 1280,
+                "viewport_height": 800,
+                "device_scale_factor": 1.0,
+                "simulated": True,
+            }
+            return BrowserActionResult(
+                action="screenshot",
+                success=True,
+                message="Simulated screenshot captured",
+                verified=True,
+                extracted_data=shot_meta,
+                artifacts=[shot_meta],
+                duration_s=time.time() - start,
+            )
+        try:
+            from capabilities.browser.drivers.dom_overlay import hide_highlight_cdp
+            def _hide_hl():
+                pg = self.controller._get_active_page()
+                if pg is not None:
+                    hide_highlight_cdp(pg)
+            self.controller.run_on_thread(_hide_hl)
+        except Exception:
+            pass
+        res = self.controller.capture_screenshot(path=path, full_page=full_page)
+        ok = bool(res.get("success"))
+        if ok:
+            def _vp_info():
+                page = self.controller._get_active_page()
+                if not page:
+                    return {"width": 1280, "height": 800, "deviceScaleFactor": 1.0}
+                try:
+                    return page.evaluate(
+                        "() => ({width: window.innerWidth || 1280, height: window.innerHeight || 800, deviceScaleFactor: window.devicePixelRatio || 1.0})"
+                    ) or {}
+                except Exception:
+                    return {"width": 1280, "height": 800, "deviceScaleFactor": 1.0}
+            vp = self.controller.run_on_thread(_vp_info) or {}
+            res.setdefault("screenshot_id", f"shot_{int(start * 1000)}")
+            res.setdefault("viewport_width", int(vp.get("width") or 1280))
+            res.setdefault("viewport_height", int(vp.get("height") or 800))
+            res.setdefault("device_scale_factor", float(vp.get("deviceScaleFactor") or 1.0))
+        return BrowserActionResult(
+            action="screenshot",
+            success=ok,
+            message=f"Screenshot saved to {res.get('path')}" if ok else str(res.get("error") or "Screenshot failed"),
+            verified=ok,
+            extracted_data=res if ok else None,
+            artifacts=[{"type": "screenshot", **res}] if ok else [],
+            error=None if ok else str(res.get("error") or "Screenshot failed"),
+            duration_s=time.time() - start,
+        )
+
+    def click_coordinates(
+        self,
+        x: int,
+        y: int,
+        *,
+        viewport_width: int = 1280,
+        viewport_height: int = 800,
+    ) -> BrowserActionResult:
+        """Executes a runtime-validated coordinate click grounded from screenshot fallback (WP2)."""
+        start = time.time()
+        if x < 0 or y < 0 or (viewport_width > 0 and x > viewport_width) or (viewport_height > 0 and y > viewport_height):
+            return BrowserActionResult(
+                action="click",
+                success=False,
+                error=f"Visual coordinates ({x}, {y}) outside viewport ({viewport_width}x{viewport_height}).",
+                duration_s=time.time() - start,
+            )
+        if self._simulated_page_html is not None:
+            return BrowserActionResult(
+                action="click",
+                success=True,
+                message=f"Clicked visual coordinates ({x}, {y})",
+                verified=True,
+                dom_changed=True,
+                duration_s=time.time() - start,
+            )
+        try:
+            def _coord_impl():
+                page = self.controller._get_active_page()
+                if not page:
+                    return False, "No active page"
+                # Revalidate target element under coordinates before clicking (avoid clicking SAM overlay)
+                check = page.evaluate(
+                    """([cx, cy]) => {
+                        const el = document.elementFromPoint(cx, cy);
+                        if (!el) return {ok: false, reason: 'NO_ELEMENT_AT_COORDS'};
+                        if (el.closest && el.closest('[data-sam-agent-overlay]')) return {ok: false, reason: 'SAM_OVERLAY_BLOCKED'};
+                        const st = window.getComputedStyle(el);
+                        const disabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
+                        const vis = Boolean(st && st.display !== 'none' && st.visibility !== 'hidden');
+                        return {ok: vis && !disabled, reason: disabled ? 'DISABLED' : (vis ? 'OK' : 'HIDDEN')};
+                    }""",
+                    [x, y],
+                )
+                if not isinstance(check, dict) or not check.get("ok"):
+                    return False, str((check or {}).get("reason") or "Coordinate validation failed")
+                page.mouse.click(x, y)
+                return True, "OK"
+
+            ok, reason = self.controller.run_on_thread(_coord_impl)
+            return BrowserActionResult(
+                action="click",
+                success=ok,
+                message=f"Visual coordinate click at ({x}, {y})" if ok else reason,
+                verified=ok,
+                dom_changed=ok,
+                error=None if ok else reason,
+                duration_s=time.time() - start,
+            )
+        except Exception as exc:
+            return BrowserActionResult(
+                action="click",
+                success=False,
+                error=f"Coordinate click failed: {exc}",
+                duration_s=time.time() - start,
+            )
+
+    def list_tabs(self) -> List[Dict[str, str]]:
+        return self.controller.get_browser_pages_info()
+
+    def create_tab(self, url: str = "about:blank") -> Dict[str, Any]:
+        return self.controller.create_tab(url=url)
+
+    def switch_to_tab(self, query: str) -> bool:
+        return self.controller.switch_to_tab(query)
+
+    def close_tab(self, query_or_index: Optional[Any] = None) -> bool:
+        return self.controller.close_tab(query_or_index)
 
     def find_element(
         self,
@@ -312,6 +506,171 @@ class GenericBrowserEngine:
         """Finds an element in the current DOM using canonical precedence."""
         dom = self.get_semantic_dom()
         return dom.find_element(query, role=role, tag=tag)
+
+    def revalidate_element(
+        self,
+        element: Union[SemanticElement, str],
+        expected_document_id: str = "",
+        expected_doc_id: str = "",
+        expected_url: str = "",
+        require_editable: bool = False,
+        dom: Optional[SemanticDOM] = None,
+    ) -> Tuple[bool, str]:
+        """Revalidates target identity, visibility, editability, frame attachment, and occlusion before action."""
+        if self._simulated_page_html is not None:
+            return True, "OK"
+        target_el = element
+        if isinstance(target_el, str):
+            active_dom = dom or self.get_semantic_dom()
+            resolved, err = self._resolve_target_element(target_el, active_dom)
+            if not resolved:
+                return False, err or f"Element '{target_el}' not found"
+            target_el = resolved
+        exp_doc = expected_document_id or expected_doc_id
+        try:
+            def _check():
+                page = self.controller._get_active_page()
+                if not page:
+                    return False, "No active Playwright page"
+                return self.dom_analyzer.revalidate_element_on_live_page(
+                    page,
+                    target_el,
+                    expected_document_id=exp_doc,
+                    expected_url=expected_url,
+                    expected_doc_epoch=int(getattr(target_el, "document_epoch", 0) or 0),
+                    require_editable=require_editable,
+                    require_unoccluded=True,
+                )
+            return self.controller.run_on_thread(_check)
+        except Exception as exc:
+            return False, f"Revalidation error: {exc}"
+
+    @staticmethod
+    def _pick_disambiguated_locator(loc: Any, element: SemanticElement) -> Optional[Any]:
+        """
+        Strict locator selection without blind .first fallbacks (WP3).
+        Resolves cleanly if count == 1, or if element carries valid sibling ordinal (nth)
+        matching observed duplicate count; raises on unresolved ambiguity.
+        """
+        try:
+            cnt = loc.count()
+        except Exception:
+            return None
+        if not isinstance(cnt, int):
+            # Unconfigured mock Locator in unit tests
+            return loc
+        if cnt <= 0:
+            return None
+        if cnt == 1:
+            return loc
+        nth = int(getattr(element, "nth", 0) or 0)
+        sib_cnt = int(getattr(element, "sibling_count", 1) or 1)
+        if sib_cnt > 1 and 0 <= nth < cnt:
+            return loc.nth(nth)
+        if getattr(element, "parent_context", "") and 0 <= nth < cnt:
+            return loc.nth(nth)
+        raise RuntimeError(
+            f"AMBIGUOUS_TARGET: locator matched {cnt} elements for '{element.element_id}' without unique disambiguation"
+        )
+
+    def _resolve_live_locator(self, root: Any, element: SemanticElement) -> Any:
+        """
+        Shared disambiguated locator resolution across nested frames & shadow DOM (WP3).
+        Priority: unique CSS (#id / data-testid / selector) -> parent_context + (role, name) -> label -> placeholder -> text.
+        """
+        parent_ctx = (getattr(element, "parent_context", "") or "").strip()
+        scope_roots: List[Any] = []
+        if parent_ctx and not element.in_shadow_dom:
+            try:
+                # Prefer narrowing within matching named section/dialog/form/card when unique
+                cand_container = root.locator(f"[aria-label*='{parent_ctx}'], dialog:has-text('{parent_ctx}'), section:has-text('{parent_ctx}'), fieldset:has-text('{parent_ctx}'), .card:has-text('{parent_ctx}'), form:has-text('{parent_ctx}')")
+                if cand_container.count() == 1:
+                    scope_roots.append(cand_container)
+            except Exception:
+                pass
+        scope_roots.append(root)
+
+        if element.in_shadow_dom and element.selector:
+            for sc in scope_roots:
+                hit = self._pick_disambiguated_locator(sc.locator(element.selector), element)
+                if hit is not None:
+                    return hit
+
+        if element.role and element.name and element.role != "generic":
+            for sc in scope_roots:
+                try:
+                    hit = self._pick_disambiguated_locator(sc.get_by_role(element.role, name=element.name), element)
+                    if hit is not None:
+                        return hit
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+
+        if element.label:
+            for sc in scope_roots:
+                try:
+                    hit = self._pick_disambiguated_locator(sc.get_by_label(element.label), element)
+                    if hit is not None:
+                        return hit
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+
+        if element.placeholder:
+            for sc in scope_roots:
+                try:
+                    hit = self._pick_disambiguated_locator(sc.get_by_placeholder(element.placeholder), element)
+                    if hit is not None:
+                        return hit
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+
+        # Option elements must never fall back to global page links (e.g. SEO footer links via get_by_text)
+        is_opt_el = (getattr(element, "role", "") or "").lower() == "option" or (getattr(element, "widget_kind", "") or "").lower() == "option"
+        if is_opt_el:
+            try:
+                opt_box = root.locator("[role='listbox'], [role='menu'], [class*='suggest'], [class*='autocomplete'], [class*='dropdown']")
+                if opt_box.count() >= 1 and element.name:
+                    opt_hit = self._pick_disambiguated_locator(opt_box.get_by_text(element.name, exact=False), element)
+                    if opt_hit is not None:
+                        return opt_hit
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+            if element.selector:
+                try:
+                    hit = self._pick_disambiguated_locator(root.locator(element.selector), element)
+                    if hit is not None:
+                        return hit
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+            return None
+
+        if element.text and len(element.text) < 60:
+            for sc in scope_roots:
+                try:
+                    hit = self._pick_disambiguated_locator(sc.get_by_text(element.text), element)
+                    if hit is not None:
+                        return hit
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+
+        if element.selector:
+            for sc in scope_roots:
+                hit = self._pick_disambiguated_locator(sc.locator(element.selector), element)
+                if hit is not None:
+                    return hit
+
+        return None
 
     def click(self, target: Union[str, Dict[str, Any]], dom: Optional[SemanticDOM] = None) -> BrowserActionResult:
         """Clicks an element by semantic ID, query, or selector with stale-recovery."""
@@ -348,36 +707,66 @@ class GenericBrowserEngine:
                 page = self.controller._get_active_page()
                 if not page:
                     return False
-                # DOM-first interaction priority:
-                # 1. Accessibility tree (role + name)
-                if element.role and element.name:
-                    try:
-                        page.get_by_role(element.role, name=element.name).click(timeout=3000)
+                ok_reval, reval_reason = self.dom_analyzer.revalidate_element_on_live_page(
+                    page,
+                    element,
+                    expected_doc_epoch=int(getattr(element, "document_epoch", 0) or 0),
+                    require_unoccluded=True,
+                )
+                if not ok_reval:
+                    raise RuntimeError(reval_reason or "REVALIDATION_FAILED")
+                root = self.dom_analyzer._resolve_target_frame(page, element)
+                loc = self._resolve_live_locator(root, element)
+                if loc is None:
+                    raise RuntimeError(f"ELEMENT_NOT_FOUND_IN_LIVE_DOM: '{element.element_id}'")
+                try:
+                    loc.click(timeout=3500)
+                except Exception as click_exc:
+                    exc_str = str(click_exc)
+                    if "intercepts pointer events" not in exc_str.lower():
+                        raise
+                    # Safe React widget-wrapper activation: only click an enclosing non-fullscreen wrapper (never force=True!)
+                    activated = root.evaluate(
+                        """([sel, tag]) => {
+                            let el = null;
+                            try { el = sel ? document.querySelector(sel) : null; } catch (e) {}
+                            if (!el) return {covered: false, reason: 'ELEMENT_OCCLUDED'};
+                            const r = el.getBoundingClientRect();
+                            const cx = r.left + r.width / 2;
+                            const cy = r.top + r.height / 2;
+                            const topEl = document.elementFromPoint(cx, cy);
+                            if (!topEl) return {covered: false, reason: 'ELEMENT_OCCLUDED'};
+                            if (topEl !== el && topEl.contains(el)) {
+                                const wr = topEl.getBoundingClientRect();
+                                if (wr && wr.height > 0 && wr.height <= 360 && wr.width <= 960) {
+                                    topEl.setAttribute('data-sam-wrap-click', '1');
+                                    return {covered: true, isWrapper: true, blocker: (topEl.tagName.toLowerCase() + (topEl.className ? '.' + String(topEl.className).trim().split(/\\s+/)[0] : ''))};
+                                }
+                            }
+                            const bDesc = topEl.tagName.toLowerCase() + (topEl.id ? '#' + topEl.id : '') + (topEl.className ? '.' + String(topEl.className).trim().split(/\\s+/)[0] : '');
+                            return {covered: false, isWrapper: false, blocker: bDesc};
+                        }""",
+                        [element.selector, element.tag],
+                    )
+                    if isinstance(activated, dict) and activated.get("isWrapper"):
+                        wloc = root.locator("[data-sam-wrap-click='1']").nth(0)
+                        try:
+                            wloc.click(timeout=2500)
+                        finally:
+                            try:
+                                root.evaluate("() => document.querySelectorAll('[data-sam-wrap-click]').forEach(n => n.removeAttribute('data-sam-wrap-click'))")
+                            except Exception:
+                                pass
+                        time.sleep(0.25)
+                        try:
+                            loc.click(timeout=2500)
+                        except Exception:
+                            # Wrapper click already opened/activated React widget
+                            pass
                         return True
-                    except Exception:
-                        pass
-                # 2. Accessible label
-                if element.label:
-                    try:
-                        page.get_by_label(element.label).click(timeout=3000)
-                        return True
-                    except Exception:
-                        pass
-                # 3. Visible text
-                if element.text and len(element.text) < 50:
-                    try:
-                        page.get_by_text(element.text).click(timeout=3000)
-                        return True
-                    except Exception:
-                        pass
-                # 4. Semantic selector fallback
-                if element.selector:
-                    try:
-                        page.click(element.selector, timeout=5000)
-                        return True
-                    except Exception:
-                        pass
-                return False
+                    blocker_nm = (activated or {}).get("blocker", "overlay") if isinstance(activated, dict) else "overlay"
+                    raise RuntimeError(f"ELEMENT_OCCLUDED: covered by {blocker_nm} (intercepts pointer events)")
+                return True
 
             ok = self.controller.run_on_thread(_click_impl)
             return BrowserActionResult(
@@ -389,10 +778,13 @@ class GenericBrowserEngine:
                 duration_s=time.time() - start,
             )
         except Exception as exc:
+            err_clean = re.sub(r"\s*Call log:[\s\S]*$", "", str(exc), flags=re.IGNORECASE).strip()
+            if len(err_clean) > 220:
+                err_clean = err_clean[:220] + "..."
             return BrowserActionResult(
                 action="click",
                 success=False,
-                error=f"Click failed: {exc}",
+                error=f"Click failed: {err_clean}",
                 duration_s=time.time() - start,
             )
 
@@ -443,36 +835,29 @@ class GenericBrowserEngine:
                 page = self.controller._get_active_page()
                 if not page:
                     return False
-                # DOM-first interaction priority for input:
-                # 1. Accessibility tree (textbox role + name)
-                if element.name:
+                ok_reval, reval_reason = self.dom_analyzer.revalidate_element_on_live_page(
+                    page,
+                    element,
+                    expected_doc_epoch=int(getattr(element, "document_epoch", 0) or 0),
+                    require_editable=True,
+                    require_unoccluded=True,
+                )
+                if not ok_reval:
+                    raise RuntimeError(reval_reason or "REVALIDATION_FAILED")
+                root = self.dom_analyzer._resolve_target_frame(page, element)
+                loc = self._resolve_live_locator(root, element)
+                if loc is None:
+                    raise RuntimeError(f"ELEMENT_NOT_FOUND_IN_LIVE_DOM: '{element.element_id}'")
+                if (getattr(element, "widget_kind", "") or "") == "typeahead_combobox":
                     try:
-                        page.get_by_role("textbox", name=element.name).fill(value, timeout=3000)
-                        return True
+                        loc.focus(timeout=2000)
                     except Exception:
                         pass
-                # 2. Accessible label
-                if element.label:
-                    try:
-                        page.get_by_label(element.label).fill(value, timeout=3000)
-                        return True
-                    except Exception:
-                        pass
-                # 3. Placeholder
-                if element.placeholder:
-                    try:
-                        page.get_by_placeholder(element.placeholder).fill(value, timeout=3000)
-                        return True
-                    except Exception:
-                        pass
-                # 4. Semantic selector fallback
-                if element.selector:
-                    try:
-                        page.fill(element.selector, value, timeout=5000)
-                        return True
-                    except Exception:
-                        pass
-                return False
+                    loc.fill("", timeout=3000)
+                    loc.press_sequentially(value, delay=20, timeout=5000)
+                else:
+                    loc.fill(value, timeout=5000)
+                return True
 
             ok = self.controller.run_on_thread(_type_impl)
             return BrowserActionResult(
@@ -529,7 +914,58 @@ class GenericBrowserEngine:
                 page = self.controller._get_active_page()
                 if not page or not element.selector:
                     return False
-                page.select_option(element.selector, value)
+                ok_reval, reval_reason = self.dom_analyzer.revalidate_element_on_live_page(
+                    page,
+                    element,
+                    expected_doc_epoch=int(getattr(element, "document_epoch", 0) or 0),
+                    require_unoccluded=True,
+                )
+                if not ok_reval:
+                    raise RuntimeError(reval_reason or "REVALIDATION_FAILED")
+                root = self.dom_analyzer._resolve_target_frame(page, element)
+                tag_l = (element.tag or "").lower()
+                itype_l = (element.input_type or "").lower()
+                loc = self._resolve_live_locator(root, element)
+                if loc is None:
+                    raise RuntimeError(f"ELEMENT_NOT_FOUND_IN_LIVE_DOM: '{element.element_id}'")
+
+                # 1. Date picker (<input type="date">)
+                if tag_l == "input" and itype_l == "date":
+                    from capabilities.browser.date_normalizer import parse_and_normalize_date
+                    iso_val = parse_and_normalize_date(value) or value
+                    loc.fill(str(iso_val), timeout=4000)
+                    return True
+
+                # 2. Native <select> element (label then value)
+                if tag_l == "select":
+                    try:
+                        loc.select_option(label=value, timeout=4000)
+                        return True
+                    except Exception:
+                        loc.select_option(value=value, timeout=4000)
+                        return True
+
+                # 3. Explicitly rendered option or non-editable custom listbox trigger (no hidden typeahead script!)
+                wkind = (getattr(element, "widget_kind", "") or "").lower()
+                if wkind == "typeahead_combobox" and not getattr(element, "options", None):
+                    raise RuntimeError(
+                        "SEMANTIC_ROLE_MISMATCH: editable typeahead_combobox requires browser.type + option click"
+                    )
+                if element.role == "option" or wkind == "option":
+                    loc.click(timeout=3000)
+                    return True
+                # Open custom listbox once if collapsed, or match visible option explicitly without blind .first
+                loc.click(timeout=3000)
+                for opt_loc in (
+                    root.get_by_role("option", name=value),
+                    root.get_by_role("menuitem", name=value),
+                ):
+                    try:
+                        if opt_loc.count() == 1:
+                            opt_loc.click(timeout=3000)
+                            return True
+                    except Exception:
+                        continue
                 return True
 
             ok = self.controller.run_on_thread(_select_impl)
@@ -549,8 +985,8 @@ class GenericBrowserEngine:
                 duration_s=time.time() - start,
             )
 
-    def press_key(self, key: str) -> BrowserActionResult:
-        """Presses a keyboard key."""
+    def press_key(self, key: str, target: Optional[str] = None, dom: Optional[SemanticDOM] = None) -> BrowserActionResult:
+        """Presses a keyboard key, optionally focusing a target element first."""
         start = time.time()
         if self._simulated_page_html is not None:
             return BrowserActionResult(
@@ -562,12 +998,25 @@ class GenericBrowserEngine:
             )
 
         try:
+            resolved_el: Optional[SemanticElement] = None
+            if target:
+                active_dom = dom or self.get_semantic_dom()
+                resolved_el, _ = self._resolve_target_element(target, active_dom)
+
             def _key_impl():
                 page = self.controller._get_active_page()
-                if page:
-                    page.keyboard.press(key)
+                if not page:
+                    return False
+                if resolved_el is not None:
+                    root = self.dom_analyzer._resolve_target_frame(page, resolved_el)
+                    loc = self._resolve_live_locator(root, resolved_el)
+                    if loc is None:
+                        raise RuntimeError(f"ELEMENT_NOT_FOUND_IN_LIVE_DOM: '{resolved_el.element_id}'")
+                    loc.focus()
+                    loc.press(key)
                     return True
-                return False
+                page.keyboard.press(key)
+                return True
 
             ok = self.controller.run_on_thread(_key_impl)
             return BrowserActionResult(

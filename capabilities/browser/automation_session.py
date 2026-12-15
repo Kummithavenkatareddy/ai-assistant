@@ -50,6 +50,9 @@ class BrowserAutomationSession:
         self._browser = browser
         self.profile_id = profile_id or "Default"
         self.context_id = context_id or f"ctx_{uuid.uuid4().hex[:8]}"
+        self.cdp_endpoint: str = ""
+        self.browser_instance_id: Optional[str] = None
+        self.sam_owned_process: bool = False
 
         # Owned pages/tabs mapped strictly by tab_id
         # tab_id -> Playwright Page or mock page handle
@@ -222,8 +225,13 @@ class BrowserAutomationSession:
             if set_active or self.active_tab_id is None:
                 self.set_active_page(pid)
 
-            # Auto-hook popup listener if supported by Playwright Page
+            # Auto-hook popup, dialog, and filechooser listeners if supported by Playwright Page
             if hasattr(page, "on"):
+                try:
+                    from capabilities.browser.drivers.controller import attach_page_safety_listeners
+                    attach_page_safety_listeners(page)
+                except Exception:
+                    pass
                 try:
                     def _on_popup(popup_page: Any) -> None:
                         new_id = f"popup_{uuid.uuid4().hex[:8]}"
@@ -475,6 +483,47 @@ class BrowserAutomationSessionRegistry:
             if session:
                 self._task_sessions.pop(session.task_id, None)
                 session.close()
+
+    def release_task_session(self, task_id: str, *, set_released_mode: bool = True) -> None:
+        """
+        Releases a finished or failed task's transient session registration and clears
+        its DOM overlay while keeping the healthy managed browser process (and at least
+        one live tab) alive for reuse and leaving unrelated user tabs untouched.
+        """
+        if not task_id:
+            return
+        with self._lock:
+            sid = self._task_sessions.pop(task_id, None)
+            if not sid:
+                return
+            session = self._sessions.pop(sid, None)
+            if session is None:
+                return
+            with session._lock:
+                if set_released_mode:
+                    session.set_interaction_mode(PageInteractionMode.RELEASED)
+                session._schedule_overlay_remove()
+                # Close extra task-owned popups/secondary blank tabs only if browser keeps another live page
+                ctx = session.browser_context or session.context
+                ctx_pages_count = 0
+                try:
+                    if ctx is not None and hasattr(ctx, "pages"):
+                        ctx_pages_count = len(list(ctx.pages or []))
+                except Exception:
+                    ctx_pages_count = 0
+                for pid, page in list(session._owned_pages.items()):
+                    if ctx_pages_count > 1 and page is not None and hasattr(page, "close"):
+                        try:
+                            if pid.startswith("popup_") or getattr(page, "url", "") == "about:blank":
+                                page.close()
+                                ctx_pages_count = max(1, ctx_pages_count - 1)
+                        except Exception:
+                            pass
+                session._owned_pages.clear()
+                session._page_metadata.clear()
+                session.active_tab_id = None
+                session.browser_session_state = BrowserSessionState.READY
+                logger.info(f"[BROWSER_SESSION] Released transient session_id={session.session_id} for task_id={task_id}")
 
     def reset(self) -> None:
         with self._lock:

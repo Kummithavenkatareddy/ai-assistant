@@ -188,6 +188,24 @@ class PlanValidator:
                         f"Task '{task.task_id}' references non-existent dependency: '{dep_id}'"
                     )
 
+        # Step 2b: Semantic Goal-Coverage Validation for Web Research / Extraction Goals
+        # Bare navigation-only plans (browser.open) cannot satisfy multi-step extraction/research/filter goals.
+        try:
+            from capabilities.browser.url_normalizer import browser_goal_requires_extraction
+            if browser_goal_requires_extraction(plan.goal):
+                step_tools = [str(t.tool_name or "").strip().lower() for t in plan.tasks if t.tool_name]
+                nav_only_tools = {"browser.open", "browser.navigate"}
+                has_non_nav_browser = any(tn not in nav_only_tools for tn in step_tools)
+                if step_tools and not has_non_nav_browser:
+                    raise PlanValidationError(
+                        f"Plan for extraction/research goal omits required extraction or autonomous execution steps "
+                        f"(proposed navigation-only tools: {step_tools})."
+                    )
+        except PlanValidationError:
+            raise
+        except Exception:
+            pass
+
         # Step 3: Graph Construction & Cycle Detection via TaskGraph
         graph = TaskGraph(graph_id=plan.plan_id, session_id=plan.session_id)
 

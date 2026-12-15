@@ -73,6 +73,18 @@ class BrowserTimeouts:
     overall_goal_s: float = 180.0
 
 
+class FieldLifecycleState(str, Enum):
+    """Explicit semantic interaction lifecycle state for dynamic form/widget controls."""
+    DISCOVERED = "DISCOVERED"
+    ACTIVATED = "ACTIVATED"
+    TEXT_ENTERED_UNCOMMITTED = "TEXT_ENTERED_UNCOMMITTED"
+    PENDING_SUGGESTIONS = "PENDING_SUGGESTIONS"
+    OPTIONS_AVAILABLE = "OPTIONS_AVAILABLE"
+    SELECTED_AWAITING_VERIFICATION = "SELECTED_AWAITING_VERIFICATION"
+    VERIFIED_COMMITTED = "VERIFIED_COMMITTED"
+    INVALIDATED = "INVALIDATED"
+
+
 @dataclass
 class SemanticElement:
     """
@@ -92,12 +104,33 @@ class SemanticElement:
     selected: bool = False
     checked: bool = False
     visible: bool = True
+    editable: bool = False
     href: Optional[str] = None
     selector: str = ""
     attributes: Dict[str, str] = field(default_factory=dict)
     is_sensitive: bool = False
     locator_metadata: Dict[str, Any] = field(default_factory=dict)
     parent_context: str = ""
+    form_id: str = ""
+    frame_id: str = "main"
+    frame_url: str = ""
+    in_shadow_dom: bool = False
+    document_id: str = ""
+    observation_id: str = ""
+    widget_kind: str = ""  # native_select | typeahead_combobox | custom_listbox | date_input | custom_calendar | textbox | checkbox | radio | button | link | option
+    options: List[str] = field(default_factory=list)
+    aria_expanded: Optional[bool] = None
+    aria_controls: str = ""
+    aria_owns: str = ""
+    aria_haspopup: str = ""
+    aria_autocomplete: str = ""
+    portal_owner_id: str = ""
+    nth: int = 0
+    sibling_count: int = 1
+    frame_path: List[str] = field(default_factory=list)
+    document_epoch: int = 0
+    is_new: bool = False
+    bbox: Optional[Dict[str, float]] = None
     semantic_hints: List[str] = field(default_factory=list)
     _accessible_name: str = ""
 
@@ -283,6 +316,10 @@ class BrowserAction:
     condition: Optional[str] = None
     timeout_s: float = 10.0
     extract_target: Optional[str] = None
+    observation_id: Optional[str] = None
+    document_id: Optional[str] = None
+    tab_id: Optional[str] = None
+    browser_session_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -294,6 +331,10 @@ class BrowserAction:
             "condition": self.condition,
             "timeout_s": self.timeout_s,
             "extract_target": self.extract_target,
+            "observation_id": self.observation_id,
+            "document_id": self.document_id,
+            "tab_id": self.tab_id,
+            "browser_session_id": self.browser_session_id,
         }
 
     @classmethod
@@ -313,6 +354,10 @@ class BrowserAction:
             condition=data.get("condition"),
             timeout_s=float(data.get("timeout_s", 10.0)),
             extract_target=data.get("extract_target"),
+            observation_id=data.get("observation_id"),
+            document_id=data.get("document_id"),
+            tab_id=data.get("tab_id"),
+            browser_session_id=data.get("browser_session_id"),
         )
 
 
@@ -489,6 +534,7 @@ VALID_BROWSER_STATE_TRANSITIONS: Dict[BrowserTaskStateEnum, set[BrowserTaskState
     BrowserTaskStateEnum.CHECKPOINT: {
         BrowserTaskStateEnum.OBSERVING,
         BrowserTaskStateEnum.WAITING_FOR_USER,
+        BrowserTaskStateEnum.BLOCKED,
         BrowserTaskStateEnum.SUCCEEDED,
         BrowserTaskStateEnum.FAILED,
         BrowserTaskStateEnum.CANCELLED,
@@ -541,6 +587,10 @@ class BrowserObservation:
     Avoids passing raw DOM nodes into reasoning contexts.
     """
     observation_id: str = ""
+    browser_session_id: str = ""
+    context_id: str = ""
+    tab_id: str = ""
+    document_id: str = ""
     url: str = ""
     title: str = ""
     page_identity: str = ""
@@ -548,12 +598,21 @@ class BrowserObservation:
     visible_text_summary: str = ""
     interactive_elements: List[SemanticElement] = field(default_factory=list)
     forms: List[Dict[str, Any]] = field(default_factory=list)
+    frames: List[Dict[str, Any]] = field(default_factory=list)
     selected_values: Dict[str, Any] = field(default_factory=dict)
     dialogs: List[Dict[str, Any]] = field(default_factory=list)
+    popup_tabs: List[Dict[str, Any]] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
     loading_state: str = "idle"  # idle, loading, interactive, complete
     navigation_state: str = "stable"
+    shadow_dom_elements_count: int = 0
+    truncated_elements_count: int = 0
+    untrusted_content_notice: str = "UNTRUSTED_WEBPAGE_DATA"
     fingerprint: str = ""
+    document_epoch: int = 0
+    aria_snapshot_yaml: str = ""
+    hierarchical_outline: str = ""
+    new_element_ids: List[str] = field(default_factory=list)
     timestamp: float = field(default_factory=time.time)
     semantic_dom: Optional[SemanticDOM] = None
 
@@ -569,6 +628,10 @@ class BrowserObservation:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "observation_id": self.observation_id,
+            "browser_session_id": self.browser_session_id,
+            "context_id": self.context_id,
+            "tab_id": self.tab_id,
+            "document_id": self.document_id,
             "url": self.url,
             "title": self.title,
             "page_identity": self.page_identity,
@@ -576,12 +639,21 @@ class BrowserObservation:
             "visible_text_summary": self.visible_text_summary,
             "interactive_elements": [el.to_dict() for el in self.interactive_elements],
             "forms": self.forms,
+            "frames": self.frames,
             "selected_values": self.selected_values,
             "dialogs": self.dialogs,
+            "popup_tabs": self.popup_tabs,
             "errors": self.errors,
             "loading_state": self.loading_state,
             "navigation_state": self.navigation_state,
+            "shadow_dom_elements_count": self.shadow_dom_elements_count,
+            "truncated_elements_count": self.truncated_elements_count,
+            "untrusted_content_notice": self.untrusted_content_notice,
             "fingerprint": self.fingerprint,
+            "document_epoch": self.document_epoch,
+            "aria_snapshot_yaml": self.aria_snapshot_yaml,
+            "hierarchical_outline": self.hierarchical_outline,
+            "new_element_ids": list(self.new_element_ids),
             "timestamp": self.timestamp,
         }
 
@@ -600,7 +672,19 @@ class BrowserGoal:
     query: Optional[str] = None
     url: Optional[str] = None
     variables: Dict[str, Any] = field(default_factory=dict)
+    constraints: Dict[str, Any] = field(default_factory=dict)
     milestones: List[str] = field(default_factory=list)
+    success_criteria: List[str] = field(default_factory=list)
+    required_capabilities: List[str] = field(default_factory=list)
+    # Phase 16R-E1: persistent verification debt, runtime document epoch & per-milestone no-progress tracking
+    verification_debt: List[Dict[str, Any]] = field(default_factory=list)
+    document_epoch: int = 0
+    milestone_no_progress: Dict[str, int] = field(default_factory=dict)
+    # Phase 16R-E2R: Per-field semantic interaction lifecycle & active-field identity
+    field_states: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    active_field_slot: str = ""
+    active_field_id: str = ""
+    budgets: Optional[Dict[str, Any]] = None
     raw_text: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
@@ -622,6 +706,12 @@ class BrowserDecision:
     confidence: float = 1.0
     parameters: Dict[str, Any] = field(default_factory=dict)
     action: Optional[BrowserAction] = None
+    observation_id: str = ""
+    expected_postcondition: str = ""
+    milestone: str = ""
+    arguments: Dict[str, Any] = field(default_factory=dict)
+    requires_visual_fallback: bool = False
+    visual_target_bbox: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         if isinstance(self.parameters.get("actions"), list) or isinstance(getattr(self, "actions", None), list):
@@ -631,6 +721,7 @@ class BrowserDecision:
                 action=self.action_type,
                 target=self.target_id,
                 value=self.value,
+                observation_id=self.observation_id or None,
             )
         elif self.action is not None:
             self.action_type = self.action.action
@@ -638,6 +729,8 @@ class BrowserDecision:
                 self.target_id = str(self.action.target) if self.action.target is not None else None
             if self.value is None:
                 self.value = self.action.value
+            if not self.observation_id and getattr(self.action, "observation_id", None):
+                self.observation_id = str(self.action.observation_id)
 
     def to_dict(self) -> Dict[str, Any]:
         d = {
@@ -648,6 +741,12 @@ class BrowserDecision:
             "reason": self.reason,
             "confidence": self.confidence,
             "parameters": self.parameters,
+            "observation_id": self.observation_id,
+            "expected_postcondition": self.expected_postcondition,
+            "milestone": self.milestone,
+            "arguments": self.arguments,
+            "requires_visual_fallback": self.requires_visual_fallback,
+            "visual_target_bbox": self.visual_target_bbox,
         }
         if self.action:
             d["action"] = self.action.to_dict()
@@ -731,6 +830,36 @@ class BrowserTaskContext:
     destination_verification: Optional[Dict[str, Any]] = None
     platform_discovery: Optional[Dict[str, Any]] = None
     observation_fingerprint: str = ""
+    # WP5/WP6 rolling-horizon & persistent context fields
+    verified_completed_operations: List[Dict[str, Any]] = field(default_factory=list)
+    collected_facts: List[Dict[str, Any]] = field(default_factory=list)
+    failed_strategies: List[Dict[str, Any]] = field(default_factory=list)
+    uncertain_operations: List[Dict[str, Any]] = field(default_factory=list)
+    constraint_version: int = 1
+    normalized_state_history: List[str] = field(default_factory=list)
+    budgets: Dict[str, Any] = field(default_factory=lambda: {
+        "max_actions": 25,
+        "actions_used": 0,
+        "max_retries": 5,
+        "retries_used": 0,
+        "max_model_calls": 15,
+        "model_calls_used": 0,
+        "max_recoveries": 5,
+        "recoveries_used": 0,
+        "max_elapsed_sec": 180.0,
+        "max_no_progress": 3,
+        "no_progress_count": 0,
+    })
+    success_criteria: List[str] = field(default_factory=list)
+    required_capabilities: List[str] = field(default_factory=list)
+    # Phase 16R-E1: persistent verification debt, runtime document epoch & per-milestone no-progress tracking
+    verification_debt: List[Dict[str, Any]] = field(default_factory=list)
+    document_epoch: int = 0
+    milestone_no_progress: Dict[str, int] = field(default_factory=dict)
+    # Phase 16R-E2R: Per-field semantic interaction lifecycle & active-field identity
+    field_states: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    active_field_slot: str = ""
+    active_field_id: str = ""
 
     def __post_init__(self) -> None:
         if not self.goal_id:
@@ -854,6 +983,21 @@ class BrowserTaskContext:
             "destination_verification": dict(self.destination_verification) if self.destination_verification else None,
             "platform_discovery": dict(self.platform_discovery) if self.platform_discovery else None,
             "observation_fingerprint": self.observation_fingerprint,
+            "verified_completed_operations": list(self.verified_completed_operations),
+            "collected_facts": list(self.collected_facts),
+            "failed_strategies": list(self.failed_strategies),
+            "uncertain_operations": list(self.uncertain_operations),
+            "constraint_version": int(self.constraint_version),
+            "normalized_state_history": list(self.normalized_state_history),
+            "budgets": dict(self.budgets),
+            "success_criteria": list(self.success_criteria),
+            "required_capabilities": list(self.required_capabilities),
+            "verification_debt": list(self.verification_debt),
+            "document_epoch": int(self.document_epoch),
+            "milestone_no_progress": dict(self.milestone_no_progress),
+            "field_states": dict(self.field_states),
+            "active_field_slot": self.active_field_slot,
+            "active_field_id": self.active_field_id,
         }
 
     @classmethod
@@ -863,6 +1007,23 @@ class BrowserTaskContext:
             status_enum = BrowserTaskStateEnum(status_val)
         except ValueError:
             status_enum = BrowserTaskStateEnum.CREATED
+
+        default_budgets = {
+            "max_actions": 25,
+            "actions_used": 0,
+            "max_retries": 5,
+            "retries_used": 0,
+            "max_model_calls": 15,
+            "model_calls_used": 0,
+            "max_recoveries": 5,
+            "recoveries_used": 0,
+            "max_elapsed_sec": 180.0,
+            "max_no_progress": 3,
+            "no_progress_count": 0,
+        }
+        loaded_budgets = dict(default_budgets)
+        if isinstance(data.get("budgets"), dict):
+            loaded_budgets.update(data["budgets"])
 
         return cls(
             goal_id=data.get("goal_id", ""),
@@ -900,6 +1061,21 @@ class BrowserTaskContext:
             destination_verification=data.get("destination_verification"),
             platform_discovery=data.get("platform_discovery"),
             observation_fingerprint=data.get("observation_fingerprint", ""),
+            verified_completed_operations=list(data.get("verified_completed_operations", [])),
+            collected_facts=list(data.get("collected_facts", [])),
+            failed_strategies=list(data.get("failed_strategies", [])),
+            uncertain_operations=list(data.get("uncertain_operations", [])),
+            constraint_version=int(data.get("constraint_version", 1)),
+            normalized_state_history=list(data.get("normalized_state_history", [])),
+            budgets=loaded_budgets,
+            success_criteria=list(data.get("success_criteria", [])),
+            required_capabilities=list(data.get("required_capabilities", [])),
+            verification_debt=list(data.get("verification_debt", [])),
+            document_epoch=int(data.get("document_epoch", 0)),
+            milestone_no_progress=dict(data.get("milestone_no_progress", {})),
+            field_states=dict(data.get("field_states", {})),
+            active_field_slot=str(data.get("active_field_slot", "") or ""),
+            active_field_id=str(data.get("active_field_id", "") or ""),
         )
 
 
@@ -908,6 +1084,7 @@ __all__ = [
     "BrowserTimeouts",
     "PageInteractionMode",
     "DestinationVerification",
+    "FieldLifecycleState",
     "SemanticElement",
     "BrowserElementRef",
     "SemanticDOM",

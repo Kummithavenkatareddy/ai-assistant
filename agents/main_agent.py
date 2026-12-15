@@ -71,9 +71,23 @@ class MainAgentContext:
     source: str = "TEXT"  # "TEXT" | "VOICE"
     recent_turns: List[Dict[str, Any]] = field(default_factory=list)
     active_tasks: List[Dict[str, Any]] = field(default_factory=list)
+    recent_artifacts: List[Dict[str, Any]] = field(default_factory=list)
     pending_interaction: Optional[Dict[str, Any]] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
     timeout: float = 12.0
+
+    def get_recent_artifacts_summary(self) -> str:
+        """Formats verified browser/task artifacts from prior completed turns in this session."""
+        if not self.recent_artifacts:
+            return "None"
+        lines = []
+        for art in self.recent_artifacts[:3]:
+            url = str(art.get("url") or art.get("source_url") or "")
+            title = str(art.get("title") or "")
+            tid = str(art.get("task_id") or "")
+            if url:
+                lines.append(f"- Task {tid}: {title or 'Verified Page'} ({url})")
+        return "\n".join(lines) if lines else "None"
 
     def get_recent_turns_summary(self) -> str:
         """Formats the most recent 3 turns distinguishing user and assistant turns."""
@@ -208,10 +222,12 @@ _INFORMATIONAL_CHAT_PATTERNS = [
 ]
 
 _DETERMINISTIC_ACTION_PATTERNS = [
-    re.compile(r"^(?:open|launch|start)\s+(?:spotify|chrome|google\s+chrome|browser|vs\s*code|vscode|visual\s+studio\s+code|notepad|calculator|calc|whatsapp|word|excel|powerpoint|terminal|paint)\b", re.IGNORECASE),
+    re.compile(r"^(?:open|launch|start)\s+(?:spotify|chrome|google\s+chrome|browser|web\s+browser|vs\s*code|vscode|visual\s+studio\s+code|notepad|calculator|calc|whatsapp|word|excel|powerpoint|terminal|paint)\b", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?(?:open|launch|start|browse(?:\s+to)?|go\s+to|navigate\s+to)\s+(?:https?://\S+|www\.\S+|[a-z0-9-]+(?:\.[a-z0-9-]+){1,3}(?:/\S*)?|.+?\s+(?:in|on|via|using)\s+(?:the\s+)?(?:(?:google\s+)?chrome|web\s+browser|browser|edge|msedge)|(?:wikipedia|github|youtube|gmail|reddit|stackoverflow|chatgpt|openai)(?:\s+website)?)\b", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?(?:using\s+[a-z0-9.-]+\s*,\s*)?(?:search|google|look\s+up)\s+.+", re.IGNORECASE),
     re.compile(r"^(?:play|listen\s+to)\s+.+", re.IGNORECASE),
     re.compile(r"^(?:browse\s+to|go\s+to)\s+https?://\S+", re.IGNORECASE),
-    re.compile(r"^(?:send\s+a\s+message\s+to|whatsapp\s+message\s+to)\b", re.IGNORECASE),
+    re.compile(r"^(?:send\s+a\s+message\s+to|whatsapp\s+message\s+to)\s+\S+", re.IGNORECASE),
     re.compile(r"^(?:create|make)\s+(?:a\s+)?(?:folder|directory|file)\b", re.IGNORECASE),
     re.compile(r"^(?:delete|remove)\s+(?:the\s+)?(?:folder|file)\b", re.IGNORECASE),
     re.compile(r"^(?:volume\s+(?:up|down)|mute|unmute|lock\s+screen)\b", re.IGNORECASE),
@@ -280,7 +296,7 @@ def _extract_modification_delta(clean_text: str) -> Dict[str, Any]:
             updated_params[key] = new_val
     else:
         m_act_instead = re.match(
-            r"^(?:actually[,\s]+)?(?:use\s+|try\s+|search\s+(?:for\s+)?|do\s+that\s+|change\s+(?:the\s+\w+\s+)?to\s+|switch\s+to\s+|name\s+it\s+|make\s+it\s+)?(.+?)(?:\s+instead)?$",
+            r"^(?:actually[,\s]+)?(?:use\s+|try\s+|search\s+(?:for\s+)?|do\s+that\s+|change\s+(?:(?:the\s+|my\s+)?\w+\s+)?to\s+|switch\s+to\s+|name\s+it\s+|make\s+it\s+)?(.+?)(?:\s+instead)?$",
             text,
             re.IGNORECASE,
         )
@@ -328,9 +344,14 @@ def _normalize_text(text: str) -> str:
 def _is_private_preference_query(text: str) -> bool:
     """True when utterance involves personal user preferences/facts that must never leak to cloud classifiers or task planning."""
     low = (text or "").lower()
+    if not re.search(
+        r"\b(?:my|i\s+prefer|prefer\w*|favo[u]?rit\w*|remember|forget|did\s+i\s+tell\s+you|memory)\b",
+        low,
+    ):
+        return False
     return bool(
         re.search(
-            r"\b(?:prefer\w*|favo[u]?rit\w*|my\s+name|forget\s+(?:that|my|what)|did\s+i\s+tell\s+you|do\s+you\s+remember|programming\s+language|coding\s+language|(?:update|change|switch|set|modify)\s+(?:my\s+)?(?:prefer\w*|favo[u]?rit\w*|memory|editor|programming|coding|language))\b",
+            r"\b(?:prefer\w*|favo[u]?rit\w*|my\s+name|forget\s+(?:that|my|what)|did\s+i\s+tell\s+you|do\s+you\s+remember|my\s+(?:programming|coding)\s+language|(?:programming|coding)\s+language\s+preference|(?:update|change|switch|set|modify)\s+(?:my\s+)?(?:prefer\w*|favo[u]?rit\w*|memory|editor|programming\s+language|coding\s+language))\b",
             low,
         )
     )
@@ -360,6 +381,7 @@ class MainAgent:
         call_runner: Optional[Any] = None,
         local_routing_runtime: Optional[Any] = None,
         local_routing_confidence: float = 0.75,
+        approval_manager: Optional[Any] = None,
     ):
         if model is None:
             from providers.llm.gateway import RoutingRole  # noqa: PLC0415
@@ -367,6 +389,7 @@ class MainAgent:
         else:
             self.model = model
         self._explicit_task_store = task_store
+        self._explicit_approval_manager = approval_manager
         self.min_confidence = min_confidence_threshold
         self.max_retries = max_retries
         self._call_runner = call_runner
@@ -392,6 +415,7 @@ class MainAgent:
                 f"Input Source: {deps.source}",
                 f"\nRecent Conversation History:\n{deps.get_recent_turns_summary()}",
                 f"\nCurrently Active Tasks:\n{deps.get_active_tasks_summary()}",
+                f"\nVerified Session Artifacts:\n{deps.get_recent_artifacts_summary()}",
             ]
             if deps.pending_interaction:
                 sections.append(f"\nActive Pending Interaction:\n{json.dumps(deps.pending_interaction, indent=2)}")
@@ -640,18 +664,41 @@ class MainAgent:
                     )
 
         # 6. Informational Questions & Explanations -> CHAT (Fast Path)
-        for pat in _INFORMATIONAL_CHAT_PATTERNS:
-            if pat.search(lower_text):
-                return IntentDecisionContract(
-                    intent_type=IntentType.CHAT,
-                    confidence=0.98,
-                    normalized_user_request=clean_text,
-                    original_text=text,
-                    session_id=context.session_id,
-                    conversation_id=context.conversation_id,
-                    classification_reason="Deterministic informational / knowledge explanation query",
-                    metadata={"layer": "L1_DETERMINISTIC", "category": "KNOWLEDGE_QUERY"},
-                )
+        # Preserve explicit website/browser research requirements ("Using Wikipedia, find out...", "Provide the source link")
+        from capabilities.browser.url_normalizer import (  # noqa: PLC0415
+            extract_explicit_source_site,
+            is_browser_target_hint,
+            is_open_page_reference,
+            looks_like_autonomous_web_task,
+            site_to_required_domain,
+        )
+        explicit_source_site = extract_explicit_source_site(clean_text)
+        has_open_page_ref = is_open_page_reference(clean_text)
+        has_explicit_web_req = bool(
+            looks_like_autonomous_web_task(clean_text)
+            or has_open_page_ref
+            or (
+                is_browser_target_hint(clean_text)
+                and not re.match(r"^(?:what\s+is|who\s+is|define|explain)\s+(?:wikipedia|github|chrome|redbus)\s*[?!.]*$", lower_text)
+            )
+            or re.search(r"\b(?:provide|give\s+me|include)\s+(?:the\s+)?(?:source|documentation|article)\s+(?:page\s+)?link\b", lower_text)
+        )
+        is_hypothetical_utterance = bool(
+            re.match(r"^(?:what\s+if|suppose|imagine|hypothetically|if\s+someone)\b", lower_text)
+        )
+        if not has_explicit_web_req:
+            for pat in _INFORMATIONAL_CHAT_PATTERNS:
+                if pat.search(lower_text):
+                    return IntentDecisionContract(
+                        intent_type=IntentType.CHAT,
+                        confidence=0.98,
+                        normalized_user_request=clean_text,
+                        original_text=text,
+                        session_id=context.session_id,
+                        conversation_id=context.conversation_id,
+                        classification_reason="Deterministic informational / knowledge explanation query",
+                        metadata={"layer": "L1_DETERMINISTIC", "category": "KNOWLEDGE_QUERY"},
+                    )
 
         # 7. Greetings & Social Chit-Chat -> CHAT (Fast Path)
         for pat in _GREETING_PATTERNS:
@@ -682,19 +729,179 @@ class MainAgent:
                         metadata={"layer": "L1_DETERMINISTIC", "category": "CONVERSATIONAL_FOLLOWUP"},
                     )
 
-        # 8. Unambiguous Direct Action Commands -> ACTIONABLE_TASK
-        for pat in _DETERMINISTIC_ACTION_PATTERNS:
-            if pat.search(lower_text):
+        # 7c. Explicit Negated Commands ("Don't open Wikipedia.") -> CHAT at Layer 1 with zero LLM calls
+        if re.match(
+            r"^(?:please\s+)?(?:don'?t|do\s+not|never)\s+(?:open|launch|start|play|send|message|whatsapp|create|make|delete|remove|search|browse|go|update|edit|modify|run|execute|buy|purchase|transfer|click|submit)\b",
+            lower_text,
+        ):
+            return IntentDecisionContract(
+                intent_type=IntentType.CHAT,
+                confidence=0.98,
+                normalized_user_request=clean_text,
+                original_text=text,
+                session_id=context.session_id,
+                conversation_id=context.conversation_id,
+                classification_reason="Deterministic negated command guard",
+                metadata={"layer": "L1_DETERMINISTIC", "negated_command_blocked": True},
+            )
+
+        # 7d. Explicit Hypothetical Questions ("What if I opened redBus...") -> CHAT at Layer 1
+        if is_hypothetical_utterance:
+            return IntentDecisionContract(
+                intent_type=IntentType.CHAT,
+                confidence=0.95,
+                normalized_user_request=clean_text,
+                original_text=text,
+                session_id=context.session_id,
+                conversation_id=context.conversation_id,
+                classification_reason="Deterministic hypothetical query guard",
+                metadata={"layer": "L1_DETERMINISTIC", "hypothetical_blocked": True},
+            )
+
+        # 7e. Contextual Browser Article/Page/Document Follow-up (must run BEFORE generic WEB_RESEARCH so open-page artifacts & source constraints resolve first!)
+        has_page_anaphor = bool(
+            has_open_page_ref
+            or (
+                bool(context.recent_artifacts)
+                and re.search(r"\b(?:section|part|philosophy|history|summary|details|overview|points)\s+(?:of|from|on|in)\s+it\b", lower_text)
+            )
+        )
+        if (
+            has_page_anaphor
+            and not is_hypothetical_utterance
+            and not re.match(r"^(?:don'?t|do\s+not|never)\b", lower_text)
+        ):
+            verified_arts = [
+                a for a in (context.recent_artifacts or [])
+                if isinstance(a, dict) and bool(a.get("verified", True)) and str(a.get("url") or a.get("source_url") or "").startswith("http")
+            ]
+            req_dom = site_to_required_domain(explicit_source_site) if explicit_source_site else ""
+            if req_dom:
+                domain_matched = [
+                    a for a in verified_arts
+                    if req_dom in str(a.get("url") or a.get("source_url") or "").lower()
+                ]
+            else:
+                domain_matched = verified_arts
+            if domain_matched:
+                latest_art = domain_matched[0]
+                ref_url = str(latest_art.get("url") or latest_art.get("source_url"))
+                ref_title = str(latest_art.get("title") or "")
+                ref_tid = str(latest_art.get("task_id") or "")
+                norm_req = f"Using open page {ref_url}, {clean_text}" if req_dom else f"Open {ref_url} and {clean_text}"
                 return IntentDecisionContract(
                     intent_type=IntentType.ACTIONABLE_TASK,
-                    confidence=0.98,
+                    confidence=0.96,
+                    normalized_user_request=norm_req,
+                    original_text=text,
+                    session_id=context.session_id,
+                    conversation_id=context.conversation_id,
+                    classification_reason=f"Resolved contextual browser follow-up against verified page '{ref_url}'",
+                    metadata={
+                        "layer": "L1_DETERMINISTIC",
+                        "contextual_browser_followup": True,
+                        "reuse_open_page": True,
+                        "resolved_url": ref_url,
+                        "resolved_title": ref_title,
+                        "resolved_task_id": ref_tid,
+                        "original_request": clean_text,
+                        "source_constraint": explicit_source_site or req_dom,
+                        "required_domains": [req_dom] if req_dom else [],
+                    },
+                )
+            # No existing open/verified page matched: if an explicit source was named alongside a command like "Explain ... in Wikipedia", keep actionable on explicit source!
+            if req_dom and re.search(r"\b(?:explain|find|open|read|summarize|summarise|check)\b", lower_text) and not re.search(r"\b(?:has\s+opened|that\s+opened|already\s+open|currently\s+open|same\s+(?:article|page|document))\b", lower_text):
+                pass
+            else:
+                src_hint = f" on {explicit_source_site}" if explicit_source_site else ""
+                return IntentDecisionContract(
+                    intent_type=IntentType.CLARIFICATION_REQUIRED,
+                    confidence=0.90,
                     normalized_user_request=clean_text,
                     original_text=text,
                     session_id=context.session_id,
                     conversation_id=context.conversation_id,
-                    classification_reason="Deterministic application launch or direct desktop action",
-                    metadata={"layer": "L1_DETERMINISTIC"},
+                    user_facing_clarification=f"I don't have a verified previous article or webpage reference{src_hint} in this session. Which article or URL should I check?",
+                    classification_reason="Unresolved contextual browser page reference without verified matching prior artifact",
+                    metadata={"layer": "L1_DETERMINISTIC", "unresolved_browser_reference": True},
                 )
+
+        # 8. Unambiguous Direct Action & Explicit Web Research Commands (non-negated, non-hypothetical) -> ACTIONABLE_TASK
+        if not is_hypothetical_utterance and not re.match(r"^(?:don'?t|do\s+not|never|what\s+if|suppose|imagine|if\s+someone)\b", lower_text):
+            if has_explicit_web_req:
+                return IntentDecisionContract(
+                    intent_type=IntentType.ACTIONABLE_TASK,
+                    confidence=0.97,
+                    normalized_user_request=clean_text,
+                    original_text=text,
+                    session_id=context.session_id,
+                    conversation_id=context.conversation_id,
+                    classification_reason="Deterministic multi-step browser research, extraction, or external task",
+                    metadata={"layer": "L1_DETERMINISTIC", "category": "WEB_RESEARCH"},
+                )
+            for pat in _DETERMINISTIC_ACTION_PATTERNS:
+                if pat.search(lower_text):
+                    return IntentDecisionContract(
+                        intent_type=IntentType.ACTIONABLE_TASK,
+                        confidence=0.98,
+                        normalized_user_request=clean_text,
+                        original_text=text,
+                        session_id=context.session_id,
+                        conversation_id=context.conversation_id,
+                        classification_reason="Deterministic browser navigation, search, or desktop action",
+                        metadata={"layer": "L1_DETERMINISTIC"},
+                    )
+
+        # 8b. Isolated site/fragment follow-up or trailing-preposition incomplete commands -> targeted clarification / continuation
+        if re.fullmatch(r"^(?:in|on|via|using|from)\s+(?:the\s+)?(red\s*bus|redbus|abhi\s*bus|abhibus|wikipedia|github|youtube|google|python\s+docs|python\s+documentation)\s*$", lower_text):
+            frag_site = re.sub(r"^(?:in|on|via|using|from)\s+(?:the\s+)?", "", lower_text).replace(" ", "")
+            prev_cand = ""
+            pi_raw = dict(context.pending_interaction or {})
+            if pi_raw.get("workflow_type") == "clarification" and pi_raw.get("original_request"):
+                prev_cand = str(pi_raw.get("original_request") or "").strip()
+            if prev_cand:
+                merged_goal = f"{prev_cand} in {frag_site}"
+                return IntentDecisionContract(
+                    intent_type=IntentType.ACTIONABLE_TASK,
+                    confidence=0.95,
+                    normalized_user_request=merged_goal,
+                    original_text=text,
+                    session_id=context.session_id,
+                    conversation_id=context.conversation_id,
+                    classification_reason=f"Merged pending clarification fragment '{clean_text}' with '{prev_cand}'",
+                    metadata={
+                        "layer": "L1_DETERMINISTIC",
+                        "clarification_continuation": True,
+                        "site": frag_site,
+                    },
+                )
+            return IntentDecisionContract(
+                intent_type=IntentType.CLARIFICATION_REQUIRED,
+                confidence=0.92,
+                normalized_user_request=clean_text,
+                original_text=text,
+                session_id=context.session_id,
+                conversation_id=context.conversation_id,
+                user_facing_clarification=f"You mentioned {frag_site}. Would you like me to open {frag_site}, or search for specific results on {frag_site}?",
+                classification_reason="Targeted clarification for standalone website fragment without prior unfinished request",
+                metadata={"layer": "L1_DETERMINISTIC", "site_fragment": frag_site, "underspecified_blocked": True},
+            )
+
+        if re.match(
+            r"^(?:open|launch|start|play|send(?:\s+a\s+message)?|message|whatsapp|create|make|delete|remove|search(?:\s+for)?|browse|go|update|edit|modify)\b.*\b(?:to|for|from|on|in|at|with|about|named|called|the)\s*$",
+            lower_text,
+        ) or clean_text.rstrip().endswith("..."):
+            return IntentDecisionContract(
+                intent_type=IntentType.CLARIFICATION_REQUIRED,
+                confidence=0.90,
+                normalized_user_request=clean_text,
+                original_text=text,
+                session_id=context.session_id,
+                conversation_id=context.conversation_id,
+                user_facing_clarification="Your request seems incomplete. What target or details did you mean?",
+                classification_reason="Incomplete action utterance ending with dangling preposition or ellipsis",
+                metadata={"layer": "L1_DETERMINISTIC", "underspecified_blocked": True},
+            )
 
         # 9. Pending modification clarification follow-up (WP5): bare slot answer (e.g. "Chennai.")
         clar_cands = self._resolve_pending_modification_clarifications(context)
@@ -840,6 +1047,8 @@ class MainAgent:
     ) -> Optional[IntentDecisionContract]:
         """Resolves follow-up replies to active MEMORY_CLARIFICATION / MEMORY_READ_CLARIFICATION interactions."""
         pending = context.pending_interaction
+        if hasattr(pending, "to_dict") and callable(pending.to_dict):
+            pending = pending.to_dict()
         if not isinstance(pending, dict):
             return None
         wf_type = str(pending.get("workflow_type") or "")
@@ -849,7 +1058,7 @@ class MainAgent:
         pi_id = str(pending.get("goal_id") or pending.get("interaction_id") or "")
         known = pending.get("known_entities") if isinstance(pending.get("known_entities"), dict) else {}
         intended_op = str(pending.get("original_operation") or known.get("intended_operation") or ("RECALL" if wf_type == "MEMORY_READ_CLARIFICATION" else "UPDATE")).upper()
-        cand_slot = str(known.get("candidate_slot") or "").strip()
+        cand_slot = str(known.get("candidate_slot") or known.get("target_slot") or "").strip()
         exp_mem_ver = pending.get("expected_record_version")
         exp_mem_id = pending.get("expected_memory_id") or ""
         exp_key = pending.get("expected_key") or ""
@@ -1675,13 +1884,20 @@ class MainAgent:
         has_active = bool(context.active_tasks)
         has_pending = bool(context.pending_interaction)
         recent_summary = context.get_recent_turns_summary()
+        artifacts_summary = context.get_recent_artifacts_summary()
         user_prompt = (
             f"ActiveTasks={len(context.active_tasks)} | PendingInteraction={has_pending}\n"
+            f"VerifiedArtifacts:\n{artifacts_summary}\n"
             f"RecentTurns:\n{recent_summary}\n"
             f"Utterance: {context.user_text!r}"
         )
 
         budget_s = min(float(timeout or context.timeout or 12.0), 4.0)
+        local_cancel = CancellationToken(
+            name=f"MainAgent.local.{context.turn_id or 'classify'}",
+            parent=cancellation_token,
+            deadline_seconds=budget_s,
+        )
         try:
             from providers.llm.pydantic_ai_adapter import _run_cancellable_daemon_call  # noqa: PLC0415
             raw = await asyncio.wait_for(
@@ -1691,8 +1907,8 @@ class MainAgent:
                     system_instruction=sys_prompt,
                     max_new_tokens=96,
                     temperature=0.0,
-                    cancellation_token=cancellation_token,
-                    _cancellation_token=cancellation_token,
+                    cancellation_token=local_cancel,
+                    _cancellation_token=local_cancel,
                     _priority=0,
                 ),
                 timeout=budget_s,
@@ -1902,7 +2118,13 @@ class MainAgent:
                 memory_decision=mem_dec_payload,
                 metadata=extra_meta,
             )
-        except (CancellationError, asyncio.TimeoutError):
+        except asyncio.TimeoutError:
+            local_cancel.cancel(f"Local semantic routing timeout ({budget_s}s)")
+            if cancellation_token and cancellation_token.is_cancelled:
+                raise CancellationError(cancellation_token.cancellation_reason or "Local routing cancelled")
+            return None
+        except CancellationError:
+            local_cancel.cancel("Local semantic routing cancelled")
             if cancellation_token and cancellation_token.is_cancelled:
                 raise CancellationError(cancellation_token.cancellation_reason or "Local routing cancelled")
             return None
@@ -2038,7 +2260,15 @@ class MainAgent:
         raw_txt_val = context.user_text or decision.original_text or ""
         if decision.intent_type == IntentType.ACTIONABLE_TASK:
             if re.match(
-                r"^\s*(?:she|he|they|someone|anyone|my\s+\w+|the\s+(?:book|article|tutorial|prompt|email|message|doc\w*|error))\b.*?(?:said|saying|texted|wrote|asked|messaged|prints?|includes?)\b.*['\"].+['\"]",
+                r"^\s*(?:in\s+(?:the|a)\s+\w+[,\s]+)?(?:she|he|they|someone|anyone|my\s+\w+|the\s+(?:book|article|tutorial|prompt(?:\s+template)?|email|message|doc\w*|error(?:\s+log)?|hero|user|banner))\b.*?(?:said|says|say|saying|texted|texts|wrote|writes|asked|asks|messaged|told\s+me|prints?|includes?|commands?|mentions?|states?|whispered|whispers|replied|replies|shouted|claimed|noted|posted|read(?:\s+aloud)?)\b.*['\"\u2018\u2019\u201c\u201d].+['\"\u2018\u2019\u201c\u201d]",
+                raw_txt_val,
+                re.IGNORECASE,
+            ) or re.match(
+                r"^\s*(?:she|he|they|someone|anyone|my\s+\w+|the\s+(?:user|client|boss|colleague|manager|friend))\b.*?\b(?:told|asked|wanted|instructed|warned|reminded)\s+me\s+(?:to|not\s+to)\b",
+                raw_txt_val,
+                re.IGNORECASE,
+            ) or re.match(
+                r"^\s*(?:read(?:\s+(?:this|the|aloud))*\s+(?:email|message|text|note|snippet|quote|paragraph)|quote|summarize|translate)\b.*['\"\u2018\u2019\u201c\u201d].+['\"\u2018\u2019\u201c\u201d]",
                 raw_txt_val,
                 re.IGNORECASE,
             ):
@@ -2053,6 +2283,53 @@ class MainAgent:
                     user_facing_clarification="It sounded like you were quoting someone else rather than giving me a command. Did you want me to run that action?",
                     classification_reason="Layer 3 blocked direct task admission for quoted/reported speech",
                     metadata={**dict(decision.metadata or {}), "reported_speech_blocked": True},
+                )
+
+            # 2b-ii. Guard against incomplete or unresolved anaphoric/vague action targets
+            low_val = " ".join(raw_txt_val.strip().lower().split()).rstrip(".!?")
+            has_prior_context = bool(context.recent_turns or context.active_tasks)
+            is_incomplete_trailing = bool(
+                re.match(
+                    r"^(?:open|launch|start|play|send(?:\s+a\s+message)?|message|whatsapp|create|make|delete|remove|search(?:\s+for)?|browse|go|update|edit|modify|check|find|read|write|run|execute|book|order)\b.*\b(?:to|for|from|on|in|at|with|about|named|called|the|a|an|that|this)\s*$",
+                    low_val,
+                )
+                or raw_txt_val.strip().endswith("...")
+            )
+            has_concrete_file = bool(re.search(r"[\w\-]+\.[a-z0-9]{1,6}\b|[/\\]", raw_txt_val, re.IGNORECASE))
+            is_unresolved_anaphoric = (not has_prior_context) and (
+                bool(re.search(r"\b(?:that\s+file|the\s+file)\b", low_val) and not has_concrete_file)
+                or bool(re.search(r"\b(?:to\s+him|to\s+her|to\s+them|my\s+friend|that\s+person|that\s+contact|someone)\b", low_val))
+                or bool(re.search(r"\bthat\s+(?:bus\s+route|route|bus|train|flight)\b", low_val) and not re.search(r"\bfrom\s+\w+\s+to\s+\w+", low_val))
+            )
+            if is_incomplete_trailing or is_unresolved_anaphoric:
+                logger.warning("[MainAgent] Layer 3 blocked ACTIONABLE_TASK admission for incomplete/underspecified reference.")
+                return IntentDecisionContract(
+                    intent_type=IntentType.CLARIFICATION_REQUIRED,
+                    confidence=0.88,
+                    normalized_user_request=decision.normalized_user_request,
+                    original_text=raw_txt_val,
+                    session_id=context.session_id,
+                    conversation_id=context.conversation_id,
+                    user_facing_clarification="Could you specify the exact file, recipient, or target details you want me to use?",
+                    classification_reason="Layer 3 blocked incomplete or unresolved underspecified task target",
+                    metadata={**dict(decision.metadata or {}), "underspecified_blocked": True},
+                )
+
+            # 2b-iii. Guard against explicit negated commands ("Don't open...", "Never delete...")
+            if re.match(
+                r"^(?:please\s+)?(?:don'?t|do\s+not|never)\s+(?:open|launch|start|play|send|message|whatsapp|create|make|delete|remove|search|browse|go|update|edit|modify|run|execute|buy|purchase|transfer|click|submit)\b",
+                low_val,
+            ):
+                logger.warning("[MainAgent] Layer 3 blocked ACTIONABLE_TASK admission for negated command.")
+                return IntentDecisionContract(
+                    intent_type=IntentType.CHAT,
+                    confidence=0.92,
+                    normalized_user_request=decision.normalized_user_request,
+                    original_text=raw_txt_val,
+                    session_id=context.session_id,
+                    conversation_id=context.conversation_id,
+                    classification_reason="Layer 3 blocked negated command admission",
+                    metadata={**dict(decision.metadata or {}), "negated_command_blocked": True},
                 )
 
         # 2c. Validate MEMORY_OPERATION target-category & value integrity independently of classification confidence
@@ -2220,17 +2497,18 @@ class MainAgent:
         negative_exact = {
             "no", "nope", "reject", "rejected", "deny", "denied", "decline", "don't approve",
             "dont approve", "do not approve", "don't do it", "dont do it", "reject it",
-            "deny it", "abort", "never mind", "nevermind", "no cancel", "cancel it",
+            "deny it", "abort", "never mind", "nevermind", "no cancel", "cancel it", "no cancel it",
         }
-        is_pos = lower_text in positive_exact or bool(re.match(r"^(?:yes[,\s]+)?(?:approve|confirm|authorize)\b", lower_text))
-        is_neg = lower_text in negative_exact or bool(re.match(r"^(?:no[,\s]+)?(?:reject|deny|decline|do not approve|don'?t approve)\b", lower_text))
+        norm_reply = " ".join(re.sub(r"[,;]+", " ", lower_text).split())
+        is_pos = norm_reply in positive_exact or bool(re.match(r"^(?:yes[,\s]+)?(?:approve|confirm|authorize)\b", norm_reply))
+        is_neg = norm_reply in negative_exact or bool(re.match(r"^(?:no[,\s]+)?(?:reject|deny|decline|do not approve|don'?t approve)\b", norm_reply))
         if not (is_pos or is_neg):
             return None
 
         pending_list = []
         try:
             from security.approval_manager import get_approval_manager
-            am = get_approval_manager()
+            am = self._explicit_approval_manager if self._explicit_approval_manager is not None else get_approval_manager()
             pending_list = am.list_pending_approvals(session_id=context.session_id)
         except Exception:
             pending_list = []
@@ -2396,20 +2674,52 @@ class MainAgent:
         reason: str = "Fallback invoked"
     ) -> IntentDecisionContract:
         """Safe heuristic fallback if model inference fails."""
+        from capabilities.browser.url_normalizer import (  # noqa: PLC0415
+            is_browser_target_hint,
+            looks_like_autonomous_web_task,
+        )
+
         clean = _normalize_text(context.user_text).strip()
         lower = clean.lower()
+        is_negated = False
+        explicit_browser_req = bool(
+            looks_like_autonomous_web_task(clean)
+            or is_browser_target_hint(clean)
+            or re.search(r"\b(?:provide|give\s+me)\s+(?:the\s+)?(?:source|documentation)\s+(?:page\s+)?link\b", lower)
+        )
 
-        # If question-like -> CHAT
-        if lower.endswith("?") or any(w in lower for w in ("what", "how", "why", "who", "when", "where", "explain")):
+        # Leading negation or hypotheticals remain strictly non-actionable
+        if re.match(r"^(?:please\s+)?(?:don'?t|do\s+not|never)\b", lower):
+            intent = IntentType.CHAT
+            conf = 0.85
+            is_negated = True
+        elif re.match(r"^(?:what\s+if|suppose|imagine|hypothetically|if\s+someone)\b", lower):
+            intent = IntentType.CHAT
+            conf = 0.85
+        # Explicit browser/external action requirement takes precedence over conversational question words
+        elif explicit_browser_req:
+            intent = IntentType.ACTIONABLE_TASK
+            conf = 0.80
+        # Pure question-like -> CHAT
+        elif lower.endswith("?") or any(w in lower for w in ("what", "how", "why", "who", "when", "where", "explain")):
             intent = IntentType.CHAT
             conf = 0.70
-        # If action verbs present -> ACTIONABLE_TASK
-        elif any(v in lower for v in ("open", "start", "create", "delete", "send", "run", "search", "play")):
+        # Action verbs present -> ACTIONABLE_TASK
+        elif any(v in lower for v in ("open", "start", "create", "delete", "send", "run", "search", "play", "browse", "go to", "navigate", "find")):
             intent = IntentType.ACTIONABLE_TASK
             conf = 0.70
         else:
             intent = IntentType.CLARIFICATION_REQUIRED
             conf = 0.50
+
+        fallback_meta: Dict[str, Any] = {"layer": "FALLBACK", "fallback_reason": reason}
+        if intent == IntentType.CHAT and is_negated:
+            fallback_meta["negated_command_blocked"] = True
+        try:
+            if explicit_browser_req or re.match(r"^(?:open|browse|go\s+to|search|using)\b", lower):
+                fallback_meta["fallback_domain"] = "browser_navigation"
+        except Exception:
+            pass
 
         return IntentDecisionContract(
             intent_type=intent,
@@ -2420,7 +2730,7 @@ class MainAgent:
             conversation_id=context.conversation_id,
             classification_reason=f"Safe rule fallback: {reason}",
             user_facing_clarification="Could you please clarify what you would like me to do?" if intent == IntentType.CLARIFICATION_REQUIRED else None,
-            metadata={"layer": "FALLBACK", "fallback_reason": reason},
+            metadata=fallback_meta,
         )
 
     # -----------------------------------------------------------------------
@@ -2460,7 +2770,15 @@ class MainAgent:
             local_decision.metadata["duration_ms"] = dur_ms
             local_decision.metadata.setdefault("turn_id", context.turn_id)
             validated_local = self._validate_decision(local_decision, context)
-            if validated_local.intent_type != IntentType.CLARIFICATION_REQUIRED or local_decision.intent_type == IntentType.CLARIFICATION_REQUIRED:
+            l3_guard_blocked = any(
+                bool((validated_local.metadata or {}).get(k))
+                for k in ("reported_speech_blocked", "underspecified_blocked", "untrusted_blocked", "memory_clarification")
+            )
+            if (
+                validated_local.intent_type != IntentType.CLARIFICATION_REQUIRED
+                or local_decision.intent_type == IntentType.CLARIFICATION_REQUIRED
+                or l3_guard_blocked
+            ):
                 logger.info(
                     f"[MainAgent] Local Semantic Match: {validated_local.intent_type.value} "
                     f"(conf={validated_local.confidence:.2f}, dur={dur_ms:.2f}ms)"

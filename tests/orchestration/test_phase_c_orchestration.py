@@ -32,9 +32,20 @@ from orchestration.aggregator import TaskResultAggregator
 
 
 @pytest.fixture(autouse=True)
-def clean_environment():
-    """Ensures clean singletons between test cases."""
+def clean_environment(tmp_path, monkeypatch):
+    """Ensures isolated DB and clean singletons between test cases."""
+    from persistence.task_state_store import TaskStateStore
+    from security.approval_manager import reset_approval_manager
+
+    db_file = tmp_path / "phase_c_isolated.db"
+    monkeypatch.setenv("SAM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SAM_DATABASE_PATH", str(db_file))
+    monkeypatch.setenv("SAM_MEMORY_DATABASE_PATH", str(tmp_path / "phase_c_memory.db"))
+    monkeypatch.setenv("SAM_CONTACTS_DATABASE_PATH", str(tmp_path / "phase_c_contacts.db"))
+
     reset_orchestrator()
+    reset_approval_manager(None)
+    TaskStateStore.set_instance(None)
     get_pending_interaction_manager().clear()
     with patch("core.task_context_index.get_task_context_index") as mock_tci:
         mock_idx = MagicMock()
@@ -43,6 +54,8 @@ def clean_environment():
         mock_tci.return_value = mock_idx
         yield
     reset_orchestrator()
+    reset_approval_manager(None)
+    TaskStateStore.set_instance(None)
     get_pending_interaction_manager().clear()
 
 

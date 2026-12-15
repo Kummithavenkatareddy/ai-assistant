@@ -138,6 +138,19 @@ def shutdown(runtime: Optional[AppRuntime] = None) -> None:
                 reset_agent_call_runner(wait=False)
             except Exception as exc:
                 logger.debug(f"[Bootstrap] Agent call runner shutdown notice: {exc}")
+            try:
+                from execution.tools.calling_layer import reset_tool_calling_layer  # noqa: PLC0415
+                from execution.visualization.controller import get_visualization_controller  # noqa: PLC0415
+                from capabilities.browser.task_manager import BrowserTaskManager  # noqa: PLC0415
+                reset_tool_calling_layer()
+                try:
+                    get_visualization_controller().shutdown()
+                except Exception:
+                    pass
+                if BrowserTaskManager._instance is not None:
+                    BrowserTaskManager._instance.set_tool_calling_layer(None)
+            except Exception as exc:
+                logger.debug(f"[Bootstrap] ToolCallingLayer shutdown reset notice: {exc}")
 
         if getattr(rt, "event_bus", None) is not None:
             try:
@@ -179,6 +192,11 @@ def shutdown(runtime: Optional[AppRuntime] = None) -> None:
                 try:
                     from providers.llm.factory import close_provider_sessions  # noqa: PLC0415
                     close_provider_sessions()
+                except Exception:
+                    pass
+                try:
+                    from capabilities.browser.drivers.browser_lifecycle import get_browser_lifecycle_manager  # noqa: PLC0415
+                    get_browser_lifecycle_manager().shutdown_all_managed()
                 except Exception:
                     pass
             reset_runtime_state()

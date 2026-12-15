@@ -639,9 +639,9 @@ class ToolCallingLayer:
             ctx_meta = dict(getattr(context, "metadata", {}) or {}) if context else {}
             act_meta = dict(getattr(action, "metadata", {}) or {}) if action else {}
             merged_meta = {**ctx_meta, **act_meta}
-            task_id = (context.task_id if context else None) or (action.task_id if action else None) or "default_task"
-            session_id = str((context.session_id if context else None) or merged_meta.get("session_id") or "default_session")
-            turn_id = str((context.turn_id if context else None) or merged_meta.get("turn_id") or "turn_0")
+            task_id = (getattr(context, "task_id", None) if context else None) or (action.task_id if action else None) or "default_task"
+            session_id = str((getattr(context, "session_id", None) if context else None) or merged_meta.get("session_id") or "default_session")
+            turn_id = str((getattr(context, "turn_id", None) if context else None) or merged_meta.get("turn_id") or "turn_0")
             parent_task_id = str(merged_meta.get("parent_task_id") or "")
             step_id = str(merged_meta.get("step_id") or "")
             plan_id = str(merged_meta.get("plan_id") or "")
@@ -1471,6 +1471,16 @@ class ToolCallingLayer:
         if fs_target:
             return _canon_fs_value(fs_target)
 
+        if getattr(tool, "name", "").startswith("browser."):
+            b_target = str(
+                clean.get("target")
+                or clean.get("url")
+                or clean.get("tab_id")
+                or tool.name
+            )
+            doc_or_url = str(clean.get("document_id") or clean.get("url") or "").strip()
+            return f"{b_target}@{doc_or_url}" if doc_or_url and doc_or_url != b_target else b_target
+
         return str(
             clean.get("group_jid")
             or clean.get("target")
@@ -1552,7 +1562,7 @@ class ToolCallingLayer:
         ctx_meta = dict(getattr(context, "metadata", {}) or {}) if context else {}
         act_meta = dict(getattr(action, "metadata", {}) or {}) if action else {}
         merged_meta = {**ctx_meta, **act_meta}
-        eff_op = (action.operation if action else None) or (tool.name.split(".", 1)[1] if "." in tool.name else tool.name)
+        eff_op = (getattr(action, "operation", None) if action else None) or (tool.name.split(".", 1)[1] if "." in tool.name else tool.name)
         clean_params = {
             k: v for k, v in (args or {}).items()
             if not str(k).startswith("_") and k not in ("capability", "attempt_id")
@@ -1754,6 +1764,11 @@ def get_tool_calling_layer() -> ToolCallingLayer:
     return _DEFAULT_CALLING_LAYER
 
 
+def get_bound_tool_calling_layer() -> Optional[ToolCallingLayer]:
+    """Returns the currently bound ToolCallingLayer without lazily creating a default."""
+    return _DEFAULT_CALLING_LAYER
+
+
 def set_tool_calling_layer(calling_layer: Optional[ToolCallingLayer]) -> None:
     """Binds or clears the process-wide ToolCallingLayer singleton (used by bootstrap)."""
     global _DEFAULT_CALLING_LAYER
@@ -1769,6 +1784,7 @@ def reset_tool_calling_layer() -> None:
 __all__ = [
     "ToolCallingLayer",
     "get_tool_calling_layer",
+    "get_bound_tool_calling_layer",
     "set_tool_calling_layer",
     "reset_tool_calling_layer",
 ]

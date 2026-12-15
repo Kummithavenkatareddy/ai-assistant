@@ -181,7 +181,40 @@ class PlatformDiscovery:
             ))
             pos += 1
 
-        # 2. Also inspect structured records if available
+        # 2. Scan raw HTML organic links when SERP truncated candidates (<a href> containing <h3> or result blocks)
+        if not candidates and search_html:
+            try:
+                from bs4 import BeautifulSoup  # type: ignore
+                soup = BeautifulSoup(search_html, "html.parser")
+                for a_tag in soup.find_all("a", href=True):
+                    href = str(a_tag.get("href") or "").strip()
+                    m_q = re.search(r"url\?q=(https?://[^&]+)", href)
+                    if m_q:
+                        href = urllib.parse.unquote(m_q.group(1))
+                    if not href.startswith(("http://", "https://")):
+                        continue
+                    dom_clean = self.extract_domain(href)
+                    if not dom_clean or any(ign in dom_clean for ign in ("google.", "bing.", "duckduckgo.", "youtube.com/results")):
+                        continue
+                    if href in seen_urls:
+                        continue
+                    seen_urls.add(href)
+                    h3 = a_tag.find("h3")
+                    title = " ".join((h3.get_text(" ", strip=True) if h3 else a_tag.get_text(" ", strip=True)).split())
+                    if len(title) >= 3:
+                        candidates.append(PlatformCandidate(
+                            title=title[:120],
+                            url=href,
+                            domain=dom_clean,
+                            snippet="",
+                            position=pos,
+                            is_ad=False,
+                        ))
+                        pos += 1
+            except Exception:
+                pass
+
+        # 3. Also inspect structured records if available
         if not candidates and obs.semantic_dom:
             structured = self.dom_analyzer.extract_structured_data(obs.visible_text_summary)
             for rec in structured.get("records", []):

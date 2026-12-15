@@ -2,10 +2,88 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from contracts.events import TaskActivityProjection
+
+
+_SENSITIVE_URL_QUERY_KEYS = frozenset({
+    "token", "access_token", "refresh_token", "id_token", "code", "secret",
+    "password", "passwd", "key", "apikey", "api_key", "auth", "session",
+    "sid", "cookie", "jwt", "bearer", "sig", "signature", "credential",
+})
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _redact_safe_url(raw_url: Any) -> Optional[str]:
+    text = str(raw_url or "").strip()
+    if not text:
+        return None
+    try:
+        parts = urlsplit(text)
+        if not parts.scheme and not parts.netloc:
+            return text[:180]
+        q_pairs = parse_qsl(parts.query, keep_blank_values=True)
+        safe_q = [
+            (k, "[REDACTED]" if k.lower() in _SENSITIVE_URL_QUERY_KEYS or any(s in k.lower() for s in ("token", "secret", "password", "auth", "key")) else v)
+            for k, v in q_pairs
+        ]
+        cleaned = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(safe_q), ""))
+        return cleaned[:220]
+    except Exception:
+        return None
+
+
+def _clean_short_text(raw: Any, max_len: int = 180) -> Optional[str]:
+    if raw is None:
+        return None
+    txt = _HTML_TAG_RE.sub(" ", str(raw)).strip()
+    txt = re.sub(r"\s+", " ", txt)
+    if not txt:
+        return None
+    return (txt[: max_len - 1] + "...") if len(txt) > max_len else txt
+
+
+def sanitize_browser_progress(raw: Any) -> Optional[Dict[str, Any]]:
+    """Build a redacted, read-only browser progress summary for frontend status display.
+
+    Never exposes raw page HTML, DOM dumps, cookies, query secrets, or model reasoning traces.
+    """
+    if raw is None:
+        return None
+    get = (lambda k, d=None: raw.get(k, d)) if isinstance(raw, dict) else (lambda k, d=None: getattr(raw, k, d))
+    current_ms = _clean_short_text(get("current_milestone"), 100)
+    completed_ms = [str(m)[:80] for m in (get("completed_milestones") or []) if m][:12]
+    pending_ms = [str(m)[:80] for m in (get("pending_milestones") or []) if m][:12]
+    state = get("state")
+    if hasattr(state, "value"):
+        state = state.value
+    paused_reason = _clean_short_text(get("paused_reason") or get("pause_reason") or get("waiting_reason"), 160)
+    safe_url = _redact_safe_url(get("safe_url") or get("current_url") or get("url"))
+    verified_ops = get("verified_completed_operations") or []
+    facts = get("collected_facts") or []
+    verified_summary = _clean_short_text(get("verified_summary") or get("final_summary") or get("result_summary"), 200)
+    if verified_summary is None and verified_ops:
+        last_op = verified_ops[-1]
+        if isinstance(last_op, dict):
+            op_name = last_op.get("action") or last_op.get("operation") or "step"
+            verified_summary = _clean_short_text(f"Verified {len(verified_ops)} browser operation(s); latest: {op_name}", 200)
+    if not any([current_ms, completed_ms, pending_ms, safe_url, paused_reason, verified_summary, verified_ops, facts]):
+        return None
+    return {
+        "current_milestone": current_ms,
+        "completed_milestones": completed_ms,
+        "pending_milestones": pending_ms,
+        "state": str(state) if state else None,
+        "paused_reason": paused_reason,
+        "safe_url": safe_url,
+        "verified_actions_count": len(verified_ops) if isinstance(verified_ops, list) else int(get("verified_actions_count") or 0),
+        "collected_facts_count": len(facts) if isinstance(facts, list) else int(get("collected_facts_count") or 0),
+        "verified_summary": verified_summary,
+    }
 
 
 _PROCESS_START_WALL_TIME = time.time()
@@ -41,6 +119,7 @@ def project_task_summary(
     plan: Optional[Dict[str, Any]] = None,
     *,
     live_approval_task_ids: Optional[set] = None,
+    browser_context: Any = None,
 ) -> TaskActivityProjection:
     """Derive a read-only TaskActivityProjection from a CanonicalTaskState record."""
     recovery = task.recovery_state if isinstance(getattr(task, "recovery_state", None), dict) else {}
@@ -113,6 +192,18 @@ def project_task_summary(
     completed_at = getattr(task, "completed_at", None)
     duration = round((completed_at or time.time()) - created_at, 2) if created_at else None
     parked_hist = is_parked_historical_task(task, live_approval_task_ids=live_approval_task_ids)
+    raw_bp = (
+        browser_context
+        or (variables.get("browser_progress") if isinstance(variables, dict) else None)
+        or (recovery.get("browser_progress") if isinstance(recovery, dict) else None)
+        or (recovery.get("browser_context") if isinstance(recovery, dict) else None)
+    )
+    if raw_bp is None and final and str(tool or "").startswith("browser"):
+        raw_bp = {
+            "state": task.status,
+            "verified_summary": final.get("summary") or final.get("message"),
+        }
+    browser_progress = sanitize_browser_progress(raw_bp)
 
     return TaskActivityProjection(
         task_id=task.task_id,
@@ -139,6 +230,7 @@ def project_task_summary(
         modification_pending=modification_pending,
         modification_status=mod_status,
         is_parked_historical=parked_hist,
+        browser_progress=browser_progress,
     )
 
 
@@ -156,8 +248,16 @@ def project_tasks_snapshot(
     out: List[Dict[str, Any]] = []
     for t in tasks:
         plan = task_store.get_latest_task_plan(t.task_id) if t.status == "RUNNING" else None
-        out.append(project_task_summary(t, plan).to_dict())
+        b_ctx = None
+        v = getattr(t, "variables", None)
+        bt_id = (v.get("browser_task_id") if isinstance(v, dict) else None) or (t.task_id if str(t.task_id).startswith("btask_") else None)
+        if bt_id and hasattr(task_store, "load_browser_task_context"):
+            try:
+                b_ctx = task_store.load_browser_task_context(str(bt_id))
+            except Exception:
+                b_ctx = None
+        out.append(project_task_summary(t, plan, browser_context=b_ctx).to_dict())
     return out
 
 
-__all__ = ["project_task_summary", "project_tasks_snapshot"]
+__all__ = ["project_task_summary", "project_tasks_snapshot", "sanitize_browser_progress"]

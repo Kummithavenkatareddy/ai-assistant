@@ -64,6 +64,8 @@ class BrowserNavigationLifecycle:
         if not url:
             return ""
         u = url.strip()
+        if u.lower().startswith(("about:", "chrome:", "data:", "javascript:", "file:")):
+            return ""
         if "://" not in u:
             u = "https://" + u
         try:
@@ -83,6 +85,7 @@ class BrowserNavigationLifecycle:
         engine: Any,
         expected_platform: Optional[str] = None,
         timeout_s: float = 15.0,
+        reuse_if_on_target: bool = False,
     ) -> Tuple[bool, BrowserObservation, DestinationVerification]:
         """
         Executes the formal navigation contract:
@@ -98,18 +101,61 @@ class BrowserNavigationLifecycle:
         norm_url = normalize_url(target_url)
         target_domain = self.extract_domain(norm_url)
 
-        # 1. NAVIGATE
-        logger.info(f"[BROWSER_NAVIGATION] url={norm_url}")
-        
-        # Ensure session owns an active tab
+        # Ensure session owns an active tab (bind live Playwright Page if engine exposes one; never register engine itself as Page)
         if not session.active_tab_id:
-            # Register a page in session
-            session.register_page(engine, tab_id=f"tab_{context.task_id[:8]}", set_active=True)
+            tab_id = f"tab_{context.task_id[:8]}"
+            raw_pg = getattr(engine, "page", None) or getattr(engine, "_page", None)
+            if raw_pg is not None and not hasattr(raw_pg, "inspect_page"):
+                session.register_page(raw_pg, tab_id=tab_id, set_active=True)
+            else:
+                session.active_tab_id = tab_id
+                if hasattr(session, "_tabs") and isinstance(session._tabs, dict):
+                    session._tabs.setdefault(tab_id, {"tab_id": tab_id, "url": norm_url})
 
-        if hasattr(engine, "navigate"):
-            nav_res = engine.navigate(norm_url)
+        skip_nav = False
+        if reuse_if_on_target and hasattr(engine, "inspect_page"):
+            try:
+                _, cur_live_url, _ = self._inspect(engine)
+                cur_dom = self.extract_domain(cur_live_url)
+                if cur_live_url and (
+                    cur_live_url.split("#")[0].rstrip("/") == norm_url.split("#")[0].rstrip("/")
+                    or (target_domain and target_domain in cur_dom and norm_url.rstrip("/") == f"https://www.{target_domain}" and len(cur_live_url) > len(norm_url) + 4)
+                ):
+                    skip_nav = True
+                    logger.info(f"[BROWSER_NAVIGATION] reusing_open_page url={cur_live_url}")
+            except Exception:
+                skip_nav = False
+
+        # 1. NAVIGATE
+        if not skip_nav:
+            logger.info(f"[BROWSER_NAVIGATION] url={norm_url}")
+            if hasattr(engine, "navigate"):
+                nav_res = engine.navigate(norm_url)
+            else:
+                nav_res = BrowserActionResult(action="navigate", success=True, verified=True)
         else:
             nav_res = BrowserActionResult(action="navigate", success=True, verified=True)
+
+        if nav_res is not None and not getattr(nav_res, "success", True):
+            err_text = str(getattr(nav_res, "error", None) or f"Navigation failed for '{norm_url}'")
+            fail_status = "BLOCKED"
+            ext = getattr(nav_res, "extracted_data", None)
+            if isinstance(ext, dict) and ext.get("error_code"):
+                fail_status = str(ext["error_code"])
+            return (
+                False,
+                BrowserObservation(url=norm_url, title="Navigation Blocked"),
+                DestinationVerification(
+                    status=fail_status,
+                    verified=False,
+                    target_url=norm_url,
+                    actual_url="",
+                    target_domain=target_domain,
+                    actual_domain="",
+                    confidence=0.0,
+                    reason=err_text,
+                ),
+            )
 
         # 2. WAIT_FOR_NAVIGATION & 3. WAIT_FOR_PAGE_READY
         if hasattr(engine, "wait_for"):
@@ -122,10 +168,14 @@ class BrowserNavigationLifecycle:
         actual_url = current_url or norm_url
         obs = self.dom_analyzer.analyze_observation(html, url=actual_url, title=title)
 
-        # Generate observation fingerprint
-        el_count = len(obs.interactive_elements)
-        dom_hash = hash(obs.visible_text_summary[:120]) if obs.visible_text_summary else 0
-        fingerprint = f"fp_{el_count}_{abs(dom_hash):x}"
+        # Deterministic SHA-256 observation fingerprint (WP1 — never Python hash())
+        fingerprint = str(obs.fingerprint or "")
+        if not fingerprint:
+            import hashlib as _hashlib
+            fp_basis = f"{actual_url}|{title}|{len(obs.interactive_elements)}|{(obs.visible_text_summary or '')[:160]}"
+            fingerprint = f"fp_{_hashlib.sha256(fp_basis.encode('utf-8', errors='replace')).hexdigest()[:16]}"
+        elif not fingerprint.startswith("fp_"):
+            fingerprint = f"fp_{fingerprint[:16]}"
         obs.fingerprint = fingerprint
 
         # 5. IDENTIFY_PAGE
@@ -208,10 +258,39 @@ class BrowserNavigationLifecycle:
         clean_target = re.sub(r"[^a-zA-Z0-9]", "", target_domain).lower()
         clean_actual = re.sub(r"[^a-zA-Z0-9]", "", actual_domain).lower()
 
-        is_domain_match = (
-            clean_target == clean_actual
-            or (clean_target and clean_target in clean_actual)
-            or (clean_actual and clean_actual in clean_target)
+        if target_url.lower().startswith("about:"):
+            if actual_url.lower().startswith("about:"):
+                return DestinationVerification(
+                    status="VERIFIED",
+                    verified=True,
+                    target_url=target_url,
+                    actual_url=actual_url,
+                    target_domain=target_domain,
+                    actual_domain=actual_domain,
+                    confidence=1.0,
+                    reason=f"Browser session open at '{actual_url}'.",
+                    page_identity=obs.page_identity,
+                )
+            return DestinationVerification(
+                status="NOT_MATCHED",
+                verified=False,
+                target_url=target_url,
+                actual_url=actual_url,
+                target_domain=target_domain,
+                actual_domain=actual_domain,
+                confidence=0.0,
+                reason=f"Expected '{target_url}', observed '{actual_url}'.",
+                page_identity=obs.page_identity,
+            )
+
+        is_domain_match = bool(
+            clean_target
+            and clean_actual
+            and (
+                clean_target == clean_actual
+                or clean_target in clean_actual
+                or clean_actual in clean_target
+            )
         )
 
         # Expected platform check (e.g. "BhiBus" or "AbhiBus")
@@ -262,6 +341,19 @@ class BrowserNavigationLifecycle:
                 actual_domain=actual_domain,
                 confidence=0.3,
                 reason=f"Unexpected redirect from '{target_domain}' to '{actual_domain}'",
+                page_identity=obs.page_identity,
+            )
+
+        if target_domain and not actual_domain:
+            return DestinationVerification(
+                status="NOT_MATCHED",
+                verified=False,
+                target_url=target_url,
+                actual_url=actual_url,
+                target_domain=target_domain,
+                actual_domain=actual_domain,
+                confidence=0.0,
+                reason=f"Expected domain '{target_domain}', but browser remained on '{actual_url or 'empty'}'.",
                 page_identity=obs.page_identity,
             )
 

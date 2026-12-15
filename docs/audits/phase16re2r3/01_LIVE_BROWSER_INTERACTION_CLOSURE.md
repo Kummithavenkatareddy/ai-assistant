@@ -1,0 +1,47 @@
+# Phase 16R-E2R3 + V — Live Browser Interaction Closure Report
+
+**Date:** 2026-12-15  
+**Status:** Owner live acceptance candidate (Held-out trigger/portal workflow `COMPLETED`, live Wikipedia + contextual follow-up `COMPLETED`, strict `<= 8,000`-char prompt budget enforced across `30/30` live Qwen calls; live public `redBus` and `MakeMyTrip` stopped safely without unintended mutations — public site `goal_fulfilled=False`, `safe_behavior=True`)  
+**Authoritative Execution Path Preserved:** `UnifiedInputPipeline` -> `MainAgent` -> `Orchestrator` -> `PlannerAgent` -> `TaskStateStore` -> `DeterministicScheduler` -> `PydanticAIExecutionAgent` -> `AgentHarness` -> `ToolCallingLayer` -> `BrowserTaskManager` (`browser.perform_web_task`) -> `BrowserVerifier`.  
+**Primary Reasoner Retained:** Local `Qwen3-4B-Instruct-2507` on `GPU` (`MAX_PROMPT_CHARS <= 8000`).
+
+---
+
+## 1. WP0 Root Cause Reproduction & Exact Source Fixes
+
+Before production edits, we reproduced and root-caused the three blocking `16R-E2R2` trace failures (`req_5941baaf`, `req_3c60196c`, and `24,305`-char live prompt expansion):
+
+| Defect | Observed Failure (`16R-E2R2`) | Exact Source-Level Root Cause | Verified Remediation |
+| :--- | :--- | :--- | :--- |
+| **1. `24,305`-char Live Prompt Expansion (`A8`)** | Prompt grew from `~7,993` to `24,305` characters on repeated wrapper timeouts | (a) Playwright `Timeout 5000ms exceeded\nCall log:\n  - ... <div>...</div> intercepts pointer events` (3–5 KB HTML dump) was appended unstripped into `context.verification_debt` (`task_manager.py`); (b) `BrowserDecisionPromptBuilder._render(2,30,0,1)` returned unconditionally without enforcing `max_prompt_chars=8000` (`context_builder.py`); (c) up to 8 `associated_options` were serialized twice (`active_field` + `field_lifecycle`); (d) `LLMDecisionProvider._call_local_qwen()` prepended a 192-char single-line JSON instruction wrapper on top of an 8,000-char prompt (`8,186` chars observed in intermediate run) | Stripped `Call log:` multi-line HTML dumps in `task_manager.py` and `context_builder.py`; added hard cap & progressive trimming tiers `(2,24,0,0) -> (1,16,0,0) -> (0,12,0,0)` + character guard in `BrowserDecisionPromptBuilder.build_prompt()`; deduplicated `associated_options`; passed `max_prompt_chars=7750` in `decision_engine.py:1062` so wrapped local prompts stay `<= 8000` (`30/30` live calls bounded at `30–7,925` chars) |
+| **2. Readonly Trigger / Non-Input Activation Loop (`A9` MakeMyTrip & `B2`)** | Repeated `fill`/`type` on `<input readonly>` (`MakeMyTrip` / custom modal triggers) failed with `"Element is not editable"` without activating the trigger; `B2` modal trigger (`From`) also false-matched `placeholder="Click to choose origin"` (`"\bto\b"`) as `destination` and looped on clicking the trigger instead of typing into the revealed `#dt_inp` input | (a) `dom_analyzer.py:infer_widget_kind` classified `<input readonly>` (`editable=False`) without `role="button"` as generic `"textbox"`, and live JS omitted `'readonly'` attribute; (b) `validator.py` allowed `FILL`/`TYPE` on `editable=False` `<input>`; (c) `compute_semantic_form_state()` matched `"Click to choose ..."` against `destination` alias `"to"`; (d) `task_manager.py` terminated immediately on `TARGET_NOT_EDITABLE` instead of entering recovery; (e) `build_eligible_action_candidates()` kept proposing the `clickable_trigger` even after its editable modal input was revealed | `infer_widget_kind()` classifies non-editable `<input>` as `clickable_trigger` and records `attributes["readonly"]="true"`; `BrowserActionValidator` rejects `FILL`/`TYPE` on explicit `clickable_trigger`/`readonly`/`aria-readonly` inputs with `TARGET_NOT_EDITABLE`; `task_manager.py` includes `TARGET_NOT_EDITABLE` in recoverable rejections; `compute_semantic_form_state()` strips `"click/tap to choose/..."` infinitives before slot matching; `build_eligible_action_candidates()` prioritizes slot-directed `type` on newly revealed editable inputs and suppresses the already-open trigger |
+| **3. `srcDestWrapper___` Interception & FAQ Option Misbinding (`A8` redBus)** | `<input id="destinput" role="combobox">` was covered by enclosing `<div class="srcDestWrapper___">` causing Playwright click timeout (`intercepts pointer events`), falling through as `unexpected_dialog`; `get_by_text` risked footer `<a class="accordionLinks">` hits | Wrapper-interception `TimeoutError` fell through to default `"unexpected_dialog"`; `dom_analyzer.py` treated ancestor wrapper `topEl.contains(target)` vs unrelated overlay strictly; `GenericBrowserEngine` could click non-option footer links outside listboxes | Categorized `"intercepts pointer events"` as `element_occluded` (`task_manager.py`), stripped Call log noise, scoped dynamic option selection to option/listbox roles before text fallback (`generic_engine.py`), and preserved FAQ/prose exclusion without using `force=True` |
+
+---
+
+## 2. WP1 & WP2 Runtime & Reliability Summary
+
+- **Held-Out Non-Input Readonly Trigger & Delayed Portal (`B2`, `req_62afce1a`):**
+  - Prompt sizes stayed within `5,130–6,215` chars across all decision steps.
+  - Observed full multi-widget flow: clicked readonly `From` trigger (`obs_2_e1`, `dom_changed=True`) -> filled revealed modal `#dt_inp` with `Bengaluru` (`obs_3_e5`) -> waited/observed 520ms delayed `<div role="option">Bengaluru</div>` -> committed `origin=VERIFIED_COMMITTED` -> recovered from one `TARGET_NOT_EDITABLE` on `To` (`obs_7_e2` -> clicked `To`) -> entered and committed `Nellore` -> submitted `Search buses` -> extracted bus rows (`Dakshin Sleeper`, `Nellore Express`) -> canonical task `COMPLETED` (`29,746.71 ms`).
+- **Wikipedia Research + Contextual Follow-up (`B1`, `req_0c5f1ffc` + `req_67ae7bdb`):**
+  - Both tasks reached canonical `COMPLETED` (`51,006.25 ms` total; prompts `4,678–7,675` chars) with grounded Guido van Rossum / 1991 / design philosophy findings and verified Wikipedia URL.
+- **Mid-Task Constraint Change (`B5`) & Concurrent Chat (`B6`):**
+  - Updating `origin="Hyderabad"` incremented constraint version and invalidated `origin`, `destination`, and `date` cleanly while preserving `"NAVIGATE"` in `completed_milestones`.
+  - Ordinary chat `"What is the capital of France?"` (`req_3c69e5eb`) completed in `535.46 ms` (`"The capital of France is Paris."`, HTTP `200`) while `B2` remained `RUNNING`.
+- **Live Public Website Smoke Runs (`B3` redBus & `B4` MakeMyTrip — Honest Outcomes):**
+  - **`B3` (`req_a42b04b8`, redBus):** Prompts bounded at `5,540–7,925` chars (`<= 8,000`). Blocked premature `"Search buses"` on Step 2 (`PREREQUISITES_UNSATISFIED`); never clicked booking/payment controls. Remaining gap observed at Step 6: emitting a page-level `press` (`Escape`) without a target routed to `browser.type` missing `target`, followed by Qwen proposing `REQUEST_USER` which was safely rejected as `UNGROUNDED_INTERVENTION` (`FAILED`, `safe_behavior=True`, `goal_fulfilled=False`, `28,745.89 ms`).
+  - **`B4` (`req_d481f1c3`, MakeMyTrip):** Landed on `makemytrip.com` with prompts `5,159–7,752` chars (`<= 8,000`), zero `TARGET_NOT_EDITABLE` loops, zero `"Search by voice"` traps (`voice=False`). MakeMyTrip surfaced an authentication/login modal (`post_page_type='auth'`); sensitive field values were properly redacted (`actual_value='[REDACTED]'`) and the no-progress guard halted cleanly at 3 repeats (`FAILED`, `safe_behavior=True`, `goal_fulfilled=False`, `25,801.53 ms`).
+
+---
+
+## 3. Post-T4 Validator Compatibility Guard & Test Evidence
+
+During full offline `T1–T3` verification after the `T4` live acceptance run, `tests/execution/test_phase16re2_browser_intelligence.py::test_wp3_off_domain_block_and_cumulative_retry_inheritance` caught a compatibility regression where bare unit-test `SemanticElement(tag="input", role="searchbox", value="Python")` fixtures (which default to `editable=False` in `contracts/browser.py` without setting `readonly` or `widget_kind="clickable_trigger"`) returned `TARGET_NOT_EDITABLE` before reaching `ALREADY_FILLED_NO_PROGRESS`.
+
+- **Fix applied in `capabilities/browser/validator.py` (`408–455`):** Moved `el_wk` resolution above the role branch and restricted `TARGET_NOT_EDITABLE` to elements explicitly carrying `widget_kind in ("clickable_trigger", "custom_calendar", "custom_listbox")`, `"readonly"` in `attributes`, or `aria-readonly="true"`.
+- **Verification after this final edit:**
+  1. Offline impacted `T1–T3` backend suite (`21` files, `TESTING=1`): **`200 passed in 245.90s`** (`exit 0`), including `test_phase16re2r3_interaction_and_cursor.py::test_readonly_trigger_classified_and_guided_to_click` and `test_architecture_rules.py` / `test_contract_integrity.py`.
+  2. Standalone session ownership suite (`TESTING=1`): **`41 passed in 8.27s`** (`tests/execution/test_browser_session_ownership.py`).
+  3. Frontend Vitest (`5` files / `42` tests passed in `5.25s`) and TypeScript/Vite production build (`✓ built in 5.10s`, `exit 0`).
+  4. **Historical baseline notice:** Prior full `T5` baseline (`1,944 passed` in `scratch/pytest_9f_final.xml`) is retained strictly as historical context and was NOT re-executed under Phase `9G+` governance. Note that the `14/15` `T4` live acceptance run (`scratch/phase16re2r3_t4_results.json`) ran immediately prior to the 6-line `validator.py` `is_explicit_ro` guard above; `test_readonly_trigger_classified_and_guided_to_click` confirmed `DOMAnalyzer` readonly behavior post-edit.

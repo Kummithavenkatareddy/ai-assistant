@@ -3,7 +3,7 @@ import time
 from pathlib import Path
 from fastapi.testclient import TestClient
 from contracts.action_result import ActionResult
-from contracts.schemas import ToolSchema, ToolParameter
+from contracts.schemas import PermissionLevel, ToolSchema, ToolParameter
 from execution.tools.base import BaseTool
 from execution.harness import AgentHarness
 from orchestration.orchestrator import Orchestrator
@@ -23,9 +23,16 @@ class SyntheticDesktop(BaseTool):
     def __init__(self, root):
         self.root = root
         self.calls = []
-        super().__init__('desktop.open_app', 'Synthetic desktop fixture', ToolSchema(
-            name='desktop.open_app', description='test',
-            parameters={'app_name': ToolParameter('app_name', 'string')}))
+        super().__init__(
+            'desktop.open_app',
+            'Synthetic desktop fixture',
+            ToolSchema(
+                name='desktop.open_app',
+                description='test',
+                parameters={'app_name': ToolParameter('app_name', 'string')},
+            ),
+            permission_level=PermissionLevel.SAFE_WRITE,
+        )
 
     def _do_execute(self, params, context=None, cancellation_token=None):
         name = params['app_name']

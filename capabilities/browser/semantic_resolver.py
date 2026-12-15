@@ -69,6 +69,7 @@ class SemanticResolver:
         target: Union[str, Dict[str, Any], SemanticElement],
         observation: BrowserObservation,
         expected_role: Optional[str] = None,
+        parent_context: str = "",
     ) -> ResolutionResult:
         """
         Resolves target into a grounded SemanticElement in the current observation.
@@ -164,8 +165,10 @@ class SemanticResolver:
         best_match_by: str = ""
 
         input_roles = {"textbox", "combobox", "searchbox", "input"}
-        button_roles = {"button", "link", "submit", "menuitem"}
+        button_roles = {"button", "link", "submit", "menuitem", "tab", "option", "checkbox", "radio", "gridcell"}
+        select_roles = {"combobox", "listbox", "button", "option"}
 
+        scored_hits: List[Any] = []
         for el in candidates:
             score = 0.0
             matched_via = ""
@@ -176,12 +179,15 @@ class SemanticResolver:
             placeholder = (el.placeholder or "").lower()
             text = (el.text or "").lower()
             aria_label = (el.attributes.get("aria-label") or "").lower()
+            testid = (el.attributes.get("data-testid") or "").lower()
             attr_id = (el.attributes.get("id") or "").lower()
             attr_name = (el.attributes.get("name") or "").lower()
 
             # Filter by expected role if specified
             if expected_role:
-                if expected_role in input_roles and role not in input_roles:
+                if expected_role == "combobox" and role not in select_roles and (el.tag or "").lower() not in ("select", "input"):
+                    continue
+                elif expected_role in input_roles and expected_role != "combobox" and role not in input_roles:
                     continue
                 elif expected_role in button_roles and role not in button_roles:
                     continue
@@ -191,7 +197,7 @@ class SemanticResolver:
                 if not alias:
                     continue
 
-                # 1. Exact match on accessible name or label
+                # 1. Exact match on accessible name, label, testid, placeholder
                 if name and alias == name:
                     score = max(score, 0.98)
                     matched_via = "accessible_name_exact"
@@ -204,6 +210,9 @@ class SemanticResolver:
                 elif aria_label and alias == aria_label:
                     score = max(score, 0.95)
                     matched_via = "aria_label_exact"
+                elif testid and alias == testid:
+                    score = max(score, 0.94)
+                    matched_via = "data_testid_exact"
 
                 # 2. Substring match
                 if score < 0.9:
@@ -222,6 +231,9 @@ class SemanticResolver:
                     elif aria_label and alias in aria_label:
                         score = max(score, 0.80)
                         matched_via = "aria_label_sub"
+                    elif testid and alias in testid:
+                        score = max(score, 0.79)
+                        matched_via = "data_testid_sub"
                     elif attr_id and alias in attr_id:
                         score = max(score, 0.75)
                         matched_via = "id_sub"
@@ -229,12 +241,29 @@ class SemanticResolver:
                         score = max(score, 0.75)
                         matched_via = "name_sub"
 
+            if parent_context and getattr(el, "parent_context", ""):
+                p_low = parent_context.lower().strip()
+                el_p = str(el.parent_context).lower()
+                if p_low == el_p or p_low in el_p or el_p in p_low:
+                    score = min(0.999, score + 0.04)
+
+            if score >= 0.70:
+                scored_hits.append((score, el, matched_via))
+
             if score > best_score:
                 best_score = score
                 best_el = el
                 best_match_by = matched_via
 
         if best_el and best_score >= 0.70:
+            # Fail loudly on ambiguous duplicate-label matches lacking element_id or parent_context tiebreak
+            top_ties = [item for item in scored_hits if abs(item[0] - best_score) < 1e-6]
+            if len(top_ties) > 1:
+                tie_ids = [f"{item[1].element_id}({item[1].parent_context or item[1].frame_id})" for item in top_ties[:4]]
+                return ResolutionResult(
+                    success=False,
+                    error=f"Ambiguous target '{target_str}': matched {len(top_ties)} identical candidates {tie_ids}; specify exact element_id or parent_context.",
+                )
             logger.info(
                 f"[SEMANTIC_RESOLVER] Resolved '{target_str}' -> element_id='{best_el.element_id}' "
                 f"({best_el.name or best_el.label or best_el.role}) via {best_match_by} (confidence={best_score:.2f})"

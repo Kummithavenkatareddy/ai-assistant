@@ -427,6 +427,19 @@ def open_app(target: str, retry_policy: Optional[RetryPolicy] = None, check_wind
     target_clean = target.lower().strip()
     logger.info(f"[app_actions] open_app called with target='{target}', target_clean='{target_clean}'")
 
+    norm_app_low = target.lower().strip()
+    if norm_app_low not in ("chrome", "google chrome", "edge", "microsoft edge", "msedge"):
+        try:
+            from capabilities.browser.url_normalizer import is_browser_target_hint
+            if is_browser_target_hint(target):
+                return ActionResult.execution_failure(
+                    action="desktop.open_app",
+                    error=f"'{target}' is a website/browser request and must execute via browser tools, not desktop.open_app.",
+                    error_type="InvalidTargetError",
+                )
+        except Exception:
+            pass
+
     # 1. Check if application is ALREADY OPEN -> Switch Focus!
     already_focused = focus_existing_window(target)
     logger.info(f"[app_actions] focus_existing_window('{target}') returned {already_focused}")
@@ -439,20 +452,30 @@ def open_app(target: str, retry_policy: Optional[RetryPolicy] = None, check_wind
             output=f"Switched focus to existing {get_display_name(target)} window."
         )
 
-    if target.lower() == "chrome":
-        logger.info("[app_actions] Special case: Chrome requested, delegating to browser_controller.")
+    if target.lower() in ("chrome", "google chrome"):
+        logger.info("[app_actions] Chrome requested; delegating to BrowserController + BrowserLifecycleManager (no native raw spawn).")
         try:
-            from capabilities.browser.drivers.controller import open_url
-            ok = open_url("about:blank")
+            from capabilities.browser.drivers.controller import BrowserController
+            ctrl = BrowserController.get()
+            ok = ctrl.ensure_started() and ctrl.open_url("about:blank")
             if ok:
                 return ActionResult(
                     success=True,
                     pid=None,
                     execution_time=0.0,
-                    output="Successfully opened Chrome via browser controller."
+                    output="Successfully opened Chrome via BrowserLifecycleManager."
                 )
+            return ActionResult.execution_failure(
+                action="desktop.open_app",
+                error="Could not establish SAM-managed Chrome CDP session.",
+                error_type="NoUsableCDPSession",
+            )
         except Exception as exc:
-            logger.warning(f"[app_actions] browser_controller failed: {exc}. Falling back to OS launch.")
+            return ActionResult.execution_failure(
+                action="desktop.open_app",
+                error=f"Managed Chrome launch failed: {exc}",
+                error_type="NoUsableCDPSession",
+            )
 
     # 2. If window does not exist, try protocol or resolver launch
     launched = False

@@ -4,12 +4,21 @@ Allows propagating unique request_id, goal_id, task_id, and foreground flags
 across the pipeline while isolating background operations.
 """
 
+import contextvars
 import threading
 import uuid
 from contextlib import contextmanager
 from typing import Optional
 
-_local = threading.local()
+_req_id_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("sam_request_id", default=None)
+_goal_id_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("sam_goal_id", default=None)
+_task_id_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("sam_task_id", default=None)
+_is_fg_var: contextvars.ContextVar[bool] = contextvars.ContextVar("sam_is_foreground", default=True)
+_source_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("sam_source", default=None)
+_trigger_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("sam_trigger", default=None)
+_user_init_var: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar("sam_user_initiated", default=None)
+_session_id_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("sam_session_id", default=None)
+_reason_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("sam_reason", default=None)
 
 # Process-wide atomic tracker for foreground activity
 _fg_lock = threading.Lock()
@@ -22,35 +31,35 @@ def generate_request_id(prefix: str = "req") -> str:
 
 
 def set_request_id(request_id: Optional[str]) -> None:
-    _local.request_id = request_id
+    _req_id_var.set(request_id)
 
 
 def get_request_id() -> Optional[str]:
-    return getattr(_local, "request_id", None)
+    return _req_id_var.get()
 
 
 def set_goal_id(goal_id: Optional[str]) -> None:
-    _local.goal_id = goal_id
+    _goal_id_var.set(goal_id)
 
 
 def get_goal_id() -> Optional[str]:
-    return getattr(_local, "goal_id", None)
+    return _goal_id_var.get()
 
 
 def set_task_id(task_id: Optional[str]) -> None:
-    _local.task_id = task_id
+    _task_id_var.set(task_id)
 
 
 def get_task_id() -> Optional[str]:
-    return getattr(_local, "task_id", None)
+    return _task_id_var.get()
 
 
 def set_is_foreground(is_fg: bool) -> None:
-    _local.is_foreground = is_fg
+    _is_fg_var.set(bool(is_fg))
 
 
 def is_foreground() -> bool:
-    return getattr(_local, "is_foreground", True)
+    return bool(_is_fg_var.get())
 
 
 def is_foreground_active() -> bool:
@@ -84,24 +93,24 @@ def set_request_metadata(
     reason: Optional[str] = None,
 ) -> None:
     if source is not None:
-        _local.source = source
+        _source_var.set(source)
     if trigger is not None:
-        _local.trigger = trigger
+        _trigger_var.set(trigger)
     if user_initiated is not None:
-        _local.user_initiated = user_initiated
+        _user_init_var.set(user_initiated)
     if session_id is not None:
-        _local.session_id = session_id
+        _session_id_var.set(session_id)
     if reason is not None:
-        _local.reason = reason
+        _reason_var.set(reason)
 
 
 def get_request_metadata() -> dict:
     return {
-        "source": getattr(_local, "source", None),
-        "trigger": getattr(_local, "trigger", None),
-        "user_initiated": getattr(_local, "user_initiated", None),
-        "session_id": getattr(_local, "session_id", None),
-        "reason": getattr(_local, "reason", None),
+        "source": _source_var.get(),
+        "trigger": _trigger_var.get(),
+        "user_initiated": _user_init_var.get(),
+        "session_id": _session_id_var.get(),
+        "reason": _reason_var.get(),
     }
 
 
@@ -134,7 +143,7 @@ def task_scope(
     old_req = get_request_id()
     old_goal = get_goal_id()
     old_task = get_task_id()
-    old_fg = getattr(_local, "is_foreground", True)
+    old_fg = _is_fg_var.get()
     old_meta = get_request_metadata()
 
     rid = request_id or old_req or generate_request_id("req" if is_foreground else "bg")
@@ -181,11 +190,11 @@ def task_scope(
         set_goal_id(old_goal)
         set_task_id(old_task)
         set_is_foreground(old_fg)
-        _local.source = old_meta.get("source")
-        _local.trigger = old_meta.get("trigger")
-        _local.user_initiated = old_meta.get("user_initiated")
-        _local.session_id = old_meta.get("session_id")
-        _local.reason = old_meta.get("reason")
+        _source_var.set(old_meta.get("source"))
+        _trigger_var.set(old_meta.get("trigger"))
+        _user_init_var.set(old_meta.get("user_initiated"))
+        _session_id_var.set(old_meta.get("session_id"))
+        _reason_var.set(old_meta.get("reason"))
 
 
 try:

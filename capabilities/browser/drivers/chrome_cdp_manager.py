@@ -225,13 +225,19 @@ def _launch_chrome_with_cdp(profile_dir: Optional[str] = None, url: Optional[str
     if not profile_dir:
         profile_dir = _discover_active_profile() or "Default"
 
-    user_data_dir = os.getenv("CHROME_USER_DATA_DIR") or os.path.join(_get_user_data_dir(), "SAM_Profile")
+    sam_data_dir = os.environ.get("SAM_DATA_DIR", "").strip()
+    default_sam_profile_dir = (
+        os.path.join(sam_data_dir, "browser_profiles", "sam_default")
+        if sam_data_dir
+        else os.path.join(os.path.expanduser("~"), ".sam", "browser_profiles", "sam_default")
+    )
+    user_data_dir = os.getenv("CHROME_USER_DATA_DIR") or default_sam_profile_dir
     os.makedirs(user_data_dir, exist_ok=True)
 
     args = [
         chrome_exe,
         "--remote-debugging-port=9222",
-        "--remote-allow-origins=*",
+        "--remote-debugging-address=127.0.0.1",
         f"--user-data-dir={user_data_dir}",
         "--no-first-run",
         "--no-default-browser-check",
@@ -400,6 +406,58 @@ class ChromeCDPSessionManager:
 
         self.state = BrowserSessionState.FAILED
         return False
+
+    async def ensure_managed_connected(
+        self,
+        *,
+        requested_profile: Optional[str] = None,
+        preferred_endpoint: Optional[str] = None,
+        temporary_isolated: bool = False,
+        headless: bool = False,
+        session_id: str = "default_session",
+        task_id: Optional[str] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """
+        WP2 runtime-adaptive browser connection using BrowserLifecycleManager.
+        Supports reusing authorized CDP sessions or launching a separate
+        SAM-managed Chrome instance with an isolated non-default user-data-dir
+        without disturbing user-owned Chrome processes.
+        """
+        assert_not_test_mode("ensure_managed_connected")
+        from capabilities.browser.drivers.browser_lifecycle import (
+            BrowserAttachmentPolicy,
+            get_browser_lifecycle_manager,
+        )
+
+        lm = get_browser_lifecycle_manager()
+        outcome = lm.ensure_browser_ready(
+            requested_profile=requested_profile,
+            preferred_endpoint=preferred_endpoint or self.cdp_endpoint,
+            policy=(
+                BrowserAttachmentPolicy.LAUNCH_TEMPORARY_ISOLATED
+                if temporary_isolated
+                else BrowserAttachmentPolicy.REUSE_OR_LAUNCH_MANAGED
+            ),
+            temporary_isolated=temporary_isolated,
+            headless=headless,
+            session_id=session_id,
+            task_id=task_id,
+        )
+        if not outcome.success or outcome.instance is None:
+            self.state = (
+                BrowserSessionState.WAITING_FOR_USER
+                if outcome.requires_profile_selection
+                else BrowserSessionState.FAILED
+            )
+            return False, outcome.to_dict()
+
+        self.cdp_endpoint = outcome.instance.cdp_endpoint
+        self.profile_id = outcome.instance.profile_id
+        self.user_data_dir = outcome.instance.user_data_dir
+        ok = await self._connect_via_cdp()
+        if not ok:
+            self.state = BrowserSessionState.FAILED
+        return ok, outcome.to_dict()
 
     async def _connect_via_cdp(self) -> bool:
         """

@@ -47,7 +47,11 @@ def contract_to_task_graph(contract: Any) -> Any:
         perm_level = getattr(node, "permission_level", None)
         conf_req = getattr(node, "confirmation_required", False)
         conf_state = "PENDING" if conf_req else getattr(node, "confirmation_state", None)
-        step_timeout = getattr(node, "timeout", 30.0)
+        step_timeout = float(
+            getattr(node, "timeout", 0)
+            or ctx.get("timeout")
+            or (180.0 if tool_name == "browser.perform_web_task" else 30.0)
+        )
         retry_pol = dict(getattr(node, "retry_policy", None) or {"max_retries": 0})
 
         t_obj = _Task(

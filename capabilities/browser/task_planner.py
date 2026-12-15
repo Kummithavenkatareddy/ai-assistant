@@ -221,3 +221,57 @@ class BrowserTaskPlanner:
                 )
 
         return None
+
+    def build_rolling_horizon_plan(
+        self,
+        goal_text: str,
+        *,
+        constraints: Optional[Dict[str, Any]] = None,
+        milestones: Optional[list] = None,
+        success_criteria: Optional[list] = None,
+        max_actions: int = 25,
+        max_retries: int = 5,
+        max_elapsed_sec: float = 180.0,
+        max_no_progress: int = 3,
+    ) -> Dict[str, Any]:
+        """
+        Builds a rolling-horizon browser plan defining goal, constraints, milestones,
+        success criteria, necessary capabilities, and budgets without pre-committing
+        brittle CSS selectors or static step scripts (Phase 15 WP5).
+        """
+        inferred_milestones = list(milestones or [])
+        if not inferred_milestones:
+            parsed = self.plan_task(goal_text)
+            if parsed and parsed.task_type == BrowserTaskType.SEARCH_WEB:
+                inferred_milestones = ["NAVIGATE", "SEARCH", "VERIFY_RESULTS"]
+            elif parsed and parsed.task_type == BrowserTaskType.OPEN_WEBSITE:
+                inferred_milestones = ["NAVIGATE", "COMPLETE"]
+            else:
+                inferred_milestones = ["NAVIGATE", "OBSERVE", "EXECUTE_GOAL", "VERIFY_OUTCOME"]
+
+        return {
+            "goal": goal_text,
+            "constraints": dict(constraints or {}),
+            "milestones": inferred_milestones,
+            "success_criteria": list(success_criteria or ["Goal state verified from post-action DOM observation"]),
+            "required_capabilities": [
+                "browser.inspect_session",
+                "browser.observe",
+                "browser.open",
+                "browser.click",
+                "browser.type",
+                "browser.select",
+                "browser.scroll",
+                "browser.tab",
+            ],
+            "budgets": {
+                "max_actions": int(max_actions),
+                "actions_used": 0,
+                "max_retries": int(max_retries),
+                "retries_used": 0,
+                "max_elapsed_sec": float(max_elapsed_sec),
+                "max_no_progress": int(max_no_progress),
+                "no_progress_count": 0,
+            },
+            "runtime_adaptive": True,
+        }

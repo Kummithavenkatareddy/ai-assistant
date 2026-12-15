@@ -494,5 +494,84 @@ export async function setMicrophoneListening(
   return res.json();
 }
 
+export async function fetchPendingBrowserInteractions(): Promise<{
+  interactions: any[];
+  profiles: any[];
+  preferred_profile_id: string | null;
+}> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/browser/interactions/pending`);
+  if (!res.ok) throw new Error(`Failed to fetch pending browser interactions: ${res.statusText}`);
+  return res.json();
+}
+
+export async function resolveBrowserInteraction(payload: {
+  interaction_id: string;
+  task_id: string;
+  profile_id?: string;
+  remember_preference?: boolean;
+  user_response: string;
+}): Promise<any> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/browser/interactions/resolve`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`Failed to resolve browser interaction: ${res.statusText}`);
+  return res.json();
+}
+
+export interface ExecutionVisualizationPreferences {
+  show_virtual_cursor: boolean;
+  highlight_active_elements: boolean;
+  show_action_descriptions: boolean;
+  performance_mode: boolean;
+}
+
+export interface BrowserPreferencesData {
+  profiles: Array<{
+    profile_id: string;
+    display_name: string;
+    user_data_dir: string;
+    kind: string;
+    is_default: boolean;
+    last_used_at: number;
+  }>;
+  preferred_profile_id: string | null;
+  browser_visibility: "visible" | "background";
+  execution_visualization?: ExecutionVisualizationPreferences;
+}
+
+export async function fetchBrowserPreferences(): Promise<BrowserPreferencesData> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/browser/preferences`);
+  if (!res.ok) throw new Error(`Failed to fetch browser preferences: ${res.statusText}`);
+  return res.json();
+}
+
+export async function updateBrowserPreferences(payload: {
+  preferred_profile_id?: string | null;
+  browser_visibility?: "visible" | "background";
+  create_profile_id?: string;
+  create_display_name?: string;
+  execution_visualization?: Partial<ExecutionVisualizationPreferences>;
+}): Promise<BrowserPreferencesData> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/browser/preferences`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`Failed to update browser preferences: ${res.statusText}`);
+  return res.json();
+}
+
+export async function focusBrowserWindow(payload?: {
+  instance_id?: string;
+  title_hint?: string;
+}): Promise<{ verified: boolean; status: string; target_hwnd?: number; reason?: string }> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/browser/focus`, {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
+  });
+  if (!res.ok) throw new Error(`Failed to focus browser window: ${res.statusText}`);
+  return res.json();
+}
+
 
 

@@ -298,11 +298,24 @@ class Orchestrator:
                 if "privacy_restricted" not in req_constraints:
                     req_constraints.append("privacy_restricted")
             import inspect as _inspect
+            merged_vars = dict(req.parameters or {})
+            for k_ctx in (
+                "resolved_url",
+                "resolved_title",
+                "resolved_task_id",
+                "contextual_browser_followup",
+                "reuse_open_page",
+                "source_constraint",
+                "required_domains",
+                "original_request",
+            ):
+                if k_ctx not in merged_vars and req.metadata.get(k_ctx):
+                    merged_vars[k_ctx] = req.metadata.get(k_ctx)
             plan_kwargs: Dict[str, Any] = {
                 "session_id": req.session_id,
                 "request_id": req.task_id,
                 "constraints": req_constraints or None,
-                "variables": dict(req.parameters or {}),
+                "variables": merged_vars,
                 "reasoning_context": req.metadata.get("reasoning_context"),
             }
             try:

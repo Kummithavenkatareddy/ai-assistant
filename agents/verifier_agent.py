@@ -124,15 +124,26 @@ class VerifierAgent(IVerifier):
         session_id: str = "",
         correlation_id: str = "",
     ) -> None:
-        """Emits structured verifier lifecycle telemetry."""
+        """Emits structured verifier lifecycle telemetry with request/session correlation."""
         try:
+            eff_sess = str(session_id or "").strip()
+            eff_corr = str(correlation_id or "").strip()
+            if not eff_sess or not eff_corr:
+                try:
+                    from core.request_context import get_request_id, get_request_metadata
+                    rm = get_request_metadata()
+                    eff_sess = eff_sess or str(rm.get("session_id") or "").strip()
+                    eff_corr = eff_corr or str(get_request_id() or rm.get("request_id") or rm.get("turn_id") or "").strip()
+                except Exception:
+                    pass
+            eff_corr = eff_corr or str(task_id or step_id or "").strip()
             event_data = {
                 "agent": self.agent_id,
                 "task_id": task_id,
                 "step_id": step_id,
                 "attempt_id": attempt_id,
-                "session_id": session_id,
-                "correlation_id": correlation_id,
+                "session_id": eff_sess,
+                "correlation_id": eff_corr,
                 "timestamp": time.time(),
                 **payload,
             }
@@ -141,9 +152,9 @@ class VerifierAgent(IVerifier):
                 evt = SystemEvent.create(
                     event_type=event_type,
                     payload=event_data,
-                    session_id=session_id or "default_session",
+                    session_id=eff_sess or "default_session",
                     task_id=task_id,
-                    correlation_id=correlation_id,
+                    correlation_id=eff_corr,
                     source=self.agent_id,
                 )
                 self.event_sink(evt)
@@ -1123,6 +1134,23 @@ class VerifierAgent(IVerifier):
         if hasattr(task, "metadata") and isinstance(task.metadata, dict):
             expected_posts = task.metadata.get("expected_postconditions", [])
 
+        req_meta = dict(getattr(context, "input_context", {}) or {}) if context else {}
+        if context is not None:
+            for attr, key in (("session_id", "session_id"), ("request_id", "request_id"), ("correlation_id", "correlation_id"), ("turn_id", "turn_id")):
+                val = getattr(context, attr, None)
+                if val and not req_meta.get(key):
+                    req_meta[key] = str(val)
+        if not req_meta.get("session_id") or not req_meta.get("correlation_id"):
+            try:
+                from core.request_context import get_request_id, get_request_metadata
+                rm = get_request_metadata()
+                if not req_meta.get("session_id") and rm.get("session_id"):
+                    req_meta["session_id"] = str(rm["session_id"])
+                if not req_meta.get("correlation_id"):
+                    req_meta["correlation_id"] = str(req_meta.get("request_id") or get_request_id() or rm.get("request_id") or req_meta.get("turn_id") or "")
+            except Exception:
+                pass
+
         req = VerificationRequest(
             task_id=task.task_id,
             step_id=task.task_id,
@@ -1132,7 +1160,7 @@ class VerifierAgent(IVerifier):
             expected_postconditions=expected_posts,
             verification_method="read_only_domain_inspection",
             domain=task.tool_name.split(".")[0] if "." in (task.tool_name or "") else "desktop",
-            metadata=getattr(context, "input_context", {}) if context else {},
+            metadata=req_meta,
         )
 
         # 3. Execute authoritative verification

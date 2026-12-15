@@ -201,19 +201,36 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
             logger.warning(f"[OpenVINOWhisperSTT] Could not write cache manifest: {exc}")
 
     def _clean_cache_dir(self, dev_cache_dir: str) -> None:
-        """Safely clears corrupted or invalidated cache directory contents."""
+        """Safely clears corrupted or invalidated cache directory contents (handling Windows read-only blobs)."""
         if not os.path.exists(dev_cache_dir):
             return
-        try:
-            for item in os.listdir(dev_cache_dir):
-                item_path = os.path.join(dev_cache_dir, item)
+        import stat
+
+        def _handle_readonly(func: Any, path: str, exc_info: Any) -> None:
+            try:
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+                func(path)
+            except Exception as inner_exc:
+                logger.debug(f"[OpenVINOWhisperSTT] Could not remove read-only item '{path}': {inner_exc}")
+
+        errors: list[str] = []
+        for item in os.listdir(dev_cache_dir):
+            item_path = os.path.join(dev_cache_dir, item)
+            try:
                 if os.path.isfile(item_path) or os.path.islink(item_path):
+                    try:
+                        os.chmod(item_path, stat.S_IWRITE | stat.S_IREAD)
+                    except OSError:
+                        pass
                     os.unlink(item_path)
                 elif os.path.isdir(item_path):
-                    shutil.rmtree(item_path, ignore_errors=True)
+                    shutil.rmtree(item_path, onerror=_handle_readonly)
+            except Exception as item_exc:
+                errors.append(f"{item}: {item_exc}")
+        if errors:
+            logger.warning(f"[OpenVINOWhisperSTT] Partial cache clean in '{dev_cache_dir}': {'; '.join(errors[:4])}")
+        else:
             logger.info(f"[OPENVINO_CACHE] Cleared cache directory '{dev_cache_dir}'.")
-        except Exception as exc:
-            logger.warning(f"[OpenVINOWhisperSTT] Error cleaning cache dir '{dev_cache_dir}': {exc}")
 
     def _try_load_pipeline_on_device(self, dev: str) -> bool:
         """Attempts to load OpenVINO GenAI WhisperPipeline on a specific target device with persistent caching."""

@@ -27,17 +27,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger("SAM.V2.Planner")
 
 def _extract_bus_search_args(text: str) -> Dict[str, Any]:
-    """Extract normalized origin, destination, travel date, and platform for bus search."""
-    from core.canonical_task import extract_and_normalize_date_from_text
+    """Extract normalized origin, destination, travel date, platform, and availability constraints for bus search."""
+    from capabilities.browser.date_normalizer import extract_and_normalize_date_from_text
+    from capabilities.browser.url_normalizer import KNOWN_WEBSITES, extract_explicit_source_site, site_to_required_domain
 
-    origin = "Bangalore"
-    destination = "Nellore"
-    site = "abhibus"
-    m_plat = re.search(r"\b(?:on|in|via)\s+([a-zA-Z0-9]+)\b", text, re.IGNORECASE)
-    if m_plat and m_plat.group(1).lower() in ("abhibus", "redbus", "makemytrip", "ixigo"):
-        site = m_plat.group(1).lower()
+    site = extract_explicit_source_site(text) or ""
+    if not site:
+        m_plat = re.search(r"\b(?:open|on|in|via|using)\s+(abhibus|redbus|makemytrip|ixigo)\b", text, re.IGNORECASE)
+        if m_plat:
+            site = m_plat.group(1).lower()
+    if not site:
+        m_site_bare = re.search(r"\b(abhibus|redbus|makemytrip|ixigo)\b", text, re.IGNORECASE)
+        if m_site_bare:
+            site = m_site_bare.group(1).lower()
+    if not site:
+        site = "abhibus"
+
+    origin = ""
+    destination = ""
     m_route = re.search(
-        r"\bfrom\s+([A-Za-z]+(?:\s+[A-Za-z]+)?)\s+to\s+([A-Za-z]+)(?:\s+(?:on|for|tomorrow|today|next)\b|$)",
+        r"\bfrom\s+([A-Za-z][A-Za-z ]{1,25}?)\s+to\s+([A-Za-z][A-Za-z ]{1,25}?)(?:\s+(?:on|for|departing|between|tomorrow|today|next|in|via|using)\b|$|[.,!?])",
         text,
         re.IGNORECASE,
     )
@@ -45,12 +54,33 @@ def _extract_bus_search_args(text: str) -> Dict[str, Any]:
         origin = m_route.group(1).strip().title()
         destination = m_route.group(2).strip().title()
     norm_date = extract_and_normalize_date_from_text(text) or "tomorrow"
+    target_url = KNOWN_WEBSITES.get(site.lower(), "")
+    req_dom = site_to_required_domain(site)
     return {
+        "goal": text.strip(),
         "origin": origin,
         "destination": destination,
         "date": norm_date,
         "site": site,
-        "raw_text": text,
+        "platform": site,
+        **({"url": target_url} if target_url else {}),
+        "operation": "availability_search",
+        "variables": {
+            "site": site,
+            "platform": site,
+            **({"url": target_url} if target_url else {}),
+            **({"origin": origin} if origin else {}),
+            **({"destination": destination} if destination else {}),
+            "date": norm_date,
+            "travel_date": norm_date,
+            "operation": "availability_search",
+        },
+        "constraints": {
+            "deliverables": ["filtered_options"],
+            "no_booking": True,
+            "prohibitions": ["availability search only; do not book"],
+            **({"required_domains": [req_dom]} if req_dom else {}),
+        },
     }
 
 
@@ -66,10 +96,13 @@ FAST_ACTION_PATTERNS = [
     (r"^(?:play|listen\s+to)\s+(.+?)\s+(?:on|in)\s+spotify$", "spotify.play", lambda m: {"query": m.group(1).strip()}),
     (r"^(?:play|listen\s+to)\s+(?:the\s+song\s+|songs?\s+by\s+)?(.+?)$", "spotify.play", lambda m: {"query": re.sub(r'^(?:the\s+)?(?:song\s+)?', '', m.group(1).strip(), flags=re.IGNORECASE).strip() if m.group(1).strip().lower() not in ("spotify", "music", "the music", "songs", "some songs", "result", "the first result", "first result") else ""}),
     (r"^(?:open\s+spotify|play\s+spotify|play\s+music)$", "spotify.play", {}),
-    (r"^.*\b(?:bus|buses)\b.*\bfrom\s+[A-Za-z][A-Za-z\s]*\s+to\s+[A-Za-z][A-Za-z\s]*.*$", "browser.search_buses", lambda m: _extract_bus_search_args(m.group(0))),
-    (r"^(?:open|browse|go\s+to)\s+(https?://\S+)$", "browser.open", lambda m: {"url": m.group(1)}),
-    (r"^open\s+browser$", "browser.open", {"url": "https://google.com"}),
-    (r"^(?:search|google|look\s+up)\s+(?:google\s+for\s+|the\s+web\s+for\s+|for\s+)?(.+)$", "browser.search", lambda m: {"query": m.group(1).strip()}),
+    (r"^.*\b(?:bus|buses)\b.*\bfrom\s+[A-Za-z][A-Za-z\s]*\s+to\s+[A-Za-z][A-Za-z\s]*.*$", "browser.perform_web_task", lambda m: _extract_bus_search_args(m.group(0))),
+    (r"^(?:open|launch|start)\s+(?:google\s+chrome|chrome)$", "browser.open", {"url": "about:blank"}),
+    (r"^(?:open|launch|start)\s+(?:the\s+)?(?:web\s+)?browser$", "browser.open", {"url": "https://www.google.com"}),
+    (r"^(?:browse(?:\s+to)?|go\s+to|navigate\s+to)\s+(.+)$", "browser.open", lambda m: {"url": ((lambda r: r["url"] if r else m.group(1).strip())(__import__("capabilities.browser.url_normalizer", fromlist=["resolve_navigation_target"]).resolve_navigation_target(m.group(1))) or m.group(1).strip())}),
+    (r"^(?:open|launch|start)\s+(https?://\S+|www\.\S+|[a-z0-9-]+(?:\.[a-z0-9-]+){1,3}(?:/\S*)?|.+?\s+(?:in|on|via|using)\s+(?:the\s+)?(?:(?:google\s+)?chrome|web\s+browser|browser|edge|msedge))$", "browser.open", lambda m: {"url": (__import__("capabilities.browser.url_normalizer", fromlist=["resolve_navigation_target"]).resolve_navigation_target(m.group(1)) or {"url": m.group(1).strip()})["url"]}),
+    (r"^(?:using|on|in|via)\s+[a-z0-9.-]+\s*,\s*(?:please\s+)?(?:search|look\s+up)\s+.+$", "browser.perform_web_task", lambda m: {"goal": m.group(0).strip(), **__import__("capabilities.browser.url_normalizer", fromlist=["extract_browser_search_args"]).extract_browser_search_args(m.group(0))}),
+    (r"^(?:search|google|look\s+up)\s+.+$", "browser.search", lambda m: __import__("capabilities.browser.url_normalizer", fromlist=["extract_browser_search_args"]).extract_browser_search_args(m.group(0))),
     (r"^(?:(?:check\s+|what\s+is\s+)?(?:the\s+)?weather)(?:\s+(?:in|for|at)\s+(.+))?$", "weather.query", lambda m: {"location": (m.group(1).strip() if m.group(1) else "current location")}),
     (r"^(?:open\s+(?:my\s+)?project\s+in\s+vs\s*code|open\s+vs\s*code|open\s+code)$", "vscode.open_workspace", {"workspace_path": "."}),
     (r"^(?:check\s+)?(?:vs\s*code|vscode)\s+status$", "vscode.get_status", {}),
@@ -118,6 +151,20 @@ def _detect_offline_missing_parameter_clarification(goal: str) -> Optional[str]:
         return "What would you like me to change it to?"
     if re.fullmatch(r"(?:actually[,\s]+)?change\s+destination\s+to\s+[\w ]+\s+instead", low):
         return "Which active task should I apply this destination change to?"
+    m_ambig_open = re.fullmatch(r"(?:open|launch|start)\s+([a-z0-9 _.-]+)", low)
+    if m_ambig_open:
+        target_cand = m_ambig_open.group(1).strip()
+        if target_cand and target_cand not in ("chrome", "google chrome", "browser", "web browser", "the browser"):
+            try:
+                from core.app_resolver import get_app_resolver
+                from capabilities.browser.url_normalizer import resolve_navigation_target
+                if resolve_navigation_target(target_cand) is None and not get_app_resolver().is_known_app(target_cand):
+                    return (
+                        f"I'm not sure whether '{target_cand}' is a website or a desktop application. "
+                        f"Should I open '{target_cand}' in Chrome?"
+                    )
+            except Exception:
+                pass
     return None
 
 
@@ -201,7 +248,7 @@ class Planner(IPlanner):
         if variables:
             merged_constraints["variables"] = dict(variables)
 
-        deterministic = self._try_heuristic_plan(goal, session_context.session_id, turn.turn_id)
+        deterministic = self._try_heuristic_plan(goal, session_context.session_id, turn.turn_id, variables=variables)
         if deterministic is not None:
             if constraint_list:
                 deterministic.metadata["constraints_preserved"] = list(constraint_list)
@@ -247,7 +294,7 @@ class Planner(IPlanner):
                     error_code="OFFLINE_CLARIFICATION_REQUIRED",
                     clarification_question=clarification,
                 ) from exc
-            heuristic = self._try_heuristic_plan(goal, session_context.session_id, turn.turn_id)
+            heuristic = self._try_heuristic_plan(goal, session_context.session_id, turn.turn_id, variables=variables)
             if heuristic is not None:
                 self.validator.validate(heuristic)
                 logger.info("[Planner] Successfully fell back to deterministic heuristic plan.")
@@ -313,6 +360,34 @@ class Planner(IPlanner):
             constraints=constraints,
         )
 
+        # Try deterministic replacement directly when modifying an existing browser_perform_web_task
+        # with explicit resolved parameters (e.g. destination/origin/date) before letting LLM ask ambiguous clarification
+        _prior_tasks_chk = ((previous_plan or {}).get("plan_data") or {}).get("tasks") or []
+        if (
+            _prior_tasks_chk
+            and updated_parameters
+            and not updated_parameters.get("missing_parameter")
+            and any(str(st.get("tool_name") or "") in ("browser.perform_web_task", "browser.search_buses") for st in _prior_tasks_chk)
+        ):
+            _fast_rep = self._build_offline_replacement_proposal(
+                task_id=task_id,
+                session_id=session_context.session_id,
+                turn_id=turn.turn_id,
+                updated_goal=updated_goal,
+                updated_parameters=dict(updated_parameters or {}),
+                previous_plan=previous_plan,
+                reconciled_steps=reconciled_steps or [],
+            )
+            if _fast_rep is not None:
+                self.validator.validate_replacement(
+                    _fast_rep,
+                    expected_task_id=task_id,
+                    reconciled_steps=reconciled_steps,
+                    uncertain_steps=uncertain_steps,
+                    prior_plan_data=(previous_plan or {}).get("plan_data"),
+                )
+                return _fast_rep
+
         # Try model-backed PlannerAgent first unless explicitly offline/unavailable,
         # OR deterministic offline replacement when model fails/is TestModel-unconfigured.
         model_exc: Optional[Exception] = None
@@ -321,13 +396,21 @@ class Planner(IPlanner):
                 context, cancellation_token=cancellation_token
             )
             if proposal.clarification_requirements and not proposal.steps:
-                raise OfflinePlanningError(
-                    proposal.clarification_requirements,
-                    error_code="OFFLINE_CLARIFICATION_REQUIRED",
-                    clarification_question=proposal.clarification_requirements,
-                )
+                if updated_parameters and not updated_parameters.get("missing_parameter"):
+                    model_exc = OfflinePlanningError(
+                        proposal.clarification_requirements,
+                        error_code="OFFLINE_CLARIFICATION_REQUIRED",
+                        clarification_question=proposal.clarification_requirements,
+                    )
+                    proposal = None  # fall through to deterministic replacement
+                else:
+                    raise OfflinePlanningError(
+                        proposal.clarification_requirements,
+                        error_code="OFFLINE_CLARIFICATION_REQUIRED",
+                        clarification_question=proposal.clarification_requirements,
+                    )
             # Only accept model output if its steps reference real registered tools cleanly
-            if proposal.steps:
+            if proposal is not None and proposal.steps:
                 self.validator.validate_replacement(
                     proposal,
                     expected_task_id=task_id,
@@ -336,7 +419,8 @@ class Planner(IPlanner):
                     prior_plan_data=(previous_plan or {}).get("plan_data"),
                 )
                 return proposal
-            model_exc = ValueError("Model returned empty replacement steps")
+            if model_exc is None:
+                model_exc = ValueError("Model returned empty replacement steps")
         except CancellationError:
             raise
         except OfflinePlanningError:
@@ -444,8 +528,16 @@ class Planner(IPlanner):
                 for k, v in updated_parameters.items():
                     if k in ("raw_modification", "updated_goal"):
                         continue
-                    if k in merged_args or (tool_name == "browser.search_buses" and k in ("origin", "destination", "date", "site")):
-                        merged_args[k] = v
+                    if k in merged_args or (tool_name in ("browser.search_buses", "browser.perform_web_task") and k in ("origin", "destination", "date", "travel_date", "site")):
+                        if k in merged_args or tool_name == "browser.search_buses":
+                            merged_args[k] = v
+                        if tool_name == "browser.perform_web_task":
+                            vars_sub = dict(merged_args.get("variables") or {})
+                            vars_sub[k] = v
+                            merged_args["variables"] = vars_sub
+                            if updated_goal:
+                                merged_args["goal"] = updated_goal
+                                merged_args["query"] = updated_goal
                         step_changed = True
                     elif k == "recipient" and any(ak in merged_args for ak in ("contact", "contact_name", "recipient")):
                         target_k = "contact" if "contact" in merged_args else ("contact_name" if "contact_name" in merged_args else "recipient")
@@ -465,6 +557,7 @@ class Planner(IPlanner):
                 step_goal = str(st.get("goal") or updated_goal)
                 if step_changed and updated_goal:
                     step_goal = updated_goal if len(prior_tasks) == 1 else f"{tool_name}: {updated_goal}"
+                _step_to = float(st.get("timeout") or (180.0 if tool_name == "browser.perform_web_task" else 30.0))
                 built_steps.append(
                     StepPlanContract(
                         step_id=sid,
@@ -472,6 +565,10 @@ class Planner(IPlanner):
                         tool_name=tool_name,
                         tool_args=merged_args,
                         dependencies=deps,
+                        timeout=_step_to,
+                        context={
+                            "timeout": _step_to,
+                        },
                     )
                 )
 
@@ -679,20 +776,117 @@ class Planner(IPlanner):
 
         return PlannerOutput.from_dict(data)
 
-    def _try_heuristic_plan(self, goal: str, session_id: str, turn_id: str) -> Optional[PlannerOutput]:
+    def _try_heuristic_plan(
+        self,
+        goal: str,
+        session_id: str,
+        turn_id: str,
+        variables: Optional[Dict[str, Any]] = None,
+    ) -> Optional[PlannerOutput]:
         """Decomposes simple or compound goals into deterministic DAG steps without unnecessary LLM calls."""
-        from core.app_resolver import normalize_app_target
-        patterns = [*FAST_ACTION_PATTERNS,
-                    (r"^(?:open|launch|start)\s+([\w .-]+)$", "desktop.open_app",
-                     lambda match: {"app_name": normalize_app_target(match.group(1))})]
+        from core.app_resolver import get_app_resolver, normalize_app_target
+        from capabilities.browser.url_normalizer import (
+            extract_browser_search_args,
+            looks_like_autonomous_web_task,
+            resolve_navigation_target,
+        )
+
+        vars_in = dict(variables or {})
+        # Clean compound-query handling for multi-step web research before naive " and " splitting
+        clean_goal = (goal or "").strip()
+        if looks_like_autonomous_web_task(clean_goal, variables=vars_in):
+            from capabilities.browser.url_normalizer import extract_browser_goal_metadata
+            from capabilities.browser.date_normalizer import extract_and_normalize_date_from_text
+            s_args = extract_browser_search_args(clean_goal)
+            g_meta = extract_browser_goal_metadata(clean_goal)
+            resolved_url = str(vars_in.get("resolved_url") or g_meta.get("url") or "").strip()
+            req_doms = list(vars_in.get("required_domains") or g_meta.get("required_domains") or [])
+            src_constraint = str(vars_in.get("source_constraint") or g_meta.get("source_constraint") or "")
+            tool_args: Dict[str, Any] = {"goal": clean_goal, **s_args}
+            if resolved_url:
+                tool_args["url"] = resolved_url
+            tool_args["constraints"] = {
+                "deliverables": g_meta.get("deliverables", []) or (["grounded_answer"] if vars_in.get("contextual_browser_followup") else []),
+                "prohibitions": g_meta.get("prohibitions", []),
+                "required_fragments": g_meta.get("required_fragments", []),
+                "required_domains": req_doms,
+                "source_constraint": src_constraint,
+                "no_booking": bool(g_meta.get("no_booking", False)),
+                **({k: g_meta[k] for k in ("time_window", "top_k") if k in g_meta}),
+            }
+            vars_payload = {
+                k: g_meta[k]
+                for k in ("site", "source_constraint", "required_domains", "prefers_open_page", "origin", "destination", "time_window", "top_k")
+                if g_meta.get(k)
+            }
+            for k_ctx in ("resolved_url", "resolved_title", "resolved_task_id", "contextual_browser_followup", "reuse_open_page", "original_request"):
+                if vars_in.get(k_ctx):
+                    vars_payload[k_ctx] = vars_in[k_ctx]
+            if vars_in.get("reuse_open_page"):
+                vars_payload["prefers_open_page"] = True
+            if req_doms and not vars_payload.get("required_domains"):
+                vars_payload["required_domains"] = req_doms
+            if src_constraint and not vars_payload.get("source_constraint"):
+                vars_payload["source_constraint"] = src_constraint
+            vars_payload.setdefault("step_timeout_s", 180.0)
+            if g_meta.get("origin") and g_meta.get("destination"):
+                norm_dt = extract_and_normalize_date_from_text(clean_goal) or ""
+                if norm_dt:
+                    vars_payload["date"] = norm_dt
+                    vars_payload["travel_date"] = norm_dt
+                vars_payload.setdefault("operation", "availability_search")
+                if not tool_args["constraints"].get("deliverables"):
+                    tool_args["constraints"]["deliverables"] = ["filtered_options"]
+                tool_args["constraints"]["no_booking"] = True
+            if vars_payload:
+                tool_args["variables"] = vars_payload
+            return PlannerOutput(
+                plan_id=f"plan_{uuid.uuid4().hex[:8]}",
+                session_id=session_id,
+                turn_id=turn_id,
+                goal=goal,
+                tasks=[
+                    PlannedTask(
+                        task_id="step_1",
+                        goal=goal,
+                        tool_name="browser.perform_web_task",
+                        tool_args=tool_args,
+                        timeout=180.0,
+                    )
+                ],
+            )
+
+        def _resolve_generic_open(target_raw: str) -> Tuple[Optional[str], Dict[str, Any]]:
+            nav = resolve_navigation_target(target_raw)
+            if nav is not None:
+                args: Dict[str, Any] = {"url": nav["url"]}
+                if nav.get("browser"):
+                    args["requested_browser"] = nav["browser"]
+                return "browser.open", args
+            norm_app = normalize_app_target(target_raw)
+            if not norm_app:
+                return None, {}
+            if norm_app.lower() in ("chrome", "google chrome", "chromium", "browser", "web browser"):
+                return "browser.open", {"url": "about:blank"}
+            resolver = get_app_resolver()
+            if resolver.is_known_app(norm_app) or norm_app.lower().endswith(".exe") or "\\" in norm_app or "/" in norm_app:
+                return "desktop.open_app", {"app_name": norm_app}
+            return None, {}
+
+        patterns = [
+            *FAST_ACTION_PATTERNS,
+        ]
 
         def _match_pattern(text: str):
-            clean = text.strip()
+            clean = text.strip().rstrip(".!?").strip()
             for pattern, tool_name, args_factory in patterns:
                 m = re.match(pattern, clean, re.IGNORECASE)
                 if m:
                     args = args_factory(m) if callable(args_factory) else dict(args_factory)
                     return tool_name, args
+            m_open = re.match(r"^(?:open|launch|start)\s+([\w .:/'&?-]+)$", clean, re.IGNORECASE)
+            if m_open:
+                return _resolve_generic_open(m_open.group(1))
             return None, None
 
         # Split sequentially ("and then" / "then" / "after that") or parallel (" and ")
@@ -709,17 +903,15 @@ class Planner(IPlanner):
                 clauses = [(p, False) for p in par_parts]
 
         if not clauses:
-            for pattern, tool_name, args_factory in patterns:
-                match = re.fullmatch(pattern, goal.strip(), re.IGNORECASE)
-                if match:
-                    arguments = args_factory(match) if callable(args_factory) else dict(args_factory)
-                    return PlannerOutput(
-                        plan_id=f"plan_{uuid.uuid4().hex[:8]}",
-                        session_id=session_id,
-                        turn_id=turn_id,
-                        goal=goal,
-                        tasks=[PlannedTask(task_id="step_1", goal=goal, tool_name=tool_name, tool_args=arguments)],
-                    )
+            t_tool, t_args = _match_pattern(goal)
+            if t_tool:
+                return PlannerOutput(
+                    plan_id=f"plan_{uuid.uuid4().hex[:8]}",
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    goal=goal,
+                    tasks=[PlannedTask(task_id="step_1", goal=goal, tool_name=t_tool, tool_args=t_args or {})],
+                )
             return None
 
         tasks: List[PlannedTask] = []

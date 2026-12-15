@@ -863,6 +863,24 @@ class WebSocketConnectionManager:
                 await websocket.send_text(json.dumps(ws_msg))
             await self.broadcast(ws_msg)
 
+        elif msg_type == "RESOLVE_BROWSER_INTERACTION":
+            from capabilities.browser.drivers.browser_lifecycle import resolve_pending_browser_interaction
+            res = await asyncio.to_thread(
+                resolve_pending_browser_interaction,
+                interaction_id=str(msg.get("interaction_id") or ""),
+                task_id=str(msg.get("task_id") or ""),
+                profile_id=msg.get("profile_id"),
+                remember_preference=bool(msg.get("remember_preference", False)),
+                user_response=str(msg.get("user_response") or "Done"),
+            )
+            ws_res = {
+                "type": "BROWSER_INTERACTION_RESOLVED",
+                **res,
+                "timestamp": time.time(),
+            }
+            await websocket.send_text(json.dumps(ws_res))
+            await self.broadcast(ws_res)
+
         elif msg_type == "CANCEL_TASK":
             task_id = str(msg.get("task_id") or "").strip()
             reason = msg.get("reason", "Cancelled by user via desktop UI")
@@ -927,6 +945,26 @@ class WebSocketConnectionManager:
             explicit_session = self._client_bound_sessions.get(websocket)
             task_snapshots, pending_approvals = self._build_initial_snapshots(explicit_session)
 
+            browser_interactions: List[Dict[str, Any]] = []
+            try:
+                pim = get_pending_interaction_manager()
+                for pi in pim.get_all_active(session_id=explicit_session):
+                    if getattr(pi, "resolved", False):
+                        continue
+                    if getattr(pi, "workflow_type", "") == "browser" or getattr(pi, "question_type", "") == "PROFILE_SELECTION":
+                        browser_interactions.append({
+                            "interaction_id": getattr(pi, "interaction_id", "") or pi.task_id or pi.goal_id,
+                            "goal_id": pi.goal_id,
+                            "task_id": pi.task_id,
+                            "session_id": pi.session_id,
+                            "question_type": pi.question_type,
+                            "question": pi.question,
+                            "waiting_for": pi.waiting_for,
+                            "candidates": list(pi.candidates or []),
+                        })
+            except Exception:
+                pass
+
             # 4. Get conversation history snapshot (session-filtered if explicitly bound)
             with self._history_lock:
                 if explicit_session:
@@ -947,6 +985,7 @@ class WebSocketConnectionManager:
                 "tasks": task_snapshots,
                 "conversation": conv_history,
                 "pending_approvals": pending_approvals,
+                "browser_interactions": browser_interactions,
                 "session_id": explicit_session,
                 "runtime_instance_id": self._server_instance_id,
                 "event_seq": self._next_event_seq(),

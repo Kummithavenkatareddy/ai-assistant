@@ -242,7 +242,7 @@ export const TaskList: React.FC<TaskListProps> = ({
                       {readableGoal}
                     </p>
 
-                    <div className="flex items-center gap-3 text-[10px] font-mono text-sam-text-muted pt-0.5">
+                    <div className="flex items-center gap-3 text-[10px] font-mono text-sam-text-muted pt-0.5 flex-wrap">
                       <span>Intent: {task.intent || "generic"}</span>
                       {task.active_plan_version && (
                         <span>Plan v{task.active_plan_version}</span>
@@ -253,7 +253,22 @@ export const TaskList: React.FC<TaskListProps> = ({
                       {task.current_step && (
                         <span>Step: {formatConversationContent(task.current_step)}</span>
                       )}
+                      {task.browser_progress?.current_milestone && (
+                        <span className="px-1.5 py-0.5 rounded bg-muted-blue-500/10 border border-muted-blue-500/20 text-muted-blue-300">
+                          Milestone: {task.browser_progress.current_milestone}
+                        </span>
+                      )}
+                      {task.browser_progress?.paused_reason && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-700/60 text-amber-300">
+                          Paused: {task.browser_progress.paused_reason}
+                        </span>
+                      )}
                     </div>
+                    {task.browser_progress?.verified_summary && (
+                      <p className="text-[11px] font-mono text-emerald-300/90 truncate pt-0.5">
+                        {task.browser_progress.verified_summary}
+                      </p>
+                    )}
                   </div>
 
                   {isCancellable && (

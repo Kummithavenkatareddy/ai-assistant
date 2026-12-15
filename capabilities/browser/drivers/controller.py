@@ -40,30 +40,16 @@ except ImportError:
     Browser = BrowserContext = Page = Playwright = sync_playwright = None  # type: ignore
 
 from logs.logger import logger
-from capabilities.browser.url_normalizer import normalize_url
+from capabilities.browser.url_normalizer import KNOWN_WEBSITES, SEARCH_TEMPLATES, normalize_url
 
 # ---------------------------------------------------------------------------
 # URL registry — maps named shortcuts to full URLs
 # ---------------------------------------------------------------------------
 
-_NAMED_URLS: dict[str, str] = {
-    "youtube":  "https://www.youtube.com",
-    "github":   "https://www.github.com",
-    "google":   "https://www.google.com",
-    "gmail":    "https://mail.google.com",
-    "maps":     "https://maps.google.com",
-    "reddit":   "https://www.reddit.com",
-    "twitter":  "https://www.twitter.com",
-    "linkedin": "https://www.linkedin.com",
-}
+_NAMED_URLS: dict[str, str] = dict(KNOWN_WEBSITES)
 
 # Search engine URL templates
-_SEARCH_ENGINES: dict[str, str] = {
-    "google":  "https://www.google.com/search?q={query}",
-    "youtube": "https://www.youtube.com/results?search_query={query}",
-    "bing":    "https://www.bing.com/search?q={query}",
-    "github":  "https://github.com/search?q={query}",
-}
+_SEARCH_ENGINES: dict[str, str] = dict(SEARCH_TEMPLATES)
 
 CDP_ENDPOINT = os.getenv("CHROME_CDP_URL", "http://localhost:9222")
 
@@ -108,6 +94,85 @@ def register_browser_speech_provider(provider_fn) -> None:
     _BROWSER_SPEECH_PROVIDER = provider_fn
 
 
+def attach_page_safety_listeners(page: Any) -> None:
+    """
+    Attaches Playwright native dialog & filechooser safety handlers once per page (WP4).
+    - Non-destructive 'alert'/'beforeunload' dialogs are accepted cleanly so Playwright never hangs.
+    - 'confirm'/'prompt' dialogs are DISMISSED unless explicitly authorized once, never blindly accepted.
+    - 'filechooser' events are recorded for user authorization instead of silently uploading files.
+    """
+    if page is None or not hasattr(page, "on"):
+        return
+    if getattr(page, "_sam_safety_listeners_attached", False):
+        return
+    try:
+        setattr(page, "_sam_safety_listeners_attached", True)
+        if not isinstance(getattr(page, "_sam_native_dialogs", None), list):
+            setattr(page, "_sam_native_dialogs", [])
+
+        def _on_dialog(dialog: Any) -> None:
+            dtype = str(getattr(dialog, "type", "alert") or "alert").lower()
+            dmsg = str(getattr(dialog, "message", "") or "")[:200]
+            log_list = getattr(page, "_sam_native_dialogs", None)
+            if not isinstance(log_list, list):
+                log_list = []
+                setattr(page, "_sam_native_dialogs", log_list)
+            auth_mode = getattr(page, "_sam_authorized_dialog_action", None)
+            if dtype == "alert":
+                try:
+                    dialog.accept()
+                except Exception:
+                    pass
+                log_list.append({"type": dtype, "message": dmsg, "handled": True, "resolution": "accepted_non_destructive", "open": False, "requires_user": False})
+            elif dtype == "beforeunload":
+                # Dismiss beforeunload by default so unsaved form edits/drafts are preserved cleanly
+                if auth_mode == "accept":
+                    setattr(page, "_sam_authorized_dialog_action", None)
+                    try:
+                        dialog.accept()
+                    except Exception:
+                        pass
+                    log_list.append({"type": dtype, "message": dmsg, "handled": True, "resolution": "accepted_authorized", "open": False, "requires_user": False})
+                else:
+                    try:
+                        dialog.dismiss()
+                    except Exception:
+                        pass
+                    log_list.append({"type": dtype, "message": dmsg or "Page requested unload confirmation; dismissed to preserve potential unsaved changes.", "handled": True, "resolution": "dismissed_preserve_unsaved", "open": False, "requires_user": True})
+            elif auth_mode == "accept":
+                setattr(page, "_sam_authorized_dialog_action", None)
+                try:
+                    dialog.accept()
+                except Exception:
+                    pass
+                log_list.append({"type": dtype, "message": dmsg, "handled": True, "resolution": "accepted_authorized", "open": False, "requires_user": False})
+            else:
+                try:
+                    dialog.dismiss()
+                except Exception:
+                    pass
+                log_list.append({"type": dtype, "message": dmsg, "handled": True, "resolution": "dismissed_unverified", "open": False, "requires_user": True})
+
+        def _on_filechooser(chooser: Any) -> None:
+            log_list = getattr(page, "_sam_native_dialogs", None)
+            if not isinstance(log_list, list):
+                log_list = []
+                setattr(page, "_sam_native_dialogs", log_list)
+            setattr(page, "_sam_pending_filechooser", chooser)
+            log_list.append({
+                "type": "filechooser",
+                "message": "Browser requested file selection; user authorization required.",
+                "handled": False,
+                "open": True,
+                "requires_user": True,
+            })
+
+        page.on("dialog", _on_dialog)
+        page.on("filechooser", _on_filechooser)
+    except Exception:
+        pass
+
+
 class BrowserController:
     """
     Singleton browser controller.
@@ -124,6 +189,10 @@ class BrowserController:
         self._via_cdp: bool = False
         self._started: bool = False
         self._worker: Optional[BrowserWorkerThread] = None
+        self._cdp_url: str = CDP_ENDPOINT
+        self._managed_instance_id: Optional[str] = None
+        self._profile_id: Optional[str] = None
+        self._last_selection_outcome: Optional[Any] = None
 
     # ------------------------------------------------------------------
     # Singleton access
@@ -152,122 +221,173 @@ class BrowserController:
     # Lifecycle
     # ------------------------------------------------------------------
 
-    def start(self) -> bool:
+    def start(
+        self,
+        *,
+        requested_profile: Optional[str] = None,
+        preferred_endpoint: Optional[str] = None,
+        temporary_isolated: bool = False,
+        headless: bool = False,
+    ) -> bool:
         """
-        Start Playwright and obtain a browser session.
+        Start Playwright and obtain a browser session via BrowserLifecycleManager.
 
         Returns True on success, False on failure.
         """
-        return self.run_on_thread(self._start_impl)
+        return self.run_on_thread(
+            self._start_impl,
+            requested_profile=requested_profile,
+            preferred_endpoint=preferred_endpoint,
+            temporary_isolated=temporary_isolated,
+            headless=headless,
+        )
 
-    def _start_impl(self) -> bool:
+    def _start_impl(
+        self,
+        *,
+        requested_profile: Optional[str] = None,
+        preferred_endpoint: Optional[str] = None,
+        temporary_isolated: bool = False,
+        headless: bool = False,
+    ) -> bool:
         """
-        RUNTIME_BROWSER_MODE: connects to existing Chrome via CDP.
-        Never launches a separate Playwright-managed Chromium.
-
-        Case A: Chrome exposes CDP -> connect.
-        Case B: Chrome running, no CDP -> launch with CDP, preserve profile.
-        Case C: Chrome not running -> launch Chrome (user's exe) with CDP.
+        Intelligent WP2 runtime connection:
+        1. If already connected and live, reuse existing connection.
+        2. Otherwise run BrowserLifecycleManager (inspect -> reuse/attach compatible CDP ->
+           or launch separate SAM-managed Chrome with non-default --user-data-dir).
+        Never terminates unrelated user-owned Chrome processes or calls chromium.launch().
         """
-        if self._started:
+        if self._started and self._is_live_impl():
             return True
+        if self._started:
+            # Connection dropped; clear stale Playwright handles before reconnect
+            self._reset_playwright_handles_only()
         try:
             if not _HAS_PLAYWRIGHT_SYNC:
                 logger.error("[Browser] Playwright not installed.")
                 return False
 
-            self._playwright = sync_playwright().start()
+            if not self._playwright:
+                self._playwright = sync_playwright().start()
 
-            # Case A: Try to connect to an existing Chrome via CDP
-            if self._try_cdp_connect():
-                logger.info("[Browser] Connected to existing Chrome via CDP.")
-                self._via_cdp = True
-                self._started = True
-                return True
-
-            # Cases B/C: Chrome may or may not be running — launch with CDP
-            # preserving the user's actual Chrome profile
-            from capabilities.browser.drivers.chrome_cdp_manager import (
-                _is_chrome_running,
-                _discover_active_profile,
-                _launch_chrome_with_cdp,
+            # Try direct preferred/configured CDP first if reachable & compatible
+            ep_cand = preferred_endpoint or self._cdp_url
+            already_selected = (
+                self._last_selection_outcome is not None
+                and self._last_selection_outcome.instance is not None
+                and self._last_selection_outcome.instance.cdp_endpoint == ep_cand
             )
-
-            chrome_running = _is_chrome_running()
-            profile_dir = _discover_active_profile() or "Default"
-
-            if chrome_running:
-                logger.error(
-                    f"[Browser] RUNTIME_BROWSER_MODE: Existing Chrome process found running without "
-                    f"remote debugging enabled on {self._cdp_url}. "
-                    f"Refusing to launch a second browser."
-                )
-                self._started = False
-                if self._playwright:
-                    try:
-                        self._playwright.stop()
-                    except Exception:
-                        pass
-                    self._playwright = None
-                return False
-
-            logger.info(
-                f"[Browser] Chrome not running. "
-                f"Launching Chrome with CDP (profile={profile_dir!r}, endpoint={self._cdp_url})."
-            )
-
-            launched = _launch_chrome_with_cdp(profile_dir=profile_dir)
-            if not launched:
-                logger.error(
-                    "[Browser] RUNTIME_BROWSER_MODE: Could not launch Chrome with CDP. "
-                    "Browser automation unavailable."
-                )
-                self._started = False
-                if self._playwright:
-                    try:
-                        self._playwright.stop()
-                    except Exception:
-                        pass
-                    self._playwright = None
-                return False
-
-            # Poll for CDP
-            import time as _time
-            for _ in range(12):
-                _time.sleep(0.5)
-                if self._try_cdp_connect():
-                    logger.info("[Browser] Connected to Chrome via CDP after launch.")
+            if ep_cand and not temporary_isolated and (not requested_profile or already_selected):
+                if self._try_cdp_connect(ep_cand):
+                    logger.info(f"[Browser] Connected to existing Chrome via CDP ({ep_cand}).")
                     self._via_cdp = True
                     self._started = True
                     return True
 
-            # CDP still unreachable — RUNTIME_BROWSER_MODE does NOT fall back to chromium.launch()
-            logger.error(
-                "[Browser] RUNTIME_BROWSER_MODE: CDP not reachable after Chrome launch. "
-                "Refusing to launch a separate Playwright Chromium (TEST_BROWSER_MODE guard). "
-                "Check that Chrome can accept --remote-debugging-port=9222."
+            from capabilities.browser.drivers.browser_lifecycle import (
+                BrowserAttachmentPolicy,
+                get_browser_lifecycle_manager,
             )
+
+            lm = get_browser_lifecycle_manager()
+            outcome = lm.ensure_browser_ready(
+                requested_profile=requested_profile,
+                preferred_endpoint=preferred_endpoint or CDP_ENDPOINT,
+                policy=(
+                    BrowserAttachmentPolicy.LAUNCH_TEMPORARY_ISOLATED
+                    if temporary_isolated
+                    else BrowserAttachmentPolicy.REUSE_OR_LAUNCH_MANAGED
+                ),
+                temporary_isolated=temporary_isolated,
+                headless=headless,
+            )
+            self._last_selection_outcome = outcome
+            if not outcome.success or outcome.instance is None:
+                logger.error(f"[Browser] Lifecycle selection did not produce a ready browser: {outcome.mode} ({outcome.error})")
+                self._started = False
+                self._reset_playwright_handles_only()
+                return False
+
+            self._cdp_url = outcome.instance.cdp_endpoint
+            self._managed_instance_id = outcome.instance.instance_id
+            self._profile_id = outcome.instance.profile_id
+            if self._try_cdp_connect(self._cdp_url):
+                logger.info(
+                    f"[Browser] Connected via BrowserLifecycleManager mode={outcome.mode} "
+                    f"endpoint={self._cdp_url} profile={self._profile_id}"
+                )
+                self._via_cdp = True
+                self._started = True
+                return True
+
             self._started = False
-            if self._playwright:
-                try:
-                    self._playwright.stop()
-                except Exception:
-                    pass
-                self._playwright = None
+            self._reset_playwright_handles_only()
             return False
 
         except Exception as exc:
             logger.error(f"[Browser] Failed to start browser: {exc}")
             self._started = False
-            self._context = None
-            self._browser = None
-            if self._playwright:
-                try:
-                    self._playwright.stop()
-                except Exception:
-                    pass
-                self._playwright = None
+            self._reset_playwright_handles_only()
             return False
+
+    def _reset_playwright_handles_only(self) -> None:
+        self._context = None
+        self._browser = None
+        if self._playwright:
+            try:
+                self._playwright.stop()
+            except Exception:
+                pass
+            self._playwright = None
+
+    def _is_live_impl(self) -> bool:
+        try:
+            if not self._browser or not self._context:
+                return False
+            if hasattr(self._browser, "is_connected") and not self._browser.is_connected():
+                return False
+            _ = self._context.pages
+            return True
+        except Exception:
+            return False
+
+    def is_connected(self) -> bool:
+        if not self._started:
+            return False
+        try:
+            return bool(self.run_on_thread(self._is_live_impl))
+        except Exception:
+            return False
+
+    def reconnect(self, *, headless: bool = False) -> bool:
+        """Reconnects to existing or relaunches persistent SAM-managed browser after disconnect."""
+        return bool(self.run_on_thread(self._reconnect_impl, headless=headless))
+
+    def _reconnect_impl(self, *, headless: bool = False) -> bool:
+        self._started = False
+        self._reset_playwright_handles_only()
+        from capabilities.browser.drivers.browser_lifecycle import get_browser_lifecycle_manager
+
+        lm = get_browser_lifecycle_manager()
+        outcome = lm.reconnect_instance(
+            instance_id=self._managed_instance_id,
+            profile_id=self._profile_id,
+            headless=headless,
+        )
+        self._last_selection_outcome = outcome
+        if not outcome.success or outcome.instance is None:
+            return False
+        if not _HAS_PLAYWRIGHT_SYNC:
+            return False
+        self._playwright = sync_playwright().start()
+        self._cdp_url = outcome.instance.cdp_endpoint
+        self._managed_instance_id = outcome.instance.instance_id
+        self._profile_id = outcome.instance.profile_id
+        if self._try_cdp_connect(self._cdp_url):
+            self._via_cdp = True
+            self._started = True
+            return True
+        return False
 
     def stop(self) -> None:
         """Close the browser session and stop Playwright."""
@@ -292,6 +412,21 @@ class BrowserController:
             self._browser = None
             self._context = None
             self._playwright = None
+            try:
+                from capabilities.browser.automation_session import get_session_registry
+                for sess in list(get_session_registry()._sessions.values()):
+                    sess.pages.clear()
+                    sess.active_tab_id = None
+                    sess.browser = None
+                    sess.browser_context = None
+            except Exception:
+                pass
+            try:
+                from capabilities.browser.task_manager import BrowserTaskManager
+                if BrowserTaskManager._instance is not None:
+                    BrowserTaskManager._instance.invalidate_observation(reason="controller_stopped")
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Public browser commands
@@ -314,32 +449,66 @@ class BrowserController:
     def _open_url_impl(self, url: str) -> bool:
         resolved = normalize_url(url)
         logger.info(f"[FOREGROUND][ACTION] browser_open requested url={resolved!r}")
+        if not self._started or not self._is_live_impl():
+            if not self._start_impl():
+                logger.error(f"[BROWSER_ROUTER] LEGACY_BYPASS_BLOCKED open_url cannot start managed CDP session for {resolved!r}")
+                return False
         page = self._get_active_page()
         if page is None:
             logger.error(f"[BROWSER_ROUTER] LEGACY_BYPASS_BLOCKED open_url cannot proceed without active CDP page for {resolved!r}")
             return False
         try:
-            page.goto(resolved, wait_until="domcontentloaded", timeout=15_000)
+            page.goto(resolved, wait_until="domcontentloaded", timeout=25_000)
             logger.info(f"[FOREGROUND][ACTION] browser_open opened url={resolved!r} OK")
             return True
         except Exception as exc:
+            try:
+                cur_p_url = str(getattr(page, "url", "") or "").lower()
+                if cur_p_url.startswith("http") and "about:blank" not in cur_p_url:
+                    dom = (urllib.parse.urlparse(resolved.lower()).netloc or "").replace("www.", "")
+                    if dom and dom in cur_p_url:
+                        logger.info(f"[FOREGROUND][ACTION] browser_open opened (slow domcontentloaded settled at {cur_p_url}) OK")
+                        return True
+            except Exception:
+                pass
             logger.error(f"[Browser] open_url failed for {resolved!r}: {exc}")
             return False
 
     def verify_url_opened(self, url: str) -> BrowserVerificationResult:
         """
-        Minimal deterministic verification:
-        - browser process/window exists
-        - target URL was issued successfully
-        - if possible, CDP/browser state confirms target tab/url
-        - otherwise retain successful OS-level result with verification status
+        Deterministically verifies whether target URL is open in the live Playwright/CDP session.
         """
         norm_url = normalize_url(url)
+        if self._started:
+            try:
+                cur_url = str(self.get_current_url() or "").lower()
+                parsed_t = urllib.parse.urlparse(norm_url.lower())
+                target_dom = (parsed_t.netloc or "").replace("www.", "")
+                if norm_url.lower().startswith("about:"):
+                    if cur_url.startswith("about:"):
+                        return BrowserVerificationResult(verified=True, verification_status="OK", browser_running=True)
+                elif target_dom and target_dom in cur_url:
+                    return BrowserVerificationResult(verified=True, verification_status="OK", browser_running=True)
+            except Exception:
+                pass
+        cdp_ep = getattr(self, "_cdp_url", None) or CDP_ENDPOINT
+        try:
+            domain = (urllib.parse.urlparse(norm_url.lower()).netloc or "").replace("www.", "")
+            req = urllib.request.Request(f"{cdp_ep}/json", headers={"User-Agent": "sam-Assistant"})
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
+                tabs = json.loads(resp.read().decode("utf-8"))
+                for tab in tabs:
+                    if tab.get("type") == "page":
+                        tab_url = str(tab.get("url") or "").lower()
+                        if (norm_url.lower().startswith("about:") and tab_url.startswith("about:")) or (domain and domain in tab_url):
+                            return BrowserVerificationResult(verified=True, verification_status="OK", browser_running=True)
+        except Exception:
+            pass
         try:
             from capabilities.browser.drivers.chrome_window import ChromeController
             chrome = ChromeController.get()
             has_process = chrome.process_manager.is_chrome_running()
-            verif_ok, verif_stat = chrome.verify_url_opened(norm_url)
+            verif_ok, _verif_stat = chrome.verify_url_opened(norm_url)
             if verif_ok:
                 logger.info(f"[FOREGROUND][VERIFY] browser_open verified=true status=OK (Confirmed: {norm_url})")
                 return BrowserVerificationResult(verified=True, verification_status="OK", browser_running=has_process)
@@ -360,20 +529,22 @@ class BrowserController:
             has_process = True
 
         cdp_confirmed = False
-        try:
-            req = urllib.request.Request(f"{CDP_ENDPOINT}/json", headers={"User-Agent": "sam-Assistant"})
-            with urllib.request.urlopen(req, timeout=0.5) as resp:
-                if resp.status == 200:
-                    cdp_tabs = json.loads(resp.read().decode("utf-8"))
-                    domain = norm_url.split("://")[-1].split("/")[0].replace("www.", "").lower()
-                    for tab in cdp_tabs:
-                        if tab.get("type") == "page":
-                            tab_url = tab.get("url", "").lower()
-                            if domain and domain in tab_url:
-                                cdp_confirmed = True
-                                break
-        except Exception:
-            pass
+        active_cdp = getattr(self, "_cdp_url", None) or (CDP_ENDPOINT if os.getenv("CHROME_CDP_URL") else "")
+        if active_cdp:
+            try:
+                req = urllib.request.Request(f"{active_cdp.rstrip('/')}/json", headers={"User-Agent": "sam-Assistant"})
+                with urllib.request.urlopen(req, timeout=0.5) as resp:
+                    if resp.status == 200:
+                        cdp_tabs = json.loads(resp.read().decode("utf-8"))
+                        domain = norm_url.split("://")[-1].split("/")[0].replace("www.", "").lower()
+                        for tab in cdp_tabs:
+                            if tab.get("type") == "page":
+                                tab_url = tab.get("url", "").lower()
+                                if domain and domain in tab_url:
+                                    cdp_confirmed = True
+                                    break
+            except Exception:
+                pass
 
         if cdp_confirmed:
             logger.info(f"[FOREGROUND][VERIFY] browser_open verified=true status=OK (CDP confirmed: {norm_url})")
@@ -570,15 +741,17 @@ class BrowserController:
                         
         return "Default" if "Default" in profiles else keys[0]
 
-    def _try_cdp_connect(self) -> bool:
+    def _try_cdp_connect(self, endpoint: Optional[str] = None) -> bool:
         """
         Attempt to connect to an already-running Chrome via CDP.
         Returns True on success, False if Chrome is not reachable.
         """
+        target_ep = (endpoint or self._cdp_url or CDP_ENDPOINT).strip()
         try:
-            self._browser = self._playwright.chromium.connect_over_cdp(CDP_ENDPOINT)
+            self._browser = self._playwright.chromium.connect_over_cdp(target_ep)
             contexts = self._browser.contexts
             self._context = contexts[0] if contexts else self._browser.new_context()
+            self._cdp_url = target_ep
             return True
         except Exception:
             self._browser = None
@@ -610,17 +783,29 @@ class BrowserController:
                 logger.error("[Browser] Cannot get page — browser not started.")
                 return None
 
+        def _is_live_page(p: Any) -> bool:
+            if p is None or not hasattr(p, "goto"):
+                return False
+            if self._context is not None and getattr(p, "context", None) is not self._context:
+                return False
+            try:
+                if hasattr(p, "is_closed") and p.is_closed():
+                    return False
+            except Exception:
+                return False
+            return True
+
         try:
             from capabilities.browser.automation_session import get_session_registry
             reg = get_session_registry()
             if tab_id:
                 for s in reg._sessions.values():
                     p = s.get_page(tab_id)
-                    if p and hasattr(p, "goto"):
+                    if _is_live_page(p):
                         return p
             for s in reg._sessions.values():
                 p = s.get_active_page()
-                if p and hasattr(p, "goto"):
+                if _is_live_page(p):
                     return p
         except Exception:
             pass
@@ -634,11 +819,16 @@ class BrowserController:
             sess = get_session_registry().get_active_session()
             if sess:
                 p = sess.get_active_page()
-                if p and hasattr(p, "goto"):
+                if _is_live_page(p):
+                    attach_page_safety_listeners(p)
                     return p
             if self._context.pages:
-                return self._context.pages[-1]
-            return self._context.new_page()
+                p = self._context.pages[-1]
+                attach_page_safety_listeners(p)
+                return p
+            p = self._context.new_page()
+            attach_page_safety_listeners(p)
+            return p
         except Exception as exc:
             logger.error(f"[Browser] Failed to get active page: {exc}")
             return None
@@ -670,6 +860,42 @@ class BrowserController:
             logger.debug(f"[Browser] Error enumerating pages: {e}")
         return pages_info
 
+    def get_current_url(self) -> str:
+        """Returns the current active page URL safely on the Playwright worker thread."""
+        if not self._started:
+            return ""
+        try:
+            return str(self.run_on_thread(self._get_current_url_impl) or "")
+        except Exception:
+            return ""
+
+    def _get_current_url_impl(self) -> str:
+        page = self._get_active_page()
+        if page is None:
+            return ""
+        try:
+            return str(page.url or "")
+        except Exception:
+            return ""
+
+    def get_page_title(self) -> str:
+        """Returns the current active page title safely on the Playwright worker thread."""
+        if not self._started:
+            return ""
+        try:
+            return str(self.run_on_thread(self._get_page_title_impl) or "")
+        except Exception:
+            return ""
+
+    def _get_page_title_impl(self) -> str:
+        page = self._get_active_page()
+        if page is None:
+            return ""
+        try:
+            return str(page.title() or "")
+        except Exception:
+            return ""
+
     def switch_to_tab(self, query: str) -> bool:
         """Switch to an existing tab matching title or url query."""
         if not self._started:
@@ -681,12 +907,28 @@ class BrowserController:
             logger.error(f"[Browser] Error switching tab: {e}")
             return False
 
-    def _switch_to_tab_impl(self, query: str) -> bool:
+    def _switch_to_tab_impl(self, query: Any) -> bool:
         if not self._context:
             return False
-        query_lower = query.lower()
+        pages = list(self._context.pages)
+        q_str = str(query or "").strip()
+        idx_candidate: Optional[int] = None
+        if isinstance(query, int):
+            idx_candidate = query
+        elif q_str.isdigit():
+            idx_candidate = int(q_str)
+        elif q_str.lower().startswith("cdp_tab_") and q_str[8:].isdigit():
+            idx_candidate = int(q_str[8:])
+        if idx_candidate is not None and 0 <= idx_candidate < len(pages):
+            try:
+                pages[idx_candidate].bring_to_front()
+                return True
+            except Exception as e:
+                logger.error(f"[Browser] Failed to switch tab by index: {e}")
+                return False
+        query_lower = q_str.lower()
         try:
-            for page in self._context.pages:
+            for page in pages:
                 if query_lower in page.title().lower() or query_lower in page.url.lower():
                     page.bring_to_front()
                     logger.info(f"[Browser] Switched to tab: {page.title()} ({page.url})")
@@ -711,14 +953,115 @@ class BrowserController:
             return False
         try:
             page = self._context.new_page()
+            attach_page_safety_listeners(page)
             resolved = _NAMED_URLS.get(url.lower(), url)
-            if not resolved.startswith(("http://", "https://")):
+            if resolved and resolved != "about:blank" and not resolved.startswith(("http://", "https://", "file://", "about:")):
                 resolved = "https://" + resolved
-            page.goto(resolved, wait_until="domcontentloaded", timeout=15_000)
+            if resolved and resolved != "about:blank":
+                page.goto(resolved, wait_until="domcontentloaded", timeout=15_000)
+            page.bring_to_front()
             return True
         except Exception as e:
             logger.error(f"[Browser] Failed to open new tab: {e}")
             return False
+
+    def create_tab(self, url: str = "about:blank") -> Dict[str, Any]:
+        """Creates a new tab in the active browser context and returns metadata."""
+        if not self._started:
+            if not self.start():
+                return {"success": False, "error": "Browser not connected"}
+        try:
+            return self.run_on_thread(self._create_tab_impl, url)
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+
+    def _create_tab_impl(self, url: str = "about:blank") -> Dict[str, Any]:
+        if not self._context:
+            return {"success": False, "error": "Browser context unavailable"}
+        page = self._context.new_page()
+        attach_page_safety_listeners(page)
+        resolved = _NAMED_URLS.get(url.lower(), url)
+        if resolved and resolved != "about:blank" and not resolved.startswith(("http://", "https://", "file://", "about:")):
+            resolved = "https://" + resolved
+        if resolved and resolved != "about:blank":
+            page.goto(resolved, wait_until="domcontentloaded", timeout=15_000)
+        page.bring_to_front()
+        idx = self._context.pages.index(page) if page in self._context.pages else 0
+        return {
+            "success": True,
+            "tab_index": idx,
+            "tab_id": f"cdp_tab_{idx}",
+            "url": page.url,
+            "title": page.title(),
+        }
+
+    def close_tab(self, query_or_index: Optional[Any] = None) -> bool:
+        """Closes a matching tab (by index, URL, or title) or the active page."""
+        if not self._started:
+            return False
+        try:
+            return bool(self.run_on_thread(self._close_tab_impl, query_or_index))
+        except Exception as exc:
+            logger.error(f"[Browser] Error closing tab: {exc}")
+            return False
+
+    def _close_tab_impl(self, query_or_index: Optional[Any] = None) -> bool:
+        if not self._context or not self._context.pages:
+            return False
+        pages = list(self._context.pages)
+        target = None
+        if query_or_index is None or query_or_index == "":
+            target = pages[-1]
+        elif isinstance(query_or_index, int) or (isinstance(query_or_index, str) and query_or_index.isdigit()):
+            idx = int(query_or_index)
+            if 0 <= idx < len(pages):
+                target = pages[idx]
+        elif isinstance(query_or_index, str) and query_or_index.lower().startswith("cdp_tab_") and query_or_index[8:].isdigit():
+            idx = int(query_or_index[8:])
+            if 0 <= idx < len(pages):
+                target = pages[idx]
+        else:
+            q = str(query_or_index).lower()
+            for p in pages:
+                try:
+                    if q in p.url.lower() or q in p.title().lower():
+                        target = p
+                        break
+                except Exception:
+                    pass
+        if target is None:
+            return False
+        target.close()
+        return True
+
+    def capture_screenshot(self, path: Optional[str] = None, full_page: bool = False) -> Dict[str, Any]:
+        """Captures an observational screenshot of the active page."""
+        if not self._started:
+            return {"success": False, "error": "Browser not connected"}
+        try:
+            return self.run_on_thread(self._capture_screenshot_impl, path, full_page)
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+
+    def _capture_screenshot_impl(self, path: Optional[str] = None, full_page: bool = False) -> Dict[str, Any]:
+        page = self._get_active_page()
+        if not page:
+            return {"success": False, "error": "No active page"}
+        out_path = path
+        if not out_path:
+            import tempfile
+            fd, out_path = tempfile.mkstemp(prefix="sam_browser_shot_", suffix=".png")
+            os.close(fd)
+        raw = page.screenshot(path=out_path, full_page=full_page)
+        raw_size = len(raw) if raw else (os.path.getsize(out_path) if os.path.isfile(out_path) else 0)
+        return {
+            "success": True,
+            "path": out_path,
+            "bytes": raw_size,
+            "size_bytes": raw_size,
+            "url": page.url,
+            "title": page.title(),
+        }
 
     def execute_intent(self, intent: Any) -> Any:
         """Executes a structured BrowserIntent via BrowserAutomationManager or BrowserCapabilityRegistry."""

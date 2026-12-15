@@ -12,10 +12,25 @@ import time
 import urllib.parse
 from typing import Callable, Any, Optional, List, Tuple, Dict
 
+from enum import Enum
 from logs.logger import logger
 from contracts.action_result import ActionResult, VerificationStatus, ExecutionStatus
 from execution.verification.base import BaseVerifier, wait_until
 from capabilities.browser.result import BrowserVerificationResult
+
+
+class BrowserOutcomeStage(str, Enum):
+    """
+    Explicit multi-level verification taxonomy for browser automation (WP7).
+    Distinguishes transport success, primitive action completion, observed DOM change,
+    milestone completion, full goal verification, and uncertain external outcomes.
+    """
+    TRANSPORT_OK = "TRANSPORT_OK"
+    ACTION_OK = "ACTION_OK"
+    POST_ACTION_VERIFIED = "POST_ACTION_VERIFIED"
+    MILESTONE_COMPLETED = "MILESTONE_COMPLETED"
+    GOAL_VERIFIED = "GOAL_VERIFIED"
+    OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
 
 
 def urllib_clean(text: str) -> str:
@@ -106,8 +121,8 @@ class BrowserVerifier(BaseVerifier):
             action_result.verification_status = VerificationStatus.FAILED.value
             return action_result
 
-        # Strategy 1: Search / DOM Result check (TOOL_SUCCESS != MILESTONE_VERIFIED != GOAL_VERIFIED)
-        if "search" in action_name or "bus" in action_name:
+        # Strategy 1: Domain-specific search result verification (e.g. bus search requires records + url)
+        if "bus" in action_name:
             data = action_result.data or {}
             buses = data.get("buses")
             has_buses = isinstance(buses, list) and len(buses) > 0
@@ -126,14 +141,64 @@ class BrowserVerifier(BaseVerifier):
                 "url_evidence": url_evidence,
             }
 
-        # Strategy 2: URL Navigation check
-        elif "navigate" in action_name or "open_url" in action_name:
-            target_url = ctx.get("url") or action_result.data.get("url", "")
-            action_result.verified = True
-            action_result.verification_status = VerificationStatus.VERIFIED.value
-            action_result.verification_details = {"target_url": target_url}
+        # Strategy 2: Live CDP URL navigation & generic browser.search read-only verification
+        elif action_name == "browser.open" or "navigate" in action_name or "open_url" in action_name or "search" in action_name:
+            data = action_result.data or {}
+            target_url = str(
+                data.get("actual_url")
+                or data.get("normalized_url")
+                or data.get("url")
+                or ctx.get("url")
+                or ""
+            ).strip()
+            has_search_payload = bool(
+                data.get("search_result") or data.get("search_results") or data.get("results") or data.get("buses")
+            )
 
-        # Strategy 3: Open / launch browser
+            try:
+                from capabilities.browser.drivers.controller import BrowserController
+                ctrl = BrowserController.get()
+            except Exception:
+                ctrl = None
+
+            if ctrl is not None and ctrl.is_connected() and target_url:
+                cdp_verif = ctrl.verify_url_opened(target_url)
+                observed_url = ctrl.get_current_url() or target_url
+                is_verified = bool(cdp_verif.verified)
+                if "search" in action_name and not (has_search_payload or data.get("actual_url")):
+                    is_verified = False
+                action_result.verified = is_verified
+                action_result.verification_status = (
+                    VerificationStatus.VERIFIED.value if is_verified else VerificationStatus.FAILED.value
+                )
+                action_result.verification_details = {
+                    "target_url": target_url,
+                    "actual_url": observed_url,
+                    "cdp_verified": bool(cdp_verif.verified),
+                    "independent_observation": True,
+                }
+            elif "search" in action_name:
+                url_evidence = bool(target_url)
+                is_verified = bool(action_result.verified and has_search_payload and url_evidence)
+                action_result.verified = is_verified
+                action_result.verification_status = VerificationStatus.VERIFIED.value if is_verified else VerificationStatus.FAILED.value
+                action_result.verification_details = {
+                    "has_results": has_search_payload,
+                    "url_evidence": url_evidence,
+                    "independent_observation": bool(has_search_payload and url_evidence),
+                }
+            elif "navigate" in action_name or "open_url" in action_name:
+                action_result.verified = True
+                action_result.verification_status = VerificationStatus.VERIFIED.value
+                action_result.verification_details = {"target_url": target_url}
+            else:
+                from capabilities.desktop.verification import verify_active_app
+                is_active = verify_active_app("chrome", timeout=1.0)
+                action_result.verified = is_active
+                action_result.verification_status = VerificationStatus.VERIFIED.value if is_active else VerificationStatus.UNAVAILABLE.value
+                action_result.verification_details = {"browser_active": is_active}
+
+        # Strategy 3: Open / launch browser app fallback
         elif "open" in action_name or "launch" in action_name:
             from capabilities.desktop.verification import verify_active_app
             is_active = verify_active_app("chrome", timeout=1.0)
@@ -142,8 +207,52 @@ class BrowserVerifier(BaseVerifier):
             action_result.verification_details = {"browser_active": is_active}
 
         else:
-            action_result.verified = True
-            action_result.verification_status = VerificationStatus.VERIFIED.value
+            data = action_result.data or {}
+            target_url = str(data.get("actual_url") or data.get("url") or ctx.get("url") or "").strip()
+            if action_name == "browser.perform_web_task":
+                has_evidence = bool(
+                    data.get("collected_facts")
+                    or data.get("excerpt")
+                    or data.get("answer")
+                    or data.get("buses")
+                    or data.get("results")
+                )
+                criteria_ok = bool(data.get("goal_criteria_verified", True)) and bool(action_result.verified)
+                is_ver = bool(action_result.success and criteria_ok and has_evidence and target_url)
+                action_result.verified = is_ver
+                action_result.verification_status = (
+                    VerificationStatus.VERIFIED.value if is_ver else VerificationStatus.FAILED.value
+                )
+                action_result.verification_details = {
+                    "target_url": target_url,
+                    "actual_url": str(data.get("actual_url") or target_url),
+                    "has_evidence": has_evidence,
+                    "goal_criteria_verified": criteria_ok,
+                    "independent_observation": True,
+                }
+                return action_result
+            cdp_checked = False
+            try:
+                from capabilities.browser.drivers.controller import BrowserController
+                ctrl = BrowserController.get()
+                if ctrl is not None and ctrl.is_connected() and target_url:
+                    cdp_verif = ctrl.verify_url_opened(target_url)
+                    cdp_checked = True
+                    action_result.verified = bool(cdp_verif.verified)
+                    action_result.verification_status = (
+                        VerificationStatus.VERIFIED.value if cdp_verif.verified else VerificationStatus.FAILED.value
+                    )
+                    action_result.verification_details = {
+                        "target_url": target_url,
+                        "actual_url": ctrl.get_current_url() or target_url,
+                        "cdp_verified": bool(cdp_verif.verified),
+                        "independent_observation": True,
+                    }
+            except Exception:
+                pass
+            if not cdp_checked:
+                action_result.verified = bool(action_result.verified or action_result.success)
+                action_result.verification_status = VerificationStatus.VERIFIED.value if action_result.verified else VerificationStatus.UNAVAILABLE.value
 
         return action_result
 
@@ -189,10 +298,19 @@ class BrowserVerifier(BaseVerifier):
             el = post_obs.get_element_by_id(target_id) if hasattr(post_obs, "get_element_by_id") else None
             if not el and hasattr(post_obs, "interactive_elements"):
                 base_target = target_id.split("_e")[-1] if "_e" in target_id else target_id.rsplit("_", 1)[-1]
-                target_name = getattr(action, "name", "")
+                pre_el = pre_obs.get_element_by_id(target_id) if (pre_obs and hasattr(pre_obs, "get_element_by_id")) else None
+                pre_name = (getattr(pre_el, "name", "") or getattr(pre_el, "label", "") or getattr(action, "name", "")).lower()
+                pre_sel = getattr(pre_el, "selector", "") if pre_el else ""
                 for cand in post_obs.interactive_elements:
                     cand_base = cand.element_id.split("_e")[-1] if "_e" in cand.element_id else cand.element_id.rsplit("_", 1)[-1]
-                    if (base_target and cand_base == base_target) or (target_name and cand.name == target_name) or cand.name == target_id or cand.attributes.get("id") == target_id:
+                    cand_name = (cand.name or cand.label or "").lower()
+                    if (
+                        (pre_sel and cand.selector == pre_sel)
+                        or (pre_name and cand_name == pre_name)
+                        or (base_target and cand_base == base_target and getattr(cand, "editable", False))
+                        or cand.name == target_id
+                        or cand.attributes.get("id") == target_id
+                    ):
                         el = cand
                         break
             if el:
@@ -204,22 +322,123 @@ class BrowserVerifier(BaseVerifier):
                     if expected_val.lower() == el.value.lower() or expected_val.lower() in el.value.lower():
                         return True, f"Field '{target_id}' verified with value '{el.value}'", details
                     return False, f"Value mismatch on '{target_id}': expected '{expected_val}', got '{el.value}'", details
-            return True, f"{act_val.capitalize()} action completed on '{target_id}'", details
+                return True, f"{act_val.capitalize()} action verified on '{target_id}'", details
+            if pre_obs and getattr(pre_obs, "url", "") != getattr(post_obs, "url", ""):
+                return True, f"{act_val.capitalize()} triggered navigation to '{post_obs.url}'", details
+            return False, f"Target element '{target_id}' not found in post-action observation to verify committed value", details
 
-        # 3. Select / Check / Uncheck verification
-        if act_val in ("select", "check", "uncheck"):
+        # 3. Select / Check / Uncheck / Focus verification
+        if act_val == "select":
             target_id = str(getattr(action, "target", "") or "")
+            expected_val = str(getattr(action, "value", "") or "")
             details["target_id"] = target_id
-            return True, f"{act_val.capitalize()} applied to '{target_id}'", details
+            el = post_obs.get_element_by_id(target_id) if hasattr(post_obs, "get_element_by_id") else None
+            if not el and hasattr(post_obs, "interactive_elements") and pre_obs and hasattr(pre_obs, "get_element_by_id"):
+                pre_el = pre_obs.get_element_by_id(target_id)
+                if pre_el:
+                    for cand in post_obs.interactive_elements:
+                        if (pre_el.selector and cand.selector == pre_el.selector) or (pre_el.name and cand.name == pre_el.name):
+                            el = cand
+                            break
+            if el:
+                details["actual_value"] = el.value
+                if not expected_val or expected_val.lower() in (el.value or "").lower() or el.selected:
+                    return True, f"Select verified on '{target_id}' (value='{el.value}')", details
+                if pre_obs and (pre_obs.fingerprint != post_obs.fingerprint or pre_obs.url != post_obs.url):
+                    return True, f"Select altered page/DOM state for '{target_id}'", details
+                return False, f"Selection postcondition unverified on '{target_id}': expected '{expected_val}', got '{el.value}'", details
+            if pre_obs and getattr(pre_obs, "url", "") != getattr(post_obs, "url", ""):
+                return True, f"Select triggered navigation to '{post_obs.url}'", details
+            return False, f"Selected control '{target_id}' missing in post-observation", details
+
+        if act_val in ("check", "uncheck"):
+            target_id = str(getattr(action, "target", "") or "")
+            expected_checked = (act_val == "check")
+            el = post_obs.get_element_by_id(target_id) if hasattr(post_obs, "get_element_by_id") else None
+            if not el and pre_obs and hasattr(pre_obs, "get_element_by_id") and hasattr(post_obs, "interactive_elements"):
+                pre_el = pre_obs.get_element_by_id(target_id)
+                if pre_el:
+                    for cand in post_obs.interactive_elements:
+                        if pre_el.selector and cand.selector == pre_el.selector:
+                            el = cand
+                            break
+            if el is not None:
+                details["selected"] = bool(el.selected)
+                if bool(el.selected) == expected_checked:
+                    return True, f"{act_val.capitalize()} verified (selected={el.selected})", details
+                return False, f"{act_val.capitalize()} mismatch on '{target_id}': selected={el.selected}", details
+            return False, f"Checkbox/radio '{target_id}' not found in post-observation", details
+
+        if act_val == "focus":
+            target_id = str(getattr(action, "target", "") or "")
+            el = post_obs.get_element_by_id(target_id) if hasattr(post_obs, "get_element_by_id") else None
+            if el is not None and getattr(el, "visible", True):
+                return True, f"Focused '{target_id}'", details
+            return False, f"Focus target '{target_id}' not present in post-observation", details
 
         # 4. Click / Submit verification
         if act_val in ("click", "submit"):
-            # Check if DOM changed or navigation occurred
             dom_changed = False
             if pre_obs:
-                dom_changed = (pre_obs.fingerprint != post_obs.fingerprint) or (pre_obs.url != post_obs.url)
+                dom_changed = (
+                    (pre_obs.fingerprint != post_obs.fingerprint)
+                    or (pre_obs.url != post_obs.url)
+                    or (len(getattr(post_obs, "dialogs", []) or []) != len(getattr(pre_obs, "dialogs", []) or []))
+                    or bool(getattr(post_obs, "new_element_ids", []))
+                )
             details["dom_changed"] = dom_changed
-            return True, "Click executed and processed", details
+            target_id = str(getattr(action, "target", "") or "")
+            pre_el = pre_obs.get_element_by_id(target_id) if (pre_obs and hasattr(pre_obs, "get_element_by_id")) else None
+            tgt_desc = " ".join([
+                str(getattr(pre_el, "name", "") or ""),
+                str(getattr(pre_el, "text", "") or ""),
+                str(getattr(pre_el, "label", "") or ""),
+                target_id,
+            ]).lower()
+            pre_wkind = str(getattr(pre_el, "widget_kind", "") or "").lower()
+            pre_role = str(getattr(pre_el, "role", "") or "").lower()
+            pre_pctx = str(getattr(pre_el, "parent_context", "") or "").lower()
+            is_opt_or_cal = bool(
+                pre_el is not None and (
+                    pre_wkind == "option"
+                    or pre_role == "option"
+                    or (any(k in pre_pctx for k in ("calendar", "dialog", "listbox", "popup")) and pre_role in ("button", "gridcell", "option"))
+                )
+            )
+            if is_opt_or_cal:
+                opt_lbl = str(getattr(pre_el, "name", "") or getattr(pre_el, "text", "") or getattr(pre_el, "label", "") or "").strip()
+                details["selected_option"] = opt_lbl
+                post_opts_count = sum(
+                    1 for c in (getattr(post_obs, "interactive_elements", None) or [])
+                    if bool(getattr(c, "visible", True))
+                    and (str(getattr(c, "widget_kind", "") or "").lower() == "option" or str(getattr(c, "role", "") or "").lower() == "option")
+                )
+                pre_opts_count = sum(
+                    1 for c in (getattr(pre_obs, "interactive_elements", None) or [])
+                    if bool(getattr(c, "visible", True))
+                    and (str(getattr(c, "widget_kind", "") or "").lower() == "option" or str(getattr(c, "role", "") or "").lower() == "option")
+                )
+                opt_reflected_in_dom = bool(
+                    opt_lbl and any(
+                        opt_lbl.lower() in f"{getattr(c, 'value', '')} {getattr(c, 'text', '')}".lower()
+                        for c in (getattr(post_obs, "interactive_elements", None) or [])
+                        if str(getattr(c, "widget_kind", "") or "").lower() != "option"
+                    )
+                )
+                popup_closed = (pre_opts_count > 0 and post_opts_count == 0)
+                if dom_changed or popup_closed or opt_reflected_in_dom:
+                    details["selection_committed"] = True
+                    return True, f"Option '{opt_lbl}' selection committed (popup_closed={popup_closed}, dom_changed={dom_changed})", details
+                details["selection_awaiting"] = True
+                details["selection_committed"] = False
+                return False, f"Option '{opt_lbl}' click did not commit selection or close popup", details
+            is_material_trigger = (
+                act_val == "submit"
+                or any(k in tgt_desc for k in ("submit", "search", "apply", "filter", "save", "continue", "next", "confirm", "login", "sign in", "find"))
+            )
+            if pre_obs and is_material_trigger and not dom_changed:
+                return False, f"No observable state change after {act_val} on '{target_id}'", details
+            return True, f"{act_val.capitalize()} verified (dom_changed={dom_changed})", details
 
         # 5. Extract / Complete / Wait
         return True, f"Action '{act_val}' completed", details
@@ -252,10 +471,13 @@ class BrowserVerifier(BaseVerifier):
             expected = ""
             if context and hasattr(context, "variables"):
                 expected = context.variables.get("origin") or context.variables.get("from") or ""
+            from capabilities.browser.context_builder import is_non_form_prose_or_faq, values_semantically_equivalent
             for el in getattr(observation, "interactive_elements", []):
+                if is_non_form_prose_or_faq(el):
+                    continue
                 name_l = (el.name or el.label or el.attributes.get("name", "")).lower()
                 if any(k in name_l for k in ("from", "origin", "source")):
-                    if el.value and (not expected or expected.lower() in el.value.lower() or el.value.lower() in expected.lower()):
+                    if el.value and (not expected or values_semantically_equivalent("origin", el.value, expected)):
                         return True, f"Origin set to '{el.value}'", details
             return False, "Origin not set yet", details
 
@@ -263,10 +485,13 @@ class BrowserVerifier(BaseVerifier):
             expected = ""
             if context and hasattr(context, "variables"):
                 expected = context.variables.get("destination") or context.variables.get("to") or ""
+            from capabilities.browser.context_builder import is_non_form_prose_or_faq, values_semantically_equivalent
             for el in getattr(observation, "interactive_elements", []):
+                if is_non_form_prose_or_faq(el):
+                    continue
                 name_l = (el.name or el.label or el.attributes.get("name", "")).lower()
                 if any(k in name_l for k in ("to", "destination", "dest")):
-                    if el.value and (not expected or expected.lower() in el.value.lower() or el.value.lower() in expected.lower()):
+                    if el.value and (not expected or values_semantically_equivalent("destination", el.value, expected)):
                         return True, f"Destination set to '{el.value}'", details
             return False, "Destination not set yet", details
 
@@ -284,7 +509,7 @@ class BrowserVerifier(BaseVerifier):
             if page_type == "search_results" or "results" in page_type or ("/search" in u_low and "q=" in u_low):
                 return True, "Search results page loaded", details
             raw_text = getattr(observation, "visible_text_summary", "").lower()
-            if any(w in raw_text for w in ("search results", "buses found", "available buses", "bus-card", "results_container", "imdb")):
+            if any(w in raw_text for w in ("search results", "route_results", "buses found", "available buses", "bus-card", "results_container", "imdb", "available options")):
                 return True, "Search results visible on page", details
             return False, "Search results not visible yet", details
 
@@ -333,11 +558,52 @@ class BrowserVerifier(BaseVerifier):
                 return True, f"Page loaded: {observation.url}", details
             return False, "Page not loaded yet", details
 
+        if m == "INTERACT":
+            verified_ops = list(getattr(context, "verified_completed_operations", []) or []) if context else []
+            facts = list(getattr(context, "collected_facts", []) or []) if context else []
+            has_open_dialog_or_option = bool(getattr(observation, "dialogs", None)) or any(
+                getattr(e, "widget_kind", "") == "option" or getattr(e, "role", "") == "option"
+                for e in (getattr(observation, "interactive_elements", []) or [])
+            )
+            obs_u = str(getattr(observation, "url", "") or "").lower()
+            obs_t = str(getattr(observation, "title", "") or "").lower()
+            obs_s = str(getattr(observation, "visible_text_summary", "") or "").lower()
+            is_index_or_disamb = (
+                "may refer to:" in obs_s
+                or "may also refer to:" in obs_s
+                or "topics referred to by the same term" in obs_s
+                or "disambiguation" in obs_u
+                or "disambiguation" in obs_t
+                or "special:search" in obs_u
+                or "special%3asearch" in obs_u
+                or (obs_u.rstrip("/").endswith("wikipedia.org") or obs_u.rstrip("/").endswith("/wiki/main_page"))
+            )
+            if is_index_or_disamb:
+                return False, "Current page is a portal, search-index, or disambiguation page; select specific target article first", details
+            vars_d = (getattr(context, "variables", None) or {}) if context else {}
+            consts_d = (getattr(context, "constraints", None) or {}) if context else {}
+            quals = [
+                str(q).lower()
+                for q in (consts_d.get("entity_qualifiers") or vars_d.get("entity_qualifiers") or [])
+                if str(q).strip() and len(str(q).strip()) >= 4
+            ]
+            # Do not verify INTERACT merely from domain match when requested entity qualifiers are completely absent
+            if len(quals) >= 2:
+                page_blob = f"{obs_u} {obs_t} {obs_s[:1500]}"
+                if not all(q in page_blob for q in quals[:2]):
+                    return False, f"Observed page '{getattr(observation, 'url', '')}' does not match requested entity qualifiers {quals[:2]}", details
+            if facts:
+                return True, f"Interaction & evidence verified on {getattr(observation, 'url', '')}", details
+            if not has_open_dialog_or_option and any(str(op.get("action") or "").lower() in ("extract", "submit") for op in verified_ops):
+                return True, f"Interaction & submission verified on {getattr(observation, 'url', '')}", details
+            return False, "Interactive goal actions/evidence still in progress", details
+
         # Generic fallback: in progress until explicitly verified
         return False, f"Milestone {m} in progress", details
 
 
 __all__ = [
+    "BrowserOutcomeStage",
     "BrowserVerifier",
     "wait_until",
     "urllib_clean",

@@ -26,7 +26,33 @@ except ImportError:
     win32con = None
 
 
-CDP_ENDPOINT = os.getenv("CHROME_CDP_URL", "http://localhost:9222")
+CDP_ENDPOINT = os.getenv("CHROME_CDP_URL", "")
+
+
+def _resolve_active_cdp_endpoints() -> list:
+    """Returns authoritative managed/configured CDP endpoints without hardcoded localhost:9222 spam."""
+    endpoints = []
+    explicit_env = os.getenv("CHROME_CDP_URL", "").strip()
+    if explicit_env:
+        endpoints.append(explicit_env.rstrip("/"))
+    try:
+        from capabilities.browser.drivers.browser_lifecycle import BrowserLifecycleManager
+        mgr = BrowserLifecycleManager.get_instance()
+        for inst in mgr.list_managed_instances():
+            ep = str(getattr(inst, "cdp_endpoint", "") or "").strip().rstrip("/")
+            if ep and ep not in endpoints:
+                endpoints.append(ep)
+    except Exception:
+        pass
+    try:
+        from capabilities.browser.drivers.controller import BrowserController
+        ctrl = BrowserController.get()
+        ctrl_ep = str(getattr(ctrl, "_cdp_url", "") or "").strip().rstrip("/")
+        if ctrl_ep and ctrl_ep not in endpoints:
+            endpoints.append(ctrl_ep)
+    except Exception:
+        pass
+    return endpoints
 
 
 def find_existing_browser_target(target_domain: str) -> Dict[str, Any]:
@@ -64,26 +90,29 @@ def find_existing_browser_target(target_domain: str) -> Dict[str, Any]:
         "target_tab_id": None
     }
 
-    # 1. Inspect CDP endpoint if available
-    try:
-        req = urllib.request.Request(f"{CDP_ENDPOINT}/json", headers={"User-Agent": "sam-Assistant"})
-        with urllib.request.urlopen(req, timeout=1.0) as resp:
-            if resp.status == 200:
-                cdp_tabs = json.loads(resp.read().decode("utf-8"))
-                result["is_cdp_active"] = True
-                for tab in cdp_tabs:
-                    if tab.get("type") == "page":
-                        url = tab.get("url", "").lower()
-                        title = tab.get("title", "").lower()
-                        if domain_clean and (domain_clean in url or domain_clean in title):
-                            result["found"] = True
-                            result["is_target_domain"] = True
-                            result["tab_url"] = tab.get("url", "")
-                            result["target_tab_id"] = tab.get("id")
-                            logger.info(f"[BrowserTarget] Found matching CDP tab for '{target_domain}': url='{url}' id='{tab.get('id')}'")
-                            break
-    except Exception as exc:
-        logger.debug(f"[BrowserTarget] CDP query non-responsive: {exc}")
+    # 1. Inspect authoritative active CDP endpoints (no hardcoded 9222 polling when unused)
+    for endpoint in _resolve_active_cdp_endpoints():
+        try:
+            req = urllib.request.Request(f"{endpoint}/json", headers={"User-Agent": "sam-Assistant"})
+            with urllib.request.urlopen(req, timeout=0.6) as resp:
+                if resp.status == 200:
+                    cdp_tabs = json.loads(resp.read().decode("utf-8"))
+                    result["is_cdp_active"] = True
+                    for tab in cdp_tabs:
+                        if tab.get("type") == "page":
+                            url = tab.get("url", "").lower()
+                            title = tab.get("title", "").lower()
+                            if domain_clean and (domain_clean in url or domain_clean in title):
+                                result["found"] = True
+                                result["is_target_domain"] = True
+                                result["tab_url"] = tab.get("url", "")
+                                result["target_tab_id"] = tab.get("id")
+                                logger.info(f"[BrowserTarget] Found matching CDP tab for '{target_domain}': url='{url}' id='{tab.get('id')}'")
+                                break
+            if result["found"]:
+                break
+        except Exception as exc:
+            logger.debug(f"[BrowserTarget] CDP query non-responsive for {endpoint}: {exc}")
 
     # 2. Inspect Win32 Chrome_WidgetWin_1 windows
     chrome_windows = []

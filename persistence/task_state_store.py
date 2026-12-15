@@ -965,6 +965,62 @@ class TaskStateStore:
                 logger.error(f"[TaskStateStore] Failed to query tasks for conversation {conversation_id}: {e}")
                 return []
 
+    def get_recent_completed_tasks(
+        self,
+        session_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 5,
+        session_ids: Optional[List[str]] = None,
+    ) -> List[CanonicalTaskState]:
+        """Retrieves recent COMPLETED parent canonical tasks strictly scoped to session_id(s)/conversation_id."""
+        sess_list = [str(s).strip() for s in (session_ids or []) if str(s).strip()]
+        if session_id and str(session_id).strip() not in sess_list:
+            sess_list.insert(0, str(session_id).strip())
+        if not sess_list and not conversation_id:
+            return []
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    if sess_list:
+                        placeholders = ",".join("?" for _ in sess_list)
+                        if conversation_id:
+                            cur = conn.execute(
+                                f"""
+                                SELECT * FROM canonical_tasks
+                                WHERE status = 'COMPLETED'
+                                  AND (parent_task_id IS NULL OR parent_task_id = '')
+                                  AND (session_id IN ({placeholders}) OR conversation_id = ?)
+                                ORDER BY updated_at DESC LIMIT ?
+                                """,
+                                (*sess_list, conversation_id, limit),
+                            )
+                        else:
+                            cur = conn.execute(
+                                f"""
+                                SELECT * FROM canonical_tasks
+                                WHERE status = 'COMPLETED'
+                                  AND (parent_task_id IS NULL OR parent_task_id = '')
+                                  AND session_id IN ({placeholders})
+                                ORDER BY updated_at DESC LIMIT ?
+                                """,
+                                (*sess_list, limit),
+                            )
+                    else:
+                        cur = conn.execute(
+                            """
+                            SELECT * FROM canonical_tasks
+                            WHERE status = 'COMPLETED'
+                              AND (parent_task_id IS NULL OR parent_task_id = '')
+                              AND conversation_id = ?
+                            ORDER BY updated_at DESC LIMIT ?
+                            """,
+                            (conversation_id, limit),
+                        )
+                    return [CanonicalTaskState.from_dict(dict(r)) for r in cur.fetchall()]
+            except Exception as e:
+                logger.error(f"[TaskStateStore] Failed to query recent completed tasks: {e}")
+                return []
+
     def modify_canonical_task(
         self,
         task_id: str,
@@ -1199,6 +1255,18 @@ class TaskStateStore:
                             "_last_action": d.get("last_action"),
                             "_last_action_result": d.get("last_action_result"),
                             "_last_verification": d.get("last_verification"),
+                            "_verified_completed_operations": d.get("verified_completed_operations", []),
+                            "_collected_facts": d.get("collected_facts", []),
+                            "_failed_strategies": d.get("failed_strategies", []),
+                            "_uncertain_operations": d.get("uncertain_operations", []),
+                            "_constraint_version": int(d.get("constraint_version", 1)),
+                            "_normalized_state_history": d.get("normalized_state_history", []),
+                            "_budgets": d.get("budgets", {}),
+                            "_success_criteria": d.get("success_criteria", []),
+                            "_required_capabilities": d.get("required_capabilities", []),
+                            "_verification_debt": d.get("verification_debt", []),
+                            "_document_epoch": int(d.get("document_epoch", 0)),
+                            "_milestone_no_progress": d.get("milestone_no_progress", {}),
                         }, default=str),
                         d.get("current_url", ""),
                         d.get("current_page_identity", ""),
@@ -1228,6 +1296,7 @@ class TaskStateStore:
                         return None
 
                     keys = row.keys()
+                    rec_state = json.loads(row["recovery_state"] or "{}")
                     d = {
                         "task_id": row["task_id"],
                         "goal_id": row["goal_id"],
@@ -1248,11 +1317,11 @@ class TaskStateStore:
                         "last_observation_summary": row["last_observation_summary"] or "",
                         "last_verified_state": json.loads(row["last_verified_state"] or "{}"),
                         "last_verification": json.loads(row["last_verified_state"] or "{}"),
-                        "last_action": json.loads(row["recovery_state"] or "{}").get("_last_action"),
-                        "last_action_result": json.loads(row["recovery_state"] or "{}").get("_last_action_result"),
+                        "last_action": rec_state.get("_last_action"),
+                        "last_action_result": rec_state.get("_last_action_result"),
                         "checkpoints": json.loads(row["checkpoints"] or "[]"),
                         "pending_user_action": json.loads(row["pending_user_action"] or "{}") or None,
-                        "recovery_state": json.loads(row["recovery_state"] or "{}"),
+                        "recovery_state": rec_state,
                         "current_url": row["current_url"] or "",
                         "current_page_identity": row["current_page_identity"] or "",
                         "active_tab_id": row["active_tab_id"] or "",
@@ -1261,12 +1330,87 @@ class TaskStateStore:
                         "destination_verification": json.loads(row["destination_verification"] or "{}") if "destination_verification" in keys and row["destination_verification"] else None,
                         "platform_discovery": json.loads(row["platform_discovery"] or "{}") if "platform_discovery" in keys and row["platform_discovery"] else None,
                         "observation_fingerprint": row["observation_fingerprint"] if "observation_fingerprint" in keys else "",
+                        "verified_completed_operations": list(rec_state.get("_verified_completed_operations") or []),
+                        "collected_facts": list(rec_state.get("_collected_facts") or []),
+                        "failed_strategies": list(rec_state.get("_failed_strategies") or []),
+                        "uncertain_operations": list(rec_state.get("_uncertain_operations") or []),
+                        "constraint_version": int(rec_state.get("_constraint_version", 1)),
+                        "normalized_state_history": list(rec_state.get("_normalized_state_history") or []),
+                        "budgets": dict(rec_state.get("_budgets") or {
+                            "max_actions": 25,
+                            "actions_used": 0,
+                            "max_retries": 5,
+                            "retries_used": 0,
+                            "max_elapsed_sec": 180.0,
+                            "max_no_progress": 3,
+                            "no_progress_count": 0,
+                        }),
+                        "success_criteria": list(rec_state.get("_success_criteria") or []),
+                        "required_capabilities": list(rec_state.get("_required_capabilities") or []),
+                        "verification_debt": list(rec_state.get("_verification_debt") or []),
+                        "document_epoch": int(rec_state.get("_document_epoch", 0)),
+                        "milestone_no_progress": dict(rec_state.get("_milestone_no_progress") or {}),
                     }
                     return BrowserTaskContext.from_dict(d)
 
             except Exception as exc:
                 logger.error(f"[TaskStateStore] Failed to load browser task context {task_id}: {exc}", exc_info=True)
                 return None
+
+    def find_waiting_browser_task(
+        self,
+        *,
+        scheduler_step_id: str = "",
+        parent_task_id: str = "",
+    ) -> Optional[Any]:
+        """Finds a WAITING_FOR_USER browser_task_context linked to the given scheduler step or parent task."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute(
+                        "SELECT task_id, variables FROM browser_task_contexts WHERE status = 'WAITING_FOR_USER' ORDER BY rowid DESC LIMIT 20"
+                    )
+                    for row in cur.fetchall():
+                        try:
+                            v = json.loads(row["variables"] or "{}")
+                        except Exception:
+                            v = {}
+                        if scheduler_step_id and str(v.get("scheduler_step_id") or "") == scheduler_step_id:
+                            return self.load_browser_task_context(row["task_id"])
+                        if parent_task_id and str(v.get("parent_task_id") or "") == parent_task_id:
+                            return self.load_browser_task_context(row["task_id"])
+            except Exception as exc:
+                logger.debug(f"[TaskStateStore] find_waiting_browser_task note: {exc}")
+        return None
+
+    def find_latest_browser_task(
+        self,
+        *,
+        scheduler_step_id: str = "",
+        parent_task_id: str = "",
+        exclude_statuses: Tuple[str, ...] = ("SUCCEEDED", "CANCELLED"),
+    ) -> Optional[Any]:
+        """Finds the most recent durable browser_task_context for a parent task or scheduler step (WP3)."""
+        with self._db_lock:
+            try:
+                with self._conn() as conn:
+                    cur = conn.execute(
+                        "SELECT task_id, status, variables FROM browser_task_contexts ORDER BY rowid DESC LIMIT 30"
+                    )
+                    for row in cur.fetchall():
+                        if str(row["status"] or "") in exclude_statuses:
+                            continue
+                        try:
+                            v = json.loads(row["variables"] or "{}")
+                        except Exception:
+                            v = {}
+                        if scheduler_step_id and str(v.get("scheduler_step_id") or "") == scheduler_step_id:
+                            return self.load_browser_task_context(row["task_id"])
+                        if parent_task_id and str(v.get("parent_task_id") or "") == parent_task_id:
+                            return self.load_browser_task_context(row["task_id"])
+            except Exception as exc:
+                logger.debug(f"[TaskStateStore] find_latest_browser_task note: {exc}")
+        return None
 
     def record_browser_checkpoint(
         self,

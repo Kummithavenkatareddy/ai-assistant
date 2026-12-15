@@ -48,6 +48,9 @@ def mark(request_id: Optional[str], stage: str, timestamp: Optional[float] = Non
             _marks[request_id] = stages
         else:
             _marks.move_to_end(request_id)
+            if stage == "TTS_REQUEST_START":
+                for downstream in ("TTS_SYNTHESIS_START", "TTS_FIRST_AUDIO_READY", "TTS_STARTED", "AUDIO_PLAYBACK_START"):
+                    stages.pop(downstream, None)
         stages[stage] = float(value)
         while len(_marks) > _MAX_TRACKED_REQUESTS:
             _marks.popitem(last=False)
@@ -140,6 +143,8 @@ def _log_metrics(request_id: str) -> None:
     values = []
     for name, (start, end) in pairs.items():
         if start in stages and end in stages:
-            values.append(f"{name}={(stages[end] - stages[start]) * 1000:.1f}ms")
+            delta_ms = (stages[end] - stages[start]) * 1000.0
+            if delta_ms >= 0.0:
+                values.append(f"{name}={delta_ms:.1f}ms")
     if values:
         logger.info(f"[LATENCY][{request_id}][METRICS] " + " ".join(values))

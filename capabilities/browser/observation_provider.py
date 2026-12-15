@@ -118,6 +118,68 @@ class RealBrowserObservationProvider(BrowserObservationProvider):
             "RealBrowserObservationProvider requires a running Chrome CDP session."
         )
 
+    def observe_dom(
+        self,
+        *,
+        obs_id: Optional[str] = None,
+        context: Optional[Any] = None,
+        session: Optional[Any] = None,
+    ) -> Any:
+        """Captures live BrowserObservation directly from Playwright page + shadow DOM + frames."""
+        from capabilities.browser.drivers.controller import BrowserController
+        from capabilities.browser.drivers.dom_analyzer import get_dom_analyzer
+
+        analyzer = get_dom_analyzer()
+        ctrl = BrowserController.get()
+        tab_id = (getattr(context, "active_tab_id", None) if context else None) or (
+            getattr(session, "active_tab_id", None) if session else None
+        ) or ""
+        sess_id = (getattr(session, "session_id", None) if session else None) or (
+            getattr(context, "browser_session_id", None) if context else None
+        ) or ""
+        ctx_id = getattr(session, "context_id", "") if session else ""
+
+        goal_txt = str(getattr(context, "goal", "") or "") if context else ""
+        vars_dict = dict(getattr(context, "variables", {}) or {}) if context else None
+        prev_fps = getattr(context, "_prev_element_fingerprints", None) if context else None
+
+        if session is not None:
+            active_page = session.get_active_page()
+            if active_page is not None and hasattr(active_page, "evaluate"):
+                def _obs_session():
+                    return analyzer.observe_live_page(
+                        active_page,
+                        obs_id=obs_id,
+                        browser_session_id=sess_id,
+                        context_id=ctx_id,
+                        tab_id=tab_id,
+                        goal=goal_txt,
+                        variables=vars_dict,
+                        previous_fingerprints=prev_fps,
+                    )
+                return ctrl.run_on_thread(_obs_session)
+
+        if ctrl._context is not None or getattr(ctrl, "_started", False):
+            def _obs_ctrl():
+                p = ctrl._get_active_page(tab_id=tab_id or None)
+                if p is None:
+                    raise NoUsableCDPSessionError("No active Playwright page available for live DOM observation.")
+                return analyzer.observe_live_page(
+                    p,
+                    obs_id=obs_id,
+                    browser_session_id=sess_id,
+                    context_id=ctx_id,
+                    tab_id=tab_id,
+                    goal=goal_txt,
+                    variables=vars_dict,
+                    previous_fingerprints=prev_fps,
+                )
+            return ctrl.run_on_thread(_obs_ctrl)
+
+        raise NoUsableCDPSessionError(
+            "No active Playwright page available for real browser observation."
+        )
+
     def navigate(self, url: str) -> BrowserActionResult:
         from capabilities.browser.generic_engine import get_generic_browser_engine
         return get_generic_browser_engine().navigate(url)

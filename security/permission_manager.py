@@ -311,7 +311,10 @@ class PermissionManager:
 
         if normalized_action in (
             "open_app", "close_app", "desktop.open_app", "desktop.close_app",
-            "browser_open", "browser_search",
+            "browser_open", "browser_search", "browser.open", "browser.search",
+            "browser.inspect_session", "browser.observe", "browser.extract_results",
+            "browser.scroll", "browser.tab", "browser.type", "browser.select",
+            "browser.perform_web_task", "browser.search_buses",
             "browser_navigate_section", "browser_switch_tab", "browser_new_tab",
             "github_repo_search", "click_element", "input_text",
             "website_search", "movie_search", "bus_search", "browser_play",
@@ -326,6 +329,34 @@ class PermissionManager:
                 is_allowed=True,
                 risk=RiskLevel.SAFE,
                 reason="Safe application, browser, media, or visual desktop interaction.",
+            )
+
+        if normalized_action == "browser.click":
+            target_text = " ".join(
+                str(params.get(k) or "")
+                for k in ("target", "element_label", "action_intent", "expected_effect")
+            ).lower()
+            role = str(params.get("role") or "").lower()
+            irreversible_terms = (
+                "submit", "pay", "payment", "purchase", "buy", "checkout",
+                "place order", "order now", "book now", "confirm", "delete",
+                "remove", "send", "transfer", "publish", "authorize",
+            )
+            if (
+                bool(params.get("irreversible"))
+                or role in ("submit", "payment")
+                or str(params.get("risk_unknown") or "").lower() in ("1", "true", "yes")
+                or any(term in target_text for term in irreversible_terms)
+            ):
+                return PermissionResult(
+                    is_allowed=True,
+                    risk=RiskLevel.CONFIRMATION_REQUIRED,
+                    reason="Irreversible or sensitive browser click requires explicit user confirmation.",
+                )
+            return PermissionResult(
+                is_allowed=True,
+                risk=RiskLevel.SAFE,
+                reason="Bounded non-destructive browser click.",
             )
 
         if action in (

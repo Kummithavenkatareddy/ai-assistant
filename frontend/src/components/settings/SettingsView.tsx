@@ -1,5 +1,12 @@
 import React, { useState, useEffect, useCallback } from "react";
-import { fetchSettings, updateSettings, fetchMicrophoneStatus } from "../../services/api";
+import {
+  fetchSettings,
+  updateSettings,
+  fetchMicrophoneStatus,
+  fetchBrowserPreferences,
+  updateBrowserPreferences,
+  BrowserPreferencesData,
+} from "../../services/api";
 import {
   audioInputManager,
   AudioCaptureDiagnostics,
@@ -10,10 +17,22 @@ import {
   isBrowserAudioDeviceAlias,
   isVirtualAudioDeviceLabel,
 } from "../../services/audio/AudioInputManager";
-import { Settings, Save, RefreshCw, CheckCircle2, AlertCircle, Volume2, Mic, Bot } from "lucide-react";
+import { Settings, Save, RefreshCw, CheckCircle2, AlertCircle, Volume2, Mic, Bot, Globe } from "lucide-react";
 
 export const SettingsView: React.FC = () => {
   const [settings, setSettings] = useState<Record<string, any>>({});
+  const [browserPrefs, setBrowserPrefs] = useState<BrowserPreferencesData>({
+    profiles: [],
+    preferred_profile_id: null,
+    browser_visibility: "visible",
+    execution_visualization: {
+      show_virtual_cursor: true,
+      highlight_active_elements: true,
+      show_action_descriptions: true,
+      performance_mode: false,
+    },
+  });
+  const [newProfileName, setNewProfileName] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
   const [message, setMessage] = useState<{ text: string; type: "success" | "error" } | null>(null);
@@ -40,6 +59,12 @@ export const SettingsView: React.FC = () => {
       setMessage({ text: err?.message || "Failed to load settings", type: "error" });
     } finally {
       setLoading(false);
+    }
+    try {
+      const bp = await fetchBrowserPreferences();
+      setBrowserPrefs(bp);
+    } catch {
+      // Optional when backend browser endpoints unavailable
     }
   }, []);
 
@@ -92,6 +117,16 @@ export const SettingsView: React.FC = () => {
         wake_response_enabled: Boolean(settings.wake_response_enabled),
       });
       setSettings(res.settings || {});
+      try {
+        const bpRes = await updateBrowserPreferences({
+          preferred_profile_id: browserPrefs.preferred_profile_id,
+          browser_visibility: browserPrefs.browser_visibility,
+          execution_visualization: browserPrefs.execution_visualization,
+        });
+        setBrowserPrefs(bpRes);
+      } catch {
+        // Ignore if browser preferences endpoint is unreachable in mock UI
+      }
       setMessage({ text: "Configuration updated and persisted successfully.", type: "success" });
     } catch (err: any) {
       setMessage({ text: err?.message || "Failed to save configuration", type: "error" });
@@ -381,6 +416,162 @@ export const SettingsView: React.FC = () => {
                 className="w-full bg-graphite-950 border border-graphite-700 rounded p-2 text-sam-text-primary focus:border-muted-blue-500 outline-none"
               />
             </div>
+          </div>
+        </div>
+
+        {/* Browser Automation & Profiles */}
+        <div className="p-4 bg-graphite-900 border border-graphite-700 rounded-lg space-y-3">
+          <div className="flex items-center gap-2 text-xs font-mono font-bold text-sam-text-primary border-b border-graphite-800 pb-2">
+            <Globe className="w-4 h-4 text-cyan-400" />
+            <span>Browser Automation Profiles &amp; Visibility</span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs font-mono">
+            <div>
+              <label className="text-sam-text-muted block mb-1">Preferred SAM Browser Profile</label>
+              <select
+                value={browserPrefs.preferred_profile_id || ""}
+                onChange={(e) =>
+                  setBrowserPrefs((prev) => ({
+                    ...prev,
+                    preferred_profile_id: e.target.value || null,
+                  }))
+                }
+                className="w-full bg-graphite-950 border border-graphite-700 rounded p-2 text-sam-text-primary focus:border-cyan-500 outline-none"
+              >
+                <option value="">Ask when multiple profiles exist</option>
+                {(browserPrefs.profiles || []).map((prof) => (
+                  <option key={prof.profile_id} value={prof.profile_id}>
+                    {prof.display_name || prof.profile_id} ({prof.profile_id})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="text-sam-text-muted block mb-1">Browser Window Visibility</label>
+              <select
+                value={browserPrefs.browser_visibility || "visible"}
+                onChange={(e) =>
+                  setBrowserPrefs((prev) => ({
+                    ...prev,
+                    browser_visibility: e.target.value === "background" ? "background" : "visible",
+                  }))
+                }
+                className="w-full bg-graphite-950 border border-graphite-700 rounded p-2 text-sam-text-primary focus:border-cyan-500 outline-none"
+              >
+                <option value="visible">Visible Chrome Window (Default)</option>
+                <option value="background">Background Headless Execution</option>
+              </select>
+            </div>
+
+            <div className="md:col-span-2 flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                placeholder="Create new SAM profile (e.g. work_account)"
+                value={newProfileName}
+                onChange={(e) => setNewProfileName(e.target.value)}
+                className="flex-1 min-w-[200px] bg-graphite-950 border border-graphite-700 rounded p-2 text-sam-text-primary focus:border-cyan-500 outline-none"
+              />
+              <button
+                type="button"
+                disabled={!newProfileName.trim()}
+                onClick={async () => {
+                  const raw = newProfileName.trim();
+                  const pid = raw.toLowerCase().replace(/[^a-z0-9_-]+/g, "_");
+                  try {
+                    const updated = await updateBrowserPreferences({
+                      create_profile_id: pid,
+                      create_display_name: raw,
+                      preferred_profile_id: pid,
+                    });
+                    setBrowserPrefs(updated);
+                    setNewProfileName("");
+                    setMessage({ text: `Created SAM browser profile '${raw}'.`, type: "success" });
+                  } catch (err: any) {
+                    setMessage({ text: err?.message || "Failed to create profile", type: "error" });
+                  }
+                }}
+                className="px-3 py-2 rounded bg-cyan-800 hover:bg-cyan-700 text-white text-xs font-mono disabled:opacity-40"
+              >
+                Create &amp; Select Profile
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Execution Visualization (WP6) */}
+        <div className="p-4 bg-graphite-900 border border-graphite-700 rounded-lg space-y-3">
+          <div className="flex items-center justify-between text-xs font-mono font-bold text-sam-text-primary border-b border-graphite-800 pb-2">
+            <span>Execution Visualization &amp; Virtual Cursor</span>
+            <span className="text-[11px] font-normal text-sam-text-muted">Applies immediately without restarting tasks</span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs font-mono">
+            {(
+              [
+                {
+                  key: "show_virtual_cursor" as const,
+                  label: "Show SAM virtual cursor",
+                  desc: "Display smooth blue virtual cursor at live action coordinates.",
+                },
+                {
+                  key: "highlight_active_elements" as const,
+                  label: "Highlight active elements",
+                  desc: "Show active target outline box during visible execution.",
+                },
+                {
+                  key: "show_action_descriptions" as const,
+                  label: "Show action descriptions",
+                  desc: "Show sanitized status verbs (Clicking, Typing, Navigating).",
+                },
+                {
+                  key: "performance_mode" as const,
+                  label: "Performance mode — visualization disabled",
+                  desc: "Disable all visual cursor and highlight overlays.",
+                },
+              ]
+            ).map((opt) => {
+              const visCfg = browserPrefs.execution_visualization || {
+                show_virtual_cursor: true,
+                highlight_active_elements: true,
+                show_action_descriptions: true,
+                performance_mode: false,
+              };
+              const checked = Boolean(visCfg[opt.key]);
+              return (
+                <label
+                  key={opt.key}
+                  className="flex items-start gap-2.5 p-2.5 bg-graphite-950 border border-graphite-800 rounded cursor-pointer hover:border-cyan-700/60"
+                >
+                  <input
+                    type="checkbox"
+                    aria-label={opt.label}
+                    checked={checked}
+                    onChange={async (e) => {
+                      const nextVis = { ...visCfg, [opt.key]: e.target.checked };
+                      setBrowserPrefs((prev) => ({
+                        ...prev,
+                        execution_visualization: nextVis,
+                      }));
+                      try {
+                        const updated = await updateBrowserPreferences({
+                          execution_visualization: nextVis,
+                        });
+                        setBrowserPrefs(updated);
+                      } catch {
+                        // Local state preserved if offline; Save persists when online
+                      }
+                    }}
+                    className="mt-0.5 accent-cyan-500"
+                  />
+                  <div>
+                    <div className="text-sam-text-primary font-semibold">{opt.label}</div>
+                    <div className="text-[11px] text-sam-text-muted">{opt.desc}</div>
+                  </div>
+                </label>
+              );
+            })}
           </div>
         </div>
       </div>

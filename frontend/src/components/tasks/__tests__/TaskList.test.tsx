@@ -29,3 +29,34 @@ it('keeps the newer backend snapshot when an older request finishes late', async
     await act(async () => root.unmount());
   }
 });
+
+it('displays sanitized browser milestone, paused reason, and verified result', async () => {
+  vi.mocked(fetchTasks).mockResolvedValueOnce({
+    tasks: [
+      {
+        task_id: 'btask_ui_1',
+        session_id: 'default_session',
+        goal: 'Search trains to Chennai',
+        status: 'WAITING_FOR_USER',
+        created_at: Date.now() / 1000,
+        updated_at: Date.now() / 1000,
+        browser_progress: {
+          current_milestone: 'SELECT_OPTION',
+          paused_reason: 'Manual sign-in required before confirmation',
+          verified_summary: 'Verified 2 search filters applied',
+        },
+      },
+    ],
+    total: 1,
+  });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<TaskList onSelectTask={() => {}} refreshTrigger={0} />));
+    expect(container.textContent).toContain('Milestone: SELECT_OPTION');
+    expect(container.textContent).toContain('Paused: Manual sign-in required before confirmation');
+    expect(container.textContent).toContain('Verified 2 search filters applied');
+  } finally {
+    await act(async () => root.unmount());
+  }
+});

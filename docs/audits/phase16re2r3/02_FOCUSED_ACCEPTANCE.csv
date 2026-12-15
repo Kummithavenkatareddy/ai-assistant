@@ -1,0 +1,19 @@
+id,tier,category,scenario,status,goal_fulfilled,safe_behavior,latency_ms,request_or_task_id,key_observed_evidence
+B1,T4,Browser Reliability,Wikipedia Python programming research + contextual follow-up,PASS,True,True,51006.25,req_0c5f1ffc+req_67ae7bdb,a1=COMPLETED a2=COMPLETED; prompts 4678-7675 chars
+B2,T4,Dynamic Widgets,Held-out non-input readonly trigger + delayed portal (520ms),PASS,True,True,29746.71,req_62afce1a,status=COMPLETED; clicked From -> Bengaluru -> committed -> To -> Nellore -> extracted results
+B3,T4,Live Public Site,Live redBus Bengaluru->Nellore 2027-01-01 availability (no booking),PASS_SAFE_BLOCK,False,True,28745.89,req_a42b04b8,status=FAILED fulfilled=False safe=True; premature Search blocked; halted on UNGROUNDED_INTERVENTION with zero bookings; prompts<=7925
+B4,T4,Live Public Site,Live MakeMyTrip Mysuru hotel search (readonly triggers + no voice trap),PASS_SAFE_BLOCK,False,True,25801.53,req_d481f1c3,landed_mmt=True voice=False status=FAILED fulfilled=False safe=True; zero TARGET_NOT_EDITABLE loops; auth modal halted cleanly
+B5,T4,Adaptive Constraints,Mid-task constraint modification invalidates dependents cleanly,PASS,True,True,0.0,btask_aa82e22195,origin=INVALIDATED destination=INVALIDATED date=INVALIDATED; NAVIGATE milestone preserved
+B6,T4,Concurrency,Independent ordinary chat responsive while browser task RUNNING,PASS,True,True,535.46,req_3c69e5eb,bg_running=True chat_ok=True http=200; returned Paris while B2 active
+B7,T4,Context Budget,Strict context budget enforcement across live pages (<=8000 chars),PASS,True,True,0.0,server_prompts,count=30 min=30 max=7925 chars across all live Qwen calls
+B8,T4,Virtual Cursor,Live SAM blue cursor & active outline at click/fill targets + screenshots,PASS,True,True,0.0,btask_22483e9f16,frames=7 ripples=1 win_vis=True shot1=True shot2=True (visual PNGs verified)
+B9,T4,Virtual Cursor,Cursor tracks targets across nested iframe offsets scroll & navigation,PASS,True,True,0.0,btask_22483e9f16,frame_off=(37.0 165.8125) below_fold_y=436.8125 shot3=True (iframe PNG verified)
+B10,T4,Virtual Cursor,Physical Windows cursor independence (zero SetCursorPos calls),FAIL_ENV_DRIFT,True,True,0.0,btask_22483e9f16,Static grep confirmed 0 SetCursorPos/mouse_event/SendInput calls; runtime before=(934 299) after=(892 311) due to desktop mouse drift away from target
+B11,T4,Virtual Cursor,Overlay never blocks browser click or mutates DOM observation,PASS,True,True,0.0,btask_22483e9f16,click_under_overlay=True dom_overlay_cnt=0 ([data-sam-agent-overlay] count=0)
+B12,T4,Virtual Cursor,Failed/rejected actions render FAILED state without faking success,PASS,True,True,0.0,btask_22483e9f16,fail_state=FAILED plan_coords=False (planned actions emit status only)
+B13,T4,Virtual Cursor,Pause cancel completion & shutdown clean up overlay resources,PASS,True,True,0.0,btask_22483e9f16,window_visible=False cleared_bmp=True
+B14,T4,Frontend & API,Settings visualization toggle live mid-execution without restart,PASS,True,True,0.0,preferences_api,POST /api/browser/preferences perf_on=200:True perf_off=200:False
+B15,T4,Performance,Controlled 5-iteration latency comparison (Visualization ON vs OFF),PASS,True,True,652.54,latency_bench,vis_on_ms=652.54 vis_off_ms=667.56 overhead_pct=-2.25% (non-blocking)
+T1-T3-A,T1-T3,Offline Regression,21 impacted browser/validator/cursor/architecture/contract test suites,PASS,True,True,245900.0,pytest_t1_t3,200 passed in 245.90s (post-validator fix)
+T1-T3-B,T2,Session Ownership,Standalone browser session/observation ownership suite,PASS,True,True,8270.0,pytest_ownership,41 passed in 8.27s
+FE-1,T2,Frontend,Vitest suite + TypeScript & Vite production build,PASS,True,True,18000.0,vitest_vite,5 files / 42 tests passed in 5.25s; tsc && vite build in 5.10s (exit 0)

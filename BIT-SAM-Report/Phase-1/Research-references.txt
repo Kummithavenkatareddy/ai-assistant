@@ -1,0 +1,27 @@
+SAM — Research references in order of first citation
+
+[1] T. Xie et al., “OSWorld: Benchmarking Multimodal Agents for Open-Ended Tasks in Real Computer Environments,” in Advances in Neural Information Processing Systems 37, Datasets and Benchmarks Track, Vancouver, Canada, 2024, pp. 52040–52094. https://doi.org/10.52202/079017-1650
+
+[2] M. Yuan et al., “OSWorld 2.0: Benchmarking Computer Use Agents on Long-Horizon Real-World Tasks,” arXiv:2606.29537, preprint, 2026. https://arxiv.org/abs/2606.29537v2
+
+[3] S. Amershi et al., “Guidelines for Human-AI Interaction,” in Proceedings of the 2019 CHI Conference on Human Factors in Computing Systems, Glasgow, UK, 2019, pp. 1–13. https://doi.org/10.1145/3290605.3300233
+
+[4] C. Zhang et al., “UFO²: The Desktop AgentOS,” arXiv:2504.14603, preprint, 2025. https://arxiv.org/abs/2504.14603v2
+
+[5] Y. Zhu, L. Liu, J. Yu and D. Zhang, “LLM-Based Multi-Agent Orchestration: A Survey of Frameworks, Communication Protocols, and Emerging Patterns,” Future Internet, vol. 18, no. 6, art. 326, 2026. https://doi.org/10.3390/fi18060326
+
+[6] T. Xu, D. Zhang, K. Mitra and E. Hruschka, “Verification-Aware Planning for Multi-Agent Systems,” in Proceedings of the 19th Conference of the European Chapter of the Association for Computational Linguistics, vol. 1, Rabat, Morocco, 2026, pp. 7528–7546. https://doi.org/10.18653/v1/2026.eacl-long.353
+
+[7] X. Zhang et al., “Verified Multi-Agent Orchestration: A Plan-Execute-Verify-Replan Framework for Complex Query Resolution,” ICLR 2026 Workshop on MALGAI, 2026. Author manuscript available at https://arxiv.org/abs/2603.11445v2
+
+[8] T. Kuntz, A. Duzan, H. Zhao, F. Croce, Z. Kolter, N. Flammarion and M. Andriushchenko, “OS-Harm: A Benchmark for Measuring Safety of Computer Use Agents,” in Advances in Neural Information Processing Systems 38, Datasets and Benchmarks Track, San Diego, USA, and Mexico City, Mexico, 2025, pp. 50396–50427. https://doi.org/10.52202/085713-1502
+
+[9] G. Singh and V. K. Madisetti, “MCP-Secure: A Runtime Access Control Layer for Privilege-Aware LLM Agent Tooling,” IEEE Open Journal of the Computer Society, vol. 7, pp. 504–513, 2026. https://doi.org/10.1109/OJCS.2026.3664314
+
+[10] H. Foerster et al., “CaMeLs Can Use Computers Too: System-level Security for Computer Use Agents,” arXiv:2601.09923, preprint, 2026. https://arxiv.org/abs/2601.09923v3
+
+[11] Microsoft, “UI Automation Overview,” Microsoft Learn, Win32 apps, updated 14 July 2025, accessed 15 December 2026. https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-uiautomationoverview
+
+[12] Pydantic, “Output,” Pydantic AI documentation, accessed 15 December 2026. https://ai.pydantic.dev/output/
+
+[13] SQLite, “SQLite Is Transactional,” SQLite documentation, accessed 15 December 2026. https://www.sqlite.org/transactional.html

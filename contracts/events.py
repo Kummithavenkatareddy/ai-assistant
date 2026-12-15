@@ -125,6 +125,7 @@ class TaskActivityProjection:
     modification_pending: bool = False
     modification_status: Optional[str] = None
     is_parked_historical: bool = False
+    browser_progress: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -152,6 +153,7 @@ class TaskActivityProjection:
             "modification_pending": self.modification_pending,
             "modification_status": self.modification_status,
             "is_parked_historical": self.is_parked_historical,
+            "browser_progress": self.browser_progress,
         }
 
 

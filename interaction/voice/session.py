@@ -1762,7 +1762,9 @@ class ConversationSession:
 
         with self._lock:
             if (
-                self._turn_epoch != expected_epoch
+                not self._is_active
+                or not self.is_runtime_current()
+                or self._turn_epoch != expected_epoch
                 or self._active_turn_id != turn_id
                 or self.state == ConversationSessionState.INTERRUPTING
                 or (

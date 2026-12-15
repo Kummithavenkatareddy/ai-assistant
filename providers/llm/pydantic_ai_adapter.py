@@ -82,6 +82,9 @@ class _BoundedDaemonExecutor:
         self._queued = 0
         self._rejected = 0
         self._cancelled_waiters = 0
+        self._completed = 0
+        self._failed = 0
+        self._late_cancelled_discards = 0
         self._peak_workers = 0
 
     def _ensure_worker_locked(self) -> None:
@@ -108,11 +111,17 @@ class _BoundedDaemonExecutor:
             try:
                 fn, args, kwargs, ctx, cancel_tok, resolve_fn, reject_fn = item
                 if cancel_tok is not None and getattr(cancel_tok, "is_cancelled", False):
+                    with self._lock:
+                        self._late_cancelled_discards += 1
                     reject_fn(RuntimeError(getattr(cancel_tok, "cancellation_reason", "") or "Model request cancelled"))
                     continue
                 res = ctx.run(fn, *args, **kwargs)
+                with self._lock:
+                    self._completed += 1
                 resolve_fn(res)
             except Exception as exc:
+                with self._lock:
+                    self._failed += 1
                 reject_fn(exc)
             finally:
                 with self._lock:
@@ -148,6 +157,10 @@ class _BoundedDaemonExecutor:
         with self._lock:
             self._cancelled_waiters += 1
 
+    def record_late_discard(self) -> None:
+        with self._lock:
+            self._late_cancelled_discards += 1
+
     def stats(self) -> Dict[str, int]:
         with self._lock:
             alive = sum(1 for t in self._workers if t.is_alive())
@@ -160,6 +173,9 @@ class _BoundedDaemonExecutor:
                 "queued": self._queued,
                 "rejected": self._rejected,
                 "cancelled_waiters": self._cancelled_waiters,
+                "completed": self._completed,
+                "failed": self._failed,
+                "late_cancelled_discards": self._late_cancelled_discards,
             }
 
 
@@ -225,6 +241,7 @@ async def _run_cancellable_daemon_call(
 
     def _resolve(res: Any) -> None:
         if settled.is_set():
+            executor.record_late_discard()
             return
         settled.set()
 
@@ -239,6 +256,7 @@ async def _run_cancellable_daemon_call(
 
     def _reject(exc: BaseException) -> None:
         if settled.is_set():
+            executor.record_late_discard()
             return
         settled.set()
 
@@ -250,6 +268,13 @@ async def _run_cancellable_daemon_call(
             loop.call_soon_threadsafe(_done)
         except Exception:
             pass
+
+    def _on_future_done(done_fut: asyncio.Future) -> None:
+        if done_fut.cancelled() and not settled.is_set():
+            settled.set()
+            executor.record_cancelled_waiter()
+
+    fut.add_done_callback(_on_future_done)
 
     try:
         executor.submit(

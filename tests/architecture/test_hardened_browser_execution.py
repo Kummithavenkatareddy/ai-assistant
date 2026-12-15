@@ -361,6 +361,24 @@ def test_rejection_of_invented_selectors_and_ids():
 # 4. Single Authoritative Browser Session & Chrome CDP Attachment
 # =========================================================================
 
+def _attach_trusted_tcl(tm: BrowserTaskManager) -> None:
+    """Binds a trusted ToolCallingLayer onto BrowserTaskManager for live-authority tests."""
+    from bootstrap.capabilities import create_default_tool_registry
+    from execution.tools.calling_layer import ToolCallingLayer
+    from security.permission_manager import PermissionManager
+    from security.approval_manager import ApprovalManager
+    from security.capability import CapabilitySigner
+    db_path = getattr(tm.state_store, "db_path", ":memory:")
+    tcl = ToolCallingLayer(
+        registry=create_default_tool_registry(),
+        permission_manager=PermissionManager(),
+        approval_manager=ApprovalManager(db_path=db_path, process_instance_id="test_cdp_attach"),
+        capability_signer=CapabilitySigner(process_instance_id="test_cdp_attach"),
+        task_store=tm.state_store,
+    )
+    tm.set_tool_calling_layer(tcl)
+
+
 def test_existing_chrome_without_cdp_fails_explicitly_no_silent_second_launch(clean_tm):
     """
     Test 4A: When existing Chrome is running without CDP, BrowserTaskManager fails explicitly
@@ -368,7 +386,11 @@ def test_existing_chrome_without_cdp_fails_explicitly_no_silent_second_launch(cl
     """
     from capabilities.browser.observation_provider import RealBrowserObservationProvider
     clean_tm.observation_provider = RealBrowserObservationProvider()
-    ctx = clean_tm.create_task(goal="Check train schedules", variables={"url": "https://irctc.co.in"})
+    _attach_trusted_tcl(clean_tm)
+    ctx = clean_tm.create_task(
+        goal="Check train schedules",
+        variables={"url": "https://irctc.co.in", "attachment_policy": "ATTACH_EXISTING_ONLY"},
+    )
 
     with patch("capabilities.browser.drivers.chrome_cdp_manager._probe_cdp", return_value=None), \
          patch("capabilities.browser.drivers.chrome_cdp_manager._is_chrome_running", return_value=True), \
@@ -396,6 +418,7 @@ def test_existing_chrome_with_cdp_attaches_to_authoritative_session(clean_tm):
 
     from capabilities.browser.observation_provider import RealBrowserObservationProvider
     clean_tm.observation_provider = RealBrowserObservationProvider()
+    _attach_trusted_tcl(clean_tm)
 
     mock_controller = MagicMock()
     mock_controller._started = False

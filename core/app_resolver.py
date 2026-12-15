@@ -7,10 +7,11 @@ from typing import Optional, Dict, List, Tuple
 from logs.logger import logger
 
 try:
-    from rapidfuzz import process
+    from rapidfuzz import fuzz, process
     HAS_RAPIDFUZZ = True
 except ImportError:
     import difflib
+    fuzz = None  # type: ignore
     HAS_RAPIDFUZZ = False
 
 # Mappings of colloquial aliases to canonical app keys
@@ -153,6 +154,24 @@ class AppResolver:
                 continue
         return None
 
+    def is_known_app(self, query: str) -> bool:
+        """Returns True only when query deterministically maps to a desktop app (never fuzzy web phrases)."""
+        norm_query = normalize_app_target(query)
+        q_clean = norm_query.lower().strip()
+        if not q_clean:
+            return False
+        canon = ALIASES.get(q_clean, q_clean)
+        if canon in self.apps_config or canon in UWP_PROTOCOLS or q_clean in ALIASES:
+            return True
+        if self.get_registry_path(canon):
+            return True
+        with self._cache_lock:
+            if q_clean in self.start_menu_cache or canon in self.start_menu_cache:
+                return True
+        if shutil.which(canon) or shutil.which(f"{canon}.exe"):
+            return True
+        return False
+
     def resolve(self, query: str) -> Tuple[Optional[str], float, str]:
         """
         Resolves query to execution target (path, protocol URI, or command) and returns:
@@ -161,6 +180,15 @@ class AppResolver:
         norm_query = normalize_app_target(query)
         query_clean = norm_query.lower().strip()
         logger.info(f"[AppResolver] Resolving: '{query}' (normalized='{query_clean}')")
+
+        if query_clean not in ("chrome", "google chrome", "edge", "microsoft edge", "msedge"):
+            try:
+                from capabilities.browser.url_normalizer import is_browser_target_hint
+                if is_browser_target_hint(norm_query):
+                    logger.info(f"[AppResolver] Rejecting web/browser target '{norm_query}' from desktop resolution.")
+                    return None, 0.0, "rejected_web_target"
+            except Exception:
+                pass
 
         # 1. Alias Match
         alias_key = ALIASES.get(query_clean)
@@ -211,9 +239,9 @@ class AppResolver:
             search_space.extend(self.start_menu_cache.keys())
         search_space = list(set(search_space))
 
-        if HAS_RAPIDFUZZ:
-            best_match = process.extractOne(resolved_key, search_space)
-            if best_match and best_match[1] >= 80.0:
+        if HAS_RAPIDFUZZ and fuzz is not None:
+            best_match = process.extractOne(resolved_key, search_space, scorer=fuzz.ratio)
+            if best_match and best_match[1] >= 82.0:
                 matched_key = best_match[0]
                 conf = float(best_match[1]) / 100.0
                 return self._resolve_matched_key(matched_key, conf, f"fuzzy_rapidfuzz ({matched_key})")
