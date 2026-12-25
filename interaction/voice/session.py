@@ -996,7 +996,10 @@ class ConversationSession:
         if os.environ.get("SAM_DISABLE_WAKE_WARMUP", "").strip() == "1":
             return
         try:
-            from config.settings import load_settings
+            from config.settings import is_external_local_endpoint_enabled, load_settings
+            if is_external_local_endpoint_enabled():
+                logger.debug("[ConversationSession] External local endpoint mode active; skipping in-process wake warmup.")
+                return
             routing_cfg = load_settings().get("routing", {})
             policy = str(routing_cfg.get("local_conversation_prewarm", "on_wake")).strip().lower()
             if policy in ("false", "0", "off", "disabled", "never"):

@@ -63,6 +63,12 @@ from server.schemas import (
     TaskModifyResponse,
     MicrophoneStatusResponse,
     MicrophoneControlRequest,
+    PerceptionStartRequest,
+    PerceptionActionResponse,
+    PerceptionStatusResponse,
+    SafetyStatusResponse,
+    SafetyActionRequest,
+    SafetyActionResponse,
 )
 
 router = APIRouter()
@@ -1184,6 +1190,262 @@ def resolve_browser_interaction(req: BrowserInteractionResolveRequest) -> Dict[s
     except Exception:
         pass
     return payload
+
+
+def _resolve_perception_service(request: Request):
+    """Resolve runtime-owned PerceptionService without crossing isolated runtimes."""
+    from perception.service import get_perception_service  # noqa: PLC0415
+
+    rt = getattr(request.app.state, "runtime", None)
+    if rt is not None and getattr(rt, "perception_service", None) is not None:
+        return rt.perception_service
+    return get_perception_service()
+
+
+@router.get("/api/perception/status", response_model=PerceptionStatusResponse, dependencies=[Depends(verify_token)])
+def get_perception_status(request: Request) -> PerceptionStatusResponse:
+    """Trusted diagnostic status & metrics endpoint (sanitized metadata only, never raw images)."""
+    svc = _resolve_perception_service(request)
+    return PerceptionStatusResponse(
+        status=svc.get_status(),
+        metrics=svc.get_metrics(),
+    )
+
+
+@router.post("/api/perception/start", response_model=PerceptionActionResponse, dependencies=[Depends(verify_token)])
+def start_perception_diagnostic(request: Request, req: PerceptionStartRequest) -> PerceptionActionResponse:
+    """Trusted diagnostic endpoint granting explicit, bounded local perception consent."""
+    import uuid as _uuid  # noqa: PLC0415
+    from contracts.perception import (  # noqa: PLC0415
+        CaptureScope,
+        CaptureScopeKind,
+        ObservationConsent,
+    )
+
+    svc = _resolve_perception_service(request)
+    raw_kind = (req.scope_kind or "window").strip().lower()
+    if raw_kind == "monitor":
+        kind = CaptureScopeKind.MONITOR
+    elif raw_kind == "window":
+        kind = CaptureScopeKind.WINDOW
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported scope_kind '{req.scope_kind}'. Allowed: 'window', 'monitor'.",
+        )
+
+    scope = CaptureScope(
+        kind=kind,
+        target_hwnd=int(req.target_hwnd or 0),
+        target_pid=int(req.target_pid or 0),
+        target_app_name=str(req.target_app_name or ""),
+        monitor_index=req.monitor_index,
+        allow_monitor_fallback=False,
+    )
+    now = time.monotonic()
+    ttl = float(req.ttl_seconds) if req.ttl_seconds is not None else None
+    cur_gen = int(svc.get_status().get("consent_generation", 0) or 0) + 1
+    consent = ObservationConsent(
+        consent_id=f"diag_{_uuid.uuid4().hex[:10]}",
+        consent_generation=cur_gen,
+        granted_by=str(req.granted_by or "diagnostic_user")[:64],
+        allowed_scope=scope,
+        granted_monotonic=now,
+        expires_monotonic=(now + max(1.0, ttl)) if ttl is not None else None,
+        cloud_vision_allowed=False,
+    )
+    ok, reason, detail = svc.start_observation(consent, active_mode=bool(req.active_mode))
+    st = svc.get_status()
+    return PerceptionActionResponse(
+        success=ok,
+        state=str(st.get("state") or "unknown"),
+        failure_reason=reason.value,
+        detail=detail,
+        capture_session_id=st.get("capture_session_id"),
+    )
+
+
+@router.post("/api/perception/pause", response_model=PerceptionActionResponse, dependencies=[Depends(verify_token)])
+def pause_perception_diagnostic(request: Request) -> PerceptionActionResponse:
+    """Trusted diagnostic control to pause local perception capture."""
+    svc = _resolve_perception_service(request)
+    ok = svc.pause(reason="diagnostic_api_pause")
+    st = svc.get_status()
+    return PerceptionActionResponse(
+        success=ok,
+        state=str(st.get("state") or "unknown"),
+        failure_reason=str(st.get("last_failure_reason") or "none"),
+        detail="paused" if ok else "not_paused",
+        capture_session_id=st.get("capture_session_id"),
+    )
+
+
+@router.post("/api/perception/revoke", response_model=PerceptionActionResponse, dependencies=[Depends(verify_token)])
+def revoke_perception_diagnostic(request: Request) -> PerceptionActionResponse:
+    """Trusted diagnostic control to revoke observation consent and purge volatile ring buffer."""
+    svc = _resolve_perception_service(request)
+    purged = svc.revoke_consent(reason="diagnostic_api_revoke")
+    st = svc.get_status()
+    return PerceptionActionResponse(
+        success=True,
+        state=str(st.get("state") or "unknown"),
+        failure_reason=str(st.get("last_failure_reason") or "none"),
+        detail="consent_revoked",
+        purged_frames=purged,
+        capture_session_id=st.get("capture_session_id"),
+    )
+
+
+@router.post("/api/perception/stop", response_model=PerceptionActionResponse, dependencies=[Depends(verify_token)])
+def stop_perception_diagnostic(request: Request) -> PerceptionActionResponse:
+    """Trusted diagnostic control to stop active local perception observation."""
+    svc = _resolve_perception_service(request)
+    purged = svc.stop(reason="diagnostic_api_stop")
+    st = svc.get_status()
+    return PerceptionActionResponse(
+        success=True,
+        state=str(st.get("state") or "unknown"),
+        failure_reason=str(st.get("last_failure_reason") or "none"),
+        detail="stopped",
+        purged_frames=purged,
+        capture_session_id=st.get("capture_session_id"),
+    )
+
+
+def _resolve_safety_authorities(request: Request):
+    rt = getattr(request.app.state, "runtime", None)
+    sc = getattr(rt, "safety_controller", None) if rt is not None else None
+    arb = getattr(rt, "input_arbiter", None) if rt is not None else None
+    if sc is None:
+        from security.safety_controller import get_safety_controller  # noqa: PLC0415
+        sc = get_safety_controller()
+    return sc, arb
+
+
+_ALLOWED_TRUSTED_UI_ORIGINS = (
+    "http://localhost:",
+    "http://127.0.0.1:",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "tauri://localhost",
+)
+
+
+def _assert_trusted_safety_origin(
+    request: Request,
+    req_source: str,
+    *,
+    require_authenticated_context: bool = False,
+) -> Dict[str, str]:
+    from server.auth import get_session_token, resolve_server_user_id  # noqa: PLC0415
+
+    client_host = request.client.host if request.client else "unknown"
+    if client_host not in ("127.0.0.1", "localhost", "::1", "testclient"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Non-loopback safety control request rejected.",
+        )
+
+    origin = str(request.headers.get("origin") or "").strip().lower()
+    origin_ok = bool(origin and any(origin.startswith(pfx) for pfx in _ALLOWED_TRUSTED_UI_ORIGINS))
+    if origin and not origin_ok:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-origin safety control request rejected.",
+        )
+
+    if require_authenticated_context:
+        has_token = bool(get_session_token())
+        if not has_token and not origin_ok:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Safety reset requires authenticated session token or trusted local UI origin.",
+            )
+
+    src = str(req_source or "").strip().lower()
+    if src not in ("trusted_ui", "desktop_ui", "tauri_ui", "trusted_operator", "trusted_cli"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Untrusted safety control source '{req_source}' rejected.",
+        )
+    return {
+        "origin": origin or "authenticated_loopback",
+        "client_host": client_host,
+        "server_user_id": resolve_server_user_id(),
+        "channel": "trusted_server_token" if bool(get_session_token()) else "trusted_local_ui_origin",
+    }
+
+
+@router.get("/api/safety/status", response_model=SafetyStatusResponse, dependencies=[Depends(verify_token)])
+def get_safety_status(request: Request) -> SafetyStatusResponse:
+    """Trusted diagnostic/UI safety latch, lease quiescence, and Win32 hook health status."""
+    sc, arb = _resolve_safety_authorities(request)
+    st = sc.get_status()
+    return SafetyStatusResponse(
+        status=st,
+        counters=dict(st.get("counters") or {}),
+        recent_latencies=sc.get_latency_records(limit=20),
+        arbiter=arb.get_stats() if arb is not None else {"install_os_hooks": False},
+    )
+
+
+@router.post("/api/safety/emergency-stop", response_model=SafetyActionResponse, dependencies=[Depends(verify_token)])
+def trigger_safety_emergency_stop(req: SafetyActionRequest, request: Request) -> SafetyActionResponse:
+    """Trusted UI/operator emergency-stop trigger."""
+    _assert_trusted_safety_origin(request, req.source, require_authenticated_context=False)
+    sc, _ = _resolve_safety_authorities(request)
+    evt = sc.trigger_emergency_stop(
+        source=req.source,
+        reason=req.reason or "Emergency stop activated from trusted UI",
+    )
+    st = sc.get_status()
+    return SafetyActionResponse(
+        success=True,
+        state=str(st.get("state") or "emergency_stop_latched"),
+        safety_generation=int(st.get("safety_generation") or 1),
+        reason=evt.reason,
+        detail=evt.event_id,
+    )
+
+
+@router.post("/api/safety/reset", response_model=SafetyActionResponse, dependencies=[Depends(verify_token)])
+def reset_safety_latch(req: SafetyActionRequest, request: Request) -> SafetyActionResponse:
+    """Trusted human/UI explicit safety latch reset. Never resurrects cancelled tasks or consent."""
+    provenance = _assert_trusted_safety_origin(request, req.source, require_authenticated_context=True)
+    sc, _ = _resolve_safety_authorities(request)
+    server_uid = provenance["server_user_id"]
+    requested_auth = str(req.authorized_by or "").strip()
+    if not requested_auth:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Safety reset requires explicit operator identity.",
+        )
+    trusted_ctx = sc.issue_trusted_reset_context(
+        authorized_by=requested_auth,
+        channel=provenance["channel"],
+        origin=provenance["origin"],
+        server_user_id=server_uid,
+    )
+    ok, msg = sc.reset(
+        authorized_by=requested_auth,
+        source=req.source,
+        reason=req.reason or "Trusted UI operator reset",
+        trusted_context=trusted_ctx,
+        require_trusted_context=True,
+    )
+    if not ok:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=msg,
+        )
+    st = sc.get_status()
+    return SafetyActionResponse(
+        success=True,
+        state=str(st.get("state") or "normal"),
+        safety_generation=int(st.get("safety_generation") or 1),
+        reason=msg,
+        detail="safety_latch_reset",
+    )
 
 
 

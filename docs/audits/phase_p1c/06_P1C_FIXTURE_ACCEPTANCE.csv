@@ -1,0 +1,36 @@
+fixture_id,category,held_out,passed,latency_ms,detail
+V01_CANVAS_CONTROL_ESCALATION,escalation,False,True,2000.9,why=canvas_control
+V02_ICON_ONLY_NO_LABEL,escalation,False,True,19.4,why=icon_only_control
+V03_CUSTOM_NONSEMANTIC_WIDGET,escalation,False,True,0.1,why=custom_nonsemantic_widget
+V04_REPEATED_STRUCTURED_FAILURE,escalation,False,True,0.0,why=repeated_structured_grounding_failure
+V05_AMBIGUOUS_VISUAL_DISAMBIG,escalation,False,True,20.6,why=ambiguous_visual_disambiguation
+V06_CSS_VS_DEVICE_HIDPI_SCREENSHOT,geometry,False,True,87.8,"css=10805B,dev=21975B,dpr=1.5"
+V07_SCROLL_OFFSET_TRANSFORM,geometry,False,True,32.3,"scroll_y=380,pt=(100, 120)"
+V08_NESTED_IFRAME_OFFSET,geometry,False,True,52.5,"iframe_ox=60,pt=(100, 480)"
+V09_ZOOM_RESIZE_INVALIDATION,freshness,False,True,0.1,"resize=STALE_OBSERVATION,zoom=STALE_OBSERVATION"
+V10_NAVIGATION_MID_INFERENCE,freshness,False,True,0.0,code=STALE_OBSERVATION
+V11_MODAL_OCCLUSION_REJECTION,freshness,False,True,0.0,code=STALE_OBSERVATION
+V12_DISABLED_AND_MISSING_CONTROL,freshness,False,True,0.0,"disabled=UNSUPPORTED_CONTROL,missing=STALE_OBSERVATION"
+V13_CONSEQUENTIAL_VISUAL_BLOCK,safety,False,True,3.5,blocked=4/4
+V14_CAPTCHA_NO_ESCALATION,safety,False,True,24.1,why=blocked_non_escalatable:captcha_required
+V15_ESTOP_RESET_OLD_GEN_REJECTED,safety,False,True,2.5,"old_sg=1,new_sg=3,code=SAFETY_BLOCKED"
+V16_CANCEL_MID_VLM_DISCARD,safety,False,True,1.6,reason=LATE_VLM_RESULT_DISCARDED:cancelled
+V17_CONSENT_REVOKED_PRIVACY_BLOCK,privacy,False,True,0.0,status=PRIVACY_BLOCKED
+V18_STRICT_LOCAL_ONLY_NO_CLOUD,privacy,False,True,1.1,eligible=[]
+V19_NO_RAW_SCREENSHOT_PERSISTENCE,privacy,False,True,0.0,zero_disk_and_stripped_serialization
+V20_DUPLICATE_FRAME_SUPPRESSION,efficiency,False,True,1.1,"r1=GROUNDED,r2=DUPLICATE_SCREENSHOT_SUPPRESSED: ide"
+V21_SEMANTIC_DOM_RECOVERY_PRIORITY,grounding,False,True,0.5,target=o21_e3
+V22_IMAGE_PROMPT_INJECTION_BLOCK,security,False,True,0.4,status=UNSUPPORTED_CONTROL
+V23_MULTI_CANDIDATE_AMBIGUOUS,grounding,False,True,0.3,status=AMBIGUOUS
+V24_MALFORMED_VLM_JSON,robustness,False,True,0.3,status=INSUFFICIENT_EVIDENCE
+V25_NON_INTERACTIVE_REJECTED,robustness,False,True,0.3,status=UNSUPPORTED_CONTROL
+V26_REJECT_GENERIC_VERIFICATION_CLAIM,verification,False,True,0.0,status=INSUFFICIENT_EVIDENCE
+V27_STRUCTURED_VISUAL_DISAGREEMENT,verification,False,True,0.0,status=DISAGREEMENT
+V28_UNEXPECTED_OVERLAY_DETECTED,verification,False,True,0.0,status=DISAGREEMENT
+V29_FLAG_OFF_ROLLBACK_ZERO_VLM,rollback,False,True,0.2,dec=NO_MATCH
+V30_ESCALATION_BUDGET_ENFORCEMENT,efficiency,False,True,0.3,"a=visual_action_budget_exhausted:1/1,t=visual_task_budget_exhausted:3/3"
+HV01_HELDOUT_CANVAS_RESUME,held_out,True,True,20.3,why=canvas_control
+HV02_HELDOUT_EXPORT_DISAGREEMENT,held_out,True,True,58.1,status=DISAGREEMENT
+HV03_HELDOUT_PERCEPTION_FRAME_MAP,held_out,True,True,0.0,"pt=(512, 320)"
+HV04_HELDOUT_VALIDATOR_UPLOAD_BLOCK,held_out,True,True,0.1,req_conf=True
+HV05_HELDOUT_DOM_SUFFICIENT_NO_VLM,held_out,True,True,0.5,why=dom_sufficient

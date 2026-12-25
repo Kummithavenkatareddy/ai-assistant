@@ -1845,6 +1845,11 @@ class MainAgent:
         if os.environ.get("TESTING", "").strip() == "1":
             return None
         try:
+            from config.settings import is_external_local_endpoint_enabled  # noqa: PLC0415
+            if is_external_local_endpoint_enabled():
+                from providers.llm.local_conversation_provider import _ExternalReasoningRuntimeProxy  # noqa: PLC0415
+                proxy = _ExternalReasoningRuntimeProxy("local_1")
+                return proxy if proxy.is_ready() else None
             from interaction.voice.local_conversation_runtime import get_local_conversation_runtime  # noqa: PLC0415
             rt = get_local_conversation_runtime()
             if rt is not None and rt.is_ready():

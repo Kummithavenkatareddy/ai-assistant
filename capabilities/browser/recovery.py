@@ -87,7 +87,37 @@ class BrowserRecoveryManager:
                 can_continue=False,
             )
 
-        # 3. Check for genuine unexpected modal / dialog or non-button voice overlay (never treat skip-to-content links or generic occlusion as dialogs)
+        # 3. P1-B Interruption classification: escalate CAPTCHA/auth/consequential/unrecognized; only dismiss explicitly safe banners
+        try:
+            from config.settings import is_dynamic_ui_state_tracker_enabled
+            if is_dynamic_ui_state_tracker_enabled():
+                from capabilities.browser.dynamic_ui_tracker import classify_interruption
+                from contracts.browser import InterruptionCategory
+                inter_cat, dismiss_cand, inter_reason = classify_interruption(
+                    current_observation,
+                    goal=str(getattr(context, "goal", "") or ""),
+                )
+                if inter_cat in (
+                    InterruptionCategory.CAPTCHA_REQUIRED,
+                    InterruptionCategory.AUTH_REQUIRED,
+                    InterruptionCategory.CONSEQUENTIAL,
+                ):
+                    return RecoveryDecision(
+                        strategy=RecoveryStrategy.ASK_USER,
+                        reason=inter_reason,
+                        can_continue=False,
+                    )
+                if inter_cat == InterruptionCategory.SAFE_TO_DISMISS and dismiss_cand and dismiss_cand.get("id"):
+                    return RecoveryDecision(
+                        strategy=RecoveryStrategy.DISMISS_DIALOG,
+                        action=BrowserAction(action=BrowserActionType.CLICK, target=str(dismiss_cand["id"])),
+                        reason=inter_reason,
+                        can_continue=True,
+                    )
+        except Exception:
+            pass
+
+        # Fallback: Check for genuine unexpected modal / dialog or non-button voice overlay (never treat skip-to-content links or generic occlusion as dialogs)
         has_real_dialog = bool(
             current_observation.dialogs
             or any(

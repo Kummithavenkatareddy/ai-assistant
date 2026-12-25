@@ -46,29 +46,49 @@
       "local_1": {
         "enabled": true,
         "type": "openai_compatible",
-        "endpoint": "http://127.0.0.1:8000/v1",
-        "model": "local_1_model",
+        "endpoint": "http://127.0.0.1:8101/v1",
+        "model": "Qwen3-4B-Instruct-2507",
         "timeout": 30.0
       },
       "local_2": {
         "enabled": true,
         "type": "openai_compatible",
-        "endpoint": "http://127.0.0.1:11434/v1",
-        "model": "local_2_model",
-        "timeout": 30.0
+        "endpoint": "http://127.0.0.1:8102/v1",
+        "model": "Qwen3-VL-4B-Instruct",
+        "timeout": 45.0
       },
       "local": {
         "enabled": true,
         "type": "openai_compatible",
-        "endpoint": "http://127.0.0.1:8000/v1",
-        "model": "local_1_model",
+        "endpoint": "http://127.0.0.1:8101/v1",
+        "model": "Qwen3-4B-Instruct-2507",
         "timeout": 30.0
       }
     },
     "description": "5 external LLM endpoints: openrouter, gemini, openai, local_1, local_2. Sam is an agent, not a model runtime.",
     "mode": "CLOUD",
     "engine": "OPENROUTER",
-    "model": "openrouter/free"
+    "model": "openrouter/free",
+    "model_profile": "LEGACY",
+    "external_endpoint_mode": false,
+    "allow_cloud_fallback": true,
+    "paid_fallback_enabled": false,
+    "reasoning": {
+      "provider": "local_1",
+      "fallback_order": [
+        "local_1",
+        "gemini",
+        "openrouter"
+      ]
+    },
+    "vision": {
+      "provider": "local_2",
+      "fallback_order": [
+        "local_2",
+        "gemini",
+        "openrouter"
+      ]
+    }
   },
   "wake_words": {
     "phrase": "hey sam",

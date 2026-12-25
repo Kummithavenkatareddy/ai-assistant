@@ -362,6 +362,37 @@ class AgentHarness:
             cancellation_token.throw_if_cancelled()
         if request.cancellation_deadline and time.time() >= request.cancellation_deadline:
             raise TimeoutError("Assigned execution deadline expired")
+        try:
+            _sc = getattr(context, "safety_controller", None)
+            if _sc is None:
+                from security.safety_controller import get_safety_controller
+                _sc = get_safety_controller()
+            _tname = str(getattr(request, "tool_name", "") or "").lower()
+            _is_native = _tname.startswith(("desktop.", "mouse", "keyboard", "send_input"))
+            _is_fg = _is_native or _tname.startswith(("browser.", "spotify.", "whatsapp.", "vscode."))
+            _exp_sg_raw = (request.metadata or {}).get("expected_safety_generation")
+            _exp_sg = int(_exp_sg_raw) if _exp_sg_raw is not None else None
+            _auth = _sc.authorize_dispatch(
+                task_id=request.task_id,
+                is_foreground_gui=_is_fg,
+                is_native_gui=_is_native,
+                lease_id=str((request.metadata or {}).get("safety_lease_id") or ""),
+                expected_safety_generation=_exp_sg,
+            )
+            if not _auth.allowed:
+                from contracts.action_result import ActionResult
+                res = ActionResult.execution_failure(
+                    action=request.tool_name,
+                    error=_auth.reason or "Execution blocked by safety controller",
+                    error_type="SafetyStoppedError" if _auth.is_emergency_stop else "UserTakeoverError",
+                    task_id=request.task_id,
+                    tool_name=request.tool_name,
+                )
+                res.error_code = _auth.error_code or "SAFETY_BLOCKED"
+                res["retryable"] = False
+                return res
+        except ImportError:
+            pass
         call = request.to_tool_call_request()
         call.cancellation_token = cancellation_token
         parent = request.metadata.get("parent_task_id")

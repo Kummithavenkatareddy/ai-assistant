@@ -241,8 +241,40 @@ class GenericBrowserEngine:
         self._simulated_url = ""
         self._simulated_title = ""
 
+    def _check_safety_dispatch(
+        self,
+        action_name: str,
+        *,
+        is_native_gui: bool = False,
+        expected_safety_generation: Optional[int] = None,
+    ) -> Optional[BrowserActionResult]:
+        try:
+            from security.safety_controller import get_safety_controller
+            auth = get_safety_controller().authorize_dispatch(
+                is_foreground_gui=True,
+                is_native_gui=is_native_gui,
+                expected_safety_generation=expected_safety_generation,
+            )
+            if not auth.allowed:
+                return BrowserActionResult(
+                    action=action_name,
+                    success=False,
+                    error=auth.reason or "Browser action blocked by safety controller",
+                    verified=False,
+                    extracted_data={
+                        "error_code": auth.error_code or "SAFETY_BLOCKED",
+                        "safety_state": auth.state.value,
+                    },
+                )
+        except ImportError:
+            pass
+        return None
+
     def navigate(self, url: str) -> BrowserActionResult:
         """Navigates to the specified URL and verifies load."""
+        blocked = self._check_safety_dispatch("navigate")
+        if blocked is not None:
+            return blocked
         norm_url = url.strip()
         if not norm_url.startswith(("http://", "https://", "file://", "about:")):
             norm_url = "https://" + norm_url
@@ -358,17 +390,33 @@ class GenericBrowserEngine:
             tab_id=tab_id,
         )
 
-    def screenshot(self, path: Optional[str] = None, full_page: bool = False) -> BrowserActionResult:
-        """Captures an observational screenshot of the active page with viewport & scale metadata."""
+    def screenshot(
+        self,
+        path: Optional[str] = None,
+        full_page: bool = False,
+        scale: str = "css",
+    ) -> BrowserActionResult:
+        """Captures an observational screenshot of the active page with full geometry metadata.
+
+        Uses `scale="css"` and purely in-memory bytes by default (zero disk persistence when `path is None`).
+        """
         start = time.time()
+        mono_ts = time.monotonic()
         if self._simulated_page_html is not None:
             shot_meta = {
                 "type": "screenshot",
                 "screenshot_id": f"sim_shot_{int(start * 1000)}",
+                "screenshot_monotonic_ts": mono_ts,
                 "url": self._simulated_url,
+                "coordinate_space": "css_viewport" if scale == "css" else "device_pixel",
                 "viewport_width": 1280,
                 "viewport_height": 800,
+                "image_width": 1280,
+                "image_height": 800,
                 "device_scale_factor": 1.0,
+                "zoom_factor": 1.0,
+                "scroll_x": 0.0,
+                "scroll_y": 0.0,
                 "simulated": True,
             }
             return BrowserActionResult(
@@ -389,34 +437,127 @@ class GenericBrowserEngine:
             self.controller.run_on_thread(_hide_hl)
         except Exception:
             pass
-        res = self.controller.capture_screenshot(path=path, full_page=full_page)
+        res = self.controller.capture_screenshot(path=path, full_page=full_page, scale=scale)
         ok = bool(res.get("success"))
         if ok:
             def _vp_info():
                 page = self.controller._get_active_page()
                 if not page:
-                    return {"width": 1280, "height": 800, "deviceScaleFactor": 1.0}
+                    return {
+                        "width": 1280,
+                        "height": 800,
+                        "deviceScaleFactor": 1.0,
+                        "scrollX": 0.0,
+                        "scrollY": 0.0,
+                        "zoom": 1.0,
+                    }
                 try:
                     return page.evaluate(
-                        "() => ({width: window.innerWidth || 1280, height: window.innerHeight || 800, deviceScaleFactor: window.devicePixelRatio || 1.0})"
+                        """() => ({
+                            width: window.innerWidth || 1280,
+                            height: window.innerHeight || 800,
+                            deviceScaleFactor: window.devicePixelRatio || 1.0,
+                            scrollX: window.scrollX || window.pageXOffset || 0.0,
+                            scrollY: window.scrollY || window.pageYOffset || 0.0,
+                            zoom: (window.visualViewport && window.visualViewport.scale) ? window.visualViewport.scale : 1.0,
+                            url: location.href || ''
+                        })"""
                     ) or {}
                 except Exception:
-                    return {"width": 1280, "height": 800, "deviceScaleFactor": 1.0}
+                    return {
+                        "width": 1280,
+                        "height": 800,
+                        "deviceScaleFactor": 1.0,
+                        "scrollX": 0.0,
+                        "scrollY": 0.0,
+                        "zoom": 1.0,
+                    }
             vp = self.controller.run_on_thread(_vp_info) or {}
+            vp_w = int(vp.get("width") or 1280)
+            vp_h = int(vp.get("height") or 800)
+            dpr = float(vp.get("deviceScaleFactor") or 1.0)
             res.setdefault("screenshot_id", f"shot_{int(start * 1000)}")
-            res.setdefault("viewport_width", int(vp.get("width") or 1280))
-            res.setdefault("viewport_height", int(vp.get("height") or 800))
-            res.setdefault("device_scale_factor", float(vp.get("deviceScaleFactor") or 1.0))
+            res.setdefault("screenshot_monotonic_ts", mono_ts)
+            res.setdefault("coordinate_space", "css_viewport" if scale == "css" else "device_pixel")
+            res.setdefault("viewport_width", vp_w)
+            res.setdefault("viewport_height", vp_h)
+            res.setdefault("image_width", vp_w if scale == "css" else int(round(vp_w * dpr)))
+            res.setdefault("image_height", vp_h if scale == "css" else int(round(vp_h * dpr)))
+            res.setdefault("device_scale_factor", dpr)
+            res.setdefault("zoom_factor", float(vp.get("zoom") or 1.0))
+            res.setdefault("scroll_x", float(vp.get("scrollX") or 0.0))
+            res.setdefault("scroll_y", float(vp.get("scrollY") or 0.0))
+            if vp.get("url"):
+                res.setdefault("url", str(vp["url"]))
+        artifact_meta = {k: v for k, v in res.items() if k not in ("bytes_b64", "png_bytes")} if ok else {}
         return BrowserActionResult(
             action="screenshot",
             success=ok,
-            message=f"Screenshot saved to {res.get('path')}" if ok else str(res.get("error") or "Screenshot failed"),
+            message=(
+                f"Screenshot saved to {res.get('path')}"
+                if (ok and res.get("path"))
+                else ("In-memory screenshot captured" if ok else str(res.get("error") or "Screenshot failed"))
+            ),
             verified=ok,
             extracted_data=res if ok else None,
-            artifacts=[{"type": "screenshot", **res}] if ok else [],
+            artifacts=[{"type": "screenshot", **artifact_meta}] if ok else [],
             error=None if ok else str(res.get("error") or "Screenshot failed"),
             duration_s=time.time() - start,
         )
+
+    def resolve_dom_at_coordinates(self, x: int, y: int) -> Dict[str, Any]:
+        """Read-only `elementFromPoint` inspection used to prefer semantic DOM targets over raw coordinate clicks."""
+        if self._simulated_page_html is not None:
+            return {"ok": False, "reason": "SIMULATED_PAGE_NO_LAYOUT"}
+        try:
+            def _inspect():
+                page = self.controller._get_active_page()
+                if not page:
+                    return {"ok": False, "reason": "NO_ACTIVE_PAGE"}
+                res = page.evaluate(
+                    """([cx, cy]) => {
+                        const el = document.elementFromPoint(cx, cy);
+                        if (!el) return {ok: false, reason: 'NO_ELEMENT_AT_COORDS', target_missing: true};
+                        if (el.closest && el.closest('[data-sam-agent-overlay]')) {
+                            return {ok: false, reason: 'SAM_OVERLAY_BLOCKED', occluded: true, occluded_by: 'sam_overlay'};
+                        }
+                        const st = window.getComputedStyle(el);
+                        const disabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
+                        const vis = Boolean(st && st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0);
+                        const tag = (el.tagName || '').toLowerCase();
+                        const role = (el.getAttribute('role') || '').toLowerCase();
+                        const ariaLabel = el.getAttribute('aria-label') || '';
+                        const name = el.getAttribute('name') || '';
+                        const text = (el.innerText || el.textContent || '').trim().slice(0, 120);
+                        const modalOverlay = Boolean(el.closest && el.closest('[role="dialog"], dialog[open], .modal, .overlay'));
+                        return {
+                            ok: vis && !disabled,
+                            tag,
+                            id: el.id || '',
+                            role,
+                            aria_label: ariaLabel,
+                            name,
+                            text,
+                            disabled,
+                            visible: vis,
+                            is_canvas: tag === 'canvas',
+                            occluded: !vis,
+                            in_modal: modalOverlay,
+                            url: location.href || '',
+                            viewport_width: window.innerWidth || 1280,
+                            viewport_height: window.innerHeight || 800,
+                            device_scale_factor: window.devicePixelRatio || 1.0,
+                            scroll_x: window.scrollX || window.pageXOffset || 0.0,
+                            scroll_y: window.scrollY || window.pageYOffset || 0.0,
+                            zoom_factor: (window.visualViewport && window.visualViewport.scale) ? window.visualViewport.scale : 1.0
+                        };
+                    }""",
+                    [int(x), int(y)],
+                )
+                return res if isinstance(res, dict) else {"ok": False, "reason": "INVALID_HIT_TEST"}
+            return self.controller.run_on_thread(_inspect)
+        except Exception as exc:
+            return {"ok": False, "reason": f"HIT_TEST_FAILED:{exc}"}
 
     def click_coordinates(
         self,
@@ -425,17 +566,78 @@ class GenericBrowserEngine:
         *,
         viewport_width: int = 1280,
         viewport_height: int = 800,
+        expected_geometry: Optional[Dict[str, Any]] = None,
+        request_meta: Optional[Dict[str, Any]] = None,
+        target_label: str = "",
+        goal: str = "",
+        cancellation_token: Optional[Any] = None,
+        max_age_s: float = 5.0,
     ) -> BrowserActionResult:
-        """Executes a runtime-validated coordinate click grounded from screenshot fallback (WP2)."""
+        """Executes a runtime-validated coordinate click grounded from screenshot fallback (P1-C §10)."""
+        from capabilities.browser.visual_fallback import (
+            is_consequential_visual_target,
+            validate_visual_action_freshness,
+        )
+
+        blocked = self._check_safety_dispatch("click")
+        if blocked is not None:
+            return blocked
         start = time.time()
-        if x < 0 or y < 0 or (viewport_width > 0 and x > viewport_width) or (viewport_height > 0 and y > viewport_height):
+        meta_req = dict(request_meta or expected_geometry or {})
+        eff_vp_w = int(meta_req.get("viewport_width") or viewport_width)
+        eff_vp_h = int(meta_req.get("viewport_height") or viewport_height)
+        # P1-D0 §5: reject degenerate (0,0) and negative/out-of-bounds raw coordinate clicks
+        if x == 0 and y == 0:
             return BrowserActionResult(
                 action="click",
                 success=False,
-                error=f"Visual coordinates ({x}, {y}) outside viewport ({viewport_width}x{viewport_height}).",
+                error="Degenerate origin coordinates (0, 0) rejected for raw coordinate click.",
+                extracted_data={"error_code": "DEGENERATE_ORIGIN_COORDINATES"},
+                duration_s=time.time() - start,
+            )
+        if x < 0 or y < 0 or (eff_vp_w > 0 and x > eff_vp_w) or (eff_vp_h > 0 and y > eff_vp_h):
+            return BrowserActionResult(
+                action="click",
+                success=False,
+                error=f"Visual coordinates ({x}, {y}) outside viewport ({eff_vp_w}x{eff_vp_h}).",
+                extracted_data={"error_code": "OUT_OF_BOUNDS_COORDINATES"},
+                duration_s=time.time() - start,
+            )
+        lbl = target_label or str(meta_req.get("label") or "")
+        if lbl and is_consequential_visual_target(lbl, goal=goal):
+            return BrowserActionResult(
+                action="click",
+                success=False,
+                error=f"Consequential visual target '{lbl}' blocked from direct coordinate execution.",
+                extracted_data={"error_code": "CONFIRMATION_REQUIRED"},
                 duration_s=time.time() - start,
             )
         if self._simulated_page_html is not None:
+            if meta_req:
+                ok_f, code_f, rsn_f = validate_visual_action_freshness(
+                    request_meta=meta_req,
+                    current_meta={
+                        "url": self._simulated_url,
+                        "viewport_width": eff_vp_w,
+                        "viewport_height": eff_vp_h,
+                        "device_scale_factor": 1.0,
+                        "zoom_factor": 1.0,
+                        "scroll_x": 0.0,
+                        "scroll_y": 0.0,
+                    },
+                    target_label=lbl,
+                    goal=goal,
+                    max_age_s=max_age_s,
+                    cancellation_token=cancellation_token,
+                )
+                if not ok_f:
+                    return BrowserActionResult(
+                        action="click",
+                        success=False,
+                        error=rsn_f,
+                        extracted_data={"error_code": code_f},
+                        duration_s=time.time() - start,
+                    )
             return BrowserActionResult(
                 action="click",
                 success=True,
@@ -448,26 +650,57 @@ class GenericBrowserEngine:
             def _coord_impl():
                 page = self.controller._get_active_page()
                 if not page:
-                    return False, "No active page"
-                # Revalidate target element under coordinates before clicking (avoid clicking SAM overlay)
+                    return False, "NO_ACTIVE_PAGE", "No active page"
+                # Revalidate geometry, occlusion & target element under coordinates before clicking
                 check = page.evaluate(
                     """([cx, cy]) => {
                         const el = document.elementFromPoint(cx, cy);
-                        if (!el) return {ok: false, reason: 'NO_ELEMENT_AT_COORDS'};
-                        if (el.closest && el.closest('[data-sam-agent-overlay]')) return {ok: false, reason: 'SAM_OVERLAY_BLOCKED'};
+                        if (!el) return {ok: false, reason: 'NO_ELEMENT_AT_COORDS', target_missing: true};
+                        if (el.closest && el.closest('[data-sam-agent-overlay]')) {
+                            return {ok: false, reason: 'SAM_OVERLAY_BLOCKED', occluded: true, occluded_by: 'sam_overlay'};
+                        }
                         const st = window.getComputedStyle(el);
                         const disabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
                         const vis = Boolean(st && st.display !== 'none' && st.visibility !== 'hidden');
-                        return {ok: vis && !disabled, reason: disabled ? 'DISABLED' : (vis ? 'OK' : 'HIDDEN')};
+                        const hitLabel = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || el.textContent || '')).trim().slice(0, 120);
+                        return {
+                            ok: vis && !disabled,
+                            reason: disabled ? 'DISABLED' : (vis ? 'OK' : 'HIDDEN'),
+                            disabled,
+                            occluded: !vis,
+                            hit_label: hitLabel,
+                            url: location.href || '',
+                            viewport_width: window.innerWidth || 1280,
+                            viewport_height: window.innerHeight || 800,
+                            device_scale_factor: window.devicePixelRatio || 1.0,
+                            scroll_x: window.scrollX || window.pageXOffset || 0.0,
+                            scroll_y: window.scrollY || window.pageYOffset || 0.0,
+                            zoom_factor: (window.visualViewport && window.visualViewport.scale) ? window.visualViewport.scale : 1.0
+                        };
                     }""",
                     [x, y],
                 )
-                if not isinstance(check, dict) or not check.get("ok"):
-                    return False, str((check or {}).get("reason") or "Coordinate validation failed")
+                if not isinstance(check, dict):
+                    return False, "STALE_OBSERVATION", "Coordinate validation failed"
+                if meta_req:
+                    ok_f, code_f, rsn_f = validate_visual_action_freshness(
+                        request_meta=meta_req,
+                        current_meta=check,
+                        target_label=lbl,
+                        goal=goal,
+                        max_age_s=max_age_s,
+                        cancellation_token=cancellation_token,
+                    )
+                    if not ok_f:
+                        return False, code_f, rsn_f
+                elif check.get("hit_label") and is_consequential_visual_target(str(check["hit_label"]), goal=goal):
+                    return False, "CONFIRMATION_REQUIRED", f"Consequential target '{check['hit_label']}' blocked."
+                if not check.get("ok"):
+                    return False, str(check.get("reason") or "TARGET_NOT_FOUND"), str(check.get("reason") or "Coordinate validation failed")
                 page.mouse.click(x, y)
-                return True, "OK"
+                return True, "OK", "OK"
 
-            ok, reason = self.controller.run_on_thread(_coord_impl)
+            ok, err_code, reason = self.controller.run_on_thread(_coord_impl)
             return BrowserActionResult(
                 action="click",
                 success=ok,
@@ -475,6 +708,7 @@ class GenericBrowserEngine:
                 verified=ok,
                 dom_changed=ok,
                 error=None if ok else reason,
+                extracted_data=(None if ok else {"error_code": err_code}),
                 duration_s=time.time() - start,
             )
         except Exception as exc:
@@ -482,6 +716,7 @@ class GenericBrowserEngine:
                 action="click",
                 success=False,
                 error=f"Coordinate click failed: {exc}",
+                extracted_data={"error_code": "COORDINATE_CLICK_FAILED"},
                 duration_s=time.time() - start,
             )
 
@@ -573,11 +808,45 @@ class GenericBrowserEngine:
             f"AMBIGUOUS_TARGET: locator matched {cnt} elements for '{element.element_id}' without unique disambiguation"
         )
 
-    def _resolve_live_locator(self, root: Any, element: SemanticElement) -> Any:
+    def _resolve_live_locator(
+        self,
+        root: Any,
+        element: SemanticElement,
+        *,
+        page: Any = None,
+        dom: Optional[SemanticDOM] = None,
+    ) -> Any:
         """
-        Shared disambiguated locator resolution across nested frames & shadow DOM (WP3).
-        Priority: unique CSS (#id / data-testid / selector) -> parent_context + (role, name) -> label -> placeholder -> text.
+        Shared disambiguated locator resolution across Playwright native aria-ref, nested frames & shadow DOM.
+        When SAM_USE_PLAYWRIGHT_ARIA_REF=1 and the element is bound to a snapshot generation, resolves
+        strictly via AuthoritativeAriaSnapshotRegistry -> page.locator('aria-ref=...') with fail-closed
+        staleness rejection (never retrying old refs or downgrading to .first / blind coordinates).
         """
+        lmeta = dict(getattr(element, "locator_metadata", None) or {})
+        attrs = dict(getattr(element, "attributes", None) or {})
+        has_native_binding = bool(attrs.get("aria_snapshot_gen") or lmeta.get("snapshot_generation"))
+        if has_native_binding and not getattr(element, "in_shadow_dom", False):
+            try:
+                from config.settings import is_playwright_aria_ref_enabled
+                if is_playwright_aria_ref_enabled():
+                    from capabilities.browser.drivers.playwright_aria_adapter import resolve_native_aria_locator
+                    pw_page = page or root
+                    dom_sess = str(getattr(dom, "browser_session_id", "") or lmeta.get("browser_session_id") or "")
+                    dom_tab = str(getattr(dom, "tab_id", "") or "")
+                    loc_nat, err_nat = resolve_native_aria_locator(
+                        pw_page,
+                        element,
+                        browser_session_id=dom_sess,
+                        tab_id=dom_tab,
+                    )
+                    if loc_nat is None:
+                        raise RuntimeError(err_nat)
+                    return loc_nat
+            except RuntimeError:
+                raise
+            except Exception as nat_exc:
+                raise RuntimeError(f"NATIVE_ARIA_LOCATOR_ERROR: {nat_exc}") from nat_exc
+
         parent_ctx = (getattr(element, "parent_context", "") or "").strip()
         scope_roots: List[Any] = []
         if parent_ctx and not element.in_shadow_dom:
@@ -674,6 +943,9 @@ class GenericBrowserEngine:
 
     def click(self, target: Union[str, Dict[str, Any]], dom: Optional[SemanticDOM] = None) -> BrowserActionResult:
         """Clicks an element by semantic ID, query, or selector with stale-recovery."""
+        blocked = self._check_safety_dispatch("click")
+        if blocked is not None:
+            return blocked
         start = time.time()
         active_dom = dom or self.get_semantic_dom()
         element, resolve_err = self._resolve_target_element(target, active_dom)
@@ -716,7 +988,7 @@ class GenericBrowserEngine:
                 if not ok_reval:
                     raise RuntimeError(reval_reason or "REVALIDATION_FAILED")
                 root = self.dom_analyzer._resolve_target_frame(page, element)
-                loc = self._resolve_live_locator(root, element)
+                loc = self._resolve_live_locator(root, element, page=page, dom=active_dom)
                 if loc is None:
                     raise RuntimeError(f"ELEMENT_NOT_FOUND_IN_LIVE_DOM: '{element.element_id}'")
                 try:
@@ -795,6 +1067,9 @@ class GenericBrowserEngine:
         dom: Optional[SemanticDOM] = None,
     ) -> BrowserActionResult:
         """Types text into an input element with verification."""
+        blocked = self._check_safety_dispatch("type")
+        if blocked is not None:
+            return blocked
         start = time.time()
         active_dom = dom or self.get_semantic_dom()
         element, resolve_err = self._resolve_target_element(target, active_dom)
@@ -845,7 +1120,7 @@ class GenericBrowserEngine:
                 if not ok_reval:
                     raise RuntimeError(reval_reason or "REVALIDATION_FAILED")
                 root = self.dom_analyzer._resolve_target_frame(page, element)
-                loc = self._resolve_live_locator(root, element)
+                loc = self._resolve_live_locator(root, element, page=page, dom=active_dom)
                 if loc is None:
                     raise RuntimeError(f"ELEMENT_NOT_FOUND_IN_LIVE_DOM: '{element.element_id}'")
                 if (getattr(element, "widget_kind", "") or "") == "typeahead_combobox":
@@ -883,6 +1158,9 @@ class GenericBrowserEngine:
         dom: Optional[SemanticDOM] = None,
     ) -> BrowserActionResult:
         """Selects an option in a dropdown element."""
+        blocked = self._check_safety_dispatch("select")
+        if blocked is not None:
+            return blocked
         start = time.time()
         active_dom = dom or self.get_semantic_dom()
         element, resolve_err = self._resolve_target_element(target, active_dom)
@@ -912,7 +1190,7 @@ class GenericBrowserEngine:
         try:
             def _select_impl():
                 page = self.controller._get_active_page()
-                if not page or not element.selector:
+                if not page or (not element.selector and not (getattr(element, "attributes", None) or {}).get("native_ref")):
                     return False
                 ok_reval, reval_reason = self.dom_analyzer.revalidate_element_on_live_page(
                     page,
@@ -925,7 +1203,7 @@ class GenericBrowserEngine:
                 root = self.dom_analyzer._resolve_target_frame(page, element)
                 tag_l = (element.tag or "").lower()
                 itype_l = (element.input_type or "").lower()
-                loc = self._resolve_live_locator(root, element)
+                loc = self._resolve_live_locator(root, element, page=page, dom=active_dom)
                 if loc is None:
                     raise RuntimeError(f"ELEMENT_NOT_FOUND_IN_LIVE_DOM: '{element.element_id}'")
 
@@ -987,6 +1265,9 @@ class GenericBrowserEngine:
 
     def press_key(self, key: str, target: Optional[str] = None, dom: Optional[SemanticDOM] = None) -> BrowserActionResult:
         """Presses a keyboard key, optionally focusing a target element first."""
+        blocked = self._check_safety_dispatch("press_key")
+        if blocked is not None:
+            return blocked
         start = time.time()
         if self._simulated_page_html is not None:
             return BrowserActionResult(
@@ -1036,6 +1317,9 @@ class GenericBrowserEngine:
 
     def scroll(self, direction: str = "down", amount: int = 500) -> BrowserActionResult:
         """Scrolls the active page."""
+        blocked = self._check_safety_dispatch("scroll")
+        if blocked is not None:
+            return blocked
         start = time.time()
         delta_y = amount if direction == "down" else -amount
         if self._simulated_page_html is not None:
@@ -1263,6 +1547,12 @@ class GenericBrowserEngine:
 
     def _execute_action(self, action: BrowserAction, dom: SemanticDOM) -> BrowserActionResult:
         act_type = action.action
+        blocked = self._check_safety_dispatch(
+            act_type.value if hasattr(act_type, "value") else str(act_type),
+            expected_safety_generation=getattr(action, "safety_generation", None),
+        )
+        if blocked is not None:
+            return blocked
 
         if act_type == BrowserActionType.NAVIGATE:
             return self.navigate(str(action.target or ""))

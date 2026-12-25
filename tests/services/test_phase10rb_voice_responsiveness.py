@@ -47,14 +47,19 @@ def test_10rb_wp2_single_classification_and_deterministic_readiness(tmp_path):
     """'Hey Sam, are you listening?' uses deterministic MainAgent CHAT + live readiness without Laya or OpenRouter."""
     from interaction.voice.speech_gate import SpeechCategory, SpeechDecision
 
-    session = ConversationSession(session_id="sess_wp2_ready")
-    session.state = ConversationSessionState.ACTIVE_LISTENING
     mock_air = MagicMock()
     mock_air.get_status.return_value = {
         "listening": True,
         "device_name": "Microphone Array (Intel)",
         "track_meta": {"isVirtualDevice": False},
     }
+    session = ConversationSession(
+        session_id="sess_wp2_ready",
+        audio_input_runtime=mock_air,
+        wake_detector=MagicMock(),
+    )
+    assert session.start() is True
+    session.state = ConversationSessionState.ACTIVE_LISTENING
 
     fake_provider = MagicMock()
     fake_provider.name = "openvino"
@@ -82,6 +87,11 @@ def test_10rb_wp2_single_classification_and_deterministic_readiness(tmp_path):
              patch("services.audio.audio_input_runtime.get_audio_input_runtime", return_value=mock_air), \
              patch("interaction.input_pipeline.get_unified_pipeline", return_value=pipeline), \
              patch("interaction.voice.speak.speak", side_effect=lambda txt, **kw: spoken.append(txt)):
+            # Trigger memory/ChromaDB lazy singleton warm-up once before timing deterministic readiness SLA
+            from memory.service.memory_service import get_memory_service
+            from memory.memory_manager import get_memory
+            get_memory_service()
+            get_memory()
             t0 = time.perf_counter()
             session._process_turn_async(np.ones(1600, dtype=np.float32) * 0.05)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0

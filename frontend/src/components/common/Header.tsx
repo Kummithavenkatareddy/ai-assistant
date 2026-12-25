@@ -1,6 +1,6 @@
 import React from "react";
 import { ConnectionStatus, SystemState } from "../../types/events";
-import { ShieldCheck, Wifi, WifiOff } from "lucide-react";
+import { ShieldAlert, ShieldCheck, RotateCcw, Wifi, WifiOff } from "lucide-react";
 
 interface HeaderProps {
   status: ConnectionStatus;
@@ -8,6 +8,9 @@ interface HeaderProps {
   activeTab: string;
   setActiveTab: (tab: string) => void;
   pendingApprovalsCount: number;
+  safetyState?: string;
+  onEmergencyStop?: () => void;
+  onSafetyReset?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -16,6 +19,9 @@ export const Header: React.FC<HeaderProps> = ({
   activeTab,
   setActiveTab,
   pendingApprovalsCount,
+  safetyState = "normal",
+  onEmergencyStop,
+  onSafetyReset,
 }) => {
   const tabs = ["SAM", "AGENTS", "TASKS", "SYSTEM", "FILES", "SETTINGS"];
 
@@ -168,8 +174,34 @@ export const Header: React.FC<HeaderProps> = ({
         })}
       </nav>
 
-      {/* Trust & Connection Status */}
+      {/* Trust, Safety Controls & Connection Status */}
       <div className="flex items-center gap-3">
+        {safetyState.toUpperCase() === "EMERGENCY_STOP_LATCHED" ? (
+          onSafetyReset && (
+            <button
+              type="button"
+              onClick={onSafetyReset}
+              title="Emergency Stop latched — click to reset safety latch (does not resume cancelled tasks)"
+              className="px-2 py-0.5 rounded text-[10px] font-mono font-bold border border-rose-500/60 bg-rose-950/80 text-rose-200 hover:bg-rose-900 flex items-center gap-1 transition-colors"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>E-STOP LATCHED · RESET</span>
+            </button>
+          )
+        ) : (
+          onEmergencyStop && (
+            <button
+              type="button"
+              onClick={onEmergencyStop}
+              title="Emergency Stop — halt autonomous execution immediately"
+              className="px-2 py-0.5 rounded text-[10px] font-mono font-semibold border border-rose-700/60 bg-rose-950/40 text-rose-300 hover:bg-rose-900/70 flex items-center gap-1 transition-colors"
+            >
+              <ShieldAlert className="w-3 h-3" />
+              <span>{safetyState.toUpperCase() === "TAKEOVER_PAUSED" ? "TAKEOVER · E-STOP" : "E-STOP"}</span>
+            </button>
+          )
+        )}
+
         <div className="flex items-center gap-1.5 text-xs font-mono text-sam-text-muted">
           <ShieldCheck className="w-3.5 h-3.5 text-muted-blue-500" />
           <span className="hidden sm:inline text-[11px] text-sam-text-secondary">

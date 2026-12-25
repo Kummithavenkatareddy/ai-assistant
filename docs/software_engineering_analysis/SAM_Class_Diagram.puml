@@ -1,0 +1,475 @@
+@startuml SAM_Class_Diagram
+title SAM — Implementation-Exact UML Class Diagram (Active Core Architecture)
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam linetype ortho
+skinparam shadowing false
+
+package "bootstrap" {
+  class AppRuntime {
+    +runtime_id: str
+    +runtime_generation: int
+    +isolated: bool
+    -_started: bool
+    -_shutdown: bool
+    +is_started: bool <<property>>
+    +is_shutdown: bool <<property>>
+    +mark_started(): None
+    +mark_shutdown(): None
+  }
+}
+
+package "contracts" {
+  abstract class ToolContract <<ABC>> {
+    +name: str
+    +description: str
+    +permission_level: PermissionLevel
+    +required_resources: List[str]
+    +timeout: float
+    +has_verification: bool
+    +{abstract} execute(params, context, cancellation_token, capability, ...): ActionResult
+    +verify(params, result, context): ActionResult
+    +is_available(): Tuple[bool, str]
+    +is_sensitive(params): bool
+  }
+
+  interface IExecutionAgent <<ABC>> {
+    +{abstract} prepare_execution(task, context, cancellation_token): Dict[str, Any]
+    +{abstract} evaluate_result(task, raw_result, context): ActionResult
+  }
+
+  interface IVerifier <<ABC>> {
+    +{abstract} verify_task(task, result, context, cancellation_token): ActionResult
+    +{abstract} assess_recovery(task, failed_result, context): Dict[str, Any]
+  }
+
+  class PlanProposalContract <<BaseModel>> {
+    +plan_id: str
+    +plan_version: int
+    +task_id: str
+    +session_id: str
+    +goal: str
+    +steps: List[StepPlanContract]
+    +iteration_budget: int
+    +validate_dag(): Tuple[bool, List[str]]
+    +to_planner_output(): PlannerOutput
+  }
+
+  class StepPlanContract <<BaseModel>> {
+    +step_id: str
+    +goal: str
+    +tool_name: str
+    +tool_args: Dict[str, Any]
+    +dependencies: List[str]
+    +recovery_eligible: bool
+  }
+
+  class CanonicalTaskState <<dataclass>> {
+    +task_id: str
+    +session_id: str
+    +parent_task_id: Optional[str]
+    +status: str
+    +current_state: str
+    +active_plan_id: str
+    +active_plan_version: int
+    +modification_pending: bool
+    +task_version: int
+    +is_terminal: bool <<property>>
+    +can_transition_to(target_state): bool
+    +park_waiting_for_user(...): None
+    +resume_from_user(...): None
+  }
+}
+
+package "interaction & server" {
+  class UnifiedInputPipeline {
+    -_orchestrator: Orchestrator
+    -_main_agent: MainAgent
+    -_task_store: TaskStateStore
+    -_approval_manager: ApprovalManager
+    -_session_routing_decisions: Dict
+    +submit(source, text, metadata): Any
+    +accept(...): Any
+    +clear_session_routing(...): None
+    +get_last_routing_decision(...): Optional[PipelineRoutingRecord]
+  }
+
+  class SessionManager {
+    -_sessions: Dict[str, SessionContext]
+    -_active_session_id: Optional[str]
+    +create_session(...): SessionContext
+    +get_or_create_session(...): SessionContext
+    +start_turn(...): TurnContext
+    +complete_turn(...): None
+  }
+
+  class WebSocketConnectionManager {
+    -_active_connections: Set[WebSocket]
+    -_client_sessions: Dict[WebSocket, str]
+    -_client_bound_sessions: Dict[WebSocket, str]
+    -_subscribed_bus: Optional[EventBus]
+    -_send_timeout_seconds: float
+    +connect(websocket, token, session_id): bool
+    +disconnect(websocket): None
+    +broadcast(payload): None
+    +broadcast_bytes(data): None
+    +handle_client_text_dispatch(websocket, text): None
+    +handle_client_binary(websocket, raw_bytes): None
+    +send_tts_audio_sync(...): None
+  }
+
+  class EventBus {
+    -_subscribers: Dict
+    -_executor: ThreadPoolExecutor
+    +subscribe(topic, callback, owner_id, non_blocking): str
+    +unsubscribe_owner(owner_id): None
+    +publish(topic, payload): None
+    +next_sequence_number(): int
+  }
+}
+
+package "agents" {
+  class BoundedAgentCallRunner {
+    -_executor: ThreadPoolExecutor
+    -_semaphore: BoundedSemaphore
+    -_shutdown: bool
+    +run_sync(fn, timeout_s, cancellation_token, ...): T
+    +run_coro_sync(coro_factory, timeout_s, cancellation_token, ...): Any
+    +shutdown(wait, cancel_futures): None
+  }
+
+  class MainAgent {
+    +agent_id: str = "MainAgent"
+    +model: SamGatewayModel
+    +min_confidence: float
+    +max_retries: int
+    +agent: pydantic_ai.Agent
+    +classify(context, cancellation_token, timeout): IntentDecisionContract <<async>>
+    +classify_sync(context, cancellation_token, timeout): IntentDecisionContract
+  }
+
+  class PydanticAIPlannerAgent {
+    +agent_id: str = "PlannerAgent"
+    +model: SamGatewayModel
+    +tool_registry: ToolRegistry
+    +max_retries: int
+    +agent: pydantic_ai.Agent
+    +build_tool_catalogue(goal): List[Dict[str, Any]]
+    +plan(context, cancellation_token, timeout): PlanProposalContract <<async>>
+    +plan_sync(context, cancellation_token, timeout): PlanProposalContract
+  }
+
+  class PydanticAIExecutionAgent {
+    +agent_id: str = "ExecutionAgent"
+    +registry: ToolRegistry
+    +calling_layer: ToolCallingLayer
+    +validate_execution_request(...): Any
+    +select_and_prepare_tool(...): Any
+    +execute_step(request, context, cancellation_token, ...): StepExecutionReport
+    +prepare_execution(task, context, cancellation_token): Dict[str, Any]
+    +evaluate_result(task, raw_result, context): ActionResult
+  }
+
+  class VerifierAgent {
+    +agent_id: str = "VerifierAgent"
+    +registry: VerificationRegistry
+    +verify(request, cancellation_token): VerificationReport
+    +collect_observations(request): List[ObservationRecord]
+    +verify_task(task, result, context, cancellation_token): ActionResult
+    +assess_recovery(task, failed_result, context): Dict[str, Any]
+  }
+}
+
+package "orchestration" {
+  interface IScheduler <<ABC>>
+
+  interface "orchestration.planning.IPlanner" as OrchestrationIPlanner <<ABC>> {
+    +{abstract} plan(session_context, turn, goal, reasoning_context): PlannerOutput
+    +{abstract} replan(session_context, turn, failed_task_id, error, reasoning_context): Optional[PlannerOutput]
+  }
+
+  class Orchestrator {
+    +runtime_generation: Optional[int]
+    -_shutdown: bool
+    +submit_task(req): Any
+    +plan_task_graph(...): TaskGraph
+    +execute_task_graph(...): Any
+    +resolve_approval(...): Dict[str, Any]
+    +cancel_task_detailed(task_id, reason, session_id): Dict[str, Any]
+    +modify_task_detailed(req): TaskModificationResult
+    +recover_durable_queue(): Dict[str, Any]
+    +get_agents_panel_state(): Dict[str, Any]
+  }
+
+  class OutcomeEvaluationService {
+    +finalize_parent(req, graph, graph_result): FinalTaskResult
+    +record_task_stage(...): None
+    +evaluate_action_result(...): ActionResultEvaluation
+  }
+
+  class ApprovalResumptionCoordinator {
+    +resume_parked_parent_with_approval(parent_task_id, approval_rec): bool
+    +resolve_approval(...): Dict[str, Any]
+  }
+
+  class TaskCancellationCoordinator {
+    +cancel_task_detailed(task_id, reason, session_id): Dict[str, Any]
+  }
+
+  class TaskContextController
+
+  class PlanModificationCoordinator {
+    +MAX_SETTLEMENT_WORKERS: int = 2
+    +MAX_PENDING_SETTLEMENTS: int = 8
+    -_settlement_executor: ThreadPoolExecutor
+    +modify_task_detailed(...): TaskModificationResult
+  }
+
+  class DurableQueueRecoveryService {
+    +recover(): Dict[str, Any]
+  }
+
+  class Planner {
+    +tool_registry: ToolRegistry
+    +validator: PlanValidator
+    +planner_agent: PydanticAIPlannerAgent
+    +plan(session_context, turn, goal, reasoning_context): PlannerOutput
+    +replan(...): Optional[PlannerOutput]
+  }
+
+  class PlanValidator {
+    +MAX_PLAN_TASKS: int = 50
+    +validate(plan): TaskGraph
+    +validate_replacement(...): TaskGraph
+  }
+
+  class DeterministicScheduler {
+    -_executor: ThreadPoolExecutor
+    -_graphs: Dict[str, TaskGraph]
+    -_tasks: Dict[str, Task]
+    -_worker_statuses: Dict[str, WorkerStatus]
+    +submit_graph(graph, request_id, on_complete): ScheduleResult
+    +fence_parent_plan(parent_task_id, plan_id): None
+    +cancel_task(task_id, reason): bool
+    +cancel_parent_task(parent_task_id, reason): Any
+    +inspect_task(task_id): Optional[Dict]
+  }
+
+  class TaskGraph {
+    -_tasks: Dict[str, Task]
+  }
+
+  class Task <<dataclass>> {
+    +task_id: str
+    +status: TaskStatus
+    +transition_to(new_status, reason, force): None
+  }
+}
+
+package "execution" {
+  class AgentHarness {
+    +DEFAULT_MAX_RECOVERIES: int = 3
+    +execute_assigned_step(assigned, task_ctx, calling_layer, cancellation_token): HarnessStepResult
+  }
+
+  class ToolCallingLayer {
+    +registry: ToolRegistry
+    +permission_manager: PermissionManager
+    +resource_manager: ResourceManager
+    +desktop_focus_manager: DesktopFocusManager
+    +is_shadow_mode: bool
+    +execute_call(call, context): ActionResult
+    +execute_action(...): ActionResult
+  }
+
+  class BaseTool {
+    +execute(params, context, cancellation_token, capability, ...): ActionResult
+    #_do_execute(params, context, cancellation_token, ...): ActionResult
+  }
+
+  class ToolRegistry {
+    +ALIAS_MAP: Dict[str, str]
+    -_tools: Dict[str, BaseTool]
+  }
+
+  abstract class BaseVerifier <<ABC>> {
+    +{abstract} verify(action_result, context): ActionResult
+  }
+
+  class VerificationRegistry {
+    -_verifiers: Dict[str, BaseVerifier]
+    -_default_verifier: Optional[BaseVerifier]
+  }
+
+  class ResourceManager {
+    -_locks: Dict[str, ResourceLock]
+    -_active_grants: Dict[str, List[ResourceGrant]]
+  }
+
+  class ResourceLock
+
+  class DesktopFocusManager {
+    +resource_manager: ResourceManager
+  }
+}
+
+package "security" {
+  class ApprovalManager {
+    +create_pending_approval(...): Dict
+    +record_human_decision(...): Dict
+    +claim_approval_for_attempt(...): Dict
+    +startup_crash_recovery_sweep(): Dict
+    +revoke_approvals_for_plan(...): int
+  }
+
+  class CapabilitySigner {
+    +sign_capability(...): ExecutionCapability
+    +verify_capability(...): bool
+    +consume_capability(...): None
+  }
+
+  class PermissionManager {
+    +_evaluate_risk(...): PermissionResult
+  }
+
+  class SafetyController {
+    +authorize_dispatch(...): DispatchAuthorization
+    +acquire_execution_lease(...): ExecutionLease
+    +trigger_emergency_stop(...): EmergencyStopEvent
+    +reset(...): bool
+  }
+}
+
+package "persistence & memory" {
+  class TaskStateStore {
+    +create_canonical_task_once(state): bool
+    +transition_canonical_task(...): bool
+    +save_task_plan(...): None
+    +claim_dispatch(...): bool
+    +admit_modification_and_fence_tx(...): Dict
+    +activate_replacement_plan_tx(...): Dict
+  }
+
+  class MemoryService {
+    +remember(...): Dict
+    +forget_safe(...): Dict
+    +rebuild_index(): Dict
+  }
+
+  class AuthoritativeMemoryStore {
+    +replace_superseded_atomic(...): Dict
+    +delete(memory_id, hard): None
+  }
+
+  class MemoryVectorStore {
+    +COLLECTION_NAME: str = "persistent_memories"
+    +search_similarity(...): List
+    +validate_consistency(sqlite_active_ids): Dict
+  }
+
+  class HybridRetriever
+}
+
+package "providers" {
+  class SamGatewayModel {
+    +model_name: str
+    +model_role: ModelRole
+    +call_count: int
+    +request(messages, model_settings, model_request_parameters): ModelResponse <<async>>
+  }
+}
+
+' ---- Inheritance & Realization ----
+ToolContract <|-- BaseTool
+IExecutionAgent <|.. PydanticAIExecutionAgent
+IVerifier <|.. VerifierAgent
+IScheduler <|.. DeterministicScheduler
+OrchestrationIPlanner <|.. Planner
+
+' ---- Composition ----
+AppRuntime "1" *-- "1" Orchestrator
+AppRuntime "1" *-- "1" DeterministicScheduler
+AppRuntime "1" *-- "1" ToolCallingLayer
+AppRuntime "1" *-- "1" UnifiedInputPipeline
+AppRuntime "1" *-- "1" TaskStateStore
+AppRuntime "1" *-- "1" ApprovalManager
+AppRuntime "1" *-- "1" CapabilitySigner
+AppRuntime "1" *-- "1" ToolRegistry
+AppRuntime "1" *-- "1" MainAgent
+AppRuntime "1" *-- "1" PydanticAIPlannerAgent
+AppRuntime "1" *-- "1" PydanticAIExecutionAgent
+AppRuntime "1" *-- "1" VerifierAgent
+AppRuntime "1" *-- "0..1" SessionManager
+AppRuntime "1" *-- "0..1" EventBus
+AppRuntime "1" *-- "0..1" SafetyController
+AppRuntime "1" *-- "0..1" BoundedAgentCallRunner
+
+Orchestrator "1" *-- "1" OutcomeEvaluationService
+Orchestrator "1" *-- "1" ApprovalResumptionCoordinator
+Orchestrator "1" *-- "1" TaskCancellationCoordinator
+Orchestrator "1" *-- "1" TaskContextController
+Orchestrator "1" *-- "1" PlanModificationCoordinator
+Orchestrator "1" *-- "1" DurableQueueRecoveryService
+
+DeterministicScheduler "1" *-- "0..*" TaskGraph
+DeterministicScheduler "1" *-- "0..*" Task
+TaskGraph "1" *-- "0..*" Task
+ToolRegistry "1" *-- "0..*" BaseTool
+VerificationRegistry "1" *-- "0..*" BaseVerifier
+ResourceManager "1" *-- "0..*" ResourceLock
+PlanProposalContract "1" *-- "0..*" StepPlanContract
+
+' ---- Aggregation (Injected References) ----
+UnifiedInputPipeline "1" o-- "1" MainAgent
+UnifiedInputPipeline "1" o-- "1" Orchestrator
+UnifiedInputPipeline "1" o-- "0..1" TaskStateStore
+UnifiedInputPipeline "1" o-- "0..1" ApprovalManager
+
+Orchestrator "1" o-- "0..1" DeterministicScheduler
+Orchestrator "1" o-- "0..1" TaskStateStore
+Orchestrator "1" o-- "0..1" PydanticAIPlannerAgent
+Orchestrator "1" o-- "0..1" PydanticAIExecutionAgent
+Orchestrator "1" o-- "0..1" VerifierAgent
+Orchestrator "1" o-- "0..1" ApprovalManager
+
+DeterministicScheduler "1" o-- "1" ToolCallingLayer
+DeterministicScheduler "1" o-- "1" ResourceManager
+DeterministicScheduler "1" o-- "1" PydanticAIExecutionAgent
+DeterministicScheduler "1" o-- "1" VerifierAgent
+DeterministicScheduler "1" o-- "0..1" TaskStateStore
+
+ToolCallingLayer "1" o-- "1" ToolRegistry
+ToolCallingLayer "1" o-- "1" PermissionManager
+ToolCallingLayer "1" o-- "1" ResourceManager
+ToolCallingLayer "1" o-- "1" DesktopFocusManager
+ToolCallingLayer "1" o-- "0..1" ApprovalManager
+ToolCallingLayer "1" o-- "0..1" CapabilitySigner
+ToolCallingLayer "1" o-- "0..1" TaskStateStore
+DesktopFocusManager "1" o-- "1" ResourceManager
+
+MainAgent "1" o-- "0..1" BoundedAgentCallRunner
+PydanticAIPlannerAgent "1" o-- "0..1" BoundedAgentCallRunner
+PydanticAIExecutionAgent "1" o-- "0..1" BoundedAgentCallRunner
+MainAgent "1" o-- "1" SamGatewayModel
+PydanticAIPlannerAgent "1" o-- "1" SamGatewayModel
+VerifierAgent "1" o-- "1" VerificationRegistry
+WebSocketConnectionManager "1" o-- "0..1" EventBus
+
+MemoryService "1" o-- "1" AuthoritativeMemoryStore
+MemoryService "1" o-- "1" MemoryVectorStore
+MemoryService "1" o-- "1" HybridRetriever
+
+' ---- Per-call Dependencies ----
+Orchestrator ..> Planner : creates per call
+Orchestrator ..> PlanValidator : creates per call
+Orchestrator ..> CanonicalTaskState : persists
+Planner ..> PydanticAIPlannerAgent : delegates
+Planner ..> PlanValidator : validates DAG
+PydanticAIPlannerAgent ..> PlanProposalContract : outputs
+PydanticAIExecutionAgent ..> AgentHarness : creates per step
+AgentHarness ..> ToolCallingLayer : calls execute_call
+Task ..> TaskStateStore : lazy sync
+WebSocketConnectionManager ..> UnifiedInputPipeline : submits commands
+ToolCallingLayer ..> SafetyController : authorize_dispatch
+
+@enduml

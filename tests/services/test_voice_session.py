@@ -97,52 +97,58 @@ class TestVoiceRuntimeHardening:
             submitted_turns.append((text, meta))
             return meta.get("request_id", "req-1")
 
-        session = ConversationSession(agent_input_sink=mock_sink)
+        session = ConversationSession(
+            agent_input_sink=mock_sink,
+            audio_input_runtime=MagicMock(),
+            wake_detector=MagicMock(),
+        )
         mock_stt = MagicMock()
         session.stt_router.get_provider = MagicMock(return_value=mock_stt)
 
-        # 1st Wake Detection: Enters ACTIVE_LISTENING
-        with patch("interaction.voice.speak.speak"):
-            session.activate()
-        assert session.state == ConversationSessionState.ACTIVE_LISTENING
+        try:
+            assert session.start() is True
+            # 1st Wake Detection: Enters ACTIVE_LISTENING
+            with patch("interaction.voice.speak.speak"):
+                session.activate()
+            assert session.state == ConversationSessionState.ACTIVE_LISTENING
 
-        # Turn 1: User speaks "what time is it"
-        mock_stt.transcribe.return_value = "what time is it"
-        session._set_state(ConversationSessionState.INPUT_READY)
-        session._process_turn_async(np.zeros(1280, dtype=np.float32))
-        # Entered PROCESSING during submission, then returned immediately to WAITING_FOR_USER when no TTS queued (Phase 10R-C)
-        assert sink_states[-1] == ConversationSessionState.PROCESSING
-        assert session.state == ConversationSessionState.WAITING_FOR_USER
-        assert len(submitted_turns) == 1
-        assert submitted_turns[0][0] == "what time is it"
+            # Turn 1: User speaks "what time is it"
+            mock_stt.transcribe.return_value = "what time is it"
+            session._set_state(ConversationSessionState.INPUT_READY)
+            session._process_turn_async(np.zeros(1280, dtype=np.float32))
+            # Entered PROCESSING during submission, then returned immediately to WAITING_FOR_USER when no TTS queued (Phase 10R-C)
+            assert sink_states[-1] == ConversationSessionState.PROCESSING
+            assert session.state == ConversationSessionState.WAITING_FOR_USER
+            assert len(submitted_turns) == 1
+            assert submitted_turns[0][0] == "what time is it"
 
-        # Turn 1 Assistant response finishes -> WAITING_FOR_USER
-        session.notify_tts_completed()
-        assert session.state == ConversationSessionState.WAITING_FOR_USER
+            # Turn 1 Assistant response finishes -> WAITING_FOR_USER
+            session.notify_tts_completed()
+            assert session.state == ConversationSessionState.WAITING_FOR_USER
 
-        # Turn 2: User speaks "and what is the weather" (NO wake word!)
-        mock_stt.transcribe.return_value = "and what is the weather"
-        session._set_state(ConversationSessionState.INPUT_READY)
-        session._process_turn_async(np.zeros(1280, dtype=np.float32))
-        assert sink_states[-1] == ConversationSessionState.PROCESSING
-        assert session.state == ConversationSessionState.WAITING_FOR_USER
-        assert len(submitted_turns) == 2
-        assert submitted_turns[1][0] == "and what is the weather"
+            # Turn 2: User speaks "and what is the weather" (NO wake word!)
+            mock_stt.transcribe.return_value = "and what is the weather"
+            session._set_state(ConversationSessionState.INPUT_READY)
+            session._process_turn_async(np.zeros(1280, dtype=np.float32))
+            assert sink_states[-1] == ConversationSessionState.PROCESSING
+            assert session.state == ConversationSessionState.WAITING_FOR_USER
+            assert len(submitted_turns) == 2
+            assert submitted_turns[1][0] == "and what is the weather"
 
-        # Turn 2 Assistant response finishes -> WAITING_FOR_USER
-        session.notify_tts_completed()
-        assert session.state == ConversationSessionState.WAITING_FOR_USER
+            # Turn 2 Assistant response finishes -> WAITING_FOR_USER
+            session.notify_tts_completed()
+            assert session.state == ConversationSessionState.WAITING_FOR_USER
 
-        # Turn 3: User speaks "set a timer for five minutes" (NO wake word!)
-        mock_stt.transcribe.return_value = "set a timer for five minutes"
-        session._set_state(ConversationSessionState.INPUT_READY)
-        session._process_turn_async(np.zeros(1280, dtype=np.float32))
-        assert sink_states[-1] == ConversationSessionState.PROCESSING
-        assert session.state == ConversationSessionState.WAITING_FOR_USER
-        assert len(submitted_turns) == 3
-        assert submitted_turns[2][0] == "set a timer for five minutes"
-
-        session.stop()
+            # Turn 3: User speaks "set a timer for five minutes" (NO wake word!)
+            mock_stt.transcribe.return_value = "set a timer for five minutes"
+            session._set_state(ConversationSessionState.INPUT_READY)
+            session._process_turn_async(np.zeros(1280, dtype=np.float32))
+            assert sink_states[-1] == ConversationSessionState.PROCESSING
+            assert session.state == ConversationSessionState.WAITING_FOR_USER
+            assert len(submitted_turns) == 3
+            assert submitted_turns[2][0] == "set a timer for five minutes"
+        finally:
+            session.stop()
 
     def test_07_session_returns_to_passive_after_timeout(self):
         """7. Session eventually returns to passive (IDLE) after timeout."""
@@ -199,17 +205,49 @@ class TestVoiceRuntimeHardening:
             submitted.append((text, meta))
             return "req_123"
 
-        session = ConversationSession(agent_input_sink=mock_sink)
+        session = ConversationSession(
+            agent_input_sink=mock_sink,
+            audio_input_runtime=MagicMock(),
+            wake_detector=MagicMock(),
+        )
         mock_stt = MagicMock()
         mock_stt.transcribe.return_value = "open spotify"
         session.stt_router.get_provider = MagicMock(return_value=mock_stt)
 
-        session._set_state(ConversationSessionState.INPUT_READY)
-        session._process_turn_async(np.zeros(1280, dtype=np.float32))
+        try:
+            assert session.start() is True
+            with patch("interaction.voice.speak.speak"):
+                session.activate()
+            session._set_state(ConversationSessionState.INPUT_READY)
+            session._process_turn_async(np.zeros(1280, dtype=np.float32))
 
-        assert len(submitted) == 1
-        assert submitted[0][0] == "open spotify"
-        assert session._active_request_id is not None
+            assert len(submitted) == 1
+            assert submitted[0][0] == "open spotify"
+            assert session._active_request_id is not None
+        finally:
+            session.stop()
+
+    def test_11b_unstarted_and_stopped_session_rejects_turn_submission(self):
+        """Lifecycle invariant: ConversationSession never submits turns before start() or after stop()."""
+        submitted = []
+        session = ConversationSession(
+            agent_input_sink=lambda text, meta: submitted.append((text, meta)) or "req_never",
+            audio_input_runtime=MagicMock(),
+            wake_detector=MagicMock(),
+        )
+        mock_stt = MagicMock()
+        mock_stt.transcribe.return_value = "open notepad"
+        session.stt_router.get_provider = MagicMock(return_value=mock_stt)
+
+        # Before start()
+        session._process_turn_async(np.ones(1280, dtype=np.float32) * 0.2)
+        assert submitted == []
+
+        # Start, stop, then try again
+        assert session.start() is True
+        session.stop()
+        session._process_turn_async(np.ones(1280, dtype=np.float32) * 0.2)
+        assert submitted == []
 
     def test_12_13_14_ui_state_reflects_actual_runtime_capture_and_session(self):
         """

@@ -437,6 +437,57 @@ class ToolCallingLayer:
             res["error_type"] = "SecurityViolationError"
             return res
 
+        # Step 0.5: Reject execution when emergency stop is latched or foreground GUI is yielded
+        try:
+            _sc = (
+                context.get("safety_controller")
+                if isinstance(context, dict)
+                else getattr(context, "safety_controller", None)
+            ) if context is not None else None
+            if _sc is None:
+                from security.safety_controller import get_safety_controller
+                _sc = get_safety_controller()
+            _act_name = str(
+                getattr(action, "canonical_name", None)
+                or getattr(action, "tool_name", None)
+                or ""
+            )
+            _cname = _act_name.lower()
+            _is_native = _cname.startswith(("desktop.", "mouse", "keyboard", "send_input"))
+            _is_fg = _is_native or _cname.startswith(("browser.", "spotify.", "whatsapp.", "vscode."))
+            _exp_gen = None
+            for _src_d in (
+                getattr(action, "metadata", None),
+                context if isinstance(context, dict) else getattr(context, "metadata", None),
+            ):
+                if isinstance(_src_d, dict) and _src_d.get("expected_safety_generation") is not None:
+                    _exp_gen = int(_src_d["expected_safety_generation"])
+                    break
+            _auth = _sc.authorize_dispatch(
+                task_id=str(getattr(action, "task_id", "") or ""),
+                is_foreground_gui=_is_fg,
+                is_native_gui=_is_native,
+                lease_id=(
+                    context.get("safety_lease_id", "")
+                    if isinstance(context, dict)
+                    else str(getattr(context, "safety_lease_id", "") or "")
+                ) if context is not None else "",
+                expected_safety_generation=_exp_gen,
+            )
+            if not _auth.allowed:
+                res = ActionResult.execution_failure(
+                    action=_act_name,
+                    error=_auth.reason or "Execution blocked by safety controller",
+                    error_type="SafetyStoppedError" if _auth.is_emergency_stop else "UserTakeoverError",
+                    task_id=action.task_id,
+                    tool_name=_act_name,
+                )
+                res.error_code = _auth.error_code or "SAFETY_BLOCKED"
+                res["retryable"] = False
+                return res
+        except ImportError:
+            pass
+
         # Step 1: Reject actions targeting another task
         if context and context.task_id and action.task_id:
             if context.task_id != action.task_id:
@@ -1008,6 +1059,38 @@ class ToolCallingLayer:
                                     f"Sensitive tool '{tool.name}' lacks trusted approval_id for task '{effective_owner}'."
                                 )
 
+                            try:
+                                _sc_pre_claim = (
+                                    task_ctx.get("safety_controller")
+                                    if isinstance(task_ctx, dict)
+                                    else getattr(task_ctx, "safety_controller", None)
+                                ) if task_ctx is not None else None
+                                if _sc_pre_claim is None:
+                                    from security.safety_controller import get_safety_controller
+                                    _sc_pre_claim = get_safety_controller()
+                                _grp_pc = str(getattr(tool, "tool_group", "") or "").lower()
+                                _tn_pc = str(getattr(tool, "name", "") or "").lower()
+                                _is_nat_pc = _grp_pc == "desktop" or _tn_pc.startswith(("desktop.", "mouse", "keyboard", "send_input"))
+                                _is_fg_pc = _is_nat_pc or _grp_pc in ("browser", "spotify", "whatsapp", "vscode")
+                                _exp_sg_pc = None
+                                for _src_d in (
+                                    getattr(action, "metadata", None),
+                                    task_ctx if isinstance(task_ctx, dict) else getattr(task_ctx, "metadata", None),
+                                ):
+                                    if isinstance(_src_d, dict) and _src_d.get("expected_safety_generation") is not None:
+                                        _exp_sg_pc = int(_src_d["expected_safety_generation"])
+                                        break
+                                _auth_pc = _sc_pre_claim.authorize_dispatch(
+                                    task_id=effective_owner,
+                                    is_foreground_gui=_is_fg_pc,
+                                    is_native_gui=_is_nat_pc,
+                                    expected_safety_generation=_exp_sg_pc,
+                                )
+                                if not _auth_pc.allowed:
+                                    raise RuntimeError(f"Execution blocked by safety controller: {_auth_pc.reason}")
+                            except ImportError:
+                                pass
+
                             proc_id = signer.process_instance_id
                             store = self._get_task_store()
                             lease_id = f"lease-{uuid.uuid4().hex[:8]}"
@@ -1196,11 +1279,72 @@ class ToolCallingLayer:
                     return res
 
                 raw_result = None
+                _active_sc = None
+                _inflight_entered = False
                 if is_sensitive and task_ctx is not None and not getattr(task_ctx, "capability_signer", None):
                     try:
                         setattr(task_ctx, "capability_signer", signer)
                     except Exception:
                         pass
+                try:
+                    _active_sc = (
+                        task_ctx.get("safety_controller")
+                        if isinstance(task_ctx, dict)
+                        else getattr(task_ctx, "safety_controller", None)
+                    ) if task_ctx is not None else None
+                    if _active_sc is None:
+                        from security.safety_controller import get_safety_controller
+                        _active_sc = get_safety_controller()
+                    _grp_ex = str(getattr(tool, "tool_group", "") or "").lower()
+                    _tn_ex = str(getattr(tool, "name", "") or "").lower()
+                    _is_nat_ex = _grp_ex == "desktop" or _tn_ex.startswith(("desktop.", "mouse", "keyboard", "send_input"))
+                    _is_fg_ex = _is_nat_ex or _grp_ex in ("browser", "spotify", "whatsapp", "vscode")
+                    _exp_sg_ex = None
+                    for _src_d in (
+                        getattr(action, "metadata", None),
+                        task_ctx if isinstance(task_ctx, dict) else getattr(task_ctx, "metadata", None),
+                    ):
+                        if isinstance(_src_d, dict) and _src_d.get("expected_safety_generation") is not None:
+                            _exp_sg_ex = int(_src_d["expected_safety_generation"])
+                            break
+                    _auth_ex = _active_sc.authorize_dispatch(
+                        task_id=effective_owner,
+                        is_foreground_gui=_is_fg_ex,
+                        is_native_gui=_is_nat_ex,
+                        expected_safety_generation=_exp_sg_ex,
+                    )
+                    if not _auth_ex.allowed:
+                        if attempt_id and approval_id and store and invoking_persisted:
+                            try:
+                                curr_am = self._get_approval_manager()
+                                store.finalize_execution_and_approval(
+                                    attempt_id=attempt_id,
+                                    task_id=effective_owner,
+                                    approval_id=approval_id,
+                                    outcome="FAILED",
+                                    error_type="SafetyStoppedError" if _auth_ex.is_emergency_stop else "UserTakeoverError",
+                                    error_message=_auth_ex.reason,
+                                    process_instance_id=proc_id,
+                                    audit_ledger=getattr(curr_am, "audit_ledger", None),
+                                )
+                            except Exception:
+                                pass
+                        _act_nm = str(getattr(action, "canonical_name", None) or getattr(action, "tool_name", None) or tool.name)
+                        res = ActionResult.execution_failure(
+                            action=_act_nm,
+                            error=_auth_ex.reason or "Execution blocked immediately before adapter invocation",
+                            error_type="SafetyStoppedError" if _auth_ex.is_emergency_stop else "UserTakeoverError",
+                            duration_ms=(time.time() - start_time) * 1000.0,
+                            task_id=action.task_id,
+                            tool_name=tool.name,
+                        )
+                        res.error_code = _auth_ex.error_code or "SAFETY_BLOCKED"
+                        res["retryable"] = False
+                        return res
+                    _active_sc.enter_in_flight(effective_owner or action.task_id or "tool_call")
+                    _inflight_entered = True
+                except ImportError:
+                    _active_sc = None
                 if exec_parent_id:
                     with self._inflight_lock:
                         self._in_flight_parent_counts[exec_parent_id] = self._in_flight_parent_counts.get(exec_parent_id, 0) + 1
@@ -1272,6 +1416,8 @@ class ToolCallingLayer:
                         res.error_code = "OUTCOME_UNKNOWN"
                     return res
                 finally:
+                    if _inflight_entered and _active_sc is not None:
+                        _active_sc.exit_in_flight(effective_owner or action.task_id or "tool_call")
                     if exec_parent_id:
                         with self._inflight_lock:
                             cur_cnt = self._in_flight_parent_counts.get(exec_parent_id, 0) - 1

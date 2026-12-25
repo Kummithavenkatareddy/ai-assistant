@@ -77,7 +77,71 @@ DEFAULT_FREE_CHAT_MODELS = [
 DEFAULT_FREE_VISION_MODELS = [
     "google/gemma-4-31b-it:free",
     "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "openrouter/free",
 ]
+
+_CACHED_FREE_VISION_MODELS: Optional[List[str]] = None
+_CACHED_FREE_VISION_AT: float = 0.0
+_VISION_CATALOG_TTL_SEC: float = 900.0
+
+
+def discover_free_vision_models(
+    base_url: str = "https://openrouter.ai/api/v1",
+    *,
+    require_structured_outputs: bool = False,
+    timeout: float = 4.0,
+) -> List[str]:
+    """
+    Queries the OpenRouter public models catalog to verify zero-price,
+    image-capable models instead of relying solely on stale hardcoded lists.
+    Falls back to env override / DEFAULT_FREE_VISION_MODELS if offline.
+    """
+    global _CACHED_FREE_VISION_MODELS, _CACHED_FREE_VISION_AT
+    env_override = os.getenv("OPENROUTER_FREE_VISION_MODELS", "").strip()
+    if env_override:
+        parsed = [m.strip().strip('"').strip("'") for m in env_override.split(",") if m.strip()]
+        if parsed:
+            return parsed
+
+    now = time.time()
+    if _CACHED_FREE_VISION_MODELS and (now - _CACHED_FREE_VISION_AT) < _VISION_CATALOG_TTL_SEC:
+        return list(_CACHED_FREE_VISION_MODELS)
+
+    try:
+        resp = get_openrouter_http_session().get(f"{base_url.rstrip('/')}/models", timeout=timeout)
+        if resp.status_code == 200:
+            rows = resp.json().get("data", [])
+            found: List[str] = []
+            for m in rows:
+                if not isinstance(m, dict):
+                    continue
+                mid = str(m.get("id") or "").strip()
+                if not mid or "lyria" in mid.lower():
+                    continue
+                pricing = m.get("pricing") or {}
+                if str(pricing.get("prompt")) != "0" or str(pricing.get("completion")) != "0":
+                    continue
+                in_mods = (m.get("architecture") or {}).get("input_modalities") or []
+                if "image" not in in_mods:
+                    continue
+                if require_structured_outputs:
+                    params = m.get("supported_parameters") or []
+                    if "response_format" not in params and "structured_outputs" not in params:
+                        continue
+                found.append(mid)
+            if found:
+                # Prefer known reliable order + openrouter/free fallback
+                preferred = [m for m in DEFAULT_FREE_VISION_MODELS if m in found]
+                extras = [m for m in found if m not in preferred]
+                ordered = preferred + extras
+                _CACHED_FREE_VISION_MODELS = ordered
+                _CACHED_FREE_VISION_AT = now
+                return list(ordered)
+    except Exception as exc:
+        logger.debug(f"[OpenRouterProvider] Live free vision catalog check failed: {exc}")
+
+    return list(DEFAULT_FREE_VISION_MODELS)
 
 class OpenRouterProvider(BaseProvider):
     def __init__(self) -> None:
@@ -397,7 +461,19 @@ class OpenRouterProvider(BaseProvider):
             models_to_try = []
             if configured:
                 models_to_try.append(configured)
-            for m in DEFAULT_FREE_VISION_MODELS:
+            catalog_models = (
+                discover_free_vision_models(
+                    self.base_url,
+                    require_structured_outputs=bool(
+                        kwargs.get("response_format") == "json"
+                        or kwargs.get("response_mime_type") == "application/json"
+                    ),
+                )
+                if os.getenv("OPENROUTER_QUERY_CATALOG_VISION", "1").strip().lower() in ("1", "true", "yes")
+                and os.getenv("TESTING", "").strip() != "1"
+                else list(DEFAULT_FREE_VISION_MODELS)
+            )
+            for m in catalog_models:
                 if m not in models_to_try:
                     models_to_try.append(m)
 

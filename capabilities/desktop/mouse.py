@@ -65,14 +65,16 @@ class MouseController:
             mx = px + random.randint(-1, 1)
             my = py + random.randint(-1, 1)
             try:
-                pyautogui.moveTo(mx, my)
+                from execution.native_input import dispatch_mouse_move
+                dispatch_mouse_move(mx, my)
             except Exception:
                 pass
             time.sleep(random.uniform(0.005, 0.015) / self.speed_multiplier)
 
         # Snap precisely to final destination
         try:
-            pyautogui.moveTo(x, y)
+            from execution.native_input import dispatch_mouse_move
+            dispatch_mouse_move(x, y)
         except Exception:
             pass
         time.sleep(random.uniform(0.05, 0.1))
@@ -81,7 +83,8 @@ class MouseController:
         """Moves to coordinates and performs a click."""
         self.move_to(x, y)
         try:
-            pyautogui.click(button=button)
+            from execution.native_input import dispatch_mouse_click
+            dispatch_mouse_click(button=button)
         except Exception as e:
             logger.warning(f"[MouseController] click failed: {e}")
         time.sleep(random.uniform(0.08, 0.15))
@@ -90,7 +93,8 @@ class MouseController:
         """Moves to coordinates and performs a double-click."""
         self.move_to(x, y)
         try:
-            pyautogui.doubleClick()
+            from execution.native_input import dispatch_mouse_click
+            dispatch_mouse_click(clicks=2)
         except Exception as e:
             logger.warning(f"[MouseController] doubleClick failed: {e}")
         time.sleep(random.uniform(0.1, 0.2))
@@ -107,13 +111,15 @@ class MouseController:
         """Drags mouse from start coordinates to end coordinates."""
         self.move_to(start_x, start_y)
         try:
-            pyautogui.mouseDown()
+            from execution.native_input import dispatch_mouse_down
+            dispatch_mouse_down()
         except Exception:
             pass
         time.sleep(random.uniform(0.1, 0.2))
         self.move_to(end_x, end_y)
         try:
-            pyautogui.mouseUp()
+            from execution.native_input import dispatch_mouse_up
+            dispatch_mouse_up()
         except Exception:
             pass
         time.sleep(random.uniform(0.08, 0.15))
@@ -121,7 +127,8 @@ class MouseController:
     def scroll(self, amount: int) -> None:
         """Scrolls mouse wheel. Positive scrolls up, negative scrolls down."""
         try:
-            pyautogui.scroll(amount)
+            from execution.native_input import dispatch_mouse_scroll
+            dispatch_mouse_scroll(amount)
         except Exception as e:
             logger.warning(f"[MouseController] scroll failed: {e}")
         time.sleep(random.uniform(0.08, 0.15))

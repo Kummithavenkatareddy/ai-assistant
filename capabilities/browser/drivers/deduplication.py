@@ -260,16 +260,16 @@ def open_or_deduplicate_browser_target(target_url_or_domain: str) -> Dict[str, A
             except Exception as exc:
                 logger.warning(f"[BrowserDeduplication] CDP new tab request failed: {exc}")
 
-        # Send Ctrl+T keypress via win32 / ctypes
+        # Send Ctrl+T keypress via tagged SendInput (win32)
         try:
-            user32 = ctypes.windll.user32
+            from execution.native_input import tagged_keybd_event
             VK_CONTROL = 0x11
             VK_T = 0x54
-            user32.keybd_event(VK_CONTROL, 0, 0, 0)
-            user32.keybd_event(VK_T, 0, 0, 0)
+            tagged_keybd_event(VK_CONTROL, key_up=False)
+            tagged_keybd_event(VK_T, key_up=False)
             time.sleep(0.05)
-            user32.keybd_event(VK_T, 0, 2, 0)
-            user32.keybd_event(VK_CONTROL, 0, 2, 0)
+            tagged_keybd_event(VK_T, key_up=True)
+            tagged_keybd_event(VK_CONTROL, key_up=True)
         except Exception:
             pass
 

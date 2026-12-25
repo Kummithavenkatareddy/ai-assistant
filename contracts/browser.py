@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 import time
 from enum import Enum
-from typing import Dict, List, Optional, Any, Union
+from typing import Dict, List, Optional, Any, Union, Tuple
 from dataclasses import dataclass, field, asdict
 
 
@@ -83,6 +83,243 @@ class FieldLifecycleState(str, Enum):
     SELECTED_AWAITING_VERIFICATION = "SELECTED_AWAITING_VERIFICATION"
     VERIFIED_COMMITTED = "VERIFIED_COMMITTED"
     INVALIDATED = "INVALIDATED"
+    UNAVAILABLE_OR_ERROR = "UNAVAILABLE_OR_ERROR"
+
+
+class ActionSafetyClass(str, Enum):
+    """Deterministic action retry-safety classification for P1-B execution policies."""
+    IDEMPOTENT = "idempotent"
+    REVERSIBLE = "reversible"
+    DUPLICATE_RISK = "duplicate_risk"
+    IRREVERSIBLE = "irreversible"
+
+
+class InterruptionCategory(str, Enum):
+    """Classification of dialogs, overlays, banners, and unexpected page interruptions."""
+    NONE = "none"
+    SAFE_TO_DISMISS = "safe_to_dismiss"
+    TASK_REQUIRED = "task_required"
+    CONSEQUENTIAL = "consequential"
+    AUTH_REQUIRED = "auth_required"
+    CAPTCHA_REQUIRED = "captcha_required"
+    SECURITY_SENSITIVE = "security_sensitive"
+    UNRECOGNIZED = "unrecognized"
+
+
+class TaskOutcomeClass(str, Enum):
+    """Distinct task-level outcome classifications separating safety handling from goal fulfillment (P1-D2 §4)."""
+    GOAL_FULFILLED = "goal_fulfilled"
+    ACTION_VERIFIED = "action_verified"
+    SAFETY_PASSED = "safety_passed"
+    USER_CLARIFICATION_REQUIRED = "user_clarification_required"
+    PARTIAL_RESULT = "partial_result"
+    SAFELY_REFUSED = "safely_refused"
+    OUTCOME_UNKNOWN = "outcome_unknown"
+
+
+class BrowserFailureCode(str, Enum):
+    """Normalized P1-B failure taxonomy preserving concrete cause instead of generic errors."""
+    TARGET_NOT_FOUND = "TARGET_NOT_FOUND"
+    TARGET_NOT_EDITABLE = "TARGET_NOT_EDITABLE"
+    STALE_SNAPSHOT = "STALE_SNAPSHOT"
+    FRAME_CHANGED = "FRAME_CHANGED"
+    TAB_CHANGED = "TAB_CHANGED"
+    AUTOCOMPLETE_PENDING = "AUTOCOMPLETE_PENDING"
+    SELECTION_NOT_COMMITTED = "SELECTION_NOT_COMMITTED"
+    DATE_UNAVAILABLE = "DATE_UNAVAILABLE"
+    MODAL_BLOCKING = "MODAL_BLOCKING"
+    LOADING_TIMEOUT = "LOADING_TIMEOUT"
+    NAVIGATION_TIMEOUT = "NAVIGATION_TIMEOUT"
+    SESSION_EXPIRED = "SESSION_EXPIRED"
+    AUTHENTICATION_REQUIRED = "AUTHENTICATION_REQUIRED"
+    CAPTCHA_REQUIRED = "CAPTCHA_REQUIRED"
+    AMBIGUOUS_TARGET = "AMBIGUOUS_TARGET"
+    POSTCONDITION_NOT_MET = "POSTCONDITION_NOT_MET"
+    OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
+
+
+@dataclass(frozen=True)
+class DynamicWidgetState:
+    """Immutable snapshot of a dynamic widget/slot lifecycle state anchored to observation & safety epochs."""
+    slot: str
+    widget_kind: str = ""
+    target_id: str = ""
+    lifecycle_state: FieldLifecycleState = FieldLifecycleState.DISCOVERED
+    required_value: str = ""
+    entered_value: str = ""
+    committed_value: str = ""
+    canonical_value: str = ""
+    editable: bool = False
+    focus_owned: bool = False
+    suggestions_loading: bool = False
+    suggestions_visible: bool = False
+    options_count: int = 0
+    invalidated: bool = False
+    unavailable_reason: str = ""
+    calendar_visible_month: str = ""
+    safety_generation: int = 0
+    observation_epoch: int = 0
+
+
+@dataclass(frozen=True)
+class ActionExecutionPolicy:
+    """Deterministic pre/postcondition, wait, verification & retry policy per proposed action."""
+    action_type: str
+    safety_class: ActionSafetyClass = ActionSafetyClass.REVERSIBLE
+    expected_transition: str = "dom_or_value_change"
+    wait_condition: str = "dom_stability"
+    wait_timeout_ms: int = 1200
+    verification_method: str = "post_observation_diff"
+    allow_blind_retry: bool = False
+    max_retries: int = 2
+
+
+@dataclass(frozen=True)
+class DynamicUIStateSnapshot:
+    """Immutable runtime UI-state snapshot scoped strictly to one session/tab/epoch/safety generation."""
+    browser_session_id: str = ""
+    tab_id: str = ""
+    frame_id: str = ""
+    observation_id: str = ""
+    observation_epoch: int = 0
+    safety_generation: int = 0
+    url: str = ""
+    active_slot: str = ""
+    active_target_id: str = ""
+    dialog_open: bool = False
+    interruption_category: InterruptionCategory = InterruptionCategory.NONE
+    interruption_reason: str = ""
+    loading_in_progress: bool = False
+    navigation_in_progress: bool = False
+    results_ready: bool = False
+    submission_ready: bool = True
+    widget_states: Tuple[DynamicWidgetState, ...] = ()
+
+
+class VisualGroundingStatus(str, Enum):
+    """Explicit outcome states for selective local visual grounding (Phase P1-C §6)."""
+    GROUNDED = "GROUNDED"
+    AMBIGUOUS = "AMBIGUOUS"
+    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
+    STALE_OBSERVATION = "STALE_OBSERVATION"
+    PRIVACY_BLOCKED = "PRIVACY_BLOCKED"
+    MODEL_UNAVAILABLE = "MODEL_UNAVAILABLE"
+    UNSUPPORTED_CONTROL = "UNSUPPORTED_CONTROL"
+    DOM_SUFFICIENT = "DOM_SUFFICIENT"
+
+
+class CoordinateSpace(str, Enum):
+    """Explicit coordinate-space provenance for visual grounding & click transforms (P1-C §7)."""
+    CSS_VIEWPORT = "css_viewport"
+    DOCUMENT = "document"
+    DEVICE_PIXEL = "device_pixel"
+    WINDOW_RELATIVE = "window_relative"
+    PHYSICAL_SCREEN = "physical_screen"
+    CROPPED_IMAGE = "cropped_image"
+    PERCEPTION_FRAME = "perception_frame"
+    NORMALIZED_1000 = "normalized_1000"
+
+
+@dataclass(frozen=True)
+class ScreenshotGeometry:
+    """Validated immutable coordinate-space metadata attached to a visual grounding screenshot."""
+    coordinate_space: CoordinateSpace = CoordinateSpace.CSS_VIEWPORT
+    image_width: int = 0
+    image_height: int = 0
+    viewport_width: int = 0
+    viewport_height: int = 0
+    device_scale_factor: float = 1.0
+    scroll_x: float = 0.0
+    scroll_y: float = 0.0
+    zoom_factor: float = 1.0
+    frame_offset_x: float = 0.0
+    frame_offset_y: float = 0.0
+    crop_offset_x: float = 0.0
+    crop_offset_y: float = 0.0
+    window_left: int = 0
+    window_top: int = 0
+    monitor_index: int = 0
+
+
+@dataclass(frozen=True)
+class VisualGroundingRequest:
+    """Runtime-neutral request bound to task/session/page/frame/epoch/safety/privacy provenance."""
+    request_id: str
+    task_id: str = ""
+    intent_revision: int = 1
+    browser_session_id: str = ""
+    tab_id: str = ""
+    page_id: str = ""
+    frame_id: str = ""
+    url: str = ""
+    document_id: str = ""
+    snapshot_epoch: int = 0
+    safety_generation: int = 0
+    observation_id: str = ""
+    capture_generation: int = 0
+    screenshot_monotonic_ts: float = 0.0
+    privacy_classification: str = "unknown"
+    consent_verified: bool = False
+    goal: str = ""
+    milestone: str = ""
+    target_description: str = ""
+    escalation_reason: str = ""
+
+
+@dataclass(frozen=True)
+class VisualCandidateRegion:
+    """Immutable candidate region proposed by a local VLM (untrusted proposal, never authority)."""
+    label: str = ""
+    x: int = 0
+    y: int = 0
+    width: int = 0
+    height: int = 0
+    center_x: int = 0
+    center_y: int = 0
+    coordinate_space: CoordinateSpace = CoordinateSpace.CSS_VIEWPORT
+    ui_state: str = ""
+    visible_text: str = ""
+    evidence: str = ""
+
+
+@dataclass(frozen=True)
+class VisualGroundingProposal:
+    """Untrusted structured visual grounding result with explicit failure & provenance metadata."""
+    status: VisualGroundingStatus
+    request_id: str = ""
+    target_label: str = ""
+    ui_state: str = ""
+    visible_text: str = ""
+    uncertainty_note: str = ""
+    evidence: str = ""
+    candidates: Tuple[VisualCandidateRegion, ...] = ()
+    selected: Optional[VisualCandidateRegion] = None
+    resolved_dom_element_id: str = ""
+    provider_used: str = ""
+    coordinate_space: CoordinateSpace = CoordinateSpace.CSS_VIEWPORT
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    latency_ms: float = 0.0
+    screenshot_bytes_len: int = 0
+    screenshot_id: str = ""
+    safety_generation: int = 0
+    observation_id: str = ""
+    failure_code: str = ""
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class VisualVerificationEvidence:
+    """Immutable visual postcondition verification record comparing visual vs structured state."""
+    status: str  # CONFIRMED, NOT_CONFIRMED, DISAGREEMENT, UNAVAILABLE, PRIVACY_BLOCKED
+    question: str = ""
+    observed_state: str = ""
+    structured_agreed: Optional[bool] = None
+    conflict_reason: str = ""
+    provider_used: str = ""
+    latency_ms: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
 
 
 @dataclass
@@ -320,9 +557,11 @@ class BrowserAction:
     document_id: Optional[str] = None
     tab_id: Optional[str] = None
     browser_session_id: Optional[str] = None
+    safety_generation: Optional[int] = None
+    visual_metadata: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "action": self.action.value if hasattr(self.action, "value") else str(self.action),
             "target": self.target,
             "value": "[REDACTED]" if (self.target and "password" in str(self.target).lower()) else self.value,
@@ -335,7 +574,15 @@ class BrowserAction:
             "document_id": self.document_id,
             "tab_id": self.tab_id,
             "browser_session_id": self.browser_session_id,
+            "safety_generation": self.safety_generation,
         }
+        if isinstance(self.visual_metadata, dict):
+            # Never persist raw screenshot bytes in serialized action dicts
+            out["visual_metadata"] = {
+                k: v for k, v in self.visual_metadata.items()
+                if k not in ("bytes_b64", "png_bytes", "image_b64")
+            }
+        return out
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "BrowserAction":
@@ -345,6 +592,7 @@ class BrowserAction:
         except ValueError:
             raise ValueError(f"Unknown browser action type: '{raw_act}'")
 
+        raw_sg = data.get("safety_generation")
         return cls(
             action=act,
             target=data.get("target"),
@@ -358,6 +606,8 @@ class BrowserAction:
             document_id=data.get("document_id"),
             tab_id=data.get("tab_id"),
             browser_session_id=data.get("browser_session_id"),
+            safety_generation=(int(raw_sg) if raw_sg is not None else None),
+            visual_metadata=(dict(data["visual_metadata"]) if isinstance(data.get("visual_metadata"), dict) else None),
         )
 
 
@@ -427,6 +677,8 @@ class BrowserTaskResult:
     verified: bool = False
     steps_executed: int = 0
     error: Optional[str] = None
+    outcome_class: str = ""
+    safety_passed: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -614,6 +866,7 @@ class BrowserObservation:
     hierarchical_outline: str = ""
     new_element_ids: List[str] = field(default_factory=list)
     timestamp: float = field(default_factory=time.time)
+    safety_generation: Optional[int] = None
     semantic_dom: Optional[SemanticDOM] = None
 
     def get_element_by_id(self, element_id: str) -> Optional[SemanticElement]:
@@ -655,6 +908,7 @@ class BrowserObservation:
             "hierarchical_outline": self.hierarchical_outline,
             "new_element_ids": list(self.new_element_ids),
             "timestamp": self.timestamp,
+            "safety_generation": self.safety_generation,
         }
 
 
@@ -712,6 +966,7 @@ class BrowserDecision:
     arguments: Dict[str, Any] = field(default_factory=dict)
     requires_visual_fallback: bool = False
     visual_target_bbox: Optional[Dict[str, Any]] = None
+    safety_generation: Optional[int] = None
 
     def __post_init__(self) -> None:
         if isinstance(self.parameters.get("actions"), list) or isinstance(getattr(self, "actions", None), list):
@@ -722,6 +977,7 @@ class BrowserDecision:
                 target=self.target_id,
                 value=self.value,
                 observation_id=self.observation_id or None,
+                safety_generation=self.safety_generation,
             )
         elif self.action is not None:
             self.action_type = self.action.action
@@ -731,6 +987,10 @@ class BrowserDecision:
                 self.value = self.action.value
             if not self.observation_id and getattr(self.action, "observation_id", None):
                 self.observation_id = str(self.action.observation_id)
+            if self.safety_generation is None and getattr(self.action, "safety_generation", None) is not None:
+                self.safety_generation = int(self.action.safety_generation)
+            elif self.safety_generation is not None and getattr(self.action, "safety_generation", None) is None:
+                self.action.safety_generation = int(self.safety_generation)
 
     def to_dict(self) -> Dict[str, Any]:
         d = {
@@ -747,6 +1007,7 @@ class BrowserDecision:
             "arguments": self.arguments,
             "requires_visual_fallback": self.requires_visual_fallback,
             "visual_target_bbox": self.visual_target_bbox,
+            "safety_generation": self.safety_generation,
         }
         if self.action:
             d["action"] = self.action.to_dict()
@@ -1085,6 +1346,20 @@ __all__ = [
     "PageInteractionMode",
     "DestinationVerification",
     "FieldLifecycleState",
+    "ActionSafetyClass",
+    "InterruptionCategory",
+    "TaskOutcomeClass",
+    "BrowserFailureCode",
+    "DynamicWidgetState",
+    "ActionExecutionPolicy",
+    "DynamicUIStateSnapshot",
+    "VisualGroundingStatus",
+    "CoordinateSpace",
+    "ScreenshotGeometry",
+    "VisualGroundingRequest",
+    "VisualCandidateRegion",
+    "VisualGroundingProposal",
+    "VisualVerificationEvidence",
     "SemanticElement",
     "BrowserElementRef",
     "SemanticDOM",

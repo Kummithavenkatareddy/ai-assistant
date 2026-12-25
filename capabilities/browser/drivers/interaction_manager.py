@@ -60,9 +60,10 @@ class BrowserInteractionManager:
             time.sleep(0.04)
 
         logger.info(f"[BROWSER][INTERACTION] Pressing key '{key_name}' (VK=0x{vk:02X})")
-        u32.keybd_event(vk, 0, 0, 0)
+        from execution.native_input import tagged_keybd_event
+        tagged_keybd_event(vk, key_up=False)
         time.sleep(0.04)
-        u32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+        tagged_keybd_event(vk, key_up=True)
         time.sleep(0.08)
         return True
 
@@ -89,24 +90,22 @@ class BrowserInteractionManager:
             win32clipboard.SetClipboardText(text, win32con.CF_UNICODETEXT)
             win32clipboard.CloseClipboard()
 
-            import ctypes
-            u32 = ctypes.windll.user32
+            from execution.native_input import tagged_keybd_event
             VK_CONTROL = 0x11
             VK_V = 0x56
-            KEYEVENTF_KEYUP = 0x0002
 
-            u32.keybd_event(VK_CONTROL, 0, 0, 0)
+            tagged_keybd_event(VK_CONTROL, key_up=False)
             time.sleep(0.02)
-            u32.keybd_event(VK_V, 0, 0, 0)
+            tagged_keybd_event(VK_V, key_up=False)
             time.sleep(0.04)
-            u32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
+            tagged_keybd_event(VK_V, key_up=True)
             time.sleep(0.02)
-            u32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+            tagged_keybd_event(VK_CONTROL, key_up=True)
             time.sleep(0.08)
         except Exception as exc:
             logger.debug(f"[BROWSER][INTERACTION] Clipboard paste failed, falling back to keystrokes: {exc}")
-            import pyautogui
-            pyautogui.write(text, interval=0.01)
+            from execution.native_input import dispatch_write_text
+            dispatch_write_text(text, interval=0.01)
 
         if submit:
             self.press_key("enter", hwnd=hwnd)

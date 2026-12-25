@@ -83,22 +83,56 @@ class TestCancellationPropagation:
         assert g_res.is_cancelled is True
 
     def test_orchestrator_cancel_task_detailed_marks_cancelled(self, canonical_setup):
+        import threading
         orchestrator = canonical_setup["orchestrator"]
         store = canonical_setup["store"]
         scheduler = canonical_setup["scheduler"]
 
-        graph = TaskGraph(graph_id="graph_user_cancel")
-        graph.add_task(Task(task_id="task_cancel_me", goal="action", tool_name="system.test"))
-        scheduler.submit_graph(graph)
-
         from contracts.task_state import CanonicalTaskState, TaskStateEnum
+        from contracts.agents.execution import StepExecutionReport, ExecutionOutcome
+
+        started_ev = threading.Event()
+        release_ev = threading.Event()
+
+        def _slow_step(req, **kwargs):
+            started_ev.set()
+            release_ev.wait(timeout=3.0)
+            tok = kwargs.get("cancellation_token")
+            if tok is not None and getattr(tok, "is_cancelled", False):
+                tok.throw_if_cancelled()
+            return StepExecutionReport(
+                task_id=req.task_id,
+                step_id=req.step_id,
+                attempt_id=req.attempt_id,
+                tool_name=req.tool_name,
+                outcome=ExecutionOutcome.FAILED,
+                error_message="Cancelled by user",
+                error_code="CANCELLED",
+            )
+
+        scheduler.execution_agent.execute_step = _slow_step
         store.save_canonical_task(CanonicalTaskState(
             task_id="task_cancel_me",
             session_id="sess_cancel",
             goal="action",
             status=TaskStateEnum.RUNNING.value,
         ))
-        res = orchestrator.cancel_task_detailed("task_cancel_me", session_id="sess_cancel", reason="User stopped task")
+        graph = TaskGraph(graph_id="graph_user_cancel", session_id="sess_cancel")
+        graph.add_task(Task(
+            task_id="task_cancel_me",
+            parent_task_id="task_cancel_me",
+            session_id="sess_cancel",
+            step_id="step_1",
+            goal="action",
+            tool_name="system.slow",
+            input_context={"plan_id": "plan_cancel_1", "plan_version": 1},
+        ))
+        scheduler.submit_graph(graph)
+        started_ev.wait(timeout=1.5)
+        try:
+            res = orchestrator.cancel_task_detailed("task_cancel_me", session_id="sess_cancel", reason="User stopped task")
+        finally:
+            release_ev.set()
         ev = scheduler._graph_events.get("graph_user_cancel")
         if ev:
             ev.wait(timeout=2.0)

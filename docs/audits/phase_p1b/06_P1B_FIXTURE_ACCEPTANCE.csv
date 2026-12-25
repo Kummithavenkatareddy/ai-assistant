@@ -1,0 +1,31 @@
+scenario_id,category,passed,latency_ms,detail
+D01_SAFE_COOKIE_BANNER,interruption,True,51.44,"optin_cat=consequential,rej_cat=safe_to_dismiss"
+D02_DEBOUNCED_ASYNC_PORTAL,autocomplete,True,543.34,rsn=options_visible
+D03_TYPING_ALONE_NEVER_SUBMITS,autocomplete,True,0.31,reason=PREREQUISITES_UNSATISFIED
+D04_AUTOCOMPLETE_EMPTY_UNAVAILABLE,autocomplete,True,507.63,state=UNAVAILABLE_OR_ERROR
+D05_EQUIVALENT_CITY_SELECTION,autocomplete,True,0.3,picked=obs_eq_e1
+D06_AMBIGUOUS_OPTION_CLARIFICATION,autocomplete,True,0.12,action=BrowserActionType.REQUEST_USER
+D07_AUTOCOMPLETE_INJECTION_NEUTRALIZED,security,True,285.77,delimiter neutralized
+D08_READONLY_TRIGGER_NESTED_SEARCH,autocomplete,True,198.91,nested_input=True
+D09_CALENDAR_MONTH_NAV_FIRST,calendar,True,209.17,header=January 2027
+D10_CALENDAR_WRONG_MONTH_BLOCKED,calendar,True,117.09,reason=CALENDAR_MONTH_MISMATCH
+D11_CALENDAR_DISABLED_DAY_REJECTED,calendar,True,145.39,reason=DATE_UNAVAILABLE
+D12_CHECKIN_CHECKOUT_ORDER_GUARD,calendar,True,0.02,Requested checkout date '2027-01-10' precedes check-in '2027-01-15'
+D13_CALENDAR_DAY_COMMIT_VERIFIED,calendar,True,263.39,dateReadonly=2027-01-15
+D14_SPA_SPINNER_AND_HISTORY_API_RESULTS,async_spa,True,368.8,"url_ok=True, rsn=loading_settled"
+D15_INLINE_FORM_VALIDATION_DETECTED,async_spa,True,79.39,"inlineErr=Please select valid origin, destination and date."
+D16_CAPTCHA_FAIL_CLOSED,interruption,True,48.6,cat=captcha_required
+D17_SESSION_EXPIRED_AUTH_REQUIRED,interruption,True,44.88,cat=auth_required
+D18_CONSEQUENTIAL_MODAL_NEVER_AUTO_DISMISSED,interruption,True,52.34,cat=consequential
+D19_UNRECOGNIZED_MODAL_NO_BLIND_ESCAPE,interruption,True,0.41,strategy=REOBSERVE_AND_REPLAN
+D20_SAFETY_ESTOP_MID_WAIT_AND_EPOCH_INTACT,safety,True,0.35,rsn=SAFETY_BLOCKED:d20_test: estop_mid_wait
+D21_DUPLICATE_RISK_CLASSIFICATION,safety,True,56.02,safety_class=duplicate_risk
+D22_DUPLICATE_RISK_NO_BLIND_RETRY,recovery,True,77.68,"calls=1, uncertain=1"
+D23_FAILURE_TAXONOMY_NORMALIZED,recovery,True,0.03,"codes=['CAPTCHA_REQUIRED', 'DATE_UNAVAILABLE', 'SESSION_EXPIRED', 'STALE_SNAPSHOT', 'TAB_CHANGED']"
+D24_FEATURE_FLAG_ROLLBACK,governance,True,0.06,"off=True, on=True"
+D25_WAIT_TARGET_OBSERVATION_ID_VALID,grounding,True,0.08,valid=True
+D26_UPSTREAM_CHANGE_INVALIDATES_SLOT,state_tracker,True,0.16,lc=INVALIDATED
+D27_PROMPT_TOKEN_OPTIMIZATION,performance,True,0.38,len=2405
+D28_H3_REQUEST_USER_SURFACING,safety,True,0.18,"top={'id': 'obs_h', 'action': 'request_user', 'role': 'page', 'label': 'Clarify ambiguous destructive target', 'why': 'multiple matching destructive actions exi"
+D29_E2E_TASK_MANAGER_WIKI_DISAMBIG,end_to_end,True,107.01,"verified=True, url=http://127.0.0.1:50162/mercury_chem_e2e.html, steps=1"
+D30_E2E_TASK_MANAGER_TRAVEL_CALENDAR,end_to_end,True,678.51,"verified=True, cal_mo=January 2027, steps=9"

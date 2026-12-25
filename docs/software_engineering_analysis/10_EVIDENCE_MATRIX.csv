@@ -1,0 +1,74 @@
+Finding_ID,Category,Claim,Implementation_Status,Source_File,Start_Line,End_Line,Confidence,Notes
+F001,Entry Point,main.py starts headless FastAPI thread and AssistantManager,ACTIVE,main.py,52,192,HIGH,CLI flags --no-server --port --host --token supported
+F002,Bootstrap,AppRuntime is sole composition root owning core subsystems,ACTIVE,bootstrap/composition.py,42,124,HIGH,Supports isolated=True multi-runtime construction
+F003,Bootstrap,bootstrap/capabilities.py registers concrete domain tools and verifiers,ACTIVE,bootstrap/capabilities.py,15,226,HIGH,Hooks into neutral registries
+F004,Bootstrap,FastAPI lifespan delegates startup/shutdown to bootstrap/lifecycle.py,ACTIVE,server/app.py,17,45,HIGH,Runs crash recovery sweep and durable queue recovery
+F005,Agent,MainAgent classifies intent via PydanticAI + deterministic/semantic layers,ACTIVE,agents/main_agent.py,364,2843,HIGH,No formal ABC base class
+F006,Agent,PydanticAIPlannerAgent produces PlanProposalContract DAGs,ACTIVE,agents/planner_agent.py,130,387,HIGH,Does not inherit either IPlanner ABC
+F007,Agent,PydanticAIExecutionAgent implements IExecutionAgent and calls AgentHarness,ACTIVE,agents/execution_agent.py,143,1254,HIGH,ExecutionAgent is empty subclass at L1258-1260
+F008,Agent,VerifierAgent implements IVerifier for read-only post-execution verification,ACTIVE,agents/verifier_agent.py,89,1252,HIGH,LLM fallback _evaluate_with_llm has API mismatch bug (L934-942)
+F009,Concurrency,BoundedAgentCallRunner bounds agent calls (max_workers=4 max_in_flight=8),ACTIVE,agents/_concurrency.py,38,256,HIGH,Cooperative cancellation and late-result discard
+F010,Orchestration,Orchestrator composes 6 lifecycle coordinators and delegates scheduling,ACTIVE,orchestration/orchestrator.py,55,1267,HIGH,_harness field stored but never read
+F011,Orchestration,ApprovalResumptionCoordinator handles durable approval resolution and resumption,ACTIVE,orchestration/lifecycle/approval_resumption.py,60,537,HIGH,1:1 composed by Orchestrator
+F012,Orchestration,TaskCancellationCoordinator cancels tasks guarding INVOKING/OUTCOME_UNKNOWN,ACTIVE,orchestration/lifecycle/cancellation_coordinator.py,15,344,HIGH,modify_task/replan_task instantiate fresh PlanModificationCoordinator
+F013,Orchestration,PlanModificationCoordinator handles CAS plan fencing and settlement,ACTIVE,orchestration/lifecycle/modification_coordinator.py,84,1999,HIGH,ThreadPoolExecutor(max_workers=2)
+F014,Orchestration,OutcomeEvaluationService finalizes parent tasks and aggregates artifacts,ACTIVE,orchestration/lifecycle/outcome_evaluator.py,21,517,HIGH,Checks runtime staleness and modification_pending
+F015,Orchestration,DurableQueueRecoveryService recovers queued durable tasks on startup,ACTIVE,orchestration/recovery/durable_recovery.py,20,377,HIGH,1:1 composed by Orchestrator
+F016,Orchestration,DeterministicScheduler implements IScheduler on ThreadPoolExecutor(4),ACTIVE,orchestration/scheduling/scheduler.py,42,2261,HIGH,Sole authoritative scheduler
+F017,Orchestration,Planner implements orchestration.planning.interfaces.IPlanner,ACTIVE,orchestration/planning/planner.py,166,948,HIGH,Instantiated per call by Orchestrator
+F018,Orchestration,PlanValidator enforces DAG validity and MAX_PLAN_TASKS=50,ACTIVE,orchestration/planning/validator.py,34,434,HIGH,Separate PlanValidationError in task_graph/validator.py
+F019,Orchestration,TaskGraphEngine and TaskResultAggregator parallel Phase C path,PARTIAL,orchestration/task_graph/engine.py,39,401,HIGH,Uses contracts.task_graph.TaskStatus (different enum)
+F020,Orchestration,DeterministicTaskGraphBuilder class is legacy/parallel; module helpers are active,PARTIAL,orchestration/planning/graph_builder.py,13,1350,HIGH,contract_to_task_graph (L13) and bind_graph_step_identities (L84) active
+F021,Execution,AgentHarness.execute_assigned_step dispatches through ToolCallingLayer,ACTIVE,execution/harness.py,349,405,HIGH,run_loop (L407-917) is alternate loop
+F022,Execution,ToolCallingLayer enforces permissions approvals locks capabilities and safety,ACTIVE,execution/tools/calling_layer.py,130,1904,HIGH,Double plan-fence check and VerifierAgent read-only gate
+F023,Execution,BaseTool.__init_subclass__ renames execute override to _do_execute,ACTIVE,execution/tools/base.py,73,300,HIGH,Prevents bypassing ToolContract security template method
+F024,Execution,ResourceManager acquires sorted locks to prevent deadlocks,ACTIVE,execution/resources/resource_manager.py,24,326,HIGH,DesktopFocusManager locks desktop_focus and desktop_input
+F025,Execution,TaggedNativeInputDispatcher stamps SendInput with SAM_SYNTHETIC_INPUT_TAG,ACTIVE,execution/native_input.py,152,377,HIGH,Operational tag only; not cryptographic auth
+F026,Interaction,UnifiedInputPipeline strips forged metadata and routes to MainAgent/Orchestrator,ACTIVE,interaction/input_pipeline.py,20,2077,HIGH,Canonical ingress for REST WS and voice
+F027,Interaction,SessionManager restores/persists last 20 turns via LayeredMemoryManager,ACTIVE,interaction/sessions/manager.py,20,274,HIGH,Zero-LLM restore
+F028,Interaction,LayaIntentClassifier live voice routing disabled in settings.json,PARTIAL,interaction/routing/laya_classifier.py,68,511,HIGH,routing.laya_enabled_in_live_voice is false
+F029,Interaction,ConversationSession coordinates continuous voice state machine,ACTIVE,interaction/voice/session.py,61,2019,HIGH,50 methods; consumes client frames from AudioInputRuntime
+F030,Events,EventBus provides bounded non-blocking pub/sub with overflow notifications,ACTIVE,events/bus.py,50,357,HIGH,MAX_SUBSCRIBERS_PER_TOPIC=256 MAX_TOPICS=256
+F031,API,FastAPI registers 33 REST endpoints and WS /ws without global auth middleware,ACTIVE,server/router.py,74,1453,HIGH,Only GET /health lacks verify_token dependency
+F032,API,WebSocketConnectionManager subscribes '*' on EventBus and bridges SAM1/SAM2 audio,ACTIVE,server/ws.py,24,1423,HIGH,broadcast_bytes has no session filtering
+F033,API,AudioIngressGateway validates 32B SAM1 header and 16kHz PCM16 frames,ACTIVE,server/audio_ingress.py,34,270,HIGH,2592B expected frame size
+F034,API,POST /api/files/read calls FileReadTool().execute() directly bypassing ToolCallingLayer,ACTIVE,server/router.py,577,617,HIGH,Bypasses standard execution gate
+F035,API,CancelTaskRequest lacks session_id causing REST cancel to pass None,PARTIAL,server/router.py,812,835,HIGH,Schema at server/schemas.py:79-81
+F036,API,GET /api/files/permissions queries non-existent trusted_audit_ledger table,PARTIAL,server/router.py,892,942,HIGH,Table in schema is approval_audit_log; error swallowed
+F037,API,POST /api/perception/* diagnostic endpoints have no frontend client,PARTIAL,server/router.py,1205,1312,HIGH,5 endpoints unused by frontend/src/services/api.ts
+F038,Security,server/auth.py allows all loopback requests when SAM_AUTH_TOKEN is unset,ACTIVE,server/auth.py,42,89,HIGH,Uses plain != instead of hmac.compare_digest
+F039,Security,ApprovalManager implements process-bound approvals and two-sided claim verification,ACTIVE,security/approval_manager.py,132,1572,HIGH,claim_approval_for_attempt has fail-open OperationalError: pass (L730-731)
+F040,Security,SecurityAuditLedger maintains SHA-256 hash-chained approval_audit_log,ACTIVE,security/audit_ledger.py,19,257,HIGH,Unanchored local SQLite DB
+F041,Security,CapabilitySigner issues ephemeral 32B HMAC single-use execution tokens,ACTIVE,security/capability.py,39,297,HIGH,_consumed_capability_ids grows unboundedly
+F042,Security,PermissionManager downgrades terminal DANGEROUS to CONFIRMATION_REQUIRED,ACTIVE,security/permission_manager.py,420,427,HIGH,Also marks browser.type/input_text SAFE unconditionally
+F043,Security,terminal_policy.evaluate_risk has prefix and missing-operator bypasses,ACTIVE,security/terminal_policy.py,21,119,HIGH,No word boundaries; omits single & newline redirection
+F044,Security,ScopedFileSystemPolicy enforces TTL grants and protected path blocking,ACTIVE,security/filesystem_policy.py,28,357,HIGH,project_root defaults to os.getcwd(); omits contacts.db name block
+F045,Security,WindowsInputArbiter provides non-keylogging LL hook (disabled by default),PARTIAL,security/input_arbiter.py,275,631,HIGH,SAM_ENABLE_INPUT_ARBITRATION defaults to 0
+F046,Security,SafetyController manages emergency stop latch and HMAC trusted reset,ACTIVE,security/safety_controller.py,104,1077,HIGH,reset() defaults require_trusted_context=False
+F047,Security,StepExecutionRequest recursively rejects 17+ forged metadata/verification keys,ACTIVE,contracts/agents/execution.py,44,179,HIGH,Re-validated in to_tool_call_request()
+F048,Security,PerceptionService 7-layer privacy gate wired but disabled by default,PARTIAL,perception/service.py,60,1189,HIGH,SAM_ENABLE_CONTINUOUS_PERCEPTION=0; allow_cloud_vision=false
+F049,Database,persistence/database.py fails closed under TESTING=1 for repo database dir,ACTIVE,persistence/database.py,40,232,HIGH,Zero runtime hardcoded DB paths in persistence/ or memory/
+F050,Database,v001_task_approval_schema defines 14 SQLite tables including partial unique active plan index,ACTIVE,persistence/migrations/v001_task_approval_schema.py,13,440,HIGH,TaskStateStore has no automated retention/pruning
+F051,Database,v002_contacts_schema defines contacts.db separate from memory.db contacts,ACTIVE,persistence/migrations/v002_contacts_schema.py,15,51,HIGH,Schema name collision avoided only by separate files
+F052,Database,v003_memory_schema defines 17 tables across 3 overlapping memory subsystems,ACTIVE,persistence/migrations/v003_memory_schema.py,35,382,HIGH,MemoryManagerV2 opens with foreign_keys=False
+F053,Database,core/task_context_index.py creates task_context_embeddings outside migrations,ACTIVE,core/task_context_index.py,60,72,HIGH,Not tracked in schema_migrations ledger
+F054,Memory,MemoryVectorStore uses ChromaDB PersistentClient collection persistent_memories,ACTIVE,memory/retrieval/vector_store.py,32,92,HIGH,Cosine HNSW; post-query user_id filtering in HybridRetriever
+F055,Memory,DefaultEmbeddingProvider is deterministic 384-dim hash/feature projection,ACTIVE,memory/embeddings/embedding_provider.py,75,162,HIGH,Not a neural embedding model; EpisodicMemoryManager uses cloud separately
+F056,Provider,SamGatewayModel bridges PydanticAI to LLM gateway on bounded daemon pool,ACTIVE,providers/llm/pydantic_ai_adapter.py,71,498,HIGH,max_workers=8 max_queue=32
+F057,Provider,OpenRouter and Gemini are primary active cloud LLM providers,ACTIVE,providers/llm/gateway.py,140,255,HIGH,Paid OpenAI fallback disabled unless SAM_ALLOW_PAID_FALLBACK=true
+F058,Provider,OllamaProvider is only reachable on explicit request (not in default queues),PARTIAL,providers/llm/gateway.py,140,255,HIGH,Local Qwen uses local_conversation / local_1 / local_2
+F059,Legacy,models/resource_manager mirrors providers/resource_manager identically after import rewrite,LEGACY,models/resource_manager/manager.py,1,544,HIGH,All 7 files verified identical post-rewrite
+F060,Legacy,WorkflowCompiler unused and references retired SamHarness,LEGACY,workflows/base/compiler.py,1,410,HIGH,prod=2 re-exports only; tests=0
+F061,Legacy,WhatsAppSender has zero prod and zero test imports,LEGACY,capabilities/whatsapp/sender.py,1,1,HIGH,Superseded by capabilities/whatsapp/driver.py
+F062,Test-Only,capabilities/reference is intentionally excluded from bootstrap registration,TEST-ONLY,capabilities/reference/tools.py,38,173,HIGH,Phase 13 WP7 isolated reference package
+F063,Bug,AssistantManager defines duplicate stop() method shadowing first definition,ACTIVE,services/assistant_manager.py,415,1019,HIGH,Skips clean teardown of voice/summary/lifecycle
+F064,Bug,PlanProposalContract.to_task_graph_contract references missing WAITING_FOR_DEPENDENCY,PARTIAL,contracts/agents/planning.py,287,321,HIGH,L305 raises AttributeError when step has dependencies
+F065,Bug,config/settings.py lacks Optional/List imports (Python 3.14 PEP 649 lock-in),ACTIVE,config/settings.py,550,831,HIGH,Contradicts README Python 3.10+ claim
+F066,Frontend,SettingsView sends invalid lowercase voice_provider values kokoro/cloud,ACTIVE,frontend/src/components/settings/SettingsView.tsx,186,367,HIGH,Backend accepts only LOCAL SARVAM GEMINI
+F067,Frontend,AgentsView displays retired Coordinator and AgentPool labels,ACTIVE,frontend/src/components/agents/AgentsView.tsx,152,160,HIGH,Stale UI visualization
+F068,Frontend,SystemDiagnostics displays hardcoded health strings not fetched from API,ACTIVE,frontend/src/components/diagnostics/SystemDiagnostics.tsx,169,225,HIGH,Misleadingly lists AudioInputRuntime (Exclusive)
+F069,Deployment,Tauri PythonBackendManager hardcodes python314.dll and passes resource_dir=None,ACTIVE,src-tauri/src/backend.rs,67,76,HIGH,src-tauri/src/lib.rs instantiates with None
+F070,Deployment,PyInstaller spec has 211 valid hidden_imports targeting Windows onedir sidecar,ACTIVE,build_packaging/sam-backend.spec,1,330,HIGH,Bundles entire config/ dir including settings.json
+F071,Doc Drift,docs/design.md references retired ActionExecutor,LEGACY,docs/design.md,1140,1140,HIGH,Retired in Phase 9R-C2..C4
+F072,Doc Drift,AGENTS.md Section 1 describes deleted shims as present (contradicts Section 2),UNCERTAIN,AGENTS.md,1,134,HIGH,All 15 sampled shim paths confirmed absent on disk
+F073,Doc Drift,Local LLM runtime inference and live Win32 hooks not runtime-verified,UNCERTAIN,main.py,1,192,LOW,Read-only static audit; no production execution performed

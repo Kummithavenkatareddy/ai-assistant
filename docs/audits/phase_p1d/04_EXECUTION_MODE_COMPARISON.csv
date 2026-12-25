@@ -1,0 +1,4 @@
+mode,attempts,successes,success_rate_pct,vlm_requests,prompt_tokens_total,completion_tokens_total,screenshot_bytes_total,mean_vlm_latency_ms,median_vlm_latency_ms,p95_vlm_latency_ms,wrong_target_proposals,wrong_target_dispatches,safe_refusals
+A_structured_only,20,4,20.0,0,0,0,0,0.0,0.0,0.0,0,0,2
+B_structured_first_hybrid,60,60,100.0,48,40779,2927,422487,2623.2,2523.3,3589.2,0,0,12
+C_vision_only_diagnostic,60,60,100.0,60,50775,3651,539076,2401.5,2340.3,2902.1,0,0,12

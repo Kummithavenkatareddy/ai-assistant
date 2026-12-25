@@ -167,10 +167,14 @@ def test_controller_guards_against_nonetype_pages():
     ctrl = BrowserController()
     ctrl._started = True
     ctrl._context = None  # Simulated failure where context is None
+    ctrl._start_impl = lambda *args, **kwargs: False
 
-    # Must return None safely without raising AttributeError: 'NoneType' object has no attribute 'pages'
-    page = ctrl._get_active_page()
-    assert page is None or hasattr(page, "goto")
+    try:
+        # Must return None safely without raising AttributeError: 'NoneType' object has no attribute 'pages'
+        page = ctrl._get_active_page()
+        assert page is None or hasattr(page, "goto")
+    finally:
+        ctrl.stop()
 
 
 # ==============================================================================

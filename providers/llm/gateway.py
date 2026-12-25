@@ -97,6 +97,10 @@ def classify_provider_error(exc: Exception) -> Tuple[str, int]:
                 http_status = code
                 break
 
+    if http_status == 400 or "unsupported" in err_str or "context length" in err_str or "maximum context" in err_str:
+        if "context" in err_str or "token" in err_str:
+            return "CONTEXT_LENGTH_EXCEEDED", http_status or 400
+        return "BAD_REQUEST", http_status or 400
     if http_status == 401 or "unauthorized" in err_str or "invalid api key" in err_str or "permission_denied" in err_str:
         return "AUTH_FAILURE", 401
     if http_status == 403 or "forbidden" in err_str:
@@ -139,14 +143,33 @@ def _get_fallback_queue(
     policy: Optional[Union[RoutingPolicy, str]] = None,
 ) -> List[str]:
     """
-    Constructs provider fallback queue according to routing policy & global LLM mode.
-    Policies:
-      - CLOUD (default): ['openrouter', 'gemini', 'xai', 'openai']. Strictly NO local models.
-      - LOCAL_FIRST: local Qwen first, then cloud providers.
-      - CLOUD_FIRST: cloud providers first, local only as explicit fallback.
+    Constructs provider fallback queue according to routing policy, model profile, & global LLM mode.
+    Enforces:
+      - CLOUD mode / CLOUD_ONLY: no local providers unless requested explicitly under non-CLOUD mode.
+      - STRICT_OFFLINE / allow_cloud_fallback=False: local endpoints only (never cloud).
+      - Paid fallback (OpenAI) disabled by default unless SAM_ALLOW_PAID_FALLBACK / settings enabled.
     """
-    from config.settings import get_llm_mode
+    from config.settings import (
+        get_explicit_env_llm_mode,
+        get_explicit_env_model_profile,
+        get_llm_mode,
+        get_model_profile,
+        get_reasoning_fallback_order,
+        get_vision_fallback_order,
+        is_cloud_inference_allowed,
+        is_paid_fallback_enabled,
+    )
     llm_mode = get_llm_mode()  # "CLOUD", "LOCAL_FIRST", or "CLOUD_FIRST"
+    profile = get_model_profile()
+    env_profile = get_explicit_env_model_profile()
+    env_llm_mode = get_explicit_env_llm_mode()
+    cloud_allowed = is_cloud_inference_allowed()
+    paid_allowed = is_paid_fallback_enabled()
+    force_exclude_local = (
+        profile == "CLOUD_ONLY"
+        or (llm_mode == "CLOUD" and profile in ("LEGACY", "CLOUD_ONLY"))
+        or (env_llm_mode == "CLOUD" and not env_profile)
+    )
 
     if isinstance(policy, str):
         try:
@@ -156,49 +179,70 @@ def _get_fallback_queue(
 
     req = requested_provider.lower().strip() if requested_provider else None
 
-    # Base ordering based on global mode policy
+    # Base ordering based on explicit model profile first, then legacy global mode policy
     if policy == RoutingPolicy.CONVERSATIONAL:
-        base_order = ["local_conversation", "gemini", "openrouter"]
-    elif llm_mode == "CLOUD":
-        # Strictly NO local model in CLOUD mode for chat, vision, or embedding
-        base_order = ["openrouter", "gemini", "xai", "openai"]
+        base_order = ["local_conversation", "gemini", "openrouter"] if cloud_allowed else ["local_conversation", "local_1"]
+    elif profile in ("SEPARATE_LOCAL", "UNIFIED_MULTIMODAL", "LOCAL_REASONING_CLOUD_VISION", "STRICT_OFFLINE"):
         if policy == RoutingPolicy.LOCAL_VISION_AGENT:
-            # In CLOUD mode, vision must prioritize cloud vision models (Gemini -> OpenRouter -> xAI)
-            base_order = ["gemini", "openrouter", "xai", "openai"]
+            base_order = list(get_vision_fallback_order())
         elif policy == RoutingPolicy.EMBEDDING:
-            base_order = ["gemini", "openai", "openrouter"]
+            base_order = ["gemini", "openrouter"] if cloud_allowed else []
+        else:
+            base_order = list(get_reasoning_fallback_order())
+    elif profile == "CLOUD_ONLY" or llm_mode == "CLOUD":
+        # Strictly NO local model in CLOUD mode for chat, vision, or embedding
+        base_order = ["openrouter", "gemini", "xai"]
+        if policy == RoutingPolicy.LOCAL_VISION_AGENT:
+            base_order = ["gemini", "openrouter", "xai"]
+        elif policy == RoutingPolicy.EMBEDDING:
+            base_order = ["gemini", "openrouter"]
+        if paid_allowed and "openai" not in base_order:
+            base_order.append("openai")
     elif llm_mode == "LOCAL_FIRST":
         if policy == RoutingPolicy.LOCAL_VISION_AGENT:
-            base_order = ["local_1", "local_2", "gemini", "openrouter", "xai"]
+            base_order = ["local_2", "local_1", "gemini", "openrouter", "xai"]
         elif policy == RoutingPolicy.EMBEDDING:
-            base_order = ["gemini", "openai", "openrouter"]
+            base_order = ["gemini", "openrouter"]
         else:
-            base_order = ["local_1", "local_2", "openrouter", "gemini", "xai", "openai"]
+            base_order = ["local_1", "local_2", "openrouter", "gemini", "xai"]
+        if paid_allowed and "openai" not in base_order:
+            base_order.append("openai")
     else:  # CLOUD_FIRST
         if policy == RoutingPolicy.LOCAL_VISION_AGENT:
-            base_order = ["gemini", "openrouter", "xai", "local_1", "local_2"]
+            base_order = ["gemini", "openrouter", "xai", "local_2", "local_1"]
         elif policy == RoutingPolicy.EMBEDDING:
-            base_order = ["gemini", "openai", "openrouter"]
+            base_order = ["gemini", "openrouter"]
         else:
-            base_order = ["openrouter", "gemini", "xai", "openai", "local_1", "local_2"]
+            base_order = ["openrouter", "gemini", "xai", "local_1", "local_2"]
+        if paid_allowed and "openai" not in base_order:
+            base_order.append("openai")
+
+    local_set = ("local", "local_1", "local_2", "local_conversation", "offline", "ollama")
 
     # Reorder if requested_provider is provided
     if req:
         if req in ("grok", "xai"):
             req = "xai"
-        if req in base_order:
-            base_order.remove(req)
-            base_order.insert(0, req)
-        elif not (llm_mode == "CLOUD" and req in ("local", "local_1", "local_2", "ollama")):
-            base_order.insert(0, req)
+        if req == "openai" and not paid_allowed:
+            req = None
+        elif not cloud_allowed and req not in local_set:
+            req = None
+        if req:
+            if req in base_order:
+                base_order.remove(req)
+                base_order.insert(0, req)
+            elif not (force_exclude_local and req in local_set):
+                base_order.insert(0, req)
 
-    # Filter according to API key presence & mode
+    # Filter according to API key presence, cloud permission, paid gate & mode
     candidate_queue: List[str] = []
     for p in base_order:
+        if not cloud_allowed and p not in local_set:
+            continue
         if p == "local_conversation":
             candidate_queue.append(p)
             continue
-        if llm_mode == "CLOUD" and p in ("local", "local_1", "local_2", "offline", "ollama"):
+        if (force_exclude_local and profile != "STRICT_OFFLINE") and p in ("local", "local_1", "local_2", "offline", "ollama"):
             continue
         if p == "openrouter" and not os.getenv("OPENROUTER_API_KEY"):
             continue
@@ -206,9 +250,10 @@ def _get_fallback_queue(
             continue
         if p in ("xai", "grok") and not os.getenv("XAI_API_KEY"):
             continue
-        if p == "openai" and not os.getenv("OPENAI_API_KEY"):
+        if p == "openai" and (not paid_allowed or not os.getenv("OPENAI_API_KEY")):
             continue
-        candidate_queue.append(p)
+        if p not in candidate_queue:
+            candidate_queue.append(p)
 
     # Filter out cooled-down providers
     available_queue = [p for p in candidate_queue if is_provider_available(p)]
@@ -216,6 +261,8 @@ def _get_fallback_queue(
         return available_queue
 
     # If all candidates are in cooldown, return candidate_queue to attempt rather than failing outright
+    if not cloud_allowed:
+        return candidate_queue or (["local_2", "local_1"] if policy == RoutingPolicy.LOCAL_VISION_AGENT else ["local_1"])
     return candidate_queue or (["gemini"] if llm_mode == "CLOUD" else (["local_conversation"] if policy == RoutingPolicy.CONVERSATIONAL else ["local_1"]))
 
 
@@ -576,7 +623,49 @@ def generate_vision(
             "reason": "blocked_during_startup_restore"
         }
 
+    cancellation_token = kwargs.get("cancellation_token")
+    if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+        return {
+            "text": "",
+            "content": "",
+            "status": "cancelled",
+            "reason": cancellation_token.cancellation_reason or "cancellation_requested",
+            "cancelled": True,
+        }
+
+    image_sensitivity = str(kwargs.pop("image_sensitivity", meta.get("image_sensitivity", "")) or "").strip().lower()
+    sensitivity_unknown_or_restricted = image_sensitivity in ("unknown", "confidential", "private", "restricted", "secret")
+    privacy_sensitive = bool(kwargs.pop("privacy_sensitive", False)) or sensitivity_unknown_or_restricted
+    allow_cloud_fallback = bool(kwargs.pop("allow_cloud_fallback", True))
+    has_secret_payload = _contains_secret_or_credential(prompt)
+    has_sensitive_payload = has_secret_payload or _is_private_or_secret_payload(prompt)
+    mixed_priv_meta = bool(meta.get("privacy_sensitive") or meta.get("mixed_provenance_private"))
+    if has_secret_payload or privacy_sensitive or (has_sensitive_payload and (is_bg or mixed_priv_meta)):
+        privacy_sensitive = True
+        allow_cloud_fallback = False
+
+    if privacy_sensitive or not allow_cloud_fallback:
+        local_vision_providers = ("local_2", "local_1", "local", "ollama")
+        fallback_queue = [p for p in fallback_queue if p in local_vision_providers]
+        if not fallback_queue:
+            logger.warning(f"[AI_GATEWAY] Blocked cloud vision egress due to privacy/offline policy (request_id={latency_request_id}).")
+            return {
+                "text": "",
+                "content": "",
+                "status": "blocked",
+                "reason": "privacy_policy_cloud_blocked",
+                "success": False,
+            }
+
     for i, p_name in enumerate(fallback_queue):
+        if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+            return {
+                "text": "",
+                "content": "",
+                "status": "cancelled",
+                "reason": cancellation_token.cancellation_reason or "cancellation_requested",
+                "cancelled": True,
+            }
         t_attempt_start = time.time()
         target_model = model or "default"
         logger.info(f"[AI_GATEWAY] PROVIDER_ATTEMPT provider={p_name.upper()} model={target_model}")
@@ -588,6 +677,15 @@ def generate_vision(
                 model=model,
                 **kwargs
             )
+            if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+                logger.info(f"[AI_GATEWAY] Discarding vision response after cancellation on {p_name}")
+                return {
+                    "text": "",
+                    "content": "",
+                    "status": "cancelled",
+                    "reason": cancellation_token.cancellation_reason or "cancellation_requested",
+                    "cancelled": True,
+                }
             latency = time.time() - start_time
             latency_ms = (time.time() - t_attempt_start) * 1000.0
             usage = res.get("usage", {})
@@ -712,10 +810,15 @@ def health_check() -> Dict[str, bool]:
     In CLOUD mode, skips local model probe entirely (never queries 127.0.0.1:8000).
     """
     results = {}
-    from config.settings import get_llm_mode
+    from config.settings import get_llm_mode, get_model_profile
     llm_mode = get_llm_mode()
+    profile = get_model_profile()
+    skip_local_probe = (
+        profile == "CLOUD_ONLY"
+        or (llm_mode == "CLOUD" and profile in ("LEGACY", "CLOUD_ONLY"))
+    )
 
-    if llm_mode != "CLOUD":
+    if not skip_local_probe:
         try:
             p_local = get_provider("local")
             is_healthy = bool(p_local.health())

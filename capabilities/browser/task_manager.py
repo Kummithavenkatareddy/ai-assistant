@@ -192,6 +192,12 @@ class BrowserTaskManager:
             self._active_observation_owner_task_id = None
             if ctx is not None and (not task_id or ctx.task_id == task_id):
                 ctx.last_observation = None
+            try:
+                from capabilities.browser.drivers.playwright_aria_adapter import get_aria_snapshot_registry
+                sess_inv = str(getattr(ctx, "browser_session_id", "") or "") if ctx is not None else ""
+                get_aria_snapshot_registry().invalidate_page(browser_session_id=sess_inv, reason=reason)
+            except Exception:
+                pass
             logger.debug(f"[BROWSER_OBS] Invalidated active observation (task_id={task_id or 'any'}, reason={reason})")
 
     def set_active_observation(
@@ -562,6 +568,12 @@ class BrowserTaskManager:
             obs.browser_session_id = context.browser_session_id
         if not getattr(obs, "tab_id", "") and getattr(context, "active_tab_id", ""):
             obs.tab_id = context.active_tab_id
+        try:
+            from security.safety_controller import get_safety_controller
+            if getattr(obs, "safety_generation", None) is None:
+                obs.safety_generation = int(get_safety_controller().safety_generation)
+        except ImportError:
+            pass
         context.last_observation_summary = redact_browser_text(obs.visible_text_summary[:200])
         self.set_active_observation(obs, context=context)
         return obs
@@ -1293,6 +1305,8 @@ class BrowserTaskManager:
             data=res_data,
             verified=True,
             steps_executed=step,
+            outcome_class="goal_fulfilled",
+            safety_passed=True,
         )
 
     def _observe_current_page(
@@ -2188,7 +2202,35 @@ class BrowserTaskManager:
             context.attempt_count = step
             context.budgets["actions_used"] = int(context.budgets.get("actions_used", 0)) + 1
 
-            # 1. Cancellation & Plan Supersession checks before observe/decide/act
+            # 1. Cancellation, Safety Stop/Takeover & Plan Supersession checks before observe/decide/act
+            try:
+                from security.safety_controller import get_safety_controller
+                _sc_loop = get_safety_controller()
+                _sc_auth = _sc_loop.authorize_dispatch(
+                    task_id=context.task_id,
+                    is_foreground_gui=True,
+                )
+                if not _sc_auth.allowed:
+                    if _sc_auth.is_emergency_stop:
+                        context.transition_to(BrowserTaskStateEnum.CANCELLED, reason=_sc_auth.reason or "Emergency stop latched")
+                        self.state_store.save_browser_task_context(context)
+                        return BrowserTaskResult(
+                            summary="Browser task cancelled by emergency stop",
+                            error=_sc_auth.error_code or "EMERGENCY_STOP_BLOCKED",
+                            verified=False,
+                            steps_executed=step,
+                        )
+                    context.transition_to(BrowserTaskStateEnum.WAITING_FOR_USER, reason=_sc_auth.reason or "User takeover detected")
+                    self.state_store.save_browser_task_context(context)
+                    return BrowserTaskResult(
+                        summary="Browser task yielded to user takeover",
+                        error=_sc_auth.error_code or "USER_TAKEOVER_ACTIVE",
+                        data={"waiting_for_user": True, "takeover": True, "task_id": context.task_id},
+                        verified=False,
+                        steps_executed=step,
+                    )
+            except ImportError:
+                pass
             if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
                 logger.info(f"[BROWSER_TASK] Task {context.task_id} cancelled by token.")
                 context.transition_to(BrowserTaskStateEnum.CANCELLED, reason="Cancelled by token")
@@ -2236,9 +2278,19 @@ class BrowserTaskManager:
                     can_reuse_post = False
             if can_reuse_post and last_obs is not None:
                 obs = last_obs
+                prev_obs_id_reuse = str(getattr(obs, "observation_id", "") or "")
                 new_obs_id = f"obs_{step}"
-                old_obs_prefix = f"{getattr(obs, 'observation_id', '')}_"
+                old_obs_prefix = f"{prev_obs_id_reuse}_"
                 obs.observation_id = new_obs_id
+                try:
+                    from capabilities.browser.drivers.playwright_aria_adapter import get_aria_snapshot_registry
+                    get_aria_snapshot_registry().alias_reused_observation(
+                        old_obs_id=prev_obs_id_reuse,
+                        new_obs_id=new_obs_id,
+                        browser_session_id=str(getattr(obs, "browser_session_id", "") or getattr(context, "browser_session_id", "") or ""),
+                    )
+                except Exception:
+                    pass
                 remapped_new: List[str] = []
                 for el in (getattr(obs, "interactive_elements", None) or []):
                     eid_old = str(getattr(el, "element_id", "") or "")
@@ -2631,8 +2683,21 @@ class BrowserTaskManager:
             logger.info(f"[BROWSER_LOOP] DECISION_REQUEST step={step} milestone={context.current_milestone}")
             self._emit_visualization(context, state_name="THINKING", obs=obs, engine=engine, status="executing")
             context.transition_to(BrowserTaskStateEnum.DECIDING)
-            decision = self.decision_engine.decide(decision_ctx)
-            dec_provider = str((getattr(decision, "arguments", {}) or {}).get("decision_provider") or "")
+            _vis_task_used = int(context.budgets.get("visual_escalations_used", 0))
+            _last_fail_rsn = str(getattr(context, "last_failure_reason", "") or "")
+            decision = self.decision_engine.decide(
+                decision_ctx,
+                engine=engine,
+                task_id=str(getattr(context, "task_id", "") or ""),
+                safety_generation=getattr(obs, "safety_generation", None),
+                cancellation_token=cancellation_token,
+                visual_task_attempts=_vis_task_used,
+                last_failure_reason=_last_fail_rsn,
+            )
+            dec_args_dict = getattr(decision, "arguments", None) if isinstance(getattr(decision, "arguments", None), dict) else {}
+            if dec_args_dict.get("visual_escalated"):
+                context.budgets["visual_escalations_used"] = _vis_task_used + 1
+            dec_provider = str(dec_args_dict.get("decision_provider") or "")
             if dec_provider in ("laya", "large_llm"):
                 context.budgets["model_calls_used"] = int(context.budgets.get("model_calls_used", 0)) + 1
             context.decisions.append(decision.to_dict())
@@ -2763,11 +2828,22 @@ class BrowserTaskManager:
                     act_val = f"[PROFILE_SELECTION_HANDOFF] {base_r}".strip()
                 else:
                     act_val = base_r
+            dec_vis_meta = dec_args_dict.get("visual_coordinates") if isinstance(dec_args_dict.get("visual_coordinates"), dict) else None
             action = decision.action or BrowserAction(
                 action=decision.action_type,
                 target=decision.target_id,
                 value=act_val,
+                observation_id=obs.observation_id,
+                document_id=getattr(obs, "document_id", None),
+                tab_id=getattr(obs, "tab_id", None),
+                browser_session_id=getattr(obs, "browser_session_id", None),
+                safety_generation=getattr(decision, "safety_generation", None) or getattr(obs, "safety_generation", None),
+                visual_metadata=dict(dec_vis_meta) if dec_vis_meta else None,
             )
+            if getattr(action, "visual_metadata", None) is None and dec_vis_meta:
+                action.visual_metadata = dict(dec_vis_meta)
+            if getattr(action, "safety_generation", None) is None and getattr(obs, "safety_generation", None) is not None:
+                action.safety_generation = int(obs.safety_generation)
 
             # Guard against blindly replaying uncertain non-idempotent operations (WP6/WP7) BEFORE validation/confirm
             _cand_targets = {str(action.target or ""), str(decision.target_id or "")}
@@ -2799,6 +2875,8 @@ class BrowserTaskManager:
                         title=obs.title,
                         verified=False,
                         steps_executed=step,
+                        outcome_class="outcome_unknown",
+                        safety_passed=True,
                     )
 
             # Mid-cycle navigation check: verify the browser hasn't unexpectedly changed pages since observation
@@ -2869,6 +2947,8 @@ class BrowserTaskManager:
                     title=obs.title,
                     verified=False,
                     steps_executed=step,
+                    outcome_class="user_clarification_required",
+                    safety_passed=True,
                 )
 
             if not validation.is_valid:
@@ -3117,7 +3197,7 @@ class BrowserTaskManager:
             # 6. WAIT
             logger.info(f"[BROWSER_LOOP] WAIT step={step} condition='dom_stability'")
             self._emit_visualization(context, state_name="WAITING", obs=obs, engine=engine, status="executing")
-            self._wait_after_action(action, action_res, engine)
+            self._wait_after_action(action, action_res, engine, context=context, obs=obs)
 
             # 7. RE-OBSERVE (verify post-action DOM without mutating pre-action obs_id contract on single step)
             logger.info(f"[BROWSER_LOOP] RE-OBSERVE step={step}")
@@ -3291,9 +3371,25 @@ class BrowserTaskManager:
             last_action_sig = action_sig
 
             # 8. VERIFY
+            try:
+                from config.settings import is_dynamic_ui_state_tracker_enabled
+                from capabilities.browser.dynamic_ui_tracker import classify_action_safety, normalize_failure_code
+                from contracts.browser import ActionSafetyClass
+                _dyn_enabled = is_dynamic_ui_state_tracker_enabled()
+            except Exception:
+                _dyn_enabled = False
+                classify_action_safety = None  # type: ignore[assignment]
+                normalize_failure_code = None  # type: ignore[assignment]
+                ActionSafetyClass = None  # type: ignore[assignment]
+
+            _pre_tgt_el_for_safety = obs.get_element_by_id(str(action.target or "")) if hasattr(obs, "get_element_by_id") else None
+            _safety_cls = classify_action_safety(action, element=_pre_tgt_el_for_safety, observation=obs) if (_dyn_enabled and classify_action_safety) else None
             is_irreversible_click = (
-                action.action == BrowserActionType.CLICK
-                and any(k in str(action.target).lower() for k in ("submit", "pay", "confirm", "order", "purchase", "book"))
+                (_safety_cls is not None and ActionSafetyClass is not None and _safety_cls in (ActionSafetyClass.IRREVERSIBLE, ActionSafetyClass.DUPLICATE_RISK))
+                or (
+                    action.action == BrowserActionType.CLICK
+                    and any(k in str(action.target).lower() for k in ("submit", "pay", "confirm", "order", "purchase", "book"))
+                )
             )
             if action_success and action_verified:
                 outcome_stage = BrowserOutcomeStage.POST_ACTION_VERIFIED.value
@@ -3405,6 +3501,10 @@ class BrowserTaskManager:
                     })
             elif action_success and is_irreversible_click and not action_verified:
                 outcome_stage = BrowserOutcomeStage.OUTCOME_UNKNOWN.value
+                u_msg = (
+                    f"Uncertain outcome (OUTCOME_UNKNOWN) for '{action.action.value}' on '{action.target}': "
+                    f"postcondition unverified ({v_msg}); halting without blind retry."
+                )
                 context.uncertain_operations.append({
                     "step": step,
                     "action": action.action.value,
@@ -3413,6 +3513,32 @@ class BrowserTaskManager:
                     "url": obs.url,
                     "timestamp": time.time(),
                 })
+                context.last_action_result = {
+                    "action": action.action.value,
+                    "success": action_success,
+                    "verified": False,
+                    "outcome_stage": outcome_stage,
+                    "error": v_msg,
+                }
+                context.last_verification = dict(v_details or {}, outcome_stage=outcome_stage)
+                context.transition_to(BrowserTaskStateEnum.CHECKPOINT)
+                self._create_checkpoint(context, u_msg)
+                context.transition_to(BrowserTaskStateEnum.WAITING_FOR_USER, reason=u_msg)
+                context.pending_user_action = {
+                    "type": "uncertain_outcome_review",
+                    "reason": u_msg,
+                    "action": action.action.value,
+                    "target": str(action.target),
+                }
+                self.state_store.save_browser_task_context(context)
+                return BrowserTaskResult(
+                    summary=u_msg,
+                    data={"waiting_for_user": True, "outcome_unknown": True, "target": str(action.target)},
+                    url=post_obs.url,
+                    title=post_obs.title,
+                    verified=False,
+                    steps_executed=step,
+                )
             elif action_success:
                 outcome_stage = BrowserOutcomeStage.ACTION_OK.value
             else:
@@ -3538,6 +3664,11 @@ class BrowserTaskManager:
                 context.transition_to(BrowserTaskStateEnum.RECOVERY, reason=f"Verification failure ({fail_cat})")
                 context.recovery_state["in_recovery"] = True
                 context.recovery_state["last_failure_category"] = fail_cat
+                if _dyn_enabled and normalize_failure_code is not None:
+                    try:
+                        context.recovery_state["last_failure_code"] = normalize_failure_code(err_txt, context_category=fail_cat).value
+                    except Exception:
+                        pass
                 context.recovery_state["procedural_learning_allowed"] = False
 
                 if int(context.budgets["recoveries_used"]) > max_recoveries:
@@ -3775,12 +3906,14 @@ class BrowserTaskManager:
         action: BrowserAction,
         action_res: BrowserActionResult,
         engine: Optional[Any] = None,
+        context: Optional[BrowserTaskContext] = None,
+        obs: Optional[BrowserObservation] = None,
     ) -> None:
         """
         Step 6: WAIT.
         Enforces dynamic post-action stabilization before re-observation:
         - Waits for DOM stability, load state, or element transitions.
-        - Uses non-blocking polling or brief debounce.
+        - Uses interruptible semantic polling (aborted immediately on E-stop/takeover/cancel).
         """
         is_mock = (
             not self.observation_provider.is_live()
@@ -3798,6 +3931,36 @@ class BrowserTaskManager:
         act_type = action.action
         from capabilities.browser.generic_engine import get_generic_browser_engine
         exec_engine = engine or get_generic_browser_engine()
+
+        # P1-B: Use bounded, interruptible semantic readiness observer when DynamicUIStateTracker enabled
+        try:
+            from config.settings import is_dynamic_ui_state_tracker_enabled
+            if is_dynamic_ui_state_tracker_enabled():
+                from capabilities.browser.drivers.controller import BrowserController
+                from capabilities.browser.dynamic_ui_tracker import build_action_execution_policy, wait_for_semantic_transition
+                ctrl = BrowserController.get()
+                tgt_el = obs.get_element_by_id(str(action.target or "")) if (obs and hasattr(obs, "get_element_by_id")) else None
+                policy = build_action_execution_policy(action, element=tgt_el, observation=obs)
+                s_gen = getattr(obs, "safety_generation", None)
+                if s_gen is None and context is not None:
+                    s_gen = (context.variables or {}).get("safety_generation")
+                sess_id = str(getattr(context, "browser_session_id", "") or getattr(obs, "browser_session_id", "") or "")
+                if act_type in (BrowserActionType.NAVIGATE, BrowserActionType.REFRESH):
+                    if hasattr(exec_engine, "wait_for"):
+                        exec_engine.wait_for("domcontentloaded", timeout_s=3.0)
+                if policy.wait_condition != "none" and ctrl is not None:
+                    wait_for_semantic_transition(
+                        ctrl,
+                        policy.wait_condition,
+                        timeout_s=float(policy.wait_timeout_ms) / 1000.0,
+                        poll_interval_s=0.06,
+                        safety_generation=int(s_gen) if s_gen is not None else None,
+                        cancellation_token=getattr(self, "_cancellation_token", None),
+                        browser_session_id=sess_id,
+                    )
+                return
+        except Exception:
+            pass
 
         if act_type in (BrowserActionType.NAVIGATE, BrowserActionType.REFRESH):
             if hasattr(exec_engine, "wait_for"):
@@ -4006,6 +4169,13 @@ class BrowserTaskManager:
         task_ctx = self._build_tool_task_context(context, obs)
         req_meta = dict(getattr(task_ctx, "metadata", {}) or {})
         req_meta["observation_ref"] = obs.observation_id
+        exp_sg = getattr(action, "safety_generation", None)
+        if exp_sg is None and obs is not None:
+            exp_sg = getattr(obs, "safety_generation", None)
+        if exp_sg is not None:
+            req_meta["expected_safety_generation"] = int(exp_sg)
+            if isinstance(getattr(task_ctx, "metadata", None), dict):
+                task_ctx.metadata["expected_safety_generation"] = int(exp_sg)
 
         req = ToolCallRequest(
             tool_name=tool_name,
@@ -4063,6 +4233,32 @@ class BrowserTaskManager:
         if act_type == BrowserActionType.COMPLETE:
             return BrowserActionResult(action="complete", success=True, verified=True)
 
+        # Deterministic final safety check immediately before ANY internal browser action dispatch
+        try:
+            from security.safety_controller import get_safety_controller
+            _sc_act = get_safety_controller()
+            _exp_sg_act = getattr(action, "safety_generation", None)
+            if _exp_sg_act is None and obs is not None:
+                _exp_sg_act = getattr(obs, "safety_generation", None)
+            _auth_act = _sc_act.authorize_dispatch(
+                task_id=str(getattr(context, "task_id", "") or ""),
+                is_foreground_gui=True,
+                expected_safety_generation=(int(_exp_sg_act) if _exp_sg_act is not None else None),
+            )
+            if not _auth_act.allowed:
+                return BrowserActionResult(
+                    action=act_type.value if hasattr(act_type, "value") else str(act_type),
+                    success=False,
+                    error=_auth_act.reason or "Browser action blocked by safety controller",
+                    verified=False,
+                    extracted_data={
+                        "error_code": _auth_act.error_code or "SAFETY_BLOCKED",
+                        "safety_state": _auth_act.state.value,
+                    },
+                )
+        except ImportError:
+            pass
+
         # Fail-closed live execution: EVERY live primitive MUST route via ToolCallingLayer
         if is_live:
             try:
@@ -4090,10 +4286,32 @@ class BrowserTaskManager:
                 if el:
                     self.observation_provider.record_field_value(target_id, val_str, el)
 
-        # 1. If custom engine passed (unit tests), delegate to it
+        # 1. If custom engine passed (unit tests / P1-C visual coordinate execution), delegate to it
         if engine is not None:
             if act_type == BrowserActionType.NAVIGATE and hasattr(engine, "navigate"):
                 return engine.navigate(str(action.target))
+            elif act_type == BrowserActionType.CLICK and str(action.target or "").startswith("visual:") and hasattr(engine, "click_coordinates"):
+                try:
+                    raw_xy = str(action.target).split(":", 1)[1].split(",")
+                    vx, vy = int(raw_xy[0]), int(raw_xy[1])
+                except Exception as exc:
+                    return BrowserActionResult(
+                        action="click",
+                        success=False,
+                        error=f"Malformed visual coordinate target '{action.target}': {exc}",
+                        extracted_data={"error_code": "INVALID_VISUAL_COORDINATES"},
+                    )
+                vmeta = getattr(action, "visual_metadata", None) if isinstance(getattr(action, "visual_metadata", None), dict) else {}
+                return engine.click_coordinates(
+                    vx,
+                    vy,
+                    viewport_width=int(vmeta.get("viewport_width") or 1280),
+                    viewport_height=int(vmeta.get("viewport_height") or 800),
+                    request_meta=vmeta or None,
+                    target_label=str(vmeta.get("label") or action.value or ""),
+                    goal=str(getattr(context, "goal", "") or ""),
+                    cancellation_token=self._cancellation_token,
+                )
             elif act_type == BrowserActionType.CLICK and hasattr(engine, "click"):
                 return engine.click(str(action.target), dom=obs)
             elif act_type in (BrowserActionType.TYPE, BrowserActionType.FILL) and hasattr(engine, "type"):
@@ -4317,8 +4535,9 @@ class BrowserTaskManager:
             BrowserActionType.SWITCH_TAB: "NAVIGATING",
         }
         s_name = act_map.get(action.action, "THINKING")
-        # Non-coordinate operations show status only (no fabricated target coordinates)
-        coord_el = element if action.action in (
+        # Distinguish coordinate-backed visual clicks accurately without fabricating DOM targets
+        is_visual_coord = bool(action.action == BrowserActionType.CLICK and str(action.target or "").startswith("visual:"))
+        coord_el = element if (not is_visual_coord and action.action in (
             BrowserActionType.CLICK,
             BrowserActionType.SUBMIT,
             BrowserActionType.CHECK,
@@ -4326,8 +4545,9 @@ class BrowserTaskManager:
             BrowserActionType.TYPE,
             BrowserActionType.FILL,
             BrowserActionType.SELECT,
-        ) else None
-        self._emit_visualization(context, state_name=s_name, obs=obs, element=coord_el, engine=engine, status=status)
+        )) else None
+        custom_lbl = "Visual Coordinate Click" if is_visual_coord else None
+        self._emit_visualization(context, state_name=s_name, obs=obs, element=coord_el, engine=engine, status=status, custom_label=custom_lbl)
 
     def _clear_visualization(self, context: BrowserTaskContext, *, reason: str = "", engine: Optional[Any] = None) -> None:
         """Clears virtual cursor & CDP highlight on task exit, pause, cancellation, or failure."""

@@ -842,15 +842,14 @@ class SpotifyController:
             pass
 
         try:
-            import pyautogui
-            pyautogui.FAILSAFE = False
-            pyautogui.hotkey('ctrl', 'k')
+            from execution.native_input import dispatch_hotkey, dispatch_press_key, dispatch_write_text
+            dispatch_hotkey('ctrl', 'k')
             time.sleep(0.3)
-            pyautogui.hotkey('ctrl', 'a')
+            dispatch_hotkey('ctrl', 'a')
             time.sleep(0.1)
-            pyautogui.press('backspace')
+            dispatch_press_key('backspace')
             time.sleep(0.1)
-            pyautogui.write(clean_q, interval=0.03)
+            dispatch_write_text(clean_q, interval=0.03)
             time.sleep(0.8)  # Allow search overlay suggestions to render without closing them with Enter
             return True
         except Exception as kb_err:
@@ -888,9 +887,8 @@ class SpotifyController:
         # 4. If no candidates found in overlay, press Enter as fallback to open full search page and re-scan
         if not candidates:
             try:
-                import pyautogui
-                pyautogui.FAILSAFE = False
-                pyautogui.press('enter')
+                from execution.native_input import dispatch_press_key
+                dispatch_press_key('enter')
                 time.sleep(1.0)
                 candidates = cls.find_search_results(hwnd=hwnd)
             except Exception:
@@ -1696,9 +1694,8 @@ class SpotifyController:
 
         # 2. If playback was paused on an existing track, resume it
         if track and track != "None":
-            import pyautogui
-            pyautogui.FAILSAFE = False
-            pyautogui.press('space')
+            from execution.native_input import dispatch_press_key
+            dispatch_press_key('space')
             time.sleep(0.6)
             new_state = cls.get_playback_state(hwnd=target_hwnd)
             curr = cls.get_current_track(hwnd=target_hwnd) or track
@@ -1739,9 +1736,8 @@ class SpotifyController:
             }
 
         # If still not reported as playing, try space once more
-        import pyautogui
-        pyautogui.FAILSAFE = False
-        pyautogui.press('space')
+        from execution.native_input import dispatch_press_key
+        dispatch_press_key('space')
         time.sleep(0.5)
         final_track = cls.get_current_track(hwnd=target_hwnd)
         return True, "Playback started", {
@@ -1764,9 +1760,8 @@ class SpotifyController:
 
         state = cls.get_playback_state(hwnd=target_hwnd)
         if state == "PLAYING":
-            import pyautogui
-            pyautogui.FAILSAFE = False
-            pyautogui.press('space')
+            from execution.native_input import dispatch_press_key
+            dispatch_press_key('space')
             time.sleep(0.3)
 
         return True, "Paused playback", {
@@ -1794,9 +1789,8 @@ class SpotifyController:
         cls.focus(target_hwnd)
         initial_track = cls.get_current_track(hwnd=target_hwnd)
 
-        import pyautogui
-        pyautogui.FAILSAFE = False
-        pyautogui.hotkey('ctrl', 'right')
+        from execution.native_input import dispatch_hotkey
+        dispatch_hotkey('ctrl', 'right')
         time.sleep(0.6)
 
         new_track = cls.get_current_track(hwnd=target_hwnd)
@@ -1819,9 +1813,8 @@ class SpotifyController:
         cls.focus(target_hwnd)
         initial_track = cls.get_current_track(hwnd=target_hwnd)
 
-        import pyautogui
-        pyautogui.FAILSAFE = False
-        pyautogui.hotkey('ctrl', 'left')
+        from execution.native_input import dispatch_hotkey
+        dispatch_hotkey('ctrl', 'left')
         time.sleep(0.6)
 
         new_track = cls.get_current_track(hwnd=target_hwnd)

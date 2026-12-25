@@ -83,11 +83,12 @@ class SpotifyShortcutsManager:
         sc_str = shortcut.value if isinstance(shortcut, SpotifyShortcut) else str(shortcut).lower()
 
         try:
+            from execution.native_input import dispatch_hotkey, dispatch_press_key
             import pyautogui
             pyautogui.FAILSAFE = False
 
             if sc_str in ("play_pause", "toggle"):
-                pyautogui.press('space')
+                dispatch_press_key('space')
                 time.sleep(0.4)
                 new_track = SpotifyController.get_playing_track(hwnd=target_hwnd) if verify else None
                 return True, "Toggled play/pause", {"initial_track": initial_track, "current_track": new_track}
@@ -105,20 +106,20 @@ class SpotifyShortcutsManager:
                 return SpotifyController.previous(hwnd=target_hwnd)
 
             elif sc_str == "volume_up":
-                pyautogui.hotkey('ctrl', 'up')
+                dispatch_hotkey('ctrl', 'up')
                 return True, "Increased Spotify volume", {}
 
             elif sc_str == "volume_down":
-                pyautogui.hotkey('ctrl', 'down')
+                dispatch_hotkey('ctrl', 'down')
                 return True, "Decreased Spotify volume", {}
 
             elif sc_str == "focus_search":
-                pyautogui.hotkey('ctrl', 'k')
+                dispatch_hotkey('ctrl', 'k')
                 time.sleep(0.2)
                 return True, "Focused Spotify search bar", {}
 
             elif sc_str == "mute":
-                pyautogui.hotkey('ctrl', 'shift', 'down')
+                dispatch_hotkey('ctrl', 'shift', 'down')
                 return True, "Muted Spotify", {}
 
             else:

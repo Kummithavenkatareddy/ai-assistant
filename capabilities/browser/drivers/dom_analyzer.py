@@ -340,6 +340,13 @@ def _extract_aria_outline_and_states(page: Any, max_chars: int = 4500) -> Tuple[
     if page is None or not hasattr(page, "aria_snapshot"):
         return "", ""
     try:
+        from config.settings import is_playwright_aria_ref_enabled
+        if is_playwright_aria_ref_enabled():
+            # Do NOT call page.aria_snapshot outside the authoritative native ARIA observer
+            return "", ""
+    except ImportError:
+        pass
+    try:
         raw_yaml = page.aria_snapshot(mode="ai", timeout=2000) or ""
     except Exception:
         try:
@@ -910,17 +917,29 @@ class DOMAnalyzer:
             )
         )
 
-        # 5. Search results detection
+        # 5. Search results detection (avoid misclassifying open autocomplete/calendar dialogs on a search form as results)
         structured = self.extract_structured_data(html_content) if html_content else {}
         records = structured.get("records", [])
         tables = structured.get("tables", [])
-        is_search_results = bool(records or tables) and not is_review and not is_payment and not is_confirmation
-
-        # 6. Search form detection
         has_search_inputs = any(
             any(w in (el.name.lower() + " " + el.label.lower() + " " + el.placeholder.lower()) for w in ("from", "source", "origin", "to", "destination", "date", "depart"))
             for el in dom.elements if el.role in ("textbox", "combobox", "searchbox") or el.tag == "input"
         )
+        has_open_ac_or_dlg = any(
+            el.role in ("option", "listbox", "dialog", "gridcell") or getattr(el, "widget_kind", "") == "option"
+            for el in dom.elements
+        )
+        explicit_results_hint = (
+            any(w in url_lower for w in ("/results", "/search?", "view=results"))
+            or any(w in body_text_lower for w in ("available buses", "buses found", "search results"))
+        )
+        is_search_results = (
+            (bool(records or tables) or explicit_results_hint)
+            and not (has_search_inputs and has_open_ac_or_dlg and not explicit_results_hint)
+            and not is_review and not is_payment and not is_confirmation
+        )
+
+        # 6. Search form detection
         is_search = has_search_inputs and not is_search_results and not is_review and not is_payment
 
         # 7. Details form detection
@@ -1071,10 +1090,28 @@ class DOMAnalyzer:
         previous_fingerprints: Optional[Set[str]] = None,
     ) -> BrowserObservation:
         """
-        Live Playwright ARIA Snapshot + DOM + Shadow DOM + Recursive Iframe observation (Phase 16R-E1 WP1).
-        Collects raw controls before goal-aware ranking, tracks runtime document epochs,
-        captures parent container context & sibling ordinals, and preserves untrusted-data framing.
+        Live Playwright ARIA Snapshot + DOM + Shadow DOM + Recursive Iframe observation (Phase 16R-E1 / P1-A).
+        When SAM_USE_PLAYWRIGHT_ARIA_REF=1, delegates to the isolated Playwright 1.60.0 native ARIA adapter.
         """
+        try:
+            from config.settings import is_playwright_aria_ref_enabled
+            if is_playwright_aria_ref_enabled():
+                from capabilities.browser.drivers.playwright_aria_adapter import observe_with_native_aria
+                return observe_with_native_aria(
+                    page,
+                    analyzer=self,
+                    obs_id=obs_id,
+                    browser_session_id=browser_session_id,
+                    context_id=context_id,
+                    tab_id=tab_id,
+                    max_elements=max_elements,
+                    max_text_chars=max_text_chars,
+                    goal=goal,
+                    variables=variables,
+                    previous_fingerprints=previous_fingerprints,
+                )
+        except Exception as aria_err:
+            logger.warning(f"[DOMAnalyzer] Native ARIA adapter fallback to legacy observer: {aria_err}")
         url = ""
         title = ""
         try:
@@ -1768,6 +1805,62 @@ class DOMAnalyzer:
         exp_url_clean = (expected_url or "").split("#", 1)[0]
         if exp_url_clean and live_url and exp_url_clean != live_url:
             return False, f"DOM_CHANGED_STALE_ELEMENT: expected URL '{exp_url_clean}', got '{live_url}'"
+
+        # Native Playwright ARIA-ref live revalidation when element is epoch-bound
+        lmeta_r = dict(getattr(element, "locator_metadata", None) or {})
+        attrs_r = dict(getattr(element, "attributes", None) or {})
+        if (attrs_r.get("aria_snapshot_gen") or lmeta_r.get("snapshot_generation")) and not getattr(element, "in_shadow_dom", False):
+            try:
+                from config.settings import is_playwright_aria_ref_enabled
+                if is_playwright_aria_ref_enabled():
+                    from capabilities.browser.drivers.playwright_aria_adapter import resolve_native_aria_locator
+                    loc_n, r_err = resolve_native_aria_locator(page, element, expected_url=expected_url)
+                    if loc_n is None:
+                        return False, r_err
+                    # Verify visibility, enabled, editability & elementFromPoint occlusion directly on Locator handle
+                    info = loc_n.evaluate(
+                        """(el, [reqEdit, reqUnocc]) => {
+                            const st = window.getComputedStyle(el);
+                            const r = el.getBoundingClientRect();
+                            if (!st || st.display === 'none' || st.visibility === 'hidden' || r.width <= 0 || r.height <= 0) {
+                                return {ok: false, reason: 'TARGET_NOT_VISIBLE'};
+                            }
+                            if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
+                                return {ok: false, reason: 'TARGET_DISABLED'};
+                            }
+                            if (reqEdit) {
+                                const ro = el.hasAttribute('readonly') || el.getAttribute('aria-readonly') === 'true';
+                                if (ro) return {ok: false, reason: 'TARGET_NOT_EDITABLE_READONLY'};
+                            }
+                            if (reqUnocc) {
+                                const cx = r.left + r.width / 2;
+                                const cy = r.top + r.height / 2;
+                                let topEl = document.elementFromPoint(cx, cy);
+                                let depth = 0;
+                                while (topEl && topEl.shadowRoot && topEl !== el && depth < 8) {
+                                    const inner = topEl.shadowRoot.elementFromPoint(cx, cy);
+                                    if (!inner || inner === topEl) break;
+                                    topEl = inner;
+                                    depth += 1;
+                                }
+                                if (topEl && topEl !== el && !el.contains(topEl) && !topEl.contains(el)) {
+                                    let isAssocLbl = false;
+                                    if (el.id && topEl.tagName === 'LABEL' && topEl.getAttribute('for') === el.id) isAssocLbl = true;
+                                    if (!isAssocLbl) {
+                                        const bd = topEl.tagName.toLowerCase() + (topEl.id ? '#' + topEl.id : '');
+                                        return {ok: false, reason: 'ELEMENT_OCCLUDED: covered by ' + bd};
+                                    }
+                                }
+                            }
+                            return {ok: true, reason: 'OK'};
+                        }""",
+                        [bool(require_editable), bool(require_unoccluded)],
+                    )
+                    if isinstance(info, dict) and not info.get("ok"):
+                        return False, str(info.get("reason") or "REVALIDATION_FAILED")
+                    return True, "OK"
+            except Exception as nat_reval_err:
+                return False, f"NATIVE_ARIA_REVAL_ERROR: {nat_reval_err}"
 
         target_root = DOMAnalyzer._resolve_target_frame(page, element)
         if getattr(element, "frame_id", "main") != "main" and target_root == page:

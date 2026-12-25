@@ -164,30 +164,32 @@ class BrowserNavigationManager:
         except Exception as exc:
             logger.debug(f"[BROWSER][NAVIGATION] win32clipboard error: {exc}")
 
+        from execution.native_input import tagged_keybd_event
+
         # 3. Send Ctrl+L (Focus address bar)
-        u32.keybd_event(VK_CONTROL, 0, 0, 0)
+        tagged_keybd_event(VK_CONTROL, key_up=False)
         time.sleep(0.02)
-        u32.keybd_event(VK_L, 0, 0, 0)
+        tagged_keybd_event(VK_L, key_up=False)
         time.sleep(0.04)
-        u32.keybd_event(VK_L, 0, KEYEVENTF_KEYUP, 0)
+        tagged_keybd_event(VK_L, key_up=True)
         time.sleep(0.02)
-        u32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+        tagged_keybd_event(VK_CONTROL, key_up=True)
         time.sleep(0.1)
 
         # 4. Send Ctrl+V (Paste URL)
-        u32.keybd_event(VK_CONTROL, 0, 0, 0)
+        tagged_keybd_event(VK_CONTROL, key_up=False)
         time.sleep(0.02)
-        u32.keybd_event(VK_V, 0, 0, 0)
+        tagged_keybd_event(VK_V, key_up=False)
         time.sleep(0.04)
-        u32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
+        tagged_keybd_event(VK_V, key_up=True)
         time.sleep(0.02)
-        u32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+        tagged_keybd_event(VK_CONTROL, key_up=True)
         time.sleep(0.08)
 
         # 5. Send Enter (Submit navigation)
-        u32.keybd_event(VK_RETURN, 0, 0, 0)
+        tagged_keybd_event(VK_RETURN, key_up=False)
         time.sleep(0.04)
-        u32.keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0)
+        tagged_keybd_event(VK_RETURN, key_up=True)
         time.sleep(0.1)
 
         return True

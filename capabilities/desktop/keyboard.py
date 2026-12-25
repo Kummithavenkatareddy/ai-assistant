@@ -21,9 +21,10 @@ class KeyboardController:
 
     def type_text(self, text: str) -> None:
         """Types text with variable delay between keystrokes to simulate a human."""
+        from execution.native_input import dispatch_write_text
         for char in text:
             try:
-                pyautogui.write(char)
+                dispatch_write_text(char, interval=0.0)
             except Exception as e:
                 logger.warning(f"[KeyboardController] write char '{char}' failed: {e}")
 
@@ -40,7 +41,8 @@ class KeyboardController:
     def press_key(self, key: str) -> None:
         """Simulates single key press and release."""
         try:
-            pyautogui.press(key)
+            from execution.native_input import dispatch_press_key
+            dispatch_press_key(key)
         except Exception as e:
             logger.warning(f"[KeyboardController] press key '{key}' failed: {e}")
         time.sleep(random.uniform(0.05, 0.1))
@@ -48,7 +50,8 @@ class KeyboardController:
     def hold_key(self, key: str) -> None:
         """Holds a key down without releasing."""
         try:
-            pyautogui.keyDown(key)
+            from execution.native_input import dispatch_hold_key
+            dispatch_hold_key(key)
         except Exception as e:
             logger.warning(f"[KeyboardController] keyDown '{key}' failed: {e}")
         time.sleep(random.uniform(0.02, 0.05))
@@ -56,7 +59,8 @@ class KeyboardController:
     def release_key(self, key: str) -> None:
         """Releases a held key."""
         try:
-            pyautogui.keyUp(key)
+            from execution.native_input import dispatch_release_key
+            dispatch_release_key(key)
         except Exception as e:
             logger.warning(f"[KeyboardController] keyUp '{key}' failed: {e}")
         time.sleep(random.uniform(0.02, 0.05))
@@ -64,7 +68,8 @@ class KeyboardController:
     def send_shortcut(self, hotkeys: List[str]) -> None:
         """Simulates composite hotkey shortcut execution (e.g. ['ctrl', 'c'])."""
         try:
-            pyautogui.hotkey(*hotkeys)
+            from execution.native_input import dispatch_hotkey
+            dispatch_hotkey(*hotkeys)
         except Exception as e:
             logger.warning(f"[KeyboardController] hotkey {hotkeys} failed: {e}")
         time.sleep(random.uniform(0.08, 0.15))

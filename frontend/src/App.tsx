@@ -27,6 +27,9 @@ import {
   fetchPendingApprovals,
   fetchPendingBrowserInteractions,
   resolveBrowserInteraction,
+  fetchSafetyStatus,
+  triggerEmergencyStop,
+  resetSafetyLatch,
   ensureApiReady,
   scopeFiles,
   getFileMetadata,
@@ -60,6 +63,7 @@ export const App: React.FC = () => {
   const [events, setEvents] = useState<UserEventPayload[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [browserInteractions, setBrowserInteractions] = useState<BrowserPendingInteraction[]>([]);
+  const [safetyState, setSafetyState] = useState<string>("normal");
   const [isResolving, setIsResolving] = useState<boolean>(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [taskRefreshTrigger, setTaskRefreshTrigger] = useState<number>(0);
@@ -88,19 +92,41 @@ export const App: React.FC = () => {
   const [dockInputText, setDockInputText] = useState<string>("");
   const [dockAttachments, setDockAttachments] = useState<DockAttachment[]>([]);
 
-  // Poll for existing pending approvals & browser interactions on mount
+  // Poll for existing pending approvals, browser interactions & safety status on mount
   const checkPendingApprovals = useCallback(async () => {
     try {
-      const [pending, browserPending] = await Promise.all([
+      const [pending, browserPending, safetyRes] = await Promise.all([
         fetchPendingApprovals(),
         fetchPendingBrowserInteractions().catch(() => ({ interactions: [] })),
+        fetchSafetyStatus().catch(() => null),
       ]);
       setPendingApprovals(pending);
       if (Array.isArray(browserPending?.interactions)) {
         setBrowserInteractions(browserPending.interactions);
       }
+      if (safetyRes?.status?.state) {
+        setSafetyState(String(safetyRes.status.state));
+      }
     } catch {
       // Backend may be starting
+    }
+  }, []);
+
+  const handleEmergencyStop = useCallback(async () => {
+    try {
+      const res = await triggerEmergencyStop("Emergency stop triggered from header button");
+      if (res?.state) setSafetyState(res.state);
+    } catch {
+      // Keep UI responsive; polling reconciles state
+    }
+  }, []);
+
+  const handleSafetyReset = useCallback(async () => {
+    try {
+      const res = await resetSafetyLatch("User clicked safety reset in desktop header");
+      if (res?.state) setSafetyState(res.state);
+    } catch {
+      // Ignore if rejected
     }
   }, []);
 
@@ -853,6 +879,9 @@ export const App: React.FC = () => {
         activeTab={activeTab}
         setActiveTab={setActiveTab}
         pendingApprovalsCount={pendingApprovals.length + browserInteractions.length}
+        safetyState={safetyState}
+        onEmergencyStop={handleEmergencyStop}
+        onSafetyReset={handleSafetyReset}
       />
 
       {/* Main Tab Views */}

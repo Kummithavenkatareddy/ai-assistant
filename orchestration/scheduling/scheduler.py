@@ -799,6 +799,23 @@ class DeterministicScheduler(IScheduler):
                     self.cancel_task(t.task_id, reason=reason)
             return True
 
+    def cancel_all(self, reason: str = "Emergency stop") -> Dict[str, Any]:
+        """Cancels all active graphs and non-terminal tasks across the scheduler."""
+        with self._lock:
+            graph_ids = list(self._graphs.keys())
+            task_ids = [t.task_id for t in self._tasks.values() if not t.is_terminal]
+        for gid in graph_ids:
+            try:
+                self.cancel_graph(gid, reason=reason)
+            except Exception:
+                pass
+        for tid in task_ids:
+            try:
+                self.cancel_task(tid, reason=reason)
+            except Exception:
+                pass
+        return {"cancelled_graphs": len(graph_ids), "cancelled_tasks": len(task_ids)}
+
     def inspect_task(self, task_id: str) -> Optional[Task]:
         with self._lock:
             return self._tasks.get(task_id)
@@ -938,6 +955,36 @@ class DeterministicScheduler(IScheduler):
                     ))
                     self._propagate_dependency_failure(graph_id, task.task_id, "CANCELLED", "Cancelled before execution")
                     continue
+
+                # 2.5 Check Deterministic Safety Controller before queuing worker
+                try:
+                    from security.safety_controller import get_safety_controller
+                    _sc = get_safety_controller()
+                    _tname = str(task.tool_name or "").lower()
+                    _res_list = [str(r).lower() for r in (task.required_resources or ())]
+                    _is_native = _tname.startswith(("desktop.", "mouse", "keyboard", "send_input"))
+                    _is_fg = (
+                        _is_native
+                        or _tname.startswith(("browser.", "spotify.", "whatsapp.", "vscode."))
+                        or any(r.startswith(("desktop", "browser", "window", "ui", "foreground", "spotify", "whatsapp")) for r in _res_list)
+                    )
+                    _auth = _sc.authorize_dispatch(
+                        task_id=task.parent_task_id or task.task_id,
+                        is_foreground_gui=_is_fg,
+                        is_native_gui=_is_native,
+                    )
+                    if not _auth.allowed:
+                        task.transition_to(TaskStatus.CANCELLED, reason=_auth.reason, force=True)
+                        self._record_task_termination(task, ActionResult.execution_failure(
+                            action=task.tool_name or task.goal,
+                            error=_auth.reason,
+                            error_type="SafetyStoppedError" if _auth.is_emergency_stop else "UserTakeoverError",
+                            task_id=task.task_id,
+                        ))
+                        self._propagate_dependency_failure(graph_id, task.task_id, "CANCELLED", _auth.reason)
+                        continue
+                except ImportError:
+                    pass
 
                 # 3. Transition to READY & Dispatch
                 task.transition_to(TaskStatus.READY, force=True)
@@ -1119,6 +1166,58 @@ class DeterministicScheduler(IScheduler):
                     )
                     break
 
+                _safety_lease_id = ""
+                _safety_ctrl = None
+                try:
+                    from security.safety_controller import get_safety_controller
+                    _safety_ctrl = get_safety_controller()
+                    _tname = str(task.tool_name or "").lower()
+                    _res_list = [str(r).lower() for r in (task.required_resources or ())]
+                    _is_native = _tname.startswith(("desktop.", "mouse", "keyboard", "send_input"))
+                    _is_fg = (
+                        _is_native
+                        or _tname.startswith(("browser.", "spotify.", "whatsapp.", "vscode."))
+                        or any(r.startswith(("desktop", "browser", "window", "ui", "foreground", "spotify", "whatsapp")) for r in _res_list)
+                    )
+                    _lease_ok, _lease_obj, _lease_reason = _safety_ctrl.acquire_execution_lease(
+                        task_id=task.parent_task_id or task_id,
+                        surface_kind="desktop_native" if _is_native else ("foreground_gui" if _is_fg else "background"),
+                        resource_ids=tuple(task.required_resources or ()),
+                        session_id=task.session_id or "",
+                        is_foreground_gui=_is_fg,
+                    )
+                    if not _lease_ok:
+                        final_res = ActionResult.execution_failure(
+                            action=task.tool_name or task.goal,
+                            error=_lease_reason or "Foreground execution lease denied by safety controller",
+                            error_type="SafetyStoppedError" if _safety_ctrl.is_emergency_stopped else "UserTakeoverError",
+                            task_id=task_id,
+                        )
+                        final_res["retryable"] = False
+                        break
+                    _safety_lease_id = _lease_obj.lease_id if _lease_obj else ""
+                    _auth = _safety_ctrl.authorize_dispatch(
+                        task_id=task.parent_task_id or task_id,
+                        is_foreground_gui=_is_fg,
+                        is_native_gui=_is_native,
+                        lease_id=_safety_lease_id,
+                    )
+                    if not _auth.allowed:
+                        if _safety_lease_id:
+                            _safety_ctrl.mark_executor_quiesced(_safety_lease_id, pending_operations=0)
+                            _safety_ctrl.release_execution_lease(_safety_lease_id)
+                            _safety_lease_id = ""
+                        final_res = ActionResult.execution_failure(
+                            action=task.tool_name or task.goal,
+                            error=_auth.reason or "Execution blocked by safety controller",
+                            error_type="SafetyStoppedError" if _auth.is_emergency_stop else "UserTakeoverError",
+                            task_id=task_id,
+                        )
+                        final_res["retryable"] = False
+                        break
+                except ImportError:
+                    _safety_ctrl = None
+
                 identity_ctx = task.input_context if isinstance(task.input_context, dict) else {}
                 task_ctx = TaskContext(
                     task_id=task_id,
@@ -1293,37 +1392,56 @@ class DeterministicScheduler(IScheduler):
 
                             self.execution_agent._registry = self.tool_calling_layer.registry
                             store.set_step_activity(task.parent_task_id, task.step_id, "executing", task.tool_name)
-                            report = self.execution_agent.execute_step(
-                                assigned, context=ExecutorContext(
-                                    task_id=task_id,
-                                    step_id=task.step_id,
-                                    attempt_id=attempt_id,
-                                    plan_id=str(identity["plan_id"]),
-                                    plan_version=str(identity["plan_version"]),
-                                    assigned_step=assigned.model_dump(mode="json"),
-                                    prerequisite_outputs=prereq_outputs,
-                                    verified_observations=verified_obs,
-                                    deadline=time.time() + max(1.0, float(task.timeout)),
-                                    session_id=task.session_id,
-                                    correlation_id=identity.get("correlation_id", task.parent_task_id),
-                                    metadata={
-                                        "parent_task_id": task.parent_task_id,
-                                        "step_id": task.step_id,
-                                        "plan_id": str(identity["plan_id"]),
-                                        "plan_version": str(identity["plan_version"]),
-                                        "attempt_id": attempt_id,
-                                        "approval_id": task.execution_context.get("approved_approval_id"),
-                                        "session_id": task.session_id,
-                                    },
-                                ),
-                                calling_layer=self.tool_calling_layer, cancellation_token=task.cancellation_token,
-                                current_task_id=task_id, known_plan_versions={str(identity["plan_version"])},
-                            )
+                            if _safety_ctrl is not None:
+                                _safety_ctrl.enter_in_flight(task.parent_task_id or task_id)
+                            try:
+                                report = self.execution_agent.execute_step(
+                                    assigned, context=ExecutorContext(
+                                        task_id=task_id,
+                                        step_id=task.step_id,
+                                        attempt_id=attempt_id,
+                                        plan_id=str(identity["plan_id"]),
+                                        plan_version=str(identity["plan_version"]),
+                                        assigned_step=assigned.model_dump(mode="json"),
+                                        prerequisite_outputs=prereq_outputs,
+                                        verified_observations=verified_obs,
+                                        deadline=time.time() + max(1.0, float(task.timeout)),
+                                        session_id=task.session_id,
+                                        correlation_id=identity.get("correlation_id", task.parent_task_id),
+                                        metadata={
+                                            "parent_task_id": task.parent_task_id,
+                                            "step_id": task.step_id,
+                                            "plan_id": str(identity["plan_id"]),
+                                            "plan_version": str(identity["plan_version"]),
+                                            "attempt_id": attempt_id,
+                                            "approval_id": task.execution_context.get("approved_approval_id"),
+                                            "session_id": task.session_id,
+                                            "safety_lease_id": _safety_lease_id,
+                                        },
+                                    ),
+                                    calling_layer=self.tool_calling_layer, cancellation_token=task.cancellation_token,
+                                    current_task_id=task_id, known_plan_versions={str(identity["plan_version"])},
+                                )
+                            finally:
+                                if _safety_ctrl is not None:
+                                    _safety_ctrl.exit_in_flight(task.parent_task_id or task_id)
+                                if _safety_ctrl is not None and _safety_lease_id:
+                                    _safety_ctrl.mark_executor_quiesced(_safety_lease_id, pending_operations=0)
+                                    _safety_ctrl.release_execution_lease(_safety_lease_id)
                             store.persist_lifecycle_event(task.parent_task_id, "EXECUTION_REPORT", {
                                 **identity, "child_task_id": task_id, "report": report.to_dict(),
                             })
                             res = report.to_action_result()
                             tool_exec_ms += (time.monotonic() - t_tool_start) * 1000.0
+                    except CancellationError as ce:
+                        tool_exec_ms += (time.monotonic() - t_tool_start) * 1000.0
+                        res = ActionResult.execution_failure(
+                            action=task.tool_name or task.goal,
+                            error=str(ce),
+                            error_type="CancelledError",
+                            task_id=task_id,
+                        )
+                        res["retryable"] = False
                     except Exception as exc:
                         tool_exec_ms += (time.monotonic() - t_tool_start) * 1000.0
                         res = ActionResult.execution_failure(
@@ -1426,11 +1544,14 @@ class DeterministicScheduler(IScheduler):
                     "NotImplementedError",
                     "AssertionError",
                     "InternalError",
+                    "SafetyStoppedError",
+                    "UserTakeoverError",
                 }
                 if (
                     res.error_type in non_retryable_errors
                     or res.get("retryable") is False
                     or attempt > max_retries
+                    or (_safety_ctrl is not None and _safety_ctrl.is_emergency_stopped)
                 ):
                     break
 
@@ -1534,7 +1655,11 @@ class DeterministicScheduler(IScheduler):
                 "reason": "verifying_outcome_unknown",
                 "attempt_id": getattr(task, "attempt_id", ""),
             })
-            verified_res = self._verify_assigned_step(task, res)
+            try:
+                verified_res = self._verify_assigned_step(task, res)
+            except CancellationError:
+                # Preserve OUTCOME_UNKNOWN if verification was interrupted by safety stop or cancellation
+                verified_res = res
             if verified_res.verified and verified_res.verification_status == VerificationStatus.VERIFIED.value:
                 task.result = verified_res
                 task.transition_to(TaskStatus.COMPLETED, force=True)

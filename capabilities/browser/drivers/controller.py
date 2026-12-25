@@ -398,6 +398,8 @@ class BrowserController:
                 pass
             self._worker.work_queue.put(None)
             self._worker = None
+        elif self._playwright is not None or self._browser is not None or self._started:
+            self._stop_impl()
 
     def _stop_impl(self) -> None:
         try:
@@ -922,6 +924,11 @@ class BrowserController:
         if idx_candidate is not None and 0 <= idx_candidate < len(pages):
             try:
                 pages[idx_candidate].bring_to_front()
+                try:
+                    from capabilities.browser.drivers.playwright_aria_adapter import get_aria_snapshot_registry
+                    get_aria_snapshot_registry().invalidate_page(reason="switch_to_tab_index")
+                except Exception:
+                    pass
                 return True
             except Exception as e:
                 logger.error(f"[Browser] Failed to switch tab by index: {e}")
@@ -931,6 +938,11 @@ class BrowserController:
             for page in pages:
                 if query_lower in page.title().lower() or query_lower in page.url.lower():
                     page.bring_to_front()
+                    try:
+                        from capabilities.browser.drivers.playwright_aria_adapter import get_aria_snapshot_registry
+                        get_aria_snapshot_registry().invalidate_page(reason="switch_to_tab_query")
+                    except Exception:
+                        pass
                     logger.info(f"[Browser] Switched to tab: {page.title()} ({page.url})")
                     return True
         except Exception as e:
@@ -986,6 +998,11 @@ class BrowserController:
         if resolved and resolved != "about:blank":
             page.goto(resolved, wait_until="domcontentloaded", timeout=15_000)
         page.bring_to_front()
+        try:
+            from capabilities.browser.drivers.playwright_aria_adapter import get_aria_snapshot_registry
+            get_aria_snapshot_registry().invalidate_page(reason="create_tab")
+        except Exception:
+            pass
         idx = self._context.pages.index(page) if page in self._context.pages else 0
         return {
             "success": True,
@@ -1034,33 +1051,60 @@ class BrowserController:
         target.close()
         return True
 
-    def capture_screenshot(self, path: Optional[str] = None, full_page: bool = False) -> Dict[str, Any]:
-        """Captures an observational screenshot of the active page."""
+    def capture_screenshot(
+        self,
+        path: Optional[str] = None,
+        full_page: bool = False,
+        scale: str = "css",
+    ) -> Dict[str, Any]:
+        """Captures an observational screenshot of the active page (in-memory by default)."""
         if not self._started:
             return {"success": False, "error": "Browser not connected"}
         try:
-            return self.run_on_thread(self._capture_screenshot_impl, path, full_page)
+            return self.run_on_thread(self._capture_screenshot_impl, path, full_page, scale)
         except Exception as exc:
             return {"success": False, "error": str(exc)}
 
-    def _capture_screenshot_impl(self, path: Optional[str] = None, full_page: bool = False) -> Dict[str, Any]:
+    def _capture_screenshot_impl(
+        self,
+        path: Optional[str] = None,
+        full_page: bool = False,
+        scale: str = "css",
+    ) -> Dict[str, Any]:
+        import base64
         page = self._get_active_page()
         if not page:
             return {"success": False, "error": "No active page"}
-        out_path = path
-        if not out_path:
-            import tempfile
-            fd, out_path = tempfile.mkstemp(prefix="sam_browser_shot_", suffix=".png")
-            os.close(fd)
-        raw = page.screenshot(path=out_path, full_page=full_page)
-        raw_size = len(raw) if raw else (os.path.getsize(out_path) if os.path.isfile(out_path) else 0)
+        shot_kwargs: Dict[str, Any] = {"full_page": full_page}
+        if scale in ("css", "device"):
+            shot_kwargs["scale"] = scale
+        if path:
+            shot_kwargs["path"] = path
+            raw = page.screenshot(**shot_kwargs)
+            raw_size = len(raw) if raw else (os.path.getsize(path) if os.path.isfile(path) else 0)
+            return {
+                "success": True,
+                "path": path,
+                "bytes": raw_size,
+                "size_bytes": raw_size,
+                "url": page.url,
+                "title": page.title(),
+                "coordinate_space": "css_viewport" if scale == "css" else "device_pixel",
+                "screenshot_monotonic_ts": time.monotonic(),
+            }
+        # Default P1-C path: strictly in-memory PNG bytes, zero disk persistence
+        raw = page.screenshot(**shot_kwargs)
+        raw_bytes = bytes(raw or b"")
         return {
-            "success": True,
-            "path": out_path,
-            "bytes": raw_size,
-            "size_bytes": raw_size,
+            "success": bool(raw_bytes),
+            "path": None,
+            "bytes": len(raw_bytes),
+            "size_bytes": len(raw_bytes),
+            "bytes_b64": base64.b64encode(raw_bytes).decode("ascii") if raw_bytes else "",
             "url": page.url,
             "title": page.title(),
+            "coordinate_space": "css_viewport" if scale == "css" else "device_pixel",
+            "screenshot_monotonic_ts": time.monotonic(),
         }
 
     def execute_intent(self, intent: Any) -> Any:

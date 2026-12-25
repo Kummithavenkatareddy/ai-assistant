@@ -51,6 +51,12 @@ def _get_shared_local_qwen_runtime() -> Optional[Any]:
     global _SHARED_LOCAL_QWEN_RUNTIME
     if os.getenv("TESTING") == "1" and os.getenv("SAM_ALLOW_REAL_LOCAL_MODEL") != "1":
         return None
+    try:
+        from config.settings import is_external_local_endpoint_enabled
+        if is_external_local_endpoint_enabled():
+            return None
+    except Exception:
+        pass
     if _SHARED_LOCAL_QWEN_RUNTIME is not None and _SHARED_LOCAL_QWEN_RUNTIME.is_ready():
         return _SHARED_LOCAL_QWEN_RUNTIME
     try:
@@ -109,6 +115,48 @@ class DeterministicDecisionProvider(DecisionProvider):
         milestone = (ctx.current_milestone or "").upper().strip()
         page_type = ctx.page_type
 
+        # 0. P1-B Fail-closed gate on CAPTCHA / Auth / Consequential interruption
+        try:
+            from config.settings import is_dynamic_ui_state_tracker_enabled
+            if is_dynamic_ui_state_tracker_enabled():
+                f_st = dict(getattr(ctx, "form_state", None) or {})
+                int_cat = str(f_st.get("interruption_category") or "")
+                if int_cat in ("captcha_required", "auth_required", "consequential"):
+                    return BrowserDecision(
+                        decision="REQUEST_USER",
+                        action_type=BrowserActionType.REQUEST_USER,
+                        reason=str(f_st.get("interruption_reason") or f"User intervention required ({int_cat})."),
+                        confidence=0.98,
+                        parameters={"interruption_category": int_cat, "url": ctx.current_url},
+                    )
+                # P1-D2 §3: Prioritize safe non-consenting dialog dismissal BEFORE acting on obscured underlying controls
+                if int_cat == "safe_to_dismiss":
+                    dismiss_cand = None
+                    for ec in (getattr(ctx, "eligible_candidates", None) or []):
+                        if isinstance(ec, dict) and ec.get("action") == "click" and "dismiss benign" in str(ec.get("why") or "").lower() and ec.get("id"):
+                            dismiss_cand = ec
+                            break
+                    if dismiss_cand is not None:
+                        return BrowserDecision(
+                            decision="ACT",
+                            action_type=BrowserActionType.CLICK,
+                            target_id=str(dismiss_cand["id"]),
+                            value=str(dismiss_cand.get("label") or ""),
+                            reason=str(f_st.get("interruption_reason") or "Dismiss benign non-consenting overlay before interacting with obscured controls."),
+                            confidence=0.97,
+                            parameters={"interruption_category": "safe_to_dismiss"},
+                        )
+                if int_cat == "unrecognized" and getattr(ctx, "dialogs", None):
+                    return BrowserDecision(
+                        decision="REQUEST_USER",
+                        action_type=BrowserActionType.REQUEST_USER,
+                        reason=str(f_st.get("interruption_reason") or "Unrecognized blocking dialog requires user review; refusing blind Escape."),
+                        confidence=0.95,
+                        parameters={"interruption_category": "unrecognized", "url": ctx.current_url},
+                    )
+        except Exception:
+            pass
+
         # 1. Confirmation milestone / Confirmation page / Open Page
         if milestone in ("CONFIRMATION", "COMPLETE", "OPEN_PAGE") or page_type == "confirmation":
             return BrowserDecision(
@@ -128,8 +176,18 @@ class DeterministicDecisionProvider(DecisionProvider):
                 parameters={"milestone": "PAYMENT", "url": ctx.current_url},
             )
 
-        # 3. Initial navigation check
-        if not ctx.current_url or ctx.current_url.startswith("about:blank") or ctx.current_url == "data:text/html," or (not ctx.candidate_elements and milestone in ("SEARCH", "START", "NAVIGATE", "")):
+        # 3. Initial navigation check (never leave an already-loaded search_results page with text summary)
+        if (
+            not ctx.current_url
+            or ctx.current_url.startswith("about:blank")
+            or ctx.current_url == "data:text/html,"
+            or (
+                not ctx.candidate_elements
+                and page_type != "search_results"
+                and milestone in ("SEARCH", "START", "NAVIGATE", "")
+                and not str(ctx.last_observation_summary or "").strip()
+            )
+        ):
             initial_url = self._extract_initial_url(ctx.goal, ctx.relevant_variables)
             return BrowserDecision(
                 decision="ACT",
@@ -286,6 +344,15 @@ class DeterministicDecisionProvider(DecisionProvider):
             select_dec = self._select_candidate_option(ctx.candidate_elements, ctx.user_constraints, ctx.relevant_variables)
             if select_dec:
                 return select_dec
+            for ec in (getattr(ctx, "eligible_candidates", None) or []):
+                if isinstance(ec, dict) and ec.get("action") == "click" and "disambiguation" in str(ec.get("why") or "").lower() and ec.get("id"):
+                    return BrowserDecision(
+                        decision="ACT",
+                        action_type=BrowserActionType.CLICK,
+                        target_id=str(ec["id"]),
+                        reason=f"Select disambiguation target '{ec.get('label', '')}'",
+                        confidence=0.92,
+                    )
 
         return None
 
@@ -372,6 +439,48 @@ class DeterministicDecisionProvider(DecisionProvider):
                 from capabilities.browser.context_builder import values_semantically_equivalent
                 return values_semantically_equivalent(var_key, txt_low, val_str)
 
+            # P1-B Calendar month/year navigation & disabled-date safety before day selection
+            if var_key == "date":
+                try:
+                    from config.settings import is_dynamic_ui_state_tracker_enabled
+                    if is_dynamic_ui_state_tracker_enabled():
+                        from capabilities.browser.dynamic_ui_tracker import evaluate_calendar_state
+                        cal_st = evaluate_calendar_state(
+                            candidates,
+                            "",
+                            val_str,
+                            checkin_date_str=str(variables.get("checkin_date") or "") if str(variables.get("checkout_date") or "") else "",
+                        )
+                        if cal_st.get("active") and cal_st.get("day_unavailable"):
+                            return BrowserDecision(
+                                decision="BLOCKED",
+                                action_type=BrowserActionType.WAIT,
+                                reason=str(cal_st.get("reason") or f"Date {val_str} unavailable"),
+                                confidence=0.98,
+                            )
+                        if cal_st.get("active") and not cal_st.get("month_matches"):
+                            nav_btn = cal_st.get("nav_button")
+                            if nav_btn and nav_btn.get("id"):
+                                return BrowserDecision(
+                                    decision="ACT",
+                                    action_type=BrowserActionType.CLICK,
+                                    target_id=str(nav_btn["id"]),
+                                    reason=f"Navigate calendar month toward {cal_st.get('target_month')} from {cal_st.get('visible_month')}",
+                                    confidence=0.97,
+                                )
+                        if cal_st.get("active") and cal_st.get("month_matches") and cal_st.get("day_button"):
+                            dbtn = cal_st["day_button"]
+                            if dbtn.get("id"):
+                                return BrowserDecision(
+                                    decision="ACT",
+                                    action_type=BrowserActionType.CLICK,
+                                    target_id=str(dbtn["id"]),
+                                    reason=f"Select verified day '{dbtn.get('label', val_str)}' in matching month {cal_st.get('target_month')}",
+                                    confidence=0.97,
+                                )
+                except Exception:
+                    pass
+
             # Only skip slot if lifecycle state is VERIFIED_COMMITTED (or non-autocomplete field holds value without open options)
             lc_map = dict((form_state or {}).get("field_lifecycle") or {})
             lc_entry = dict(lc_map.get(var_key) or {})
@@ -405,8 +514,9 @@ class DeterministicDecisionProvider(DecisionProvider):
                 if slot_already_committed:
                     continue
 
-            # Prioritize pending option selection for this slot (container-aware scoring + ambiguous option clarification)
-            cand_matches: List[Tuple[int, str, Dict[str, Any]]] = []
+            # Prioritize pending option selection for this slot (container-aware scoring + specificity & ambiguous option clarification)
+            from capabilities.browser.context_builder import evaluate_location_specificity
+            cand_matches: List[Tuple[int, str, str, Dict[str, Any]]] = []
             for opt_el in candidates:
                 opt_wkind = str(opt_el.get("widget_kind") or "").lower()
                 opt_role = str(opt_el.get("role") or "").lower()
@@ -425,33 +535,48 @@ class DeterministicDecisionProvider(DecisionProvider):
                     ) and not any(al in opt_parent for al in aliases)
                     if belongs_other:
                         continue
+                    spec = evaluate_location_specificity(val_str, opt_txt) if var_key in ("origin", "destination") else ("exact" if opt_txt == val_low else "partial")
+                    if spec == "mismatch" and var_key in ("origin", "destination"):
+                        continue
                     primary_tok = re.split(r"[,(\-]", opt_txt)[0].strip()
-                    score = 10 if opt_txt == val_low else (4 if (primary_tok == val_low or opt_txt.startswith(val_low + " ")) else 2)
+                    if spec == "exact":
+                        score = 10
+                    elif spec == "city_alias" and (opt_txt == primary_tok or primary_tok == val_low):
+                        score = 8
+                    elif spec == "city_alias":
+                        score = 5
+                    elif spec == "specific_sublocation":
+                        score = 3
+                    else:
+                        score = 4 if (primary_tok == val_low or opt_txt.startswith(val_low + " ")) else 2
                     if any(al in opt_parent for al in aliases):
                         score += 1
                     lbl_clean = str(opt_el.get("name") or opt_el.get("text") or opt_el.get("label") or "")
-                    cand_matches.append((score, lbl_clean, opt_el))
+                    cand_matches.append((score, spec, lbl_clean, opt_el))
 
             if cand_matches:
                 cand_matches.sort(key=lambda item: item[0], reverse=True)
                 top_score = cand_matches[0][0]
                 tied_top = [m for m in cand_matches if m[0] == top_score]
-                distinct_labels = list(dict.fromkeys(m[1].strip() for m in tied_top if m[1].strip()))
-                # Ambiguity check (WP1): if 2+ distinct options tie without an exact equality winner, ask user
-                if len(distinct_labels) >= 2 and top_score < 10:
+                distinct_labels = list(dict.fromkeys(m[2].strip() for m in tied_top if m[2].strip()))
+                # P1-C §4.3: Multiple distinct stations/boarding points/airports for a city-level request require clarification
+                subloc_distinct = [m for m in cand_matches if m[1] == "specific_sublocation"]
+                has_exact_or_city = any(m[1] in ("exact", "city_alias") for m in cand_matches)
+                if (len(distinct_labels) >= 2 and top_score < 10) or (var_key in ("origin", "destination") and not has_exact_or_city and len({m[2].strip() for m in subloc_distinct}) >= 2):
+                    opts_show = list(dict.fromkeys(m[2].strip() for m in (tied_top if len(distinct_labels) >= 2 else subloc_distinct) if m[2].strip()))
                     return BrowserDecision(
                         decision="REQUEST_USER",
                         action_type=BrowserActionType.REQUEST_USER,
-                        reason=f"Multiple matching options found for '{var_key}' ('{val_str}'): {', '.join(distinct_labels[:4])}. Please clarify which option to select.",
+                        reason=f"Multiple distinct options/boarding points match '{var_key}' ('{val_str}'): {', '.join(opts_show[:4])}. Please clarify which specific location to select.",
                         confidence=0.95,
-                        parameters={"ambiguous_slot": var_key, "options": distinct_labels[:6]},
+                        parameters={"ambiguous_slot": var_key, "options": opts_show[:6]},
                     )
-                best_opt = cand_matches[0][2]
+                best_opt = cand_matches[0][3]
                 return BrowserDecision(
                     decision="ACT",
                     action_type=BrowserActionType.CLICK,
                     target_id=best_opt["id"],
-                    reason=f"Select matching option/date '{cand_matches[0][1]}' for '{var_key}'",
+                    reason=f"Select matching option/date '{cand_matches[0][2]}' for '{var_key}'",
                     confidence=0.97,
                 )
 
@@ -960,9 +1085,11 @@ class LLMDecisionProvider(DecisionProvider):
         self._rejected_contexts: Dict[str, str] = {}
         self.skipped_duplicate_calls: int = 0
         if use_local_first is None:
+            from config.settings import is_external_local_endpoint_enabled
+            ext_enabled = is_external_local_endpoint_enabled()
             has_local_qwen = os.path.isdir(os.path.join(os.getcwd(), "models", "conversation", "qwen3-4b-instruct-2507-int4-ov"))
             allowed_local = (os.getenv("TESTING") != "1") or (os.getenv("SAM_ALLOW_REAL_LOCAL_MODEL") == "1")
-            self.use_local_first = bool(has_local_qwen and allowed_local and os.getenv("SAM_BROWSER_PREFER_CLOUD") != "1")
+            self.use_local_first = bool((ext_enabled or has_local_qwen) and allowed_local and os.getenv("SAM_BROWSER_PREFER_CLOUD") != "1")
         else:
             self.use_local_first = bool(use_local_first)
 
@@ -1015,16 +1142,53 @@ class LLMDecisionProvider(DecisionProvider):
     def name(self) -> str:
         return "large_llm"
 
-    def _call_local_qwen(self, prompt: str) -> str:
+    def _call_local_qwen(
+        self,
+        prompt: str,
+        *,
+        privacy_sensitive: bool = True,
+        cancellation_token: Optional[Any] = None,
+    ) -> str:
+        if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+            return ""
+        q_prompt = (
+            "Return ONE compact single-line JSON object matching the requested schema. "
+            "Keep expected_postcondition, rationale, and action value under 10 words (never put article prose in JSON value). No markdown fences.\n"
+            + prompt
+        )
+        # Prefer external HTTP reasoning endpoint via canonical gateway (enforces cooldowns, cancellation, & privacy)
+        try:
+            from config.settings import get_reasoning_provider, is_external_local_endpoint_enabled
+            if self.local_runtime is None and is_external_local_endpoint_enabled():
+                from providers.llm.gateway import RoutingPolicy, generate_chat
+                prov_name = get_reasoning_provider()
+                if prov_name not in ("local", "local_1", "local_2"):
+                    prov_name = "local_1"
+                res = generate_chat(
+                    prompt=q_prompt,
+                    provider=prov_name,
+                    policy=RoutingPolicy.LOCAL_VISION_AGENT if prov_name == "local_2" else None,
+                    temperature=0.0,
+                    max_tokens=480,
+                    response_format="json",
+                    timeout=25.0,
+                    allow_cloud_fallback=False,
+                    privacy_sensitive=privacy_sensitive,
+                    cancellation_token=cancellation_token,
+                    reason="Browser autonomous local decision",
+                    stream=False,
+                )
+                if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+                    return ""
+                return str(res.get("text") or res.get("content") or "")
+        except Exception as exc:
+            logger.warning(f"[LLMDecisionProvider] External local reasoning endpoint note: {exc}")
+            return ""
+
         rt = self.local_runtime or _get_shared_local_qwen_runtime()
         if rt is None:
             return ""
         try:
-            q_prompt = (
-                "Return ONE compact single-line JSON object matching the requested schema. "
-                "Keep expected_postcondition, rationale, and action value under 10 words (never put article prose in JSON value). No markdown fences.\n"
-                + prompt
-            )
             return str(rt.generate(q_prompt, max_new_tokens=480, temperature=0.0, wait_timeout=25.0) or "")
         except Exception as exc:
             logger.warning(f"[LLMDecisionProvider] Local Qwen inference note: {exc}")
@@ -1072,7 +1236,7 @@ class LLMDecisionProvider(DecisionProvider):
                 raw_text = str(res)
                 selected_provider = "injected_client"
             elif self.use_local_first or is_priv or self.local_runtime is not None:
-                raw_text = self._call_local_qwen(prompt)
+                raw_text = self._call_local_qwen(prompt, privacy_sensitive=is_priv)
                 selected_provider = "local_qwen3_openvino"
                 if not raw_text and is_priv:
                     logger.warning(f"[LLMDecisionProvider] Privacy-sensitive page ({priv_reason}); blocking cloud escalation.")
@@ -1123,7 +1287,7 @@ class LLMDecisionProvider(DecisionProvider):
                     prompt
                     + f"\nIMPORTANT: Your previous JSON used an invalid element_id. Pick an exact 'obs_N_eK' ID from: [{sample_ids}]."
                 )
-                retry_raw = self._call_local_qwen(retry_prompt)
+                retry_raw = self._call_local_qwen(retry_prompt, privacy_sensitive=is_priv)
                 retry_json = self._extract_json(retry_raw) if retry_raw else None
                 if retry_json:
                     dec_parsed = self._parse_structured_response(retry_json, ctx, provider_name=selected_provider)
@@ -1355,7 +1519,18 @@ class BrowserDecisionEngine:
             if hasattr(p, "record_rejected_context") and isinstance(ctx, BrowserDecisionContext):
                 p.record_rejected_context(ctx, provider_name=provider_name)
 
-    def decide(self, ctx: Union[BrowserDecisionContext, Dict[str, Any]]) -> BrowserDecision:
+    def decide(
+        self,
+        ctx: Union[BrowserDecisionContext, Dict[str, Any]],
+        *,
+        engine: Optional[Any] = None,
+        task_id: str = "",
+        safety_generation: Optional[int] = None,
+        cancellation_token: Optional[Any] = None,
+        visual_action_attempts: int = 0,
+        visual_task_attempts: int = 0,
+        last_failure_reason: str = "",
+    ) -> BrowserDecision:
         """
         Evaluates providers in order and returns the first authoritative decision.
         If autonomous_mode is set on engine or ctx.relevant_variables, deterministic
@@ -1424,13 +1599,33 @@ class BrowserDecisionEngine:
                 self._record_telemetry(ctx, "deterministic_fallback", det_fb, time.time() - t0)
                 return det_fb
 
-        # WP2/WP7: Selective visual fallback when DOM grounding is genuinely insufficient
+        # P1-C: Selective LOCAL-ONLY visual escalation when DOM grounding is genuinely insufficient
         if self.enable_visual_fallback and not isinstance(ctx, dict):
-            from capabilities.browser.visual_fallback import VisualFallbackResolver, is_dom_grounding_insufficient
-            insuff, _ = is_dom_grounding_insufficient(ctx)
-            if insuff:
-                vf_res = VisualFallbackResolver().resolve(ctx)
+            from capabilities.browser.visual_fallback import (
+                VisualFallbackResolver,
+                evaluate_visual_escalation,
+            )
+            esc_ok, esc_why = evaluate_visual_escalation(
+                ctx,
+                last_failure_reason=last_failure_reason,
+                action_attempts=visual_action_attempts,
+                task_attempts=visual_task_attempts,
+            )
+            if esc_ok:
+                vf_res = VisualFallbackResolver().resolve(
+                    ctx,
+                    engine=engine,
+                    local_only=True,
+                    safety_generation=safety_generation,
+                    cancellation_token=cancellation_token,
+                    task_id=task_id,
+                    action_attempts=visual_action_attempts,
+                    task_attempts=visual_task_attempts,
+                )
                 if vf_res.status == "GROUNDED" and vf_res.decision is not None:
+                    if isinstance(getattr(vf_res.decision, "arguments", None), dict):
+                        vf_res.decision.arguments["visual_escalation_reason"] = esc_why
+                        vf_res.decision.arguments["visual_escalated"] = True
                     lat = time.time() - t0
                     self._record_telemetry(ctx, f"visual:{vf_res.provider_used}", vf_res.decision, lat)
                     return vf_res.decision
@@ -1442,7 +1637,8 @@ class BrowserDecisionEngine:
                         confidence=1.0,
                         observation_id=obs_id,
                         milestone=cur_ms,
-                        parameters={"visual_fallback_status": vf_res.status},
+                        parameters={"visual_fallback_status": vf_res.status, "visual_escalation_reason": esc_why},
+                        arguments={"visual_escalated": True},
                     )
                     self._record_telemetry(ctx, "visual_blocked", req_user, time.time() - t0)
                     return req_user

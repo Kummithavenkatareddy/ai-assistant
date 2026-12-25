@@ -216,3 +216,48 @@ def test_xai_provider_factory_and_chat(monkeypatch):
         assert out["model"] == "grok-2-latest"
         assert out["provider"] == "xai"
         assert "latency_ms" in out
+
+
+def test_gateway_profile_precedence_cloud_mode_vs_unified_multimodal_and_strict_offline(monkeypatch):
+    """Unambiguous precedence: env SAM_LLM_MODE=CLOUD overrides settings.json UNIFIED_MULTIMODAL; explicit STRICT_OFFLINE stays offline."""
+    monkeypatch.delenv("SAM_MODEL_PROFILE", raising=False)
+    monkeypatch.delenv("SAM_REASONING_FALLBACK_ORDER", raising=False)
+    monkeypatch.delenv("SAM_VISION_FALLBACK_ORDER", raising=False)
+    monkeypatch.setenv("SAM_LLM_MODE", "CLOUD")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+
+    unified_settings = {
+        "llm": {
+            "provider": "OPENROUTER",
+            "mode": "LOCAL_FIRST",
+            "model_profile": "UNIFIED_MULTIMODAL",
+            "allow_cloud_fallback": True,
+            "paid_fallback_enabled": False,
+        }
+    }
+    with patch("config.settings.load_settings", return_value=unified_settings):
+        # 1. Explicit env SAM_LLM_MODE=CLOUD beats settings.json UNIFIED_MULTIMODAL
+        q_chat = _get_fallback_queue(policy=RoutingPolicy.CLOUD_AGENT)
+        q_vis = _get_fallback_queue(policy=RoutingPolicy.LOCAL_VISION_AGENT)
+        assert "local_1" not in q_chat and "local_2" not in q_chat
+        assert "local_1" not in q_vis and "local_2" not in q_vis
+        assert q_chat[0] == "openrouter"
+        assert q_vis[0] == "gemini"
+
+        with patch("providers.llm.gateway.get_provider") as mock_get_provider:
+            hc = health_check()
+            assert hc["local"] is False
+            assert "local" not in [c[0][0] for c in mock_get_provider.call_args_list]
+
+        # 2. Explicit env SAM_MODEL_PROFILE=UNIFIED_MULTIMODAL enables Profile B local_1
+        monkeypatch.setenv("SAM_MODEL_PROFILE", "UNIFIED_MULTIMODAL")
+        q_prof_b = _get_fallback_queue(policy=RoutingPolicy.CLOUD_AGENT)
+        assert q_prof_b[0] == "local_1"
+
+        # 3. STRICT_OFFLINE strictly blocks cloud even with keys + SAM_LLM_MODE=CLOUD
+        monkeypatch.setenv("SAM_MODEL_PROFILE", "STRICT_OFFLINE")
+        q_offline = _get_fallback_queue(policy=RoutingPolicy.CLOUD_AGENT)
+        assert "openrouter" not in q_offline
+        assert "gemini" not in q_offline
+        assert "local_1" in q_offline

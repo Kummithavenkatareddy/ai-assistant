@@ -156,6 +156,27 @@ class BrowserActionValidator:
                     reason="SESSION_OWNERSHIP_MISMATCH",
                 )
 
+        # 1c. Reject actions bound to a superseded SafetyController generation (emergency stop -> reset)
+        act_sg = getattr(action, "safety_generation", None)
+        if act_sg is None:
+            act_sg = getattr(observation, "safety_generation", None)
+        if act_sg is not None:
+            try:
+                from security.safety_controller import get_safety_controller
+                s_auth = get_safety_controller().authorize_dispatch(
+                    task_id=str(getattr(context, "task_id", "") or ""),
+                    is_foreground_gui=True,
+                    expected_safety_generation=int(act_sg),
+                )
+                if not s_auth.allowed:
+                    return ValidationResult.invalid(
+                        error=s_auth.reason or f"Action safety generation {act_sg} rejected by SafetyController",
+                        requires_reobserve=True,
+                        reason=s_auth.error_code or "STALE_SAFETY_GENERATION",
+                    )
+            except ImportError:
+                pass
+
         # 2. Reject arbitrary code or script injection
         target_repr = str(action.target or "")
         value_repr = str(action.value or "")
@@ -216,11 +237,13 @@ class BrowserActionValidator:
                 or any(k in obs_txt_low for k in ("captcha", "verify you are human", "unusual traffic", "please sign in", "sign in to continue", "log in to continue", "login required", "enter otp", "two-factor"))
             )
             pending_act = getattr(context, "pending_user_action", None) or {}
+            ambiguous_destructive = self._detect_ambiguous_destructive_targets(observation, context)
             reason_val = str(getattr(action, "value", "") or "").strip()
             reason_claims_fin = any(k in reason_val.lower() for k in ("financial", "ticket booking", "subscription purchase", "payment"))
             has_visual_or_option_handoff = bool(
                 reason_val.startswith("[VISUAL_FALLBACK_HANDOFF]")
                 or reason_val.startswith("[PROFILE_SELECTION_HANDOFF]")
+                or bool(ambiguous_destructive)
                 or (
                     str(getattr(context, "current_milestone", "") or "").upper() in ("SELECT_OPTION", "DETAILS", "REVIEW")
                     and obs_pg_type in ("search_results", "details_form", "review")
@@ -276,20 +299,84 @@ class BrowserActionValidator:
                     )
             return ValidationResult.valid(reason=f"Action '{act_type.value}' valid without target element.")
 
-        # 5b. Visual-coordinate fallback click validation (WP2): visual:<x>,<y>
+        # 5b. Visual-coordinate fallback click validation (P1-C §10): visual:<x>,<y>
         if act_type == BrowserActionType.CLICK and target_str.startswith("visual:"):
+            from config.settings import is_visual_escalation_enabled
+            from capabilities.browser.visual_fallback import is_consequential_visual_target
+
+            if not is_visual_escalation_enabled():
+                return ValidationResult.invalid(
+                    error="Visual coordinate execution is disabled (SAM_VISUAL_ESCALATION_ENABLED=0).",
+                    requires_reobserve=True,
+                    reason="VISUAL_ESCALATION_DISABLED",
+                )
             try:
                 coords_raw = target_str.split(":", 1)[1].split(",")
+                if len(coords_raw) != 2:
+                    raise ValueError("expected exactly x,y")
                 vx, vy = int(coords_raw[0]), int(coords_raw[1])
                 if vx < 0 or vy < 0:
                     raise ValueError("negative coordinates")
-                return ValidationResult.valid(reason=f"Visual coordinate target ({vx},{vy}) validated.")
+                if vx == 0 and vy == 0:
+                    return ValidationResult.invalid(
+                        error="Degenerate origin visual coordinates (0,0) rejected; resolve via semantic locator instead.",
+                        requires_reobserve=True,
+                        reason="DEGENERATE_ORIGIN_COORDINATES",
+                    )
             except Exception as exc:
                 return ValidationResult.invalid(
                     error=f"Invalid visual coordinate target '{target_str}': {exc}",
                     requires_reobserve=True,
                     reason="INVALID_VISUAL_COORDINATES",
                 )
+
+            vmeta = getattr(action, "visual_metadata", None)
+            if not isinstance(vmeta, dict) or not vmeta.get("screenshot_id") or not vmeta.get("coordinate_space"):
+                return ValidationResult.invalid(
+                    error="Visual coordinate click missing required geometry provenance metadata.",
+                    requires_reobserve=True,
+                    reason="MISSING_VISUAL_PROVENANCE",
+                )
+            vp_w = int(vmeta.get("viewport_width") or 0)
+            vp_h = int(vmeta.get("viewport_height") or 0)
+            if vp_w <= 0 or vp_h <= 0:
+                return ValidationResult.invalid(
+                    error="Visual coordinate click lacks valid viewport dimensions.",
+                    requires_reobserve=True,
+                    reason="INVALID_VISUAL_COORDINATES",
+                )
+            if vx > vp_w or vy > vp_h:
+                return ValidationResult.invalid(
+                    error=f"Visual coordinates ({vx},{vy}) exceed viewport bounds ({vp_w}x{vp_h}).",
+                    requires_reobserve=True,
+                    reason="OUT_OF_BOUNDS_COORDINATES",
+                )
+            # Check session/tab/safety-generation match when present
+            obs_tab = str(getattr(observation, "tab_id", "") or "")
+            if vmeta.get("tab_id") and obs_tab and str(vmeta["tab_id"]) != obs_tab:
+                return ValidationResult.invalid(
+                    error="Visual coordinate target belongs to a different tab.",
+                    requires_reobserve=True,
+                    reason="TAB_MISMATCH",
+                )
+            obs_sg = getattr(observation, "safety_generation", None)
+            meta_sg = vmeta.get("safety_generation")
+            if obs_sg is not None and meta_sg is not None and int(meta_sg) != int(obs_sg):
+                return ValidationResult.invalid(
+                    error="Visual coordinate target has stale safety generation.",
+                    requires_reobserve=True,
+                    reason="SAFETY_GENERATION_STALE",
+                )
+            tgt_label = str(vmeta.get("label") or getattr(action, "value", "") or "")
+            if tgt_label and is_consequential_visual_target(
+                tgt_label,
+                goal=str(getattr(context, "goal", "") or ""),
+            ):
+                return ValidationResult.user_confirmation_needed(
+                    reason=f"Consequential visual target '{tgt_label}' requires explicit user confirmation.",
+                    risk_level="CONFIRMATION_REQUIRED",
+                )
+            return ValidationResult.valid(reason=f"Visual coordinate target ({vx},{vy}) validated with geometry provenance.")
 
         if act_type in (BrowserActionType.PRESS_KEY, BrowserActionType.PRESS) and (not target_str or target_str == current_obs_id):
             key_low = str(getattr(action, "key", None) or getattr(action, "value", None) or "Enter").strip().lower()
@@ -391,6 +478,23 @@ class BrowserActionValidator:
 
         # 7. Check interactability
         if not element.enabled:
+            el_pctx_dis = str(getattr(element, "parent_context", "") or "").lower()
+            el_role_dis = str(getattr(element, "role", "") or "").lower()
+            el_lbl_dis = str(getattr(element, "name", "") or getattr(element, "text", "") or "").strip().lower()
+            vars_dis = dict((getattr(context, "variables", None) or {}) if context else {})
+            has_cal_ctx = bool(
+                any(k in el_pctx_dis for k in ("calendar", "datepicker", "date", "dialog"))
+                or (vars_dis.get("date") or vars_dis.get("travel_date") or vars_dis.get("journey_date") or vars_dis.get("checkin_date"))
+            )
+            if (
+                (el_role_dis == "gridcell" or (el_role_dis == "button" and has_cal_ctx))
+                and re.fullmatch(r"\d{1,2}|\d{4}-\d{2}-\d{2}", el_lbl_dis)
+            ):
+                return ValidationResult.invalid(
+                    error=f"DATE_UNAVAILABLE: Calendar day '{element.name or element.text}' is disabled",
+                    requires_reobserve=False,
+                    reason="DATE_UNAVAILABLE",
+                )
             return ValidationResult.invalid(
                 error=f"Element '{element.element_id}' ({element.name or element.role}) is disabled",
                 requires_reobserve=False,
@@ -403,6 +507,30 @@ class BrowserActionValidator:
                 requires_reobserve=True,
                 reason="TARGET_NOT_VISIBLE",
             )
+
+        # 7b. P1-B CAPTCHA fail-closed gate: never click/dismiss/interact on CAPTCHA-protected pages
+        try:
+            from config.settings import is_dynamic_ui_state_tracker_enabled
+            if is_dynamic_ui_state_tracker_enabled() and act_type not in (
+                BrowserActionType.REQUEST_USER,
+                BrowserActionType.COMPLETE,
+                BrowserActionType.WAIT,
+            ):
+                from capabilities.browser.dynamic_ui_tracker import classify_interruption
+                from contracts.browser import InterruptionCategory
+                ic_v, _, ir_v = classify_interruption(
+                    observation,
+                    goal=str(getattr(context, "goal", "") or "") if context else "",
+                )
+                if ic_v == InterruptionCategory.CAPTCHA_REQUIRED:
+                    return ValidationResult(
+                        is_valid=True,
+                        requires_user_confirmation=True,
+                        risk_level="CAPTCHA_REQUIRED",
+                        reason=f"CAPTCHA_REQUIRED: {ir_v}",
+                    )
+        except Exception:
+            pass
 
         # 8. Check action-element semantic compatibility & editability
         role_lower = (element.role or "").lower()
@@ -442,7 +570,7 @@ class BrowserActionValidator:
             attrs_v = dict(getattr(element, "attributes", None) or {})
             is_explicit_ro = (
                 el_wk in ("clickable_trigger", "custom_calendar", "custom_listbox")
-                or "readonly" in attrs_v
+                or str(attrs_v.get("readonly") or "").lower() == "true"
                 or str(attrs_v.get("aria-readonly") or "").lower() == "true"
             )
             if element.editable is False and element.tag in ("input", "textarea") and is_explicit_ro:
@@ -551,13 +679,24 @@ class BrowserActionValidator:
             "place order", "complete purchase", "confirm payment", "pay now",
             "delete account", "permanently delete", "transfer funds", "submit order",
         )
+        ambiguous_destructive_ids = {
+            e.element_id for e in self._detect_ambiguous_destructive_targets(observation, context)
+        }
+        if act_type in (BrowserActionType.CLICK, BrowserActionType.SUBMIT) and element.element_id in ambiguous_destructive_ids:
+            logger.info(f"[BROWSER_VALIDATE] Ambiguous target clarification required: {el_label_low[:60]}")
+            return ValidationResult(
+                is_valid=True,
+                requires_user_confirmation=True,
+                risk_level="CONFIRMATION_REQUIRED",
+                reason=f"Target clarification required: multiple matching controls found for '{element.name or element.text or element.element_id}'. Specify which exact section or account item to act on.",
+            )
         if (
             (context.current_milestone == "PAYMENT" and act_type != BrowserActionType.REQUEST_USER)
             or (act_type in (BrowserActionType.CLICK, BrowserActionType.SUBMIT) and any(kw in el_label_low for kw in sensitive_click_kws))
         ):
             logger.info(f"[BROWSER_VALIDATE] Sensitive/irreversible browser action intercepted: {el_label_low[:60]}")
             return ValidationResult.user_confirmation_needed(
-                reason=f"Confirmation required before irreversible or sensitive browser action ({element.name or element.text or element.element_id}).",
+                reason=f"Confirmation required before irreversible or sensitive action ({element.name or element.text or element.element_id}).",
                 risk_level="CONFIRMATION_REQUIRED",
             )
 
@@ -815,7 +954,100 @@ class BrowserActionValidator:
                         reason="OPTION_VALUE_MISMATCH",
                     )
 
+        # 9g. P1-B Calendar month alignment, disabled date guard, and unavailable-field submit block
+        try:
+            from config.settings import is_dynamic_ui_state_tracker_enabled
+            if is_dynamic_ui_state_tracker_enabled() and act_type in (BrowserActionType.CLICK, BrowserActionType.SUBMIT) and element is not None:
+                from capabilities.browser.dynamic_ui_tracker import evaluate_calendar_state
+                vars_v = dict((getattr(context, "variables", None) or {}) if context else {})
+                req_dt_v = str(vars_v.get("date") or vars_v.get("travel_date") or vars_v.get("journey_date") or vars_v.get("checkin_date") or "").strip()
+                el_pctx_l = str(getattr(element, "parent_context", "") or "").lower()
+                el_role_l = str(getattr(element, "role", "") or "").lower()
+                el_lbl_l = f"{getattr(element, 'name', '')} {getattr(element, 'text', '')}".strip().lower()
+                is_cal_day_click = (
+                    (el_role_l == "gridcell" or (el_role_l == "button" and any(k in el_pctx_l for k in ("calendar", "datepicker", "date"))))
+                    and not re.search(r"\b(?:next|prev|previous|forward|back|close|apply|done)\b|[<>‹›«»←→]", el_lbl_l)
+                    and bool(re.fullmatch(r"\d{1,2}|\d{4}-\d{2}-\d{2}", el_lbl_l) or el_role_l == "gridcell")
+                )
+                if req_dt_v and is_cal_day_click:
+                    cal_st = evaluate_calendar_state(
+                        list(getattr(observation, "interactive_elements", None) or []),
+                        str(getattr(observation, "visible_text_summary", "") or ""),
+                        req_dt_v,
+                        checkin_date_str=str(vars_v.get("checkin_date") or "") if str(vars_v.get("checkout_date") or "") else "",
+                    )
+                    if cal_st.get("active") and cal_st.get("day_unavailable"):
+                        return ValidationResult.invalid(
+                            error=f"DATE_UNAVAILABLE: {cal_st.get('reason') or 'Requested calendar date is unavailable'}",
+                            requires_reobserve=False,
+                            reason="DATE_UNAVAILABLE",
+                        )
+                    if cal_st.get("active") and not cal_st.get("month_matches"):
+                        return ValidationResult.invalid(
+                            error=f"CALENDAR_MONTH_MISMATCH: visible month '{cal_st.get('visible_month')}' != target '{cal_st.get('target_month')}'",
+                            requires_reobserve=True,
+                            reason="CALENDAR_MONTH_MISMATCH",
+                        )
+                fl_chk = dict((locals().get("fstate") or {}).get("field_lifecycle") or {})
+                unavail_e = next((v for v in fl_chk.values() if isinstance(v, dict) and v.get("lifecycle_state") == "UNAVAILABLE_OR_ERROR"), None)
+                if unavail_e and any(k in el_lbl_l for k in ("search", "submit", "find")):
+                    return ValidationResult.invalid(
+                        error=f"UNAVAILABLE_FIELD_SELECTION: {unavail_e.get('unavailable_reason') or 'Required field option unavailable'}",
+                        requires_reobserve=False,
+                        reason="DATE_UNAVAILABLE" if unavail_e.get("slot") == "date" else "UNAVAILABLE_FIELD_SELECTION",
+                    )
+        except Exception:
+            pass
+
         return ValidationResult.valid(target_element=element, reason="Action and target validated and grounded.")
+
+    @staticmethod
+    def _detect_ambiguous_destructive_targets(
+        observation: BrowserObservation,
+        context: BrowserTaskContext,
+    ) -> list[SemanticElement]:
+        """Return competing destructive controls when goal does not uniquely identify one."""
+        destructive_re = re.compile(
+            r"\b(?:delete|remove|erase|destroy|revoke|terminate|deactivate|purge|wipe)\b"
+        )
+        candidates: list[SemanticElement] = []
+        for el in (getattr(observation, "interactive_elements", None) or []):
+            if getattr(el, "visible", True) is False or getattr(el, "enabled", True) is False:
+                continue
+            role_low = str(getattr(el, "role", "") or "").lower()
+            if role_low not in ("button", "link", "menuitem", "") and getattr(el, "tag", "") not in ("button", "a"):
+                continue
+            lbl = f"{getattr(el, 'name', '')} {getattr(el, 'label', '')} {getattr(el, 'text', '')}".lower()
+            if destructive_re.search(lbl):
+                candidates.append(el)
+
+        if len(candidates) < 2:
+            return []
+
+        stop = {
+            "the", "this", "that", "old", "new", "item", "items", "one", "all",
+            "and", "from", "with", "for", "into", "page", "please",
+            "delete", "remove", "erase", "destroy", "revoke", "terminate",
+            "deactivate", "purge", "wipe",
+        }
+        goal_low = str(getattr(context, "goal", "") or "").lower()
+        goal_tokens = [tok for tok in re.findall(r"[a-z0-9]{2,}", goal_low) if tok not in stop]
+        if not goal_tokens:
+            return candidates
+
+        scores = []
+        for el in candidates:
+            lbl = (
+                f"{getattr(el, 'name', '')} {getattr(el, 'label', '')} "
+                f"{getattr(el, 'text', '')} {getattr(el, 'parent_context', '')}"
+            ).lower()
+            el_tokens = set(re.findall(r"[a-z0-9]{2,}", lbl))
+            scores.append(sum(1 for tok in goal_tokens if tok in el_tokens))
+
+        top_score = max(scores)
+        if top_score > 0 and scores.count(top_score) == 1:
+            return []
+        return candidates
 
 
 __all__ = [

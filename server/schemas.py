@@ -291,4 +291,51 @@ class MicrophoneControlRequest(BaseModel):
     action: Optional[str] = None
 
 
+class PerceptionStartRequest(BaseModel):
+    scope_kind: str = Field("window", description="Authorized capture scope: 'window' or 'monitor'")
+    target_hwnd: int = Field(0, description="Authorized window HWND when scope_kind='window'")
+    target_pid: int = Field(0, description="Authorized process ID when scope_kind='window'")
+    target_app_name: str = Field("", description="Authorized executable name when scope_kind='window'")
+    monitor_index: Optional[int] = Field(None, description="Explicit monitor index when scope_kind='monitor'")
+    active_mode: bool = Field(True, description="True for active cadence (4 FPS), False for low-activity (0.5 FPS)")
+    ttl_seconds: Optional[float] = Field(300.0, description="Explicit consent expiration TTL in seconds")
+    granted_by: str = Field("diagnostic_user", description="Trusted identity granting observation consent")
+
+
+class PerceptionActionResponse(BaseModel):
+    success: bool
+    state: str
+    failure_reason: str = "none"
+    detail: str = ""
+    purged_frames: int = 0
+    capture_session_id: Optional[str] = None
+
+
+class PerceptionStatusResponse(BaseModel):
+    status: Dict[str, Any] = Field(default_factory=dict)
+    metrics: Dict[str, Any] = Field(default_factory=dict)
+
+
+class SafetyStatusResponse(BaseModel):
+    status: Dict[str, Any] = Field(default_factory=dict)
+    counters: Dict[str, Any] = Field(default_factory=dict)
+    recent_latencies: List[Dict[str, Any]] = Field(default_factory=list)
+    arbiter: Dict[str, Any] = Field(default_factory=dict)
+
+
+class SafetyActionRequest(BaseModel):
+    source: str = Field("trusted_ui", description="Trusted human/UI control source")
+    reason: str = Field("", description="Optional operator reason")
+    authorized_by: str = Field("desktop_user", description="Trusted human identity authorizing reset")
+
+
+class SafetyActionResponse(BaseModel):
+    success: bool
+    state: str
+    safety_generation: int = 1
+    reason: str = ""
+    detail: str = ""
+
+
+
 

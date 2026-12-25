@@ -244,6 +244,19 @@ class Orchestrator:
                 message="Orchestrator is shut down; refusing new task admission.",
             )
 
+        try:
+            from security.safety_controller import get_safety_controller
+            _safety_auth = get_safety_controller().authorize_dispatch(task_id=req.task_id)
+            if _safety_auth.is_emergency_stop:
+                return OrchestrationResponse(
+                    task_id=req.task_id,
+                    status="REJECTED",
+                    accepted=False,
+                    message=f"Refusing new task admission: {_safety_auth.reason}",
+                )
+        except ImportError:
+            pass
+
         store = self.get_task_store()
         self._outcome_evaluator.record_task_stage(req.task_id, "submitted_mono")
         state = CanonicalTaskState(
@@ -335,6 +348,23 @@ class Orchestrator:
                 return OrchestrationResponse(
                     task_id=req.task_id, accepted=False, status="CANCELLED", message="Task cancelled during planning"
                 )
+            try:
+                from security.safety_controller import get_safety_controller
+                if get_safety_controller().is_emergency_stopped:
+                    store.transition_canonical_task(
+                        req.task_id, "CANCELLED", reason="Emergency stop active; discarding post-stop plan"
+                    )
+                    store.persist_lifecycle_event(
+                        req.task_id, "PLANNING_ABORTED_SAFETY_STOP", {"reason": "Emergency stop latched"}
+                    )
+                    return OrchestrationResponse(
+                        task_id=req.task_id,
+                        accepted=False,
+                        status="CANCELLED",
+                        message="Emergency stop active; late planner output discarded",
+                    )
+            except ImportError:
+                pass
             original.validate()
             if not original.get_all_tasks():
                 raise ValueError("Empty execution plan")
@@ -427,6 +457,18 @@ class Orchestrator:
                 plan_id=getattr(graph, "graph_id", None),
                 message="Skipped scheduling for shutdown or stale runtime generation.",
             )
+        try:
+            from security.safety_controller import get_safety_controller
+            if get_safety_controller().is_emergency_stopped:
+                return OrchestrationResponse(
+                    task_id=req.task_id,
+                    status="CANCELLED",
+                    accepted=False,
+                    plan_id=getattr(graph, "graph_id", None),
+                    message="Skipped scheduling because emergency stop is latched.",
+                )
+        except ImportError:
+            pass
 
         scheduler = self.get_scheduler()
         self._outcome_evaluator.record_task_stage(req.task_id, "scheduled_mono")
@@ -443,8 +485,13 @@ class Orchestrator:
                 def _bg_replan() -> None:
                     submitted = False
                     try:
-                        new_graph = self._build_corrective_replan(req, active_graph, graph_result)
-                        if new_graph is not None and not self.is_runtime_stale():
+                        from security.safety_controller import get_safety_controller
+                        _es_active = get_safety_controller().is_emergency_stopped
+                    except ImportError:
+                        _es_active = False
+                    try:
+                        new_graph = None if _es_active else self._build_corrective_replan(req, active_graph, graph_result)
+                        if new_graph is not None and not self.is_runtime_stale() and not _es_active:
                             adm = scheduler.submit_graph(
                                 new_graph,
                                 request_id=f"{req.metadata.get('request_id', req.task_id)}_replan_{req.metadata.get('_replan_attempt', 1)}",

@@ -8,6 +8,7 @@ Satisfies BaseProvider contract for conversational reasoning.
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Optional, Dict, Any, List
 
@@ -20,9 +21,86 @@ from interaction.voice.local_conversation_runtime import (
 )
 
 
+class _ExternalReasoningRuntimeProxy:
+    """Routes local conversational/decision calls over HTTP (`local_1`) with zero in-process weights."""
+
+    def __init__(self, provider_key: str = "local_1") -> None:
+        self._provider_key = provider_key
+        self._lock = threading.Lock()
+        self._provider: Optional[Any] = None
+
+    def _get_provider(self) -> Any:
+        with self._lock:
+            if self._provider is None:
+                from providers.llm.local_provider import LocalProvider
+                self._provider = LocalProvider(provider_name=self._provider_key)
+            return self._provider
+
+    def close(self) -> None:
+        with self._lock:
+            prov = self._provider
+            self._provider = None
+        if prov is not None and hasattr(prov, "close"):
+            try:
+                prov.close()
+            except Exception:
+                pass
+
+    @property
+    def model_name(self) -> str:
+        from config.settings import get_local_model_1
+        return get_local_model_1()
+
+    @property
+    def active_device(self) -> str:
+        return "EXTERNAL_HTTP"
+
+    def is_ready(self) -> bool:
+        try:
+            return bool(self._get_provider().health())
+        except Exception:
+            return False
+
+    def generate(
+        self,
+        prompt: str,
+        system_instruction: Optional[str] = None,
+        max_new_tokens: int = 512,
+        temperature: float = 0.3,
+        cancellation_token: Optional[Any] = None,
+        streamer_callback: Optional[Any] = None,
+        wait_timeout: Optional[float] = None,
+    ) -> str:
+        if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+            return ""
+
+        if wait_timeout is None:
+            from config.settings import get_local_inference_timeout
+            eff_timeout = float(get_local_inference_timeout())
+        else:
+            eff_timeout = max(1.0, float(wait_timeout))
+
+        res = self._get_provider().chat(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            temperature=temperature,
+            max_tokens=max_new_tokens,
+            timeout=eff_timeout,
+        )
+        if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+            logger.info("[_ExternalReasoningRuntimeProxy] Discarding response after cancellation.")
+            return ""
+        txt = str(res.get("text") or "")
+        if callable(streamer_callback) and txt:
+            streamer_callback(txt)
+        return txt
+
+
 class LocalConversationProvider(BaseProvider):
     """
     Provider adapter for local Qwen3-4B-Instruct-2507 conversational model.
+    Uses external OVMS endpoint (`local_1`) when external endpoint mode is active,
+    preserving in-process OpenVINO `LocalConversationRuntime` behind rollback toggle.
     """
 
     def __init__(
@@ -34,9 +112,13 @@ class LocalConversationProvider(BaseProvider):
         self._runtime = runtime
 
     @property
-    def runtime(self) -> LocalConversationRuntime:
+    def runtime(self) -> Any:
         if self._runtime is None:
-            self._runtime = get_local_conversation_runtime()
+            from config.settings import is_external_local_endpoint_enabled
+            if is_external_local_endpoint_enabled():
+                self._runtime = _ExternalReasoningRuntimeProxy("local_1")
+            else:
+                self._runtime = get_local_conversation_runtime()
         return self._runtime
 
     def chat(

@@ -915,7 +915,7 @@ class BrowserBusSearchTool(BaseTool):
             req_dom = site_to_required_domain(site)
             goal_vars = {
                 "domain": "browser",
-                "goal": "availability_search",
+                "goal": "search_bus",
                 "operation": "availability_search",
                 "site": site,
                 "platform": site,
@@ -2057,11 +2057,22 @@ class BrowserObserveTool(BaseTool):
                     error_type="SESSION_MISMATCH",
                 )
 
+            is_priv, priv_reason = assess_browser_privacy(
+                url=obs.url,
+                title=obs.title,
+                visible_text=obs.visible_text_summary,
+                elements=obs.interactive_elements,
+            )
             screenshot_info: Dict[str, Any] = {}
             if bool(params.get("include_screenshot")):
-                shot_res = engine.screenshot(path=str(params.get("screenshot_path") or "").strip() or None)
-                if shot_res.success:
-                    screenshot_info = shot_res.data or {}
+                # P1-D0 §7: check privacy BEFORE acquiring screenshot (prevent disk/external bypass on sensitive pages)
+                if is_priv and (params.get("screenshot_path") or priv_reason == "restricted_scheme_or_path"):
+                    screenshot_info = {"blocked": True, "reason": f"PRIVACY_BLOCKED:{priv_reason}"}
+                else:
+                    shot_res = engine.screenshot(path=(None if is_priv else (str(params.get("screenshot_path") or "").strip() or None)))
+                    if shot_res.success:
+                        raw_sd = dict(shot_res.extracted_data or {})
+                        screenshot_info = {k: v for k, v in raw_sd.items() if k not in ("bytes_b64", "png_bytes")}
 
             if active_ctx is not None:
                 btm.set_active_observation(obs, context=active_ctx)
@@ -2070,12 +2081,6 @@ class BrowserObserveTool(BaseTool):
             payload["url"] = redact_url_secrets(str(payload.get("url") or obs.url))
             payload["title"] = redact_browser_text(str(payload.get("title") or obs.title))
             payload["visible_text_summary"] = redact_browser_text(str(payload.get("visible_text_summary") or ""))
-            is_priv, priv_reason = assess_browser_privacy(
-                url=obs.url,
-                title=obs.title,
-                visible_text=obs.visible_text_summary,
-                elements=obs.interactive_elements,
-            )
             payload["privacy_sensitive"] = is_priv
             if priv_reason:
                 payload["privacy_reason"] = priv_reason

@@ -126,28 +126,41 @@ class VisionManager:
         self, image: "Image.Image", prompt: str, capture: CaptureResult
     ) -> Tuple[LocalVisionState, Optional[VisualScene]]:
         """
-        Attempts scene analysis via the on-device LocalModelEngine.
+        Attempts scene analysis via the configured local vision endpoint (`local_2` / `local`).
         Returns (LocalVisionState, Optional[VisualScene]).
         """
-        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-
         try:
             from providers.llm.factory import get_provider
-            local_prov = get_provider("local")
-            res = local_prov.vision(prompt=prompt, image_data=image)
-            raw_text = res.get("text", "")
+
+            provider_key = "local_2"
+            try:
+                from config.settings import get_vision_provider
+
+                vp = get_vision_provider()
+                if vp in ("local_1", "local_2", "local"):
+                    provider_key = vp
+            except Exception:
+                pass
+
+            local_prov = get_provider(provider_key)
+            res = local_prov.vision(
+                prompt=prompt,
+                image_data=image,
+                timeout=_LOCAL_VISION_TIMEOUT,
+            )
+            raw_text = str(res.get("text") or res.get("content") or "")
+            if not raw_text.strip():
+                logger.info("[VISION] Local vision returned empty text (LOCAL_VISION_NO_RESULT).")
+                return LocalVisionState.LOCAL_VISION_NO_RESULT, None
+
             try:
                 result_dict = json.loads(raw_text)
+                raw_json_text = json.dumps(result_dict)
             except Exception:
-                result_dict = {"raw": raw_text}
-        except Exception as exc:
-            logger.debug(f"[VisionManager] Local vision endpoint error: {exc}")
-            return LocalVisionState.LOCAL_VISION_ERROR, None
+                raw_json_text = raw_text
 
-            # Build VisualScene from the result dict.
-            raw_json_text = json.dumps(result_dict)
             scene = self._parse_scene_response(raw_json_text, capture)
-            scene.provider = "local"
+            scene.provider = str(res.get("provider") or provider_key)
 
             # Confidence gate — reject if mean confidence is below threshold.
             if scene.elements:
@@ -163,13 +176,47 @@ class VisionManager:
                     f"elements={len(scene.elements)}, mean_conf={mean_conf:.2f} (LOCAL_VISION_SUCCESS)"
                 )
                 return LocalVisionState.LOCAL_VISION_SUCCESS, scene
-            else:
-                logger.info("[VISION] Local vision returned no elements (LOCAL_VISION_NO_RESULT).")
-                return LocalVisionState.LOCAL_VISION_NO_RESULT, None
+            if scene.summary:
+                logger.info("[VISION] Local vision returned summary scene without discrete elements.")
+                return LocalVisionState.LOCAL_VISION_SUCCESS, scene
 
+            logger.info("[VISION] Local vision returned no elements (LOCAL_VISION_NO_RESULT).")
+            return LocalVisionState.LOCAL_VISION_NO_RESULT, None
+
+        except TimeoutError as exc:
+            logger.warning(f"[VISION] Local vision timed out ({exc}) (LOCAL_VISION_TIMEOUT).")
+            return LocalVisionState.LOCAL_VISION_TIMEOUT, None
         except Exception as exc:
-            logger.warning(f"[VISION] Local vision failed ({exc}) (LOCAL_VISION_ERROR).")
+            if "timeout" in str(exc).lower() or "timed out" in str(exc).lower():
+                logger.warning(f"[VISION] Local vision timed out ({exc}) (LOCAL_VISION_TIMEOUT).")
+                return LocalVisionState.LOCAL_VISION_TIMEOUT, None
+            logger.debug(f"[VisionManager] Local vision endpoint error: {exc}")
             return LocalVisionState.LOCAL_VISION_ERROR, None
+
+    @staticmethod
+    def _is_cloud_egress_safe(context_key: str, question: str = "", allow_cloud_fallback: bool = True) -> Tuple[bool, str]:
+        """Fail closed on cloud vision egress when policy, sensitivity, or unknown context prohibits escalation."""
+        if not allow_cloud_fallback:
+            return False, "caller_disallowed"
+        try:
+            from config.settings import is_cloud_inference_allowed
+            if not is_cloud_inference_allowed():
+                return False, "cloud_policy_disabled"
+        except Exception:
+            return False, "policy_check_failed"
+        ctx_low = str(context_key or "").strip().lower()
+        if not ctx_low or ctx_low == "unknown":
+            return False, "unknown_context_fail_closed"
+        sensitive_markers = (
+            "password", "1password", "bitwarden", "keepass", "credential",
+            "bank", "incognito", "inprivate", "private browsing", "secret",
+            "api_key", "apikey", "bearer", ".env", ".pem", "id_rsa",
+        )
+        combined = f"{ctx_low} {str(question or '').lower()}"
+        for marker in sensitive_markers:
+            if marker in combined:
+                return False, f"sensitive_context:{marker}"
+        return True, "allowed"
 
     # ── Core vision methods ─────────────────────────────────────────────
 
@@ -195,9 +242,10 @@ class VisionManager:
             self._log_and_persist(question, local_scene, latency)
             return local_scene
 
-        # 2. Cloud provider fallback (only if allowed by policy and on explicit error/fallback)
-        if not allow_cloud_fallback or state == LocalVisionState.LOCAL_VISION_NO_RESULT:
-            logger.info(f"[VISION] Cloud fallback skipped (state={state.value}, allow_cloud_fallback={allow_cloud_fallback}).")
+        # 2. Cloud provider fallback (fail closed if sensitivity unknown/confidential or policy disallows)
+        egress_ok, egress_reason = self._is_cloud_egress_safe(context_key, question, allow_cloud_fallback)
+        if not egress_ok or state == LocalVisionState.LOCAL_VISION_NO_RESULT:
+            logger.info(f"[VISION] Cloud fallback blocked/skipped (state={state.value}, reason={egress_reason}).")
             empty_scene = VisualScene(
                 elements=[],
                 summary="No visual elements detected.",
@@ -234,9 +282,11 @@ class VisionManager:
             self._log_and_persist(question, local_scene, latency)
             return local_scene
 
-        # 2. Cloud provider fallback (only if allowed)
-        if not allow_cloud_fallback:
-            logger.info(f"[VISION] Cloud fallback disallowed for region inspect (state={state.value}).")
+        # 2. Cloud provider fallback (fail closed on unknown/sensitive/disallowed context)
+        context_key = self._get_context_key()
+        egress_ok, egress_reason = self._is_cloud_egress_safe(context_key, question, allow_cloud_fallback)
+        if not egress_ok:
+            logger.info(f"[VISION] Cloud fallback disallowed for region inspect (state={state.value}, reason={egress_reason}).")
             return VisualScene(
                 elements=[],
                 summary="No visual elements detected in region.",
@@ -275,9 +325,11 @@ class VisionManager:
             )
             return local_scene.elements
 
-        # 2. Cloud provider fallback
-        if not allow_cloud_fallback:
-            logger.info(f"[VISION] Cloud fallback disallowed for find_element (query='{query}').")
+        # 2. Cloud provider fallback (fail closed on unknown/sensitive/disallowed context)
+        context_key = self._get_context_key()
+        egress_ok, egress_reason = self._is_cloud_egress_safe(context_key, query, allow_cloud_fallback)
+        if not egress_ok:
+            logger.info(f"[VISION] Cloud fallback disallowed for find_element (query='{query}', reason={egress_reason}).")
             return []
 
         elements = self.active_provider.find_element(capture.image, query)
@@ -290,10 +342,20 @@ class VisionManager:
         )
         return elements
 
-    def answer_visual_question(self, question: str) -> str:
-        """Free-form visual QA about the current screen."""
+    def answer_visual_question(self, question: str, allow_cloud_fallback: bool = True) -> str:
+        """Free-form visual QA about the current screen (local-first, privacy-gated)."""
         start = time.time()
         capture = capture_entire_screen()
+        state, local_scene = self._analyze_with_local_model(capture.image, question, capture)
+        if state == LocalVisionState.LOCAL_VISION_SUCCESS and local_scene is not None:
+            return local_scene.summary or ""
+
+        context_key = self._get_context_key()
+        egress_ok, egress_reason = self._is_cloud_egress_safe(context_key, question, allow_cloud_fallback)
+        if not egress_ok:
+            logger.info(f"[VISION] Cloud fallback disallowed for visual QA (reason={egress_reason}).")
+            return ""
+
         answer = self.active_provider.answer(question, capture.image)
         latency = time.time() - start
 
@@ -422,6 +484,216 @@ class VisionManager:
         if scene.ocr_text:
             lines.append(f"  OCR Text (excerpt): {scene.ocr_text[:300]}")
         return "\n".join(lines)
+
+    # ── Read-only local perception integration (Phase P0-B) ──────────────────
+
+    def analyze_recent_observation(
+        self,
+        prompt: str,
+        *,
+        consumer_id: str = "vision_manager",
+        requested_scope: Optional[Any] = None,
+        after_monotonic: Optional[float] = None,
+        max_age_sec: float = 5.0,
+        perception_service: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+        allow_cloud_fallback: bool = False,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        timeout_sec: float = 30.0,
+    ) -> Dict[str, Any]:
+        """Explicit read-only visual query against a permitted frame from PerceptionService.
+
+        Never triggers automatically on capture heartbeats, rejects unauthorized/stale/
+        non-public observations fail-closed, uses the configured local vision endpoint
+        via providers.llm.gateway.generate_vision, and discards late results after
+        cancellation or consent revocation.
+        """
+        import io as _io  # noqa: PLC0415
+        from PIL import Image as _PILImage  # noqa: PLC0415
+        from contracts.perception import (  # noqa: PLC0415
+            CaptureFailureReason,
+            FrameAccessRequest,
+            PrivacyClassification,
+        )
+        from perception.service import get_perception_service  # noqa: PLC0415
+        from providers.llm.gateway import RoutingPolicy, generate_vision  # noqa: PLC0415
+
+        if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+            return {
+                "available": False,
+                "success": False,
+                "status": "cancelled",
+                "reason": "cancelled",
+                "text": "",
+            }
+
+        try:
+            from security.safety_controller import get_safety_controller
+            if get_safety_controller().is_emergency_stopped:
+                return {
+                    "available": False,
+                    "success": False,
+                    "status": "blocked",
+                    "reason": "emergency_stop_active",
+                    "text": "",
+                }
+        except ImportError:
+            pass
+
+        svc = perception_service or get_perception_service()
+        req = FrameAccessRequest(
+            consumer_id=consumer_id,
+            requested_scope=requested_scope,
+            require_captured_after_monotonic=after_monotonic,
+            max_age_sec=max_age_sec,
+            include_image_bytes=True,
+            allow_cloud_egress=bool(allow_cloud_fallback),
+        )
+        obs = svc.get_observation(req)
+        if not obs.available or not obs.encoded_image_bytes or obs.metadata is None:
+            return {
+                "available": False,
+                "success": False,
+                "status": "unavailable",
+                "reason": obs.failure_reason.value,
+                "detail": obs.detail,
+                "text": "",
+            }
+
+        meta = obs.metadata
+        if meta.privacy_class != PrivacyClassification.PUBLIC:
+            return {
+                "available": False,
+                "success": False,
+                "status": "blocked",
+                "reason": CaptureFailureReason.PRIVACY_BLOCKED.value,
+                "detail": f"non_public:{meta.privacy_class.value}",
+                "text": "",
+            }
+
+        svc.note_visual_inference_request()
+        if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+            return {
+                "available": False,
+                "success": False,
+                "status": "cancelled",
+                "reason": "cancelled_before_inference",
+                "text": "",
+            }
+        try:
+            from security.safety_controller import get_safety_controller
+            if get_safety_controller().is_emergency_stopped:
+                return {
+                    "available": False,
+                    "success": False,
+                    "status": "blocked",
+                    "reason": "emergency_stop_before_inference",
+                    "text": "",
+                }
+        except ImportError:
+            pass
+
+        pil_img: Optional[Any] = None
+        try:
+            pil_img = _PILImage.open(_io.BytesIO(obs.encoded_image_bytes)).convert("RGB")
+            res = generate_vision(
+                prompt=prompt,
+                image_data=pil_img,
+                model=model,
+                provider=provider,
+                policy=RoutingPolicy.LOCAL_VISION_AGENT,
+                allow_cloud_fallback=bool(allow_cloud_fallback),
+                privacy_sensitive=False,
+                image_sensitivity="public",
+                cancellation_token=cancellation_token,
+                timeout=timeout_sec,
+                source="PERCEPTION_DIAGNOSTIC",
+                trigger="EXPLICIT_VISUAL_QUERY",
+            )
+        except Exception as exc:
+            return {
+                "available": False,
+                "success": False,
+                "status": "unavailable",
+                "reason": "local_vision_unavailable",
+                "detail": str(exc)[:180],
+                "text": "",
+            }
+        finally:
+            if pil_img is not None:
+                try:
+                    pil_img.close()
+                except Exception:
+                    pass
+
+        # Discard late response if cancelled OR consent/session invalidated mid-inference
+        if cancellation_token and getattr(cancellation_token, "is_cancelled", False):
+            return {
+                "available": False,
+                "success": False,
+                "status": "cancelled",
+                "reason": "late_response_discarded",
+                "text": "",
+            }
+        try:
+            from security.safety_controller import get_safety_controller
+            if get_safety_controller().is_emergency_stopped:
+                return {
+                    "available": False,
+                    "success": False,
+                    "status": "discarded",
+                    "reason": "late_response_discarded_emergency_stop",
+                    "text": "",
+                }
+        except ImportError:
+            pass
+        if isinstance(res, dict) and res.get("cancelled"):
+            return {
+                "available": False,
+                "success": False,
+                "status": "cancelled",
+                "reason": str(res.get("reason") or "cancelled"),
+                "text": "",
+            }
+
+        st_now = svc.get_status()
+        if (
+            not st_now.get("has_consent")
+            or st_now.get("consent_generation") != meta.consent_generation
+            or st_now.get("capture_session_id") != meta.capture_session_id
+        ):
+            return {
+                "available": False,
+                "success": False,
+                "status": "discarded",
+                "reason": CaptureFailureReason.STALE_GENERATION.value,
+                "detail": "consent_or_session_changed_during_inference",
+                "text": "",
+            }
+
+        if not isinstance(res, dict) or not res.get("success", bool(res.get("text") or res.get("content"))):
+            return {
+                "available": False,
+                "success": False,
+                "status": str((res or {}).get("status") or "unavailable") if isinstance(res, dict) else "unavailable",
+                "reason": str((res or {}).get("reason") or "local_vision_unavailable") if isinstance(res, dict) else "unavailable",
+                "text": "",
+            }
+
+        return {
+            "available": True,
+            "success": True,
+            "status": "ok",
+            "text": str(res.get("text") or res.get("content") or ""),
+            "provider": str(res.get("provider") or provider or ""),
+            "model": str(res.get("model") or model or ""),
+            "latency_ms": float(res.get("latency_ms", 0.0) or 0.0),
+            "frame_seq": meta.frame_seq,
+            "capture_start_monotonic": meta.capture_start_monotonic,
+            "geometry": meta.geometry.to_public_dict(),
+            "privacy_class": meta.privacy_class.value,
+        }
 
     # ── Legacy compatibility ────────────────────────────────────────────
 

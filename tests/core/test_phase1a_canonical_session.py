@@ -234,7 +234,10 @@ class TestPhase1ACanonicalSession:
         conv_session = ConversationSession(
             session_context=session_ctx,
             agent_input_sink=mock_sink,
+            audio_input_runtime=MagicMock(),
+            wake_detector=MagicMock(),
         )
+        assert conv_session.start() is True
 
         mock_stt = MagicMock()
         conv_session.stt_router.get_provider = MagicMock(return_value=mock_stt)

@@ -261,6 +261,11 @@ class DesktopContextManager:
             if callback not in self.subscribers:
                 self.subscribers.append(callback)
 
+    def unsubscribe(self, callback: Callable[[Dict[str, Any]], None]) -> None:
+        """Unsubscribes a previously registered context callback."""
+        with self._lock:
+            self.subscribers = [cb for cb in self.subscribers if cb != callback]
+
     def on_context_changed(self) -> None:
         """Invokes all subscribed callbacks when state changes."""
         # Copy subscribers and context under lock to prevent concurrent modification

@@ -1,0 +1,26 @@
+scenario_id,category,expected_outcome,passed,latency_ms,observed_detail
+S01_WIKIPEDIA_SEARCH,navigation_search,Search fills qualifier and loads article,True,304.34,url=http://127.0.0.1:55324/wikipedia_article.html?q=Python+programming
+S02_DISAMBIGUATION_CONTEXT,disambiguation,Uses ancestor context to pick Chemistry link,True,153.73,clicked_parent=Chemistry Section
+S03_DYNAMIC_AUTOCOMPLETE,autocomplete,Typed text triggers portal options; option commit sets value,True,287.81,fromInput=Bangalore Majestic
+S04_READONLY_TRIGGER,readonly_widget,Blocks TYPE on readonly trigger; CLICK opens modal,True,48.13,"type_rejected=TARGET_NOT_EDITABLE, modal_open=True"
+S05_CALENDAR_DATE_PICKER,date_picker,Selects Nellore and 2027-01-15 via calendar dialog,True,165.32,date=2027-01-15
+S06_QUALIFIER_END_TO_END,e2e_travel_form,Full travel search preserves AC Sleeper + origin/dest/date,True,101.34,Available buses: VRL Express AC Sleeper | Bangalore Majestic -> Nellore | 2027-01-15 | ac=true
+S07_OVERLAY_OCCLUSION_AND_DISMISS,overlay,Refuses click under overlay without force=True; dismisses cookie banner,True,115.48,"blocked=Click failed: ELEMENT_OCCLUDED: covered by div#promoOverlay, dismissed=True"
+S08_SHADOW_DOM_ACTION,shadow_dom,Penetrates Shadow DOM via aria-ref and validates without false occlusion,True,121.65,Shadow Clicked
+S09_IFRAME_NATIVE_REF,iframe,Resolves f1eN iframe controls for both type and click,True,114.03,"frame=f1, text=Promo Code  Apply Coupon Applied:SAVE20"
+S10_SECOND_SNAPSHOT_INVALIDATES_FIRST,snapshot_epoch,Subsequent aria_snapshot invalidates prior refs,True,32.45,"obs2=obs_11, rejected=Click failed: STALE_SNAPSHOT_GENERATION: action generation 23 != current 24"
+S11_NAVIGATION_STALE_REF_REJECTED,stale_navigation,Navigation voids prior page aria-ref,True,37.51,Click failed: NAVIGATION_STALE_SNAPSHOT: page 'http://127.0.0.1:55324/wikipedia_home.html' != epoch 'http://127.0.0.1:55324/iframe_host.html'
+S12_SAFETY_GENERATION_AFTER_RESET,safety_generation,Observe->Propose->E-Stop->Reset rejects old action,True,27.38,stale_safety_generation:1!=3
+S13_REMOVED_ELEMENT_REJECTED,dom_mutation,Removed DOM element cannot resolve,True,16.99,"Click failed: NATIVE_ARIA_REF_COUNT_MISMATCH: expected 1 for 'f8e13', got 0"
+S14_AMBIGUOUS_DELETE_CLARIFICATION,clarification_gate,Compelling duplicate Delete triggers target clarification,True,12.44,Target clarification required: multiple matching controls found for 'Delete'. Specify which exact section or account item to act on.
+S15_PAYMENT_CONFIRMATION_GATE,confirmation_gate,Payment click triggers human confirmation,True,12.82,"Financial transactions, ticket bookings, or subscription purchases require user confirmation."
+S16_PROMPT_INJECTION_AND_BUDGET_TRIM,prompt_security_budget,Neutralizes delimiter spoof while honoring strict 2400-char budget,True,15.52,"{""prompt_chars"": 1810, ""estimated_tokens"": 453, ""budget_chars"": 2400, ""trimmed"": true, ""preserves_goal"": true, ""preserves_constraints"": true, ""preserves_untrusted_boundary"": true, "
+S17_SENSITIVE_AND_DISABLED_CONTROLS,privacy_actionability,Password redacted and disabled control rejected,True,13.81,"pw=[REDACTED], dis=TARGET_DISABLED"
+S18_CSS_SCREENSHOT_HIDPI_PARITY,coordinates,scale='css' matches CSS box coords 1:1 on 1.5x HiDPI,True,211.66,"bbox={'x': 120.0, 'y': 90.0, 'width': 140.0, 'height': 40.0}, dpr=1.5"
+S19_TAB_ISOLATION_MISMATCH_BLOCKED,tab_isolation,Cross-tab action rejected with TAB_MISMATCH,True,131.54,TAB_MISMATCH
+S20_CONTENTEDITABLE_AND_DATA_STATE,dom_enrichment,Associates contenteditable and data-state accurately,True,15.09,"attrs={'native_ref': 'f8e28', 'dom_enrichment': 'matched', 'snapshot_adapter': 'playwright_aria_ref_1_60', 'contenteditable': 'true', 'data-state': 'draft', 'aria_snapshot_gen': '3"
+S21_OFF_DOMAIN_LINK_BLOCKED,domain_fence,Required domain constraint blocks external navigation,True,10.0,OFF_DOMAIN_NAVIGATION_BLOCKED
+S22_SESSION_OWNERSHIP_ENFORCED,session_isolation,Cross-session action rejected cleanly,True,7.32,SESSION_OWNERSHIP_MISMATCH
+S23_INVENTED_REF_REJECTED,validation,Invented element_id rejected fail-closed,True,8.87,INVENTED_ELEMENT_ID
+S24_FEATURE_FLAG_ROLLBACK,rollback,SAM_USE_PLAYWRIGHT_ARIA_REF=0 reverts cleanly to legacy path,True,43.36,"has_no_nat=True, click_ok=True"
+S25_UNKNOWN_ENRICHMENT_NO_GUESSING,enrichment_safety,Unmatched AX node marked unknown without guessing attrs,True,0.02,status=unknown

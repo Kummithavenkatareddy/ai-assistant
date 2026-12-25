@@ -201,6 +201,8 @@ class OpenAICompatibleAdapter(LLMProviderAdapter):
 
         if kwargs.get("response_format") == "json" or kwargs.get("response_mime_type") == "application/json":
             payload["response_format"] = {"type": "json_object"}
+        elif isinstance(kwargs.get("response_format"), dict):
+            payload["response_format"] = kwargs["response_format"]
 
         try:
             logger.info(
@@ -300,6 +302,8 @@ class OpenAICompatibleAdapter(LLMProviderAdapter):
                 request_id=request_id,
             )
 
+    MAX_VISION_IMAGE_BASE64_BYTES = 10 * 1024 * 1024
+
     def vision(
         self,
         prompt: str,
@@ -312,15 +316,38 @@ class OpenAICompatibleAdapter(LLMProviderAdapter):
         target_model = model or self.default_model
         req_timeout = kwargs.get("timeout") or self.default_timeout
 
-        # Convert image to base64 data URL
+        # Convert image to bounded base64 data URL (never fetch arbitrary remote/file URLs)
         b64_img = ""
+        mime_type = "image/jpeg"
         try:
             if isinstance(image_data, str):
-                b64_img = image_data
+                raw_str = image_data.strip()
+                low_str = raw_str.lower()
+                if low_str.startswith(("http://", "https://", "file://")):
+                    raise ValueError("Remote or file image URLs are not permitted in vision payloads.")
+                if low_str.startswith("data:") and ";base64," in low_str:
+                    hdr, b64_part = raw_str.split(";base64,", 1)
+                    mime_cand = hdr[5:].strip().lower()
+                    if not mime_cand.startswith("image/"):
+                        raise ValueError("Unsupported data URL MIME type.")
+                    mime_type = mime_cand
+                    b64_img = b64_part.strip()
+                else:
+                    b64_img = raw_str
+            elif isinstance(image_data, (bytes, bytearray)):
+                b64_img = base64.b64encode(bytes(image_data)).decode("utf-8")
             elif hasattr(image_data, "save"):
                 buf = io.BytesIO()
                 image_data.save(buf, format="JPEG")
                 b64_img = base64.b64encode(buf.getvalue()).decode("utf-8")
+            else:
+                raise ValueError(f"Unsupported image_data type: {type(image_data).__name__}")
+            if not b64_img:
+                raise ValueError("Empty image payload.")
+            if len(b64_img) > self.MAX_VISION_IMAGE_BASE64_BYTES:
+                raise ValueError(
+                    f"Image base64 payload exceeds bound ({len(b64_img)} > {self.MAX_VISION_IMAGE_BASE64_BYTES} bytes)."
+                )
         except Exception as exc:
             return LLMResponse(
                 provider=self.provider_name,
@@ -335,21 +362,31 @@ class OpenAICompatibleAdapter(LLMProviderAdapter):
         url = f"{self.endpoint}/chat/completions"
         headers = self._get_headers()
 
-        messages = [
+        messages: List[Dict[str, Any]] = []
+        system_instruction = kwargs.get("system_instruction")
+        if system_instruction:
+            messages.append({"role": "system", "content": system_instruction})
+        messages.append(
             {
                 "role": "user",
                 "content": [
                     {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64_img}"}},
                 ],
             }
-        ]
+        )
 
-        payload = {
+        payload: Dict[str, Any] = {
             "model": target_model,
             "messages": messages,
             "max_tokens": kwargs.get("max_tokens", 1024),
         }
+        if "temperature" in kwargs and kwargs["temperature"] is not None:
+            payload["temperature"] = float(kwargs["temperature"])
+        if kwargs.get("response_format") == "json" or kwargs.get("response_mime_type") == "application/json":
+            payload["response_format"] = {"type": "json_object"}
+        elif isinstance(kwargs.get("response_format"), dict):
+            payload["response_format"] = kwargs["response_format"]
 
         try:
             resp = self._session.post(url, headers=headers, json=payload, timeout=req_timeout)
@@ -357,12 +394,15 @@ class OpenAICompatibleAdapter(LLMProviderAdapter):
             if resp.status_code == 200:
                 data = resp.json()
                 content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+                usage = data.get("usage", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+                resp_model = data.get("model", target_model)
                 return LLMResponse(
                     provider=self.provider_name,
-                    model=target_model,
+                    model=resp_model,
                     response_text=content.strip(),
                     latency_ms=latency_ms,
                     success=True,
+                    usage=usage,
                     endpoint=self.endpoint,
                 )
             else:

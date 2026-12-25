@@ -36,6 +36,7 @@ FIRST_PARTY_PKGS = (
     "logs",
     "memory",
     "orchestration",
+    "perception",
     "persistence",
     "providers",
     "security",
@@ -58,6 +59,19 @@ CRITICAL_T3_BY_AREA: Dict[str, List[str]] = {
         "tests/security/test_trusted_approvals_slice1.py",
         "tests/security/test_trusted_approvals_slice2.py",
         "tests/execution/test_phase9d_approval_lifecycle.py",
+        "tests/safety/test_safety_contracts_and_killswitch.py",
+        "tests/safety/test_safety_concurrency_and_execution_gates.py",
+        "tests/safety/test_windows_input_arbiter_and_security.py",
+    ],
+    "safety": [
+        "tests/safety/test_safety_contracts_and_killswitch.py",
+        "tests/safety/test_safety_concurrency_and_execution_gates.py",
+        "tests/safety/test_windows_input_arbiter_and_security.py",
+        "tests/security/test_phase9b_fail_closed_execution.py",
+        "tests/execution/test_phase9c_convergence_and_cancellation.py",
+        "tests/perception/test_perception_service_and_vision.py",
+        "tests/server/test_authoritative_endpoints.py",
+        "tests/architecture/test_architecture_rules.py",
     ],
     "persistence": [
         "tests/database/test_database_isolation.py",
@@ -289,6 +303,29 @@ SUBSYSTEM_TEST_MAP: Dict[str, Dict[str, List[str]]] = {
         ],
         "T2": [
             "tests/packaging/test_production_packaging.py",
+        ],
+    },
+    "perception": {
+        "T1": [
+            "tests/perception/test_perception_contracts_and_ring.py",
+            "tests/perception/test_perception_privacy_and_gate.py",
+        ],
+        "T2": [
+            "tests/perception/test_perception_service_and_vision.py",
+            "tests/perception/test_perception_windows_integration.py",
+            "tests/architecture/test_architecture_rules.py",
+        ],
+    },
+    "safety": {
+        "T1": [
+            "tests/safety/test_safety_contracts_and_killswitch.py",
+            "tests/safety/test_safety_concurrency_and_execution_gates.py",
+        ],
+        "T2": [
+            "tests/safety/test_windows_input_arbiter_and_security.py",
+            "tests/security/test_phase9b_fail_closed_execution.py",
+            "tests/execution/test_phase9c_convergence_and_cancellation.py",
+            "tests/architecture/test_architecture_rules.py",
         ],
     },
 }

@@ -13,13 +13,21 @@ from typing import Optional, Dict, Any, List
 from logs.logger import logger
 from providers.llm.base import BaseProvider
 from providers.llm.adapters import OpenAICompatibleAdapter, ProviderStatus, LLMResponse
-from config.settings import get_local_llm_endpoint, get_local_llm_model, get_local_llm_api_key
+from config.settings import (
+    get_local_endpoint_1,
+    get_local_endpoint_2,
+    get_local_inference_timeout,
+    get_local_llm_api_key,
+    get_local_model_1,
+    get_local_model_2,
+)
 from core.exceptions import LocalInferenceError
 
 
 class LocalProvider(BaseProvider):
     """
-    Client adapter communicating with the standalone external local-ai endpoint.
+    Client adapter communicating with standalone external local-ai / OVMS HTTP endpoints.
+    Supports independent reasoning (local_1) and vision (local_2) endpoints cleanly.
     """
 
     def __init__(
@@ -28,17 +36,29 @@ class LocalProvider(BaseProvider):
         default_model: Optional[str] = None,
         provider_name: str = "local"
     ) -> None:
-        self.provider_name = provider_name
-        self.endpoint = endpoint or get_local_llm_endpoint()
-        self.default_model = default_model or get_local_llm_model()
+        self.provider_name = provider_name.lower().strip()
+        self._explicit_endpoint = endpoint.rstrip("/") if endpoint else None
+        self._explicit_model = default_model
+        self.endpoint = self._explicit_endpoint or self._resolve_endpoint()
+        self.default_model = self._explicit_model or self._resolve_model()
         self.api_key = get_local_llm_api_key()
         self.adapter = OpenAICompatibleAdapter(
             provider_name=self.provider_name,
             endpoint=self.endpoint,
             default_model=self.default_model,
             api_key=self.api_key,
-            timeout=float(os.getenv("LOCAL_INFERENCE_TIMEOUT_SEC", "30")),
+            timeout=get_local_inference_timeout(),
         )
+
+    def _resolve_endpoint(self) -> str:
+        if self.provider_name in ("local_2", "local_vision"):
+            return get_local_endpoint_2()
+        return get_local_endpoint_1()
+
+    def _resolve_model(self) -> str:
+        if self.provider_name in ("local_2", "local_vision"):
+            return get_local_model_2()
+        return get_local_model_1()
 
     def close(self) -> None:
         """Closes underlying OpenAICompatibleAdapter HTTP session."""
@@ -49,24 +69,26 @@ class LocalProvider(BaseProvider):
                 pass
 
     def _refresh_adapter(self) -> None:
-        current_endpoint = get_local_llm_endpoint()
-        current_model = get_local_llm_model()
+        current_endpoint = self._resolve_endpoint() if self._explicit_endpoint is None else self._explicit_endpoint
+        current_model = self._resolve_model() if self._explicit_model is None else self._explicit_model
         current_key = get_local_llm_api_key()
+        current_timeout = get_local_inference_timeout()
         if (
             current_endpoint != self.adapter.endpoint
             or current_model != self.adapter.default_model
             or current_key != self.adapter.api_key
+            or current_timeout != self.adapter.default_timeout
         ):
             self.close()
             self.endpoint = current_endpoint
             self.default_model = current_model
             self.api_key = current_key
             self.adapter = OpenAICompatibleAdapter(
-                provider_name="local",
+                provider_name=self.provider_name,
                 endpoint=self.endpoint,
                 default_model=self.default_model,
                 api_key=self.api_key,
-                timeout=float(os.getenv("LOCAL_INFERENCE_TIMEOUT_SEC", "30")),
+                timeout=current_timeout,
             )
 
     def chat(
@@ -113,7 +135,7 @@ class LocalProvider(BaseProvider):
         **kwargs
     ) -> Dict[str, Any]:
         self._refresh_adapter()
-        target_model = model or "Qwen2.5-VL-7B-int4"
+        target_model = model or self.default_model
 
         logger.info(
             f"[LocalProvider] Sending vision request to external endpoint: {self.endpoint} (model: {target_model})"
@@ -159,4 +181,17 @@ class LocalProvider(BaseProvider):
         return status
 
     def available_models(self) -> List[str]:
-        return ["Qwen3-1.7B-int4-ov", "Qwen2.5-VL-7B-int4", "Qwen2.5-14B-Instruct-int4"]
+        self._refresh_adapter()
+        try:
+            resp = self.adapter._session.get(
+                f"{self.endpoint}/models",
+                headers=self.adapter._get_headers(),
+                timeout=2.0,
+            )
+            if resp.status_code == 200:
+                ids = [str(m.get("id")) for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
+                if ids:
+                    return ids
+        except Exception:
+            pass
+        return [self.default_model]

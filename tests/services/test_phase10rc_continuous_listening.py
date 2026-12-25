@@ -152,7 +152,12 @@ def test_10rc_wp4_task_admission_returns_immediately_and_survives_task_finalizat
     """Task admission returns session to WAITING_FOR_USER immediately without 15s watchdog; task completion/failure stays continuous."""
     rt = build_runtime(isolated=True, db_path=str(tmp_path / "10rc_task.db"))
     try:
-        cs = ConversationSession(session_id="sess_10rc_task")
+        cs = ConversationSession(
+            session_id="sess_10rc_task",
+            audio_input_runtime=MagicMock(),
+            wake_detector=MagicMock(),
+        )
+        assert cs.start() is True
         cs.inactivity_timeout_seconds = 0.0
         pipe = UnifiedInputPipeline(
             orchestrator=rt.orchestrator,

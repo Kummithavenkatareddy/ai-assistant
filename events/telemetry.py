@@ -27,6 +27,13 @@ _SENSITIVE_KEYS = frozenset({
     "request_headers",
     "raw_model_request",
     "headers",
+    "rgb_bytes",
+    "image_bytes",
+    "encoded_image_bytes",
+    "screenshot_bytes",
+    "image_b64",
+    "window_title_raw",
+    "browser_url_raw",
 })
 
 _SECRET_STRING_PATTERNS = (

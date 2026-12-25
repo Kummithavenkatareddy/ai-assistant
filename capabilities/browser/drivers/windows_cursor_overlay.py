@@ -58,6 +58,8 @@ _AC_SRC_OVER = 0x00
 _AC_SRC_ALPHA = 0x01
 _BI_RGB = 0
 _DIB_RGB_COLORS = 0
+_WDA_NONE = 0x00000000
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
 if sys.platform == "win32":
     LRESULT = ctypes.c_ssize_t
@@ -272,6 +274,9 @@ class WindowsCursorOverlayBackend(IVisualizationBackend):
         self._frames_rendered: int = 0
         self._ripples_rendered: int = 0
         self._window_visible: bool = False
+        self._capture_excluded: bool = False
+        self._capture_affinity_attempted: bool = False
+        self._capture_suppressed: bool = False
 
     def _ensure_started(self) -> None:
         if self._stop_event.is_set():
@@ -323,6 +328,14 @@ class WindowsCursorOverlayBackend(IVisualizationBackend):
         with self._lock:
             return self._last_bitmap.copy() if self._last_bitmap is not None else None
 
+    def set_capture_suppression(self, suppressed: bool) -> None:
+        """Fallback overlay suppression during screen grabs if WDA_EXCLUDEFROMCAPTURE is unavailable."""
+        sup_b = bool(suppressed)
+        with self._lock:
+            self._capture_suppressed = sup_b
+        if sup_b:
+            self._enqueue("clear", (None, "capture_suppression"))
+
     def get_metrics(self) -> Dict[str, Any]:
         with self._lock:
             return {
@@ -331,6 +344,10 @@ class WindowsCursorOverlayBackend(IVisualizationBackend):
                 "window_visible": self._window_visible,
                 "cursor_pos": (self._cur_x, self._cur_y),
                 "allow_win32": self._allow_win32,
+                "hwnd": int(self._hwnd or 0),
+                "capture_excluded": self._capture_excluded,
+                "capture_affinity_attempted": self._capture_affinity_attempted,
+                "capture_suppressed": self._capture_suppressed,
             }
 
     def _create_win32_window(self) -> int:
@@ -339,8 +356,27 @@ class WindowsCursorOverlayBackend(IVisualizationBackend):
         try:
             u32 = ctypes.windll.user32
             k32 = ctypes.windll.kernel32
+            k32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+            k32.GetModuleHandleW.restype = ctypes.c_void_p
             u32.DefWindowProcW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
             u32.DefWindowProcW.restype = ctypes.c_ssize_t
+            u32.RegisterClassExW.argtypes = [ctypes.c_void_p]
+            u32.RegisterClassExW.restype = wt.ATOM
+            u32.CreateWindowExW.argtypes = [
+                wt.DWORD,
+                ctypes.c_wchar_p,
+                ctypes.c_wchar_p,
+                wt.DWORD,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            u32.CreateWindowExW.restype = ctypes.c_void_p
             h_inst = k32.GetModuleHandleW(None)
 
             def _wnd_proc(hwnd, msg, wp, lp):
@@ -371,7 +407,27 @@ class WindowsCursorOverlayBackend(IVisualizationBackend):
                 h_inst,
                 None,
             )
-            return int(hwnd or 0)
+            hwnd_val = int(hwnd or 0)
+            if hwnd_val:
+                try:
+                    u32.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+                    u32.SetWindowDisplayAffinity.restype = wt.BOOL
+                    ok_aff = bool(
+                        u32.SetWindowDisplayAffinity(ctypes.c_void_p(hwnd_val), _WDA_EXCLUDEFROMCAPTURE)
+                    )
+                    with self._lock:
+                        self._capture_affinity_attempted = True
+                        self._capture_excluded = ok_aff
+                    if not ok_aff:
+                        logger.warning(
+                            "[VIRTUAL_CURSOR] SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) returned False; fallback suppression available."
+                        )
+                except Exception as aff_exc:
+                    with self._lock:
+                        self._capture_affinity_attempted = True
+                        self._capture_excluded = False
+                    logger.debug(f"[VIRTUAL_CURSOR] SetWindowDisplayAffinity skipped: {aff_exc}")
+            return hwnd_val
         except Exception as exc:
             logger.debug(f"[VIRTUAL_CURSOR] Win32 overlay init skipped: {exc}")
             return 0
@@ -379,6 +435,9 @@ class WindowsCursorOverlayBackend(IVisualizationBackend):
     def _blit_win32(self, img: Any, win_x: int, win_y: int) -> None:
         if not self._hwnd or sys.platform != "win32" or img is None:
             return
+        with self._lock:
+            if self._capture_suppressed:
+                return
         u32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
         w, h = img.size

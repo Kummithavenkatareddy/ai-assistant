@@ -1,12 +1,18 @@
 import os
 import json
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 try:
-    from dotenv import load_dotenv
-    load_dotenv()
+    if os.getenv("TESTING", "").strip() != "1":
+        from dotenv import load_dotenv
+        _env_file = os.path.join(BASE_DIR, ".env")
+        if os.path.isfile(_env_file):
+            load_dotenv(dotenv_path=_env_file)
+        else:
+            load_dotenv()
 except ImportError:
     pass
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG_DIR = os.path.join(BASE_DIR, 'logs')
 CONFIG_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -525,40 +531,283 @@ def get_wakeword_verifier_threshold() -> float:
 # ── External Local LLM Endpoint Configuration (local_1, local_2) ───────────
 # Sam is strictly an agent, not a model runtime. Connects to external HTTP endpoints.
 
+MODEL_PROFILE_MAP = {
+    "A": "SEPARATE_LOCAL",
+    "SEPARATE_LOCAL": "SEPARATE_LOCAL",
+    "B": "UNIFIED_MULTIMODAL",
+    "UNIFIED_MULTIMODAL": "UNIFIED_MULTIMODAL",
+    "C": "LOCAL_REASONING_CLOUD_VISION",
+    "LOCAL_REASONING_CLOUD_VISION": "LOCAL_REASONING_CLOUD_VISION",
+    "D": "CLOUD_ONLY",
+    "CLOUD_ONLY": "CLOUD_ONLY",
+    "E": "STRICT_OFFLINE",
+    "STRICT_OFFLINE": "STRICT_OFFLINE",
+    "LEGACY": "LEGACY",
+    "AUTO": "LEGACY",
+}
+
+
+def get_explicit_env_model_profile() -> Optional[str]:
+    """Returns explicitly configured SAM_MODEL_PROFILE from environment if set and non-LEGACY."""
+    raw = (os.getenv("SAM_MODEL_PROFILE") or "").strip().upper()
+    if not raw:
+        return None
+    mapped = MODEL_PROFILE_MAP.get(raw)
+    if mapped and mapped != "LEGACY":
+        return mapped
+    return None
+
+
+def get_explicit_env_llm_mode() -> Optional[str]:
+    """Returns explicitly configured SAM_LLM_MODE/PROVIDER/ENGINE from environment if set."""
+    raw = (
+        os.getenv("SAM_LLM_MODE")
+        or os.getenv("SAM_LLM_PROVIDER")
+        or os.getenv("SAM_LLM_ENGINE")
+        or ""
+    ).strip().upper()
+    if not raw:
+        return None
+    if raw in ("CLOUD", "LOCAL_FIRST", "CLOUD_FIRST"):
+        return raw
+    if raw in ("LOCAL", "LOCAL_1", "LOCAL_2", "OFFLINE"):
+        return "LOCAL_FIRST"
+    return "CLOUD"
+
+
+def get_model_profile() -> str:
+    """
+    Returns active model routing profile using unambiguous precedence:
+      1. Strict offline / hard security lock in settings.json when not explicitly overridden by env profile.
+      2. Explicit SAM_MODEL_PROFILE environment variable.
+      3. Explicit SAM_LLM_MODE=CLOUD environment variable (overrides settings.json local profiles).
+      4. Configured settings.json llm.model_profile.
+      5. Repository default ('LEGACY').
+    """
+    cfg_raw = str(load_settings().get("llm", {}).get("model_profile", "LEGACY") or "LEGACY").strip().upper()
+    cfg_profile = MODEL_PROFILE_MAP.get(cfg_raw, "LEGACY")
+
+    env_profile = get_explicit_env_model_profile()
+    if env_profile:
+        return env_profile
+
+    env_mode = get_explicit_env_llm_mode()
+    if env_mode == "CLOUD":
+        if cfg_profile == "STRICT_OFFLINE" or not is_cloud_inference_allowed_raw_check():
+            return "STRICT_OFFLINE"
+        return "CLOUD_ONLY"
+
+    return cfg_profile
+
+
+def is_cloud_inference_allowed_raw_check() -> bool:
+    """Checks explicit cloud-fallback disallow flags without causing profile recursion."""
+    raw = os.getenv("SAM_ALLOW_CLOUD_FALLBACK")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    return bool(load_settings().get("llm", {}).get("allow_cloud_fallback", True))
+
+
+def is_external_local_endpoint_enabled() -> bool:
+    """
+    True when local reasoning/vision should connect to external HTTP endpoints
+    (sam-model-runtime) rather than loading duplicate OpenVINO weights in-process.
+    """
+    if os.getenv("SAM_LOCAL_INPROCESS_FALLBACK", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    env_flag = os.getenv("SAM_LOCAL_ENDPOINT_MODE", "").strip().lower()
+    if env_flag in ("1", "true", "yes"):
+        return True
+    if env_flag in ("0", "false", "no"):
+        return False
+    env_profile_raw = os.getenv("SAM_MODEL_PROFILE", "").strip().upper()
+    if env_profile_raw:
+        env_profile = MODEL_PROFILE_MAP.get(env_profile_raw, "LEGACY")
+        if env_profile in ("SEPARATE_LOCAL", "UNIFIED_MULTIMODAL", "LOCAL_REASONING_CLOUD_VISION", "STRICT_OFFLINE"):
+            return True
+        if env_profile == "CLOUD_ONLY":
+            return False
+    cfg_flag = load_settings().get("llm", {}).get("external_endpoint_mode")
+    if cfg_flag is not None and bool(cfg_flag):
+        return True
+    profile = get_model_profile()
+    if profile in ("SEPARATE_LOCAL", "UNIFIED_MULTIMODAL", "LOCAL_REASONING_CLOUD_VISION", "STRICT_OFFLINE"):
+        return True
+    if (
+        (os.getenv("SAM_REASONING_BASE_URL") or os.getenv("SAM_VISION_BASE_URL"))
+        and get_llm_mode() in ("LOCAL_FIRST", "CLOUD_FIRST")
+    ):
+        return True
+    return False
+
+
+def is_paid_fallback_enabled() -> bool:
+    """Returns True only when paid cloud fallback providers (e.g. OpenAI) are explicitly permitted."""
+    raw = os.getenv("SAM_ALLOW_PAID_FALLBACK")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    return bool(load_settings().get("llm", {}).get("paid_fallback_enabled", False))
+
+
+def is_cloud_inference_allowed() -> bool:
+    """Returns False under STRICT_OFFLINE profile or SAM_ALLOW_CLOUD_FALLBACK=false."""
+    if get_model_profile() == "STRICT_OFFLINE":
+        return False
+    raw = os.getenv("SAM_ALLOW_CLOUD_FALLBACK")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    return bool(load_settings().get("llm", {}).get("allow_cloud_fallback", True))
+
+
+def get_local_inference_timeout() -> float:
+    """Returns configured local endpoint request timeout in seconds."""
+    raw = os.getenv("SAM_LOCAL_TIMEOUT_SEC") or os.getenv("LOCAL_INFERENCE_TIMEOUT_SEC")
+    if raw:
+        try:
+            return max(1.0, float(raw.strip()))
+        except ValueError:
+            pass
+    cfg = load_settings().get("llm", {}).get("providers", {}).get("local_1", {})
+    return float(cfg.get("timeout", 30.0))
+
+
 def get_local_endpoint_1() -> str:
-    """Returns external endpoint URL for local_1 (e.g. vLLM / external inference server)."""
-    env_val = os.getenv("LOCAL_1_ENDPOINT") or os.getenv("LOCAL_LLM_ENDPOINT")
+    """Returns external endpoint URL for local_1 (reasoning endpoint)."""
+    env_val = (
+        os.getenv("SAM_REASONING_BASE_URL")
+        or os.getenv("LOCAL_1_ENDPOINT")
+        or os.getenv("LOCAL_LLM_ENDPOINT")
+    )
     if env_val:
         return env_val.strip().rstrip("/")
     cfg = load_settings().get("llm", {}).get("providers", {}).get("local_1", {})
-    return cfg.get("endpoint", "http://127.0.0.1:8000/v1").rstrip("/")
+    return cfg.get("endpoint", "http://127.0.0.1:8101/v1").rstrip("/")
 
 
 def get_local_model_1() -> str:
-    """Returns default model name for local_1."""
-    env_val = os.getenv("LOCAL_1_MODEL") or os.getenv("LOCAL_LLM_MODEL")
+    """Returns default model name for local_1 (reasoning)."""
+    env_val = (
+        os.getenv("SAM_REASONING_MODEL")
+        or os.getenv("LOCAL_1_MODEL")
+        or os.getenv("LOCAL_LLM_MODEL")
+    )
     if env_val:
         return env_val.strip()
+    if get_model_profile() == "UNIFIED_MULTIMODAL":
+        return os.getenv("SAM_UNIFIED_MODEL", "Qwen3-VL-4B-Instruct").strip()
     cfg = load_settings().get("llm", {}).get("providers", {}).get("local_1", {})
-    return cfg.get("model", "local_1_model")
+    return cfg.get("model", "Qwen3-4B-Instruct-2507")
 
 
 def get_local_endpoint_2() -> str:
-    """Returns external endpoint URL for local_2 (e.g. Ollama / LM Studio)."""
-    env_val = os.getenv("LOCAL_2_ENDPOINT")
+    """Returns external endpoint URL for local_2 (vision / unified multimodal endpoint)."""
+    if get_model_profile() == "UNIFIED_MULTIMODAL" and not os.getenv("SAM_VISION_BASE_URL"):
+        return get_local_endpoint_1()
+    env_val = (
+        os.getenv("SAM_VISION_BASE_URL")
+        or os.getenv("LOCAL_VISION_ENDPOINT")
+        or os.getenv("LOCAL_2_ENDPOINT")
+    )
     if env_val:
         return env_val.strip().rstrip("/")
     cfg = load_settings().get("llm", {}).get("providers", {}).get("local_2", {})
-    return cfg.get("endpoint", "http://127.0.0.1:11434/v1").rstrip("/")
+    return cfg.get("endpoint", "http://127.0.0.1:8102/v1").rstrip("/")
 
 
 def get_local_model_2() -> str:
-    """Returns default model name for local_2."""
-    env_val = os.getenv("LOCAL_2_MODEL")
+    """Returns default model name for local_2 (vision / unified multimodal)."""
+    if get_model_profile() == "UNIFIED_MULTIMODAL" and not os.getenv("SAM_VISION_MODEL"):
+        return get_local_model_1()
+    env_val = (
+        os.getenv("SAM_VISION_MODEL")
+        or os.getenv("LOCAL_2_MODEL")
+    )
     if env_val:
         return env_val.strip()
     cfg = load_settings().get("llm", {}).get("providers", {}).get("local_2", {})
-    return cfg.get("model", "local_2_model")
+    return cfg.get("model", "Qwen3-VL-4B-Instruct")
+
+
+def get_reasoning_provider() -> str:
+    """Returns configured primary reasoning provider."""
+    env_val = os.getenv("SAM_REASONING_PROVIDER")
+    if env_val:
+        return env_val.strip().lower()
+    prof = get_model_profile()
+    if prof in ("SEPARATE_LOCAL", "UNIFIED_MULTIMODAL", "LOCAL_REASONING_CLOUD_VISION", "STRICT_OFFLINE"):
+        return "local_1"
+    if prof == "CLOUD_ONLY":
+        return "openrouter"
+    return str(load_settings().get("llm", {}).get("reasoning", {}).get("provider") or get_llm_provider()).strip().lower()
+
+
+def get_reasoning_base_url() -> str:
+    return get_local_endpoint_1()
+
+
+def get_reasoning_model() -> str:
+    return get_local_model_1()
+
+
+def get_reasoning_fallback_order() -> List[str]:
+    env_val = os.getenv("SAM_REASONING_FALLBACK_ORDER")
+    if env_val:
+        return [p.strip().lower() for p in env_val.split(",") if p.strip()]
+    prof = get_model_profile()
+    if prof == "STRICT_OFFLINE":
+        return ["local_1"]
+    if prof == "CLOUD_ONLY":
+        order = ["openrouter", "gemini"]
+    elif prof in ("SEPARATE_LOCAL", "UNIFIED_MULTIMODAL", "LOCAL_REASONING_CLOUD_VISION"):
+        order = ["local_1", "gemini", "openrouter"]
+    else:
+        order = list(load_settings().get("llm", {}).get("reasoning", {}).get("fallback_order") or [])
+    if is_paid_fallback_enabled() and "openai" not in order:
+        order.append("openai")
+    return order
+
+
+def get_vision_provider() -> str:
+    """Returns configured primary vision provider."""
+    env_val = os.getenv("SAM_VISION_PROVIDER")
+    if env_val:
+        return env_val.strip().lower()
+    prof = get_model_profile()
+    if prof == "SEPARATE_LOCAL" or prof == "STRICT_OFFLINE":
+        return "local_2"
+    if prof == "UNIFIED_MULTIMODAL":
+        return "local_1"
+    if prof in ("LOCAL_REASONING_CLOUD_VISION", "CLOUD_ONLY"):
+        return "gemini"
+    return str(load_settings().get("llm", {}).get("vision", {}).get("provider") or "gemini").strip().lower()
+
+
+def get_vision_base_url() -> str:
+    return get_local_endpoint_2()
+
+
+def get_vision_model() -> str:
+    return get_local_model_2()
+
+
+def get_vision_fallback_order() -> List[str]:
+    env_val = os.getenv("SAM_VISION_FALLBACK_ORDER")
+    if env_val:
+        return [p.strip().lower() for p in env_val.split(",") if p.strip()]
+    prof = get_model_profile()
+    if prof == "STRICT_OFFLINE":
+        return ["local_2", "local_1"]
+    if prof == "UNIFIED_MULTIMODAL":
+        order = ["local_1", "gemini", "openrouter"]
+    elif prof == "SEPARATE_LOCAL":
+        order = ["local_2", "gemini", "openrouter"]
+    elif prof in ("LOCAL_REASONING_CLOUD_VISION", "CLOUD_ONLY"):
+        order = ["gemini", "openrouter"]
+    else:
+        order = list(load_settings().get("llm", {}).get("vision", {}).get("fallback_order") or [])
+    if is_paid_fallback_enabled() and "openai" not in order and prof != "STRICT_OFFLINE":
+        order.append("openai")
+    return order
 
 
 def get_local_llm_endpoint() -> str:
@@ -689,6 +938,196 @@ def get_local_conversation_device() -> str:
     if hw.get("has_gpu"):
         return "GPU"
     return "CPU"
+
+
+# ── Local Continuous Visual Perception (Phase P0-B — Disabled by Default) ─────
+
+def is_continuous_perception_enabled() -> bool:
+    """Feature flag gating whether continuous perception may be enabled at all.
+    Defaults to False; enabling this flag alone STILL does NOT grant capture consent.
+    """
+    raw = os.getenv("SAM_ENABLE_CONTINUOUS_PERCEPTION")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    cfg = load_settings().get("perception", {})
+    return bool(cfg.get("enabled", False))
+
+
+def is_perception_cloud_vision_allowed() -> bool:
+    """Strictly False during controlled P0-B; requires BOTH global & perception opt-in."""
+    if not is_cloud_inference_allowed():
+        return False
+    raw = os.getenv("SAM_PERCEPTION_ALLOW_CLOUD_VISION")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    cfg = load_settings().get("perception", {})
+    return bool(cfg.get("allow_cloud_vision", False))
+
+
+def get_perception_config() -> dict:
+    """Return bounded configuration settings for Phase P0-B PerceptionService."""
+    cfg = load_settings().get("perception", {})
+
+    def _f(env_k: str, cfg_k: str, default: float, min_v: float = 0.0) -> float:
+        raw = os.getenv(env_k)
+        val = cfg.get(cfg_k, default) if (raw is None or not raw.strip()) else raw.strip()
+        try:
+            return max(min_v, float(val))
+        except Exception:
+            return default
+
+    def _i(env_k: str, cfg_k: str, default: int, min_v: int = 1) -> int:
+        raw = os.getenv(env_k)
+        val = cfg.get(cfg_k, default) if (raw is None or not raw.strip()) else raw.strip()
+        try:
+            return max(min_v, int(val))
+        except Exception:
+            return default
+
+    raw_excl = os.getenv("SAM_PERCEPTION_EXCLUDED_APPS")
+    if raw_excl is not None and raw_excl.strip():
+        excl_apps = [a.strip().lower() for a in raw_excl.split(",") if a.strip()]
+    else:
+        excl_apps = [str(a).strip().lower() for a in (cfg.get("excluded_apps") or []) if str(a).strip()]
+
+    return {
+        "enabled": is_continuous_perception_enabled(),
+        "active_fps": _f("SAM_PERCEPTION_ACTIVE_FPS", "active_fps", 4.0, min_v=0.1),
+        "low_activity_fps": _f("SAM_PERCEPTION_LOW_ACTIVITY_FPS", "low_activity_fps", 0.5, min_v=0.05),
+        "heartbeat_seconds": _f("SAM_PERCEPTION_HEARTBEAT_SECONDS", "heartbeat_seconds", 2.0, min_v=0.25),
+        "max_image_edge": _i("SAM_PERCEPTION_MAX_IMAGE_EDGE", "max_image_edge", 1280, min_v=320),
+        "ring_max_frames": _i("SAM_PERCEPTION_RING_MAX_FRAMES", "ring_max_frames", 8, min_v=1),
+        "ring_max_bytes": _i("SAM_PERCEPTION_RING_MAX_BYTES", "ring_max_bytes", 36700160, min_v=65536),
+        "max_frame_age_sec": _f("SAM_PERCEPTION_MAX_FRAME_AGE_SEC", "max_frame_age_sec", 10.0, min_v=0.5),
+        "change_threshold": _f("SAM_PERCEPTION_CHANGE_THRESHOLD", "change_threshold", 1.5, min_v=0.1),
+        "jpeg_quality": _i("SAM_PERCEPTION_JPEG_QUALITY", "jpeg_quality", 70, min_v=20),
+        "capture_backend": (os.getenv("SAM_PERCEPTION_CAPTURE_BACKEND") or str(cfg.get("capture_backend", "mss"))).strip().lower(),
+        "allow_cloud_vision": is_perception_cloud_vision_allowed(),
+        "excluded_apps": excl_apps,
+    }
+
+
+# ── Deterministic Input Arbitration & Emergency Stop (Phase P0-C) ───────────
+
+def is_input_arbitration_enabled() -> bool:
+    """Feature gate for installing OS low-level input hooks (default disabled in CI/base).
+    Notice: SafetyController's trusted emergency-stop latch remains active even when hooks are 0.
+    """
+    raw = os.getenv("SAM_ENABLE_INPUT_ARBITRATION")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    cfg = load_settings().get("safety", {})
+    return bool(cfg.get("enable_input_arbitration", False))
+
+
+def is_emergency_stop_hook_enabled() -> bool:
+    """Whether double-Escape hook detection is enabled whenever input arbitration is active."""
+    raw = os.getenv("SAM_ENABLE_EMERGENCY_STOP_HOOK")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    cfg = load_settings().get("safety", {})
+    return bool(cfg.get("enable_emergency_stop_hook", True))
+
+
+def get_emergency_stop_double_escape_seconds() -> float:
+    """Time window (seconds) in which two distinct Escape key-down events trigger emergency stop."""
+    raw = os.getenv("SAM_EMERGENCY_STOP_DOUBLE_ESCAPE_SECONDS")
+    val = load_settings().get("safety", {}).get("double_escape_seconds", 1.0) if (raw is None or not raw.strip()) else raw.strip()
+    try:
+        return max(0.2, min(5.0, float(val)))
+    except Exception:
+        return 1.0
+
+
+def is_user_takeover_enabled() -> bool:
+    """Whether physical/foreign input yields active foreground GUI execution automatically."""
+    raw = os.getenv("SAM_USER_TAKEOVER_ENABLED")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    cfg = load_settings().get("safety", {})
+    return bool(cfg.get("user_takeover_enabled", True))
+
+
+def require_healthy_input_arbiter_for_native_gui() -> bool:
+    """When True, native OS GUI automation requires healthy hooks if hooks are enabled/required."""
+    raw = os.getenv("SAM_REQUIRE_HEALTHY_INPUT_ARBITER_FOR_NATIVE_GUI")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    cfg = load_settings().get("safety", {})
+    return bool(cfg.get("require_healthy_input_arbiter_for_native_gui", True))
+
+
+def get_safety_config() -> dict:
+    """Return bounded configuration settings for Phase P0-C SafetyController & InputArbiter."""
+    return {
+        "enable_input_arbitration": is_input_arbitration_enabled(),
+        "enable_emergency_stop_hook": is_emergency_stop_hook_enabled(),
+        "double_escape_seconds": get_emergency_stop_double_escape_seconds(),
+        "user_takeover_enabled": is_user_takeover_enabled(),
+        "require_healthy_input_arbiter_for_native_gui": require_healthy_input_arbiter_for_native_gui(),
+    }
+
+
+def is_playwright_aria_ref_enabled() -> bool:
+    """Feature flag gating Playwright 1.60+ native aria_snapshot(mode='ai') + aria-ref= adapter (Phase P1-A).
+
+    Defaults to disabled ('0') to provide immediate rollback to legacy semantic DOM grounding.
+    """
+    raw = os.getenv("SAM_USE_PLAYWRIGHT_ARIA_REF")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    cfg = load_settings().get("browser", {})
+    return bool(cfg.get("use_playwright_aria_ref", False))
+
+
+def is_dynamic_ui_state_tracker_enabled() -> bool:
+    """Feature flag gating Phase P1-B deterministic dynamic UI state tracking, calendar/autocomplete lifecycles & recovery.
+
+    Defaults to enabled ('1') once P1-B is active; set SAM_DYNAMIC_UI_STATE_TRACKER=0 for instant rollback to P1-A.
+    """
+    raw = os.getenv("SAM_DYNAMIC_UI_STATE_TRACKER")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    cfg = load_settings().get("browser", {})
+    return bool(cfg.get("dynamic_ui_state_tracker", True))
+
+
+def is_visual_escalation_enabled() -> bool:
+    """Feature flag gating Phase P1-C selective local visual grounding & multimodal browser fallback.
+
+    Defaults to disabled ('0') until owner review/acceptance; disabling restores exact P1-B behavior.
+    """
+    raw = os.getenv("SAM_VISUAL_ESCALATION_ENABLED")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    cfg = load_settings().get("browser", {})
+    return bool(cfg.get("visual_escalation_enabled", False))
+
+
+def get_visual_escalation_max_per_action() -> int:
+    """Maximum VLM visual grounding attempts allowed per single browser action/step (P1-C)."""
+    raw = os.getenv("SAM_VISUAL_ESCALATION_MAX_PER_ACTION")
+    if raw is not None and raw.strip() != "":
+        try:
+            return max(0, min(3, int(raw.strip())))
+        except ValueError:
+            pass
+    cfg = load_settings().get("browser", {})
+    return max(0, min(3, int(cfg.get("visual_escalation_max_per_action", 1))))
+
+
+def get_visual_escalation_max_per_task() -> int:
+    """Maximum total VLM visual grounding escalations allowed per browser task (P1-C)."""
+    raw = os.getenv("SAM_VISUAL_ESCALATION_MAX_PER_TASK")
+    if raw is not None and raw.strip() != "":
+        try:
+            return max(0, min(10, int(raw.strip())))
+        except ValueError:
+            pass
+    cfg = load_settings().get("browser", {})
+    return max(0, min(10, int(cfg.get("visual_escalation_max_per_task", 3))))
+
+
 
 
 

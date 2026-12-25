@@ -573,5 +573,63 @@ export async function focusBrowserWindow(payload?: {
   return res.json();
 }
 
+export interface SafetyStatusPayload {
+  status: {
+    state: string;
+    is_emergency_stopped?: boolean;
+    safety_generation?: number;
+    hook_health?: { status?: string; last_error?: string };
+    active_lease_count?: number;
+    in_flight_actions?: number;
+  };
+  counters: Record<string, number>;
+  recent_latencies: Array<Record<string, any>>;
+  arbiter: Record<string, any>;
+}
+
+export async function fetchSafetyStatus(): Promise<SafetyStatusPayload> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/safety/status`);
+  if (!res.ok) throw new Error(`Failed to fetch safety status: ${res.statusText}`);
+  return res.json();
+}
+
+export async function triggerEmergencyStop(reason?: string): Promise<{
+  success: boolean;
+  state: string;
+  safety_generation: number;
+  reason: string;
+  detail: string;
+}> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/safety/emergency-stop`, {
+    method: "POST",
+    body: JSON.stringify({
+      source: "trusted_ui",
+      reason: reason || "Emergency stop clicked in SAM Desktop UI",
+      authorized_by: "desktop_user",
+    }),
+  });
+  if (!res.ok) throw new Error(`Failed to trigger emergency stop: ${res.statusText}`);
+  return res.json();
+}
+
+export async function resetSafetyLatch(reason?: string): Promise<{
+  success: boolean;
+  state: string;
+  safety_generation: number;
+  reason: string;
+  detail: string;
+}> {
+  const res = await authenticatedFetch(`${BASE_URL}/api/safety/reset`, {
+    method: "POST",
+    body: JSON.stringify({
+      source: "trusted_ui",
+      reason: reason || "Operator reset from SAM Desktop UI",
+      authorized_by: "desktop_user",
+    }),
+  });
+  if (!res.ok) throw new Error(`Failed to reset safety latch: ${res.statusText}`);
+  return res.json();
+}
+
 
 

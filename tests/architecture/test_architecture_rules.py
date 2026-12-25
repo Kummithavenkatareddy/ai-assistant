@@ -19,7 +19,7 @@ DELETED_LEGACY_PACKAGES = [
 
 CANONICAL_PROD_DIRS = [
     "agents", "bootstrap", "contracts", "core", "events", "interaction", "orchestration", "workflows", "capabilities",
-    "execution", "persistence", "services", "pipelines", "providers", "memory",
+    "execution", "perception", "persistence", "services", "pipelines", "providers", "memory",
     "database", "models", "security", "infrastructure", "config", "ui", "tools"
 ]
 
@@ -430,7 +430,7 @@ def test_dependency_cycle_scc_baseline_does_not_grow():
     """Runtime internal import strongly connected components must not exceed documented 9R-C1 baseline."""
     first_party_tops = {
         "agents", "bootstrap", "contracts", "core", "events", "execution", "interaction", "security", "persistence", "providers",
-        "memory", "pipelines", "services", "server", "config", "logs", "workflows", "utils", "main",
+        "memory", "perception", "pipelines", "services", "server", "config", "logs", "workflows", "utils", "main",
     }
     mod_map = {}
     edges = {}
@@ -900,3 +900,22 @@ def test_phase9r_c9_compatibility_shims_and_dormant_modules_retired():
     ]
     present = [rel for rel in retired_paths if (ROOT / rel).exists()]
     assert not present, f"Retired 9R-C9 shims/dormant modules resurrected: {present}"
+
+
+def test_dependency_direction_perception_boundaries():
+    """Phase P0-B: perception/ stays shared read-only infrastructure without importing agents/orchestration/execution/capabilities."""
+    violations = []
+    perc_dir = ROOT / "perception"
+    if perc_dir.exists():
+        forbidden_perc_tops = {
+            "agents", "bootstrap", "capabilities", "execution",
+            "orchestration", "providers", "server", "ui", "workflows", "pipelines",
+        }
+        for fp in sorted(perc_dir.rglob("*.py")):
+            rel = fp.relative_to(ROOT).as_posix()
+            _, imports = _extract_all_ast_imports(fp, rel)
+            for lineno, mod, _sym, _scope, _in_tc in imports:
+                top = mod.split(".")[0]
+                if top in forbidden_perc_tops or mod in ("core.vision_manager", "core.desktop_context_manager"):
+                    violations.append((rel, lineno, f"forbidden perception import {mod}"))
+    assert not violations, f"Phase P0-B perception boundary violations: {violations}"

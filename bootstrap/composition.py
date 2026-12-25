@@ -25,6 +25,8 @@ from services.config_manager import ConfigManager, set_config_manager
 from persistence.task_state_store import TaskStateStore
 from security.capability import CapabilitySigner, reset_capability_signer
 from security.approval_manager import ApprovalManager, reset_approval_manager
+from security.safety_controller import SafetyController, set_safety_controller
+from security.input_arbiter import WindowsInputArbiter
 from orchestration.orchestrator import Orchestrator, set_orchestrator
 from orchestration.scheduling.scheduler import DeterministicScheduler
 from execution.tools.registry import ToolRegistry, build_tool_defaults_resolver, set_tool_registry
@@ -36,6 +38,7 @@ from interaction.input_pipeline import UnifiedInputPipeline, set_unified_pipelin
 from interaction.sessions.manager import SessionManager, set_session_manager
 from interaction.context.manager import ContextManager, set_context_manager
 from interaction.context.assembler import ContextAssembler
+from perception.service import PerceptionService, set_perception_service
 
 
 class AppRuntime:
@@ -66,6 +69,10 @@ class AppRuntime:
         isolated: bool = False,
         agent_runner: Optional[Any] = None,
         event_bus: Optional[EventBus] = None,
+        perception_service: Optional[PerceptionService] = None,
+        safety_controller: Optional[SafetyController] = None,
+        input_arbiter: Optional[WindowsInputArbiter] = None,
+        runtime_generation: Optional[int] = None,
     ) -> None:
         self.runtime_id = runtime_id
         self.config = config
@@ -89,10 +96,15 @@ class AppRuntime:
         self.isolated = isolated
         self.agent_runner = agent_runner
         self.event_bus = event_bus
+        self.perception_service = perception_service
+        self.safety_controller = safety_controller
+        self.input_arbiter = input_arbiter
         self._started = False
         self._shutdown = False
         self._state_lock = threading.RLock()
-        self.runtime_generation: int = next(_RUNTIME_GEN_COUNTER)
+        self.runtime_generation: int = (
+            int(runtime_generation) if runtime_generation is not None else next(_RUNTIME_GEN_COUNTER)
+        )
 
     @property
     def is_started(self) -> bool:
@@ -183,8 +195,26 @@ def _cleanup_partial_build(
     agent_runner: Optional[Any] = None,
     event_bus: Optional[EventBus] = None,
     orchestrator: Optional[Orchestrator] = None,
+    perception_service: Optional[PerceptionService] = None,
+    input_arbiter: Optional[WindowsInputArbiter] = None,
+    safety_controller: Optional[SafetyController] = None,
 ) -> None:
     """Ensures partially constructed worker pools, runners, and subscriptions are stopped on failure."""
+    if input_arbiter is not None:
+        try:
+            input_arbiter.stop()
+        except Exception as exc:
+            logger.debug(f"[Bootstrap] Partial input_arbiter cleanup notice: {exc}")
+    if safety_controller is not None:
+        try:
+            safety_controller.shutdown()
+        except Exception as exc:
+            logger.debug(f"[Bootstrap] Partial safety_controller cleanup notice: {exc}")
+    if perception_service is not None:
+        try:
+            perception_service.shutdown()
+        except Exception as exc:
+            logger.debug(f"[Bootstrap] Partial perception_service cleanup notice: {exc}")
     if orchestrator is not None:
         try:
             orchestrator.shutdown(wait=False)
@@ -234,10 +264,14 @@ def build_runtime(
         global timeout resolver.
     """
     runtime_id = f"rt_{uuid.uuid4().hex[:10]}"
+    runtime_gen = next(_RUNTIME_GEN_COUNTER)
     scheduler: Optional[DeterministicScheduler] = None
     orchestrator: Optional[Orchestrator] = None
     agent_runner: Optional[Any] = None
     event_bus: Optional[EventBus] = EventBus()
+    perception_service: Optional[PerceptionService] = None
+    safety_controller: Optional[SafetyController] = None
+    input_arbiter: Optional[WindowsInputArbiter] = None
 
     with _runtime_lock:
         try:
@@ -364,6 +398,82 @@ def build_runtime(
                 approval_manager=approval_manager,
             )
 
+            # 2b. Shared Read-Only Continuous Local Perception Infrastructure (passive/disabled until explicit consent)
+            perception_service = PerceptionService(
+                runtime_id=runtime_id,
+                runtime_generation=runtime_gen,
+                isolated=isolated,
+                event_bus=event_bus,
+                telemetry=telemetry,
+            )
+
+            # 2c. Deterministic Safety Controller & Windows Input Arbiter (hooks remain stopped unless started cleanly in lifecycle)
+            from config.settings import get_safety_config  # noqa: PLC0415
+            safety_cfg = get_safety_config()
+            safety_controller = SafetyController(
+                runtime_id=runtime_id,
+                runtime_generation=runtime_gen,
+                isolated=isolated,
+                config=safety_cfg,
+                event_bus=event_bus,
+                telemetry=telemetry,
+            )
+            install_hooks = (not isolated) and bool(safety_cfg.get("enable_input_arbitration", False))
+            input_arbiter = WindowsInputArbiter(
+                on_activity=lambda act, sc=safety_controller: sc.on_input_activity(act),
+                on_health_change=safety_controller.update_hook_health,
+                install_os_hooks=install_hooks,
+            )
+
+            def _safety_cancel_tasks(reason_enum, detail: str, task_ids: tuple[str, ...]) -> None:
+                from contracts.safety import CancellationReason  # noqa: PLC0415
+                if reason_enum == CancellationReason.EMERGENCY_STOP:
+                    try:
+                        scheduler.cancel_all(reason=detail or "Emergency stop")
+                    except Exception:
+                        pass
+                elif task_ids:
+                    for tid in task_ids:
+                        try:
+                            scheduler.cancel_task(tid, reason=detail or "User takeover")
+                        except Exception:
+                            pass
+
+            def _safety_invalidate_approvals(reason_enum, task_ids: tuple[str, ...]) -> None:
+                from contracts.safety import CancellationReason  # noqa: PLC0415
+                if reason_enum == CancellationReason.EMERGENCY_STOP:
+                    try:
+                        approval_manager.revoke_all_active_approvals(reason="EMERGENCY_STOP")
+                    except Exception:
+                        pass
+                else:
+                    for tid in task_ids:
+                        try:
+                            approval_manager.revoke_approvals_for_task(tid, reason="USER_TAKEOVER")
+                        except Exception:
+                            pass
+
+            def _safety_hide_viz(_reason: str) -> None:
+                from execution.visualization.controller import get_visualization_controller  # noqa: PLC0415
+                get_visualization_controller().clear(None)
+
+            def _safety_release_held_inputs() -> int:
+                from execution.native_input import get_native_input_dispatcher  # noqa: PLC0415
+                return get_native_input_dispatcher().release_sam_held_inputs()
+
+            def _safety_release_resources(owner_id: str) -> None:
+                from execution.resources.resource_manager import ResourceManager  # noqa: PLC0415
+                ResourceManager.get_instance().release_all_for_owner(owner_id)
+
+            safety_controller.register_cancellation_callback(_safety_cancel_tasks)
+            safety_controller.register_approval_invalidator(_safety_invalidate_approvals)
+            safety_controller.register_perception_revoker(
+                lambda r: perception_service.revoke_consent(reason=f"safety:{r}")
+            )
+            safety_controller.register_visualization_hider(_safety_hide_viz)
+            safety_controller.register_held_input_releaser(_safety_release_held_inputs)
+            safety_controller.register_resource_releaser(_safety_release_resources)
+
             runtime = AppRuntime(
                 runtime_id=runtime_id,
                 config=config,
@@ -387,6 +497,10 @@ def build_runtime(
                 isolated=isolated,
                 agent_runner=agent_runner,
                 event_bus=event_bus,
+                perception_service=perception_service,
+                safety_controller=safety_controller,
+                input_arbiter=input_arbiter,
+                runtime_generation=runtime_gen,
             )
             _ACTIVE_RUNTIMES.add(runtime)
             if hasattr(orchestrator, "bind_runtime_generation"):
@@ -433,6 +547,13 @@ def build_runtime(
                 set_verifier_agent(verifier_agent)
                 set_orchestrator(orchestrator)
                 set_unified_pipeline(pipeline)
+                set_perception_service(perception_service)
+                set_safety_controller(safety_controller)
+                try:
+                    from core.desktop_context_manager import get_desktop_context_manager  # noqa: PLC0415
+                    get_desktop_context_manager().subscribe(perception_service.on_desktop_context_update)
+                except Exception as _dcm_err:
+                    logger.debug(f"[Bootstrap] DesktopContextManager perception binding notice: {_dcm_err}")
                 set_runtime(runtime)
                 logger.info(f"[Bootstrap] Authoritative AppRuntime '{runtime_id}' built and wired.")
             else:
@@ -446,5 +567,8 @@ def build_runtime(
                 agent_runner=agent_runner,
                 event_bus=event_bus,
                 orchestrator=orchestrator,
+                perception_service=perception_service,
+                input_arbiter=input_arbiter,
+                safety_controller=safety_controller,
             )
             raise

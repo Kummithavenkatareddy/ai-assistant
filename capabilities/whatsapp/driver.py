@@ -262,11 +262,11 @@ def focus_window_deterministic(hwnd: int, wa_pids: Optional[set] = None) -> bool
         if wa_pids and fg_pid.value in wa_pids:
             return True
 
-        # Unlock foreground lock with Alt key stroke
+        # Unlock foreground lock with SAM-tagged Alt key stroke
+        from execution.native_input import tagged_keybd_event
         VK_MENU = 0x12
-        KEYEVENTF_KEYUP = 0x0002
-        u32.keybd_event(VK_MENU, 0, 0, 0)
-        u32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+        tagged_keybd_event(VK_MENU, key_up=False)
+        tagged_keybd_event(VK_MENU, key_up=True)
 
         attached_fg = False
         attached_target = False
@@ -1099,13 +1099,8 @@ class WhatsAppAutomation:
 
         # Activate Send via Enter or Send control
         try:
-            import pyautogui
-            prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
-            try:
-                pyautogui.FAILSAFE = False
-                pyautogui.press('enter')
-            finally:
-                pyautogui.FAILSAFE = prev_failsafe
+            from execution.native_input import dispatch_press_key
+            dispatch_press_key('enter')
             time.sleep(0.3)
         except Exception as exc:
             logger.error(f"[WhatsAppAutomation] Failed to press Enter: {exc}")
@@ -2168,19 +2163,15 @@ class WhatsAppAutomation:
                 cx = (left + right) // 2
                 cy = (top + bottom) // 2
                 if cx > 0 and cy > 0:
-                    prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
-                    try:
-                        pyautogui.FAILSAFE = False
-                        pyautogui.click(cx, cy)
-                        search_control_focused = True
-                        logger.info(
-                            f"[WHATSAPP][SEARCH]\n"
-                            f"search_control_found=True\n"
-                            f"method=UIA_geometry_click\n"
-                            f"click_pos=({cx}, {cy})"
-                        )
-                    finally:
-                        pyautogui.FAILSAFE = prev_failsafe
+                    from execution.native_input import dispatch_mouse_click
+                    dispatch_mouse_click(cx, cy)
+                    search_control_focused = True
+                    logger.info(
+                        f"[WHATSAPP][SEARCH]\n"
+                        f"search_control_found=True\n"
+                        f"method=UIA_geometry_click\n"
+                        f"click_pos=({cx}, {cy})"
+                    )
                     time.sleep(0.15)
             except Exception as click_exc:
                 logger.warning(f"[WHATSAPP][SEARCH] Geometry click on search control failed: {click_exc}")
@@ -2195,20 +2186,16 @@ class WhatsAppAutomation:
                     win_left, win_top, win_right, win_bottom = rect
                     search_x = win_left + 180
                     search_y = win_top + 85
-                    prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
-                    try:
-                        pyautogui.FAILSAFE = False
-                        pyautogui.click(search_x, search_y)
-                        search_control_focused = True
-                        logger.info(
-                            f"[WHATSAPP][SEARCH]\n"
-                            f"search_control_found=False\n"
-                            f"reason=\"UIA element not exposed or focus failed\"\n"
-                            f"method=window_geometry_click\n"
-                            f"click_pos=({search_x}, {search_y})"
-                        )
-                    finally:
-                        pyautogui.FAILSAFE = prev_failsafe
+                    from execution.native_input import dispatch_mouse_click
+                    dispatch_mouse_click(search_x, search_y)
+                    search_control_focused = True
+                    logger.info(
+                        f"[WHATSAPP][SEARCH]\n"
+                        f"search_control_found=False\n"
+                        f"reason=\"UIA element not exposed or focus failed\"\n"
+                        f"method=window_geometry_click\n"
+                        f"click_pos=({search_x}, {search_y})"
+                    )
                     time.sleep(0.15)
             except Exception as geo_exc:
                 logger.warning(f"[WHATSAPP][SEARCH] Window geometry fallback failed: {geo_exc}")
@@ -2223,40 +2210,36 @@ class WhatsAppAutomation:
 
         # --- Type the search query ---
         try:
-            prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
-            try:
-                pyautogui.FAILSAFE = False
-                # Press Escape first to dismiss any existing search overlay / clear prior search state.
-                # When switching between contacts the previous search panel may still be visible.
-                pyautogui.press('escape')
-                time.sleep(0.1)
-                # Re-focus the search box (Escape may defocus it)
-                focus_window_deterministic(hwnd)
-                if search_control_found and search_control_rect:
-                    _l, _t, _r, _b = search_control_rect
-                    _cx2, _cy2 = (_l + _r) // 2, (_t + _b) // 2
-                    if _cx2 > 0 and _cy2 > 0:
-                        pyautogui.click(_cx2, _cy2)
-                        time.sleep(0.08)
-                # Clear any remaining text in the search box
-                pyautogui.hotkey('ctrl', 'a')
-                time.sleep(0.03)
-                pyautogui.press('backspace')
-                time.sleep(0.05)
-                # Type the search query (ensuring emojis/symbols are stripped for keystroke compatibility)
-                import re
-                clean_q = re.sub(r'[^\w\s]', '', query).strip() or query
-                pyautogui.write(clean_q, interval=0.02)
-                time.sleep(0.4)
-                logger.info(
-                    f"[WHATSAPP][SEARCH]\n"
-                    f"search_control=\"Search or start a new chat\"\n"
-                    f"method={'UIA' if search_control_found else 'geometry_fallback'}\n"
-                    f"query=\"{clean_q}\""
-                )
-                return True
-            finally:
-                pyautogui.FAILSAFE = prev_failsafe
+            from execution.native_input import dispatch_hotkey, dispatch_mouse_click, dispatch_press_key, dispatch_write_text
+            # Press Escape first to dismiss any existing search overlay / clear prior search state.
+            # When switching between contacts the previous search panel may still be visible.
+            dispatch_press_key('escape')
+            time.sleep(0.1)
+            # Re-focus the search box (Escape may defocus it)
+            focus_window_deterministic(hwnd)
+            if search_control_found and search_control_rect:
+                _l, _t, _r, _b = search_control_rect
+                _cx2, _cy2 = (_l + _r) // 2, (_t + _b) // 2
+                if _cx2 > 0 and _cy2 > 0:
+                    dispatch_mouse_click(_cx2, _cy2)
+                    time.sleep(0.08)
+            # Clear any remaining text in the search box
+            dispatch_hotkey('ctrl', 'a')
+            time.sleep(0.03)
+            dispatch_press_key('backspace')
+            time.sleep(0.05)
+            # Type the search query (ensuring emojis/symbols are stripped for keystroke compatibility)
+            import re
+            clean_q = re.sub(r'[^\w\s]', '', query).strip() or query
+            dispatch_write_text(clean_q, interval=0.02)
+            time.sleep(0.4)
+            logger.info(
+                f"[WHATSAPP][SEARCH]\n"
+                f"search_control=\"Search or start a new chat\"\n"
+                f"method={'UIA' if search_control_found else 'geometry_fallback'}\n"
+                f"query=\"{clean_q}\""
+            )
+            return True
         except Exception as e:
             logger.error(f"[WhatsAppAutomation] Typing search query failed: {e}")
             return False
@@ -2572,20 +2555,15 @@ class WhatsAppAutomation:
 
         if click_x and click_y:
             try:
-                import pyautogui
-                prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
-                try:
-                    pyautogui.FAILSAFE = False
-                    logger.info(
-                        f"[WHATSAPP][NAVIGATION]\n"
-                        f"action=INVOKE_SEARCH_RESULT\n"
-                        f"target='{target_name}'\n"
-                        f"method=GEOMETRY_CLICK"
-                    )
-                    focus_window_deterministic(hwnd)
-                    pyautogui.click(click_x, click_y)
-                finally:
-                    pyautogui.FAILSAFE = prev_failsafe
+                from execution.native_input import dispatch_mouse_click
+                logger.info(
+                    f"[WHATSAPP][NAVIGATION]\n"
+                    f"action=INVOKE_SEARCH_RESULT\n"
+                    f"target='{target_name}'\n"
+                    f"method=GEOMETRY_CLICK"
+                )
+                focus_window_deterministic(hwnd)
+                dispatch_mouse_click(click_x, click_y)
 
                 poll_deadline = time.time() + 1.5
                 while time.time() < poll_deadline:
@@ -2607,13 +2585,8 @@ class WhatsAppAutomation:
             try:
                 el_for_focus.SetFocus()
                 time.sleep(0.05)
-                import pyautogui
-                prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
-                try:
-                    pyautogui.FAILSAFE = False
-                    pyautogui.press('enter')
-                finally:
-                    pyautogui.FAILSAFE = prev_failsafe
+                from execution.native_input import dispatch_press_key
+                dispatch_press_key('enter')
 
                 poll_deadline = time.time() + 1.0
                 while time.time() < poll_deadline:
@@ -2692,19 +2665,14 @@ class WhatsAppAutomation:
             ok, _ = self._navigate_to_candidate_live(hwnd, pos, target_identity, target_identity.display_name)
             return ok
         try:
-            import pyautogui
-            prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
-            try:
-                pyautogui.FAILSAFE = False
-                if pos and pos[0] > 0 and pos[1] > 0:
-                    pyautogui.click(pos[0], pos[1])
-                else:
-                    pyautogui.press('down')
-                    time.sleep(0.1)
-                    pyautogui.press('enter')
-                return True
-            finally:
-                pyautogui.FAILSAFE = prev_failsafe
+            from execution.native_input import dispatch_mouse_click, dispatch_press_key
+            if pos and pos[0] > 0 and pos[1] > 0:
+                dispatch_mouse_click(pos[0], pos[1])
+            else:
+                dispatch_press_key('down')
+                time.sleep(0.1)
+                dispatch_press_key('enter')
+            return True
         except Exception as e:
             logger.warning(f"[WhatsAppAutomation] Opening candidate failed: {e}")
             return False
@@ -2760,20 +2728,15 @@ class WhatsAppAutomation:
             except Exception:
                 cx, cy = 0, 0
 
-            import pyautogui
-            prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
-            try:
-                pyautogui.FAILSAFE = False
-                if cx > 0 and cy > 0:
-                    pyautogui.click(cx, cy)
-                else:
-                    composer.SetFocus()
-                time.sleep(0.1)
-                pyautogui.write(message, interval=0.01)
-                time.sleep(0.2)
-                return True
-            finally:
-                pyautogui.FAILSAFE = prev_failsafe
+            from execution.native_input import dispatch_mouse_click, dispatch_write_text
+            if cx > 0 and cy > 0:
+                dispatch_mouse_click(cx, cy)
+            else:
+                composer.SetFocus()
+            time.sleep(0.1)
+            dispatch_write_text(message, interval=0.01)
+            time.sleep(0.2)
+            return True
         except Exception as e:
             logger.error(f"[WhatsAppAutomation] Entering message failed: {e}")
             return False
@@ -2798,22 +2761,17 @@ class WhatsAppAutomation:
                         return True
                     else:
                         rect = send_btn.CurrentBoundingRectangle
-                        import pyautogui
-                        pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+                        from execution.native_input import dispatch_mouse_click
+                        dispatch_mouse_click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
                         return True
             except Exception as exc:
                 logger.debug(f"[WhatsAppAutomation] Send button UIA invoke exception: {exc}")
 
         # Fallback: Enter key stroke
         try:
-            import pyautogui
-            prev_failsafe = getattr(pyautogui, "FAILSAFE", True)
-            try:
-                pyautogui.FAILSAFE = False
-                pyautogui.press('enter')
-                return True
-            finally:
-                pyautogui.FAILSAFE = prev_failsafe
+            from execution.native_input import dispatch_press_key
+            dispatch_press_key('enter')
+            return True
         except Exception as e:
             logger.error(f"[WhatsAppAutomation] Fallback Enter keystroke failed: {e}")
             return False

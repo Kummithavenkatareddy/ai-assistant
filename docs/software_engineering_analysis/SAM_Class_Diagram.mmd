@@ -1,0 +1,323 @@
+classDiagram
+    direction TB
+
+    namespace bootstrap {
+        class AppRuntime {
+            +str runtime_id
+            +int runtime_generation
+            +bool isolated
+            +bool is_started
+            +bool is_shutdown
+            +mark_started() None
+            +mark_shutdown() None
+        }
+    }
+
+    namespace contracts {
+        class ToolContract {
+            <<abstract>>
+            +str name
+            +PermissionLevel permission_level
+            +List~str~ required_resources
+            +float timeout
+            +bool has_verification
+            +execute()* ActionResult
+            +verify() ActionResult
+            +is_available() Tuple
+        }
+        class IExecutionAgent {
+            <<interface>>
+            +prepare_execution()* Dict
+            +evaluate_result()* ActionResult
+        }
+        class IVerifier {
+            <<interface>>
+            +verify_task()* ActionResult
+            +assess_recovery()* Dict
+        }
+        class PlanProposalContract {
+            +str plan_id
+            +int plan_version
+            +str task_id
+            +List~StepPlanContract~ steps
+            +validate_dag() Tuple
+            +to_planner_output() PlannerOutput
+        }
+        class StepPlanContract {
+            +str step_id
+            +str goal
+            +str tool_name
+            +List~str~ dependencies
+            +bool recovery_eligible
+        }
+        class CanonicalTaskState {
+            +str task_id
+            +str session_id
+            +str status
+            +str active_plan_id
+            +int active_plan_version
+            +bool modification_pending
+            +can_transition_to(target_state) bool
+        }
+    }
+
+    namespace interaction_and_server {
+        class UnifiedInputPipeline {
+            +submit(source, text, metadata)
+            +accept()
+            +get_last_routing_decision()
+        }
+        class SessionManager {
+            +create_session() SessionContext
+            +get_or_create_session() SessionContext
+            +start_turn() TurnContext
+            +complete_turn() None
+        }
+        class WebSocketConnectionManager {
+            +connect(websocket, token, session_id) bool
+            +disconnect(websocket) None
+            +broadcast(payload) None
+            +broadcast_bytes(data) None
+            +handle_client_text_dispatch() None
+        }
+        class EventBus {
+            +subscribe(topic, callback, owner_id, non_blocking) str
+            +unsubscribe_owner(owner_id) None
+            +publish(topic, payload) None
+        }
+    }
+
+    namespace agents {
+        class BoundedAgentCallRunner {
+            +run_sync(fn, timeout_s, cancellation_token)
+            +run_coro_sync(coro_factory, timeout_s, cancellation_token)
+            +shutdown(wait, cancel_futures) None
+        }
+        class MainAgent {
+            +str agent_id
+            +float min_confidence
+            +classify(context, cancellation_token) IntentDecisionContract
+            +classify_sync(context, cancellation_token) IntentDecisionContract
+        }
+        class PydanticAIPlannerAgent {
+            +str agent_id
+            +build_tool_catalogue(goal) List
+            +plan(context, cancellation_token) PlanProposalContract
+            +plan_sync(context, cancellation_token) PlanProposalContract
+        }
+        class PydanticAIExecutionAgent {
+            +str agent_id
+            +validate_execution_request()
+            +select_and_prepare_tool()
+            +execute_step(request, context, cancellation_token) StepExecutionReport
+            +prepare_execution(task, context, cancellation_token) Dict
+            +evaluate_result(task, raw_result, context) ActionResult
+        }
+        class VerifierAgent {
+            +str agent_id
+            +verify(request, cancellation_token) VerificationReport
+            +collect_observations(request) List
+            +verify_task(task, result, context, cancellation_token) ActionResult
+            +assess_recovery(task, failed_result, context) Dict
+        }
+    }
+
+    namespace orchestration {
+        class IScheduler {
+            <<interface>>
+        }
+        class OrchestrationIPlanner {
+            <<interface>>
+            +plan()* PlannerOutput
+            +replan()* Optional
+        }
+        class Orchestrator {
+            +submit_task(req)
+            +plan_task_graph() TaskGraph
+            +execute_task_graph()
+            +resolve_approval() Dict
+            +cancel_task_detailed() Dict
+            +modify_task_detailed() TaskModificationResult
+            +recover_durable_queue() Dict
+        }
+        class OutcomeEvaluationService {
+            +finalize_parent() FinalTaskResult
+            +evaluate_action_result() ActionResultEvaluation
+        }
+        class ApprovalResumptionCoordinator {
+            +resume_parked_parent_with_approval() bool
+            +resolve_approval() Dict
+        }
+        class TaskCancellationCoordinator {
+            +cancel_task_detailed() Dict
+        }
+        class TaskContextController
+        class PlanModificationCoordinator {
+            +int MAX_SETTLEMENT_WORKERS
+            +modify_task_detailed() TaskModificationResult
+        }
+        class DurableQueueRecoveryService {
+            +recover() Dict
+        }
+        class Planner {
+            +plan() PlannerOutput
+            +replan() Optional
+        }
+        class PlanValidator {
+            +int MAX_PLAN_TASKS
+            +validate(plan) TaskGraph
+            +validate_replacement() TaskGraph
+        }
+        class DeterministicScheduler {
+            +submit_graph() ScheduleResult
+            +fence_parent_plan() None
+            +cancel_task() bool
+            +cancel_parent_task()
+        }
+        class TaskGraph
+        class Task {
+            +str task_id
+            +TaskStatus status
+            +transition_to(new_status, reason, force) None
+        }
+    }
+
+    namespace execution {
+        class AgentHarness {
+            +int DEFAULT_MAX_RECOVERIES
+            +execute_assigned_step() HarnessStepResult
+        }
+        class ToolCallingLayer {
+            +bool is_shadow_mode
+            +execute_call(call, context) ActionResult
+            +execute_action() ActionResult
+        }
+        class BaseTool {
+            +execute() ActionResult
+            #_do_execute() ActionResult
+        }
+        class ToolRegistry
+        class BaseVerifier {
+            <<abstract>>
+            +verify()* ActionResult
+        }
+        class VerificationRegistry
+        class ResourceManager
+        class ResourceLock
+        class DesktopFocusManager
+    }
+
+    namespace security_and_persistence {
+        class ApprovalManager {
+            +create_pending_approval() Dict
+            +record_human_decision() Dict
+            +claim_approval_for_attempt() Dict
+            +startup_crash_recovery_sweep() Dict
+        }
+        class CapabilitySigner {
+            +sign_capability() ExecutionCapability
+            +verify_capability() bool
+            +consume_capability() None
+        }
+        class PermissionManager
+        class SafetyController {
+            +authorize_dispatch() DispatchAuthorization
+            +trigger_emergency_stop() EmergencyStopEvent
+            +reset() bool
+        }
+        class TaskStateStore {
+            +create_canonical_task_once() bool
+            +transition_canonical_task() bool
+            +save_task_plan() None
+            +claim_dispatch() bool
+        }
+        class MemoryService {
+            +remember() Dict
+            +forget_safe() Dict
+            +rebuild_index() Dict
+        }
+        class AuthoritativeMemoryStore
+        class MemoryVectorStore {
+            +str COLLECTION_NAME
+            +search_similarity() List
+        }
+        class HybridRetriever
+        class SamGatewayModel {
+            +str model_name
+            +request() ModelResponse
+        }
+    }
+
+    ToolContract <|-- BaseTool
+    IExecutionAgent <|.. PydanticAIExecutionAgent
+    IVerifier <|.. VerifierAgent
+    IScheduler <|.. DeterministicScheduler
+    OrchestrationIPlanner <|.. Planner
+
+    AppRuntime "1" *-- "1" Orchestrator
+    AppRuntime "1" *-- "1" DeterministicScheduler
+    AppRuntime "1" *-- "1" ToolCallingLayer
+    AppRuntime "1" *-- "1" UnifiedInputPipeline
+    AppRuntime "1" *-- "1" TaskStateStore
+    AppRuntime "1" *-- "1" ApprovalManager
+    AppRuntime "1" *-- "1" CapabilitySigner
+    AppRuntime "1" *-- "1" ToolRegistry
+    AppRuntime "1" *-- "1" MainAgent
+    AppRuntime "1" *-- "1" PydanticAIPlannerAgent
+    AppRuntime "1" *-- "1" PydanticAIExecutionAgent
+    AppRuntime "1" *-- "1" VerifierAgent
+    AppRuntime "1" *-- "0..1" SessionManager
+    AppRuntime "1" *-- "0..1" EventBus
+    AppRuntime "1" *-- "0..1" SafetyController
+    AppRuntime "1" *-- "0..1" BoundedAgentCallRunner
+
+    Orchestrator "1" *-- "1" OutcomeEvaluationService
+    Orchestrator "1" *-- "1" ApprovalResumptionCoordinator
+    Orchestrator "1" *-- "1" TaskCancellationCoordinator
+    Orchestrator "1" *-- "1" TaskContextController
+    Orchestrator "1" *-- "1" PlanModificationCoordinator
+    Orchestrator "1" *-- "1" DurableQueueRecoveryService
+
+    DeterministicScheduler "1" *-- "0..*" TaskGraph
+    DeterministicScheduler "1" *-- "0..*" Task
+    TaskGraph "1" *-- "0..*" Task
+    ToolRegistry "1" *-- "0..*" BaseTool
+    VerificationRegistry "1" *-- "0..*" BaseVerifier
+    ResourceManager "1" *-- "0..*" ResourceLock
+    PlanProposalContract "1" *-- "0..*" StepPlanContract
+
+    UnifiedInputPipeline "1" o-- "1" MainAgent
+    UnifiedInputPipeline "1" o-- "1" Orchestrator
+    Orchestrator "1" o-- "0..1" DeterministicScheduler
+    Orchestrator "1" o-- "0..1" TaskStateStore
+    DeterministicScheduler "1" o-- "1" ToolCallingLayer
+    DeterministicScheduler "1" o-- "1" ResourceManager
+    DeterministicScheduler "1" o-- "1" PydanticAIExecutionAgent
+    DeterministicScheduler "1" o-- "1" VerifierAgent
+    ToolCallingLayer "1" o-- "1" ToolRegistry
+    ToolCallingLayer "1" o-- "1" PermissionManager
+    ToolCallingLayer "1" o-- "1" ResourceManager
+    ToolCallingLayer "1" o-- "1" DesktopFocusManager
+    ToolCallingLayer "1" o-- "0..1" ApprovalManager
+    ToolCallingLayer "1" o-- "0..1" CapabilitySigner
+    DesktopFocusManager "1" o-- "1" ResourceManager
+    MainAgent "1" o-- "0..1" BoundedAgentCallRunner
+    PydanticAIPlannerAgent "1" o-- "0..1" BoundedAgentCallRunner
+    PydanticAIExecutionAgent "1" o-- "0..1" BoundedAgentCallRunner
+    MainAgent "1" o-- "1" SamGatewayModel
+    PydanticAIPlannerAgent "1" o-- "1" SamGatewayModel
+    VerifierAgent "1" o-- "1" VerificationRegistry
+    WebSocketConnectionManager "1" o-- "0..1" EventBus
+    MemoryService "1" o-- "1" AuthoritativeMemoryStore
+    MemoryService "1" o-- "1" MemoryVectorStore
+    MemoryService "1" o-- "1" HybridRetriever
+
+    Orchestrator ..> Planner : creates per call
+    Orchestrator ..> PlanValidator : creates per call
+    Orchestrator ..> CanonicalTaskState : persists
+    Planner ..> PydanticAIPlannerAgent : delegates
+    PydanticAIExecutionAgent ..> AgentHarness : creates per step
+    AgentHarness ..> ToolCallingLayer : execute_call
+    Task ..> TaskStateStore : lazy sync
+    WebSocketConnectionManager ..> UnifiedInputPipeline : submits
+    ToolCallingLayer ..> SafetyController : authorize_dispatch

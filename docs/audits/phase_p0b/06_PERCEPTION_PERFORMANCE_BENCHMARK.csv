@@ -1,0 +1,9 @@
+scenario,duration_sec,configured_fps,achieved_capture_fps,capture_attempts,successful_captures,duplicates_suppressed,heartbeat_frames,meaningful_changes,retained_frames_end,privacy_blocked,capture_latency_mean_ms,capture_latency_p95_ms,change_gate_mean_ms,change_gate_p95_ms,duplicate_suppression_ex_heartbeat_pct,total_suppression_incl_heartbeat_pct,eventbus_events_per_sec,model_requests,model_latency_mean_ms,rss_start_mb,rss_peak_mb,rss_end_mb,avail_ram_min_mb,cpu_pct_mean,gpu_util_mean_pct,threads_start,threads_end,handles_start,handles_end,ring_bytes_peak
+disabled,60.19,0.0,0.0,0,0,0,0,0,0,0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0,0.0,46.63,47.53,47.48,11548.0,0.3,0.0,11,10,176,177,0
+static_desktop_window,240.14,4.0,3.848,924,924,808,115,1,8,0,24.641,36.622,1.467,2.475,99.88,87.45,0.004,0,0.0,46.93,55.34,51.01,11464.5,6.32,0.46,11,11,180,186,146752
+dynamic_desktop_window,240.17,4.0,3.843,923,923,734,56,133,8,0,22.233,34.253,1.035,2.169,84.66,79.52,0.554,0,0.0,50.42,55.66,52.01,11546.1,4.88,0.37,11,9,186,186,152289
+browser_activity,180.14,4.0,3.869,697,697,608,84,5,8,0,20.958,29.027,1.125,1.566,99.18,87.23,0.028,0,0.0,64.46,73.5,65.76,9623.2,5.12,6.41,15,12,232,232,418957
+occasional_local_vlm,120.22,4.0,0.0,0,0,0,0,0,0,466,12.831,12.831,0.997,0.997,0.0,0.0,3.835,0,0.0,64.67,111.2,11.2,9787.7,0.67,3.33,11,13,221,248,0
+pause_resume_cycles,45.19,4.0,0.0,0,0,0,0,0,0,91,12.831,12.831,0.997,0.997,0.0,0.0,2.324,0,0.0,12.58,13.11,13.11,14930.6,0.47,4.22,13,11,248,242,0
+sensitive_window_exclusion,45.24,4.0,0.0,0,0,0,0,0,0,177,12.831,12.831,0.997,0.997,0.0,0.0,3.891,0,0.0,13.14,13.59,13.59,14911.7,0.42,6.64,11,12,241,242,0
+post_stop_recovery,15.0,0.0,0.0,0,0,0,0,0,0,0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0,0.0,82.86,82.86,82.86,15025.4,0.4,8.18,11,11,238,238,0

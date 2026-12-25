@@ -1306,6 +1306,57 @@ class ApprovalManager:
         finally:
             conn.close()
 
+    def revoke_all_active_approvals(self, reason: str = "EMERGENCY_STOP") -> int:
+        """Atomically revokes all PENDING and unclaimed APPROVED approvals across tasks."""
+        now = time.time()
+        conn = self._get_connection()
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        count = 0
+        try:
+            cursor.execute("BEGIN IMMEDIATE;")
+            rows = cursor.execute(
+                """
+                SELECT approval_id, task_id, status
+                FROM trusted_approvals
+                WHERE status IN ('PENDING', 'APPROVED')
+                """
+            ).fetchall()
+            for r in rows:
+                appr_id = r["approval_id"]
+                tid = r["task_id"]
+                cursor.execute(
+                    """
+                    UPDATE trusted_approvals
+                    SET status = 'REVOKED',
+                        revoked_at_utc = ?,
+                        revocation_reason = ?,
+                        reason = ?
+                    WHERE approval_id = ? AND status IN ('PENDING', 'APPROVED')
+                    """,
+                    (now, reason, reason, appr_id),
+                )
+                if cursor.rowcount == 1:
+                    count += 1
+                    if self.audit_ledger:
+                        self.audit_ledger.append_entry_in_tx(
+                            cursor=cursor,
+                            event_type="APPROVAL_REVOKED",
+                            task_id=tid,
+                            attempt_id=None,
+                            approval_id=appr_id,
+                            process_instance_id=self.process_instance_id,
+                            details={"reason": reason, "previous_status": r["status"]},
+                            timestamp_utc=now,
+                        )
+            cursor.execute("COMMIT;")
+            return count
+        except Exception:
+            cursor.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
     def revoke_approvals_for_plan(
         self,
         parent_task_id: str,

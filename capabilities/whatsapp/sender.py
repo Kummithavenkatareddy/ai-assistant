@@ -149,15 +149,11 @@ class WhatsAppSender:
             return False
 
     def _press_enter(self) -> None:
-        """Simulate pressing the Enter key using standard Windows API."""
-        user32 = ctypes.windll.user32
-        
-        # Virtual Key for Enter is 0x0D (VK_RETURN)
-        # keybd_event(vk, scan, flags, extra_info)
-        # Flags: 0 for key down, 2 (KEYEVENTF_KEYUP) for key up
-        user32.keybd_event(0x0D, 0, 0, 0)
+        """Simulate pressing the Enter key using SAM-tagged Win32 SendInput."""
+        from execution.native_input import tagged_keybd_event
+        tagged_keybd_event(0x0D, key_up=False)
         time.sleep(0.05)
-        user32.keybd_event(0x0D, 0, 2, 0)
+        tagged_keybd_event(0x0D, key_up=True)
 
 
 # ---------------------------------------------------------------------------

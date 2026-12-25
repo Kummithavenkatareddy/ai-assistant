@@ -277,7 +277,12 @@ class TestContinuousConversationLifecycle:
             submitted.append(text)
             return f"req_{len(submitted)}"
 
-        session = ConversationSession(agent_input_sink=mock_sink)
+        session = ConversationSession(
+            agent_input_sink=mock_sink,
+            audio_input_runtime=MagicMock(),
+            wake_detector=MagicMock(),
+        )
+        assert session.start() is True
         mock_provider = MagicMock()
         mock_provider.transcribe.side_effect = ["open Spotify", "play songs", "pause"]
         session.stt_router.get_provider = MagicMock(return_value=mock_provider)

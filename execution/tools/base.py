@@ -207,6 +207,72 @@ class BaseTool(ToolContract):
             if has_varkw or k in sig.parameters:
                 call_kwargs[k] = v
 
+        # 4. Deterministic safety dispatch gate (emergency stop / physical user takeover)
+        try:
+            safety_ctrl = None
+            if context is not None:
+                safety_ctrl = (
+                    context.get("safety_controller")
+                    if isinstance(context, dict)
+                    else getattr(context, "safety_controller", None)
+                )
+            if safety_ctrl is None:
+                from security.safety_controller import get_safety_controller
+                safety_ctrl = get_safety_controller()
+            grp = str(getattr(self, "tool_group", "") or "").lower()
+            tname = str(getattr(self, "name", "") or "").lower()
+            res_ids = [str(r).lower() for r in (getattr(self, "required_resources", None) or ())]
+            is_native_gui = grp == "desktop" or tname.startswith(("desktop.", "mouse", "keyboard", "send_input"))
+            is_fg_gui = (
+                is_native_gui
+                or grp in ("browser", "spotify", "whatsapp", "vscode")
+                or any(r.startswith(("desktop", "browser", "window", "ui", "foreground", "spotify", "whatsapp")) for r in res_ids)
+            )
+            task_ref = (
+                context.get("task_id", "")
+                if isinstance(context, dict)
+                else str(getattr(context, "task_id", "") or "")
+            )
+            lease_ref = (
+                context.get("safety_lease_id", "")
+                if isinstance(context, dict)
+                else str(getattr(context, "safety_lease_id", "") or "")
+            )
+            exp_gen_raw = (
+                context.get("expected_safety_generation")
+                if isinstance(context, dict)
+                else (
+                    getattr(context, "expected_safety_generation", None)
+                    or (
+                        context.metadata.get("expected_safety_generation")
+                        if isinstance(getattr(context, "metadata", None), dict)
+                        else None
+                    )
+                )
+            )
+            exp_gen = int(exp_gen_raw) if exp_gen_raw is not None else None
+            auth = safety_ctrl.authorize_dispatch(
+                task_id=task_ref,
+                is_foreground_gui=is_fg_gui,
+                is_native_gui=is_native_gui,
+                lease_id=lease_ref,
+                expected_safety_generation=exp_gen,
+            )
+            if not auth.allowed:
+                res = ActionResult.execution_failure(
+                    action=self.name,
+                    error=auth.reason or "Execution blocked by safety controller",
+                    error_type="SafetyStoppedError" if auth.is_emergency_stop else "UserTakeoverError",
+                    tool_name=self.name,
+                )
+                res.error_code = auth.error_code or "SAFETY_BLOCKED"
+                res["retryable"] = False
+                res["safety_state"] = auth.state.value
+                res["safety_generation"] = auth.safety_generation
+                return res
+        except ImportError:
+            pass
+
         try:
             return self._do_execute(params, **call_kwargs)
         finally:

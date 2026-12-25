@@ -74,6 +74,14 @@ async def startup(
     except Exception:
         pass
 
+    if not runtime.isolated and getattr(runtime, "input_arbiter", None) is not None:
+        try:
+            from config.settings import get_safety_config  # noqa: PLC0415
+            if bool(get_safety_config().get("enable_input_arbitration", False)):
+                runtime.input_arbiter.start()
+        except Exception as exc:
+            logger.warning(f"[Bootstrap] InputArbiter startup notice: {exc}")
+
     runtime.mark_started()
     logger.info(f"[Bootstrap] Durable queue recovery complete; runtime '{runtime.runtime_id}' ready.")
     return runtime
@@ -95,6 +103,18 @@ def shutdown(runtime: Optional[AppRuntime] = None) -> None:
         if rt.is_shutdown:
             logger.debug(f"[Bootstrap] AppRuntime '{rt.runtime_id}' already shut down.")
             return
+
+        if getattr(rt, "input_arbiter", None) is not None:
+            try:
+                rt.input_arbiter.stop()
+            except Exception as exc:
+                logger.debug(f"[Bootstrap] Runtime input_arbiter shutdown notice: {exc}")
+
+        if getattr(rt, "safety_controller", None) is not None:
+            try:
+                rt.safety_controller.shutdown()
+            except Exception as exc:
+                logger.debug(f"[Bootstrap] Runtime safety_controller shutdown notice: {exc}")
 
         if getattr(rt, "orchestrator", None) is not None:
             try:
@@ -152,6 +172,18 @@ def shutdown(runtime: Optional[AppRuntime] = None) -> None:
             except Exception as exc:
                 logger.debug(f"[Bootstrap] ToolCallingLayer shutdown reset notice: {exc}")
 
+        if getattr(rt, "perception_service", None) is not None:
+            if not rt.isolated:
+                try:
+                    from core.desktop_context_manager import get_desktop_context_manager  # noqa: PLC0415
+                    get_desktop_context_manager().unsubscribe(rt.perception_service.on_desktop_context_update)
+                except Exception:
+                    pass
+            try:
+                rt.perception_service.shutdown()
+            except Exception as exc:
+                logger.debug(f"[Bootstrap] Runtime perception_service shutdown notice: {exc}")
+
         if getattr(rt, "event_bus", None) is not None:
             try:
                 rt.event_bus.unsubscribe_all()
@@ -176,7 +208,11 @@ def shutdown(runtime: Optional[AppRuntime] = None) -> None:
             from interaction.routing.pending_resolver import reset_pending_interaction_resolver  # noqa: PLC0415
             from interaction.voice import reset_voice_singletons  # noqa: PLC0415
             from memory import reset_memory_singletons  # noqa: PLC0415
+            from perception.service import reset_perception_service  # noqa: PLC0415
+            from security.safety_controller import reset_safety_controller  # noqa: PLC0415
 
+            reset_perception_service()
+            reset_safety_controller()
             reset_voice_singletons()
             reset_unified_pipeline()
             reset_pending_interaction_resolver()
