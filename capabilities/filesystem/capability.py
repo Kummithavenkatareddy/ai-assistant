@@ -24,6 +24,7 @@ def get_filesystem_capability() -> ApplicationCapability:
         ("create", "files.create", False),
         ("move", "files.move", False),
         ("delete", "files.delete", True),
+        ("discover_project", "files.discover_project", False),
     ):
         fs.register_action(CapabilityActionSpec(
             action_name=act,

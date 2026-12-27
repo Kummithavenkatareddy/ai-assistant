@@ -42,8 +42,8 @@ export function useTaskActivity(connected: boolean) {
       }
     });
     void refresh();
-    // Covers canonical transitions that do not emit a bus event.
-    const interval = window.setInterval(() => { if (!document.hidden) void refresh(); }, 1500);
+    // Covers canonical transitions that do not emit a bus event (never poll without valid connection).
+    const interval = window.setInterval(() => { if (!document.hidden && connected) void refresh(); }, 2500);
     return () => { alive = false; unsubscribe(); clearInterval(interval); };
   }, [connected]);
   return { tasks, synchronized };

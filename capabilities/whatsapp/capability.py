@@ -74,6 +74,36 @@ def get_whatsapp_capability() -> ApplicationCapability:
         executor_delegate="DeterministicScheduler",
         verification_strategy="delivery_status_check",
     ))
+    whatsapp.register_action(CapabilityActionSpec(
+        action_name="read_messages",
+        description="Read bounded recent messages from a verified WhatsApp conversation (local-only, untrusted content)",
+        optional_inputs=["contact_name", "limit"],
+        output_fields=["messages", "count", "latest_message"],
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="contact_resolution_check",
+        tool_name="whatsapp.read_messages",
+    ))
+    whatsapp.register_action(CapabilityActionSpec(
+        action_name="summarize_messages",
+        description="Summarize bounded recent messages locally without external upload",
+        required_inputs=["contact_name"],
+        optional_inputs=["limit"],
+        output_fields=["summary", "messages"],
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="contact_resolution_check",
+        tool_name="whatsapp.read_messages",
+    ))
+    whatsapp.register_action(CapabilityActionSpec(
+        action_name="compose_reply",
+        description="Compose a context-aware reply draft requiring mandatory Permission Centre approval before sending",
+        required_inputs=["contact_name", "message"],
+        optional_inputs=["reply_context_hash"],
+        output_fields=["draft_ready", "approval_binding_hash"],
+        executor_delegate="ConfirmationManager",
+        verification_strategy="user_confirmation_check",
+        requires_confirmation=True,
+        tool_name="whatsapp.send_message",
+    ))
     return whatsapp
 
 

@@ -116,12 +116,10 @@ def main() -> None:
         logger.info(
             "[STARTUP] FULLY_READY\n"
             "core=true\n"
-            "desktop_frontend=tauri\n"
-            "pyside_gui=removed\n"
-            "terminal_ui=removed\n"
+            "desktop_clients=pyside_dock_or_react_tauri\n"
             "headless_backend=true"
         )
-        logger.info("[Main] SAM backend service active (Tauri desktop integration). Press Ctrl+C to terminate.")
+        logger.info("[Main] SAM backend service active (supports floating dock, system tray, and React/Tauri dashboard). Press Ctrl+C to terminate.")
 
         while not shutdown_event.is_set():
             if server_instance is not None and server_instance.should_exit:

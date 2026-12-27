@@ -1,0 +1,15 @@
+category,check,measured,passed,evidence_source
+startup_latency,ovms_unified_profile_b_ready_sec,7.65,True,live_ovms_gpu
+startup_latency,backend_health_and_auth_ready_sec,8.11,True,live_main_py_backend
+startup_latency,ram_before_mb,15222.6,True,psutil
+startup_latency,ram_peak_free_mb,8519.9,True,psutil_full_stack_loaded
+startup_latency,ram_after_shutdown_mb,18433.9,True,psutil_post_shutdown
+capture_exclusion,00_unexcluded_magenta_control,mean_pixel_diff=158.30,True,prior_v3c_live_mss
+capture_exclusion,01_compact_dock_pill,affinity=0x11 diff=0.00,True,prior_v3c_live_mss
+capture_exclusion,02_expanded_text_input,affinity=0x11 diff=0.00,True,prior_v3c_live_mss
+capture_exclusion,03_expanded_permission_centre,affinity=0x11 diff=0.00,True,prior_v3c_live_mss
+capture_exclusion,04_contextual_status_card,affinity=0x11 diff=0.00,True,prior_v3c_live_mss
+capture_exclusion,05_passive_annotation_overlay,affinity=0x11 diff=0.00,True,prior_v3c_live_mss
+coordinate_alignment,chrome_viewport_scrolled_240px,y0=480 y1=240 delta_y=240,True,prior_v3c_headless_chrome
+coordinate_alignment,chrome_resized_800x600_moved,(220, 290, 160, 40),True,prior_v3c_headless_chrome
+coordinate_alignment,negative_monitor_dpi_1_5,(-1845, 230, 180, 60),True,deterministic_contract_math

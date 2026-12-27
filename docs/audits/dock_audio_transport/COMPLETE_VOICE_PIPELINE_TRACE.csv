@@ -1,0 +1,7 @@
+stage,owner,protocol,device_or_endpoint,sample_rate,channels,unique_frames_or_chunks,metric,status,evidence
+dock_mic_capture,FloatingDock/DockMicCapture,SAM1_PCM16_1280,Microphone Array (Intel SST DirectSound),16000,1,23,"2.14s elapsed, 29440 samples, unique_seqs=True, rms=0.086..0.289",PASS,live_hardware
+ingress_gateway_roundtrip,AudioIngressGateway,SAM1,process_binary_frame,16000,1,1,"len=2592, seq=7, err=None",PASS,automated_test
+manual_listen_trigger,FloatingDock->ConversationSession,WS_MANUAL_LISTEN_START,activate(async_ack=False),n/a,n/a,1,"no wake-word required",WIRED,source_verified
+dock_speaker_sam2_out_of_order,FloatingDock/DockSpeakerPlayback,SAM2,active_windows_default_output,24000->device_sr,2,2,"START->COMPLETE elapsed>=0.20s",PASS,live_hardware_test
+launcher_default_mode,ui/launcher.py+launch_sam.ps1,CLIENT_INGRESS,env SAM_AUDIO_MODE,n/a,n/a,0,"backend opens 0 mic & 0 speaker streams",PASS,automated_test
+physical_owner_speech_and_hearing,Owner,end_to_end,live_app,n/a,n/a,n/a,"awaiting physical test",PENDING,owner_required

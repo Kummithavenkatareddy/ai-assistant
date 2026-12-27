@@ -127,6 +127,7 @@ CRITICAL ARCHITECTURAL CONSTRAINTS:
 3. Dependencies must only reference preceding step_ids within this plan. Never create dependency cycles or reference non-existent steps.
 4. Independent operations MUST have NO dependency between them so the scheduler can run them concurrently.
 5. Only propose tools from the provided Registered Tools catalogue. Never fabricate tool names.
+   To open or focus a desktop app (including WhatsApp, Spotify, Notepad, Calculator, Word, Excel, PowerPoint, Paint, VSCode), ALWAYS use 'desktop.open_app' with {"app_name": "<app>"} — NEVER '<app>.open' or bare '<app>'.
 6. For each step, define explicit 'expected_postconditions' so that VerifierAgent can independently verify the effect.
 7. If the request is ambiguous, contradictory, or lacks necessary information that cannot be safely inferred, populate 'clarification_requirements' and leave steps empty or non-mutating.
 8. Output a single valid PlanProposalContract JSON object matching the schema.
@@ -278,8 +279,9 @@ class PydanticAIPlannerAgent:
             caps = reg.list_capabilities() if hasattr(reg, "list_capabilities") else []
             out: List[Dict[str, Any]] = []
             for cap in caps:
-                app_id = getattr(cap, "app_id", "") or getattr(cap, "name", "")
-                actions = list(getattr(cap, "actions", None) or getattr(cap, "supported_actions", None) or [])
+                app_id = getattr(cap, "app_name", "") or getattr(cap, "app_id", "") or getattr(cap, "display_name", "")
+                raw_actions = getattr(cap, "actions", None) or getattr(cap, "supported_actions", None) or {}
+                actions = list(raw_actions.keys()) if isinstance(raw_actions, dict) else list(raw_actions)
                 if app_id:
                     out.append({"app_id": str(app_id), "actions": [str(a) for a in actions]})
             return out
@@ -298,16 +300,20 @@ class PydanticAIPlannerAgent:
         if cancellation_token:
             cancellation_token.throw_if_cancelled()
 
-        # Populate tool & capability catalogues if not already set
-        if context.tool_catalogue is None and self.tool_registry:
-            context.tool_catalogue = self.build_tool_catalogue(goal=context.goal)
-        if context.capability_catalogue is None:
+        # Populate tool & capability catalogues if not already set (fall back to full executable catalogue if pruned empty!)
+        if self.tool_registry and not context.tool_catalogue:
+            pruned = self.build_tool_catalogue(goal=context.goal)
+            context.tool_catalogue = pruned if pruned else self.expand_tool_catalogue()
+        if not context.capability_catalogue:
             context.capability_catalogue = self.build_capability_catalogue()
 
         timeout_s = timeout or context.timeout or 30.0
         user_prompt = f"Decompose this goal into a structured execution plan: '{context.goal}'"
 
-        logger.info(f"[PlannerAgent] Planning goal for task '{context.task_id}': '{context.goal}'")
+        logger.info(
+            f"[PlannerAgent] Planning goal for task '{context.task_id}': '{context.goal}' "
+            f"(tools={len(context.tool_catalogue or [])}, capabilities={len(context.capability_catalogue or [])})"
+        )
 
         try:
             run_task = self.agent.run(user_prompt, deps=context)
@@ -332,6 +338,24 @@ class PydanticAIPlannerAgent:
             if self.tool_registry is not None:
                 for st in plan.steps:
                     if st.tool_name:
+                        # Normalize common capability-action alias '<app>.open' -> 'desktop.open_app' when registered.
+                        raw_tn = str(st.tool_name).strip().lower()
+                        if raw_tn.endswith(".open") and raw_tn != "browser.open":
+                            app_cand = raw_tn[:-5].strip()
+                            if app_cand in (
+                                "whatsapp", "spotify", "notepad", "calculator", "vscode",
+                                "word", "excel", "powerpoint", "paint", "cmd", "powershell", "file_explorer",
+                            ):
+                                _open_tool = (
+                                    self.tool_registry.get("desktop.open_app")
+                                    if hasattr(self.tool_registry, "get")
+                                    else None
+                                )
+                                if _open_tool is not None:
+                                    st.tool_name = "desktop.open_app"
+                                    if not isinstance(st.tool_args, dict):
+                                        st.tool_args = {}
+                                    st.tool_args.setdefault("app_name", app_cand)
                         resolved = None
                         if hasattr(self.tool_registry, "get"):
                             resolved = self.tool_registry.get(st.tool_name)
@@ -341,6 +365,21 @@ class PydanticAIPlannerAgent:
                             raise PlanValidationError(
                                 f"Planner proposed unregistered tool '{st.tool_name}' in step '{st.step_id}'."
                             )
+                    # Reject/strip fabricated placeholder repository paths so steps bind verified dependency outputs.
+                    if st.tool_name == "terminal.git_inspect" and isinstance(st.tool_args, dict):
+                        rp = str(st.tool_args.get("repo_path") or "").strip().lower()
+                        if rp and (
+                            "path/to/" in rp
+                            or rp.startswith("<")
+                            or "your_project" in rp
+                            or "example" in rp
+                        ):
+                            if st.dependencies:
+                                st.tool_args.pop("repo_path", None)
+                            else:
+                                raise PlanValidationError(
+                                    f"Planner proposed fabricated placeholder repo_path '{st.tool_args.get('repo_path')}' in step '{st.step_id}'."
+                                )
 
             logger.info(
                 f"[PlannerAgent] Plan '{plan.plan_id}' generated successfully with {len(plan.steps)} steps."

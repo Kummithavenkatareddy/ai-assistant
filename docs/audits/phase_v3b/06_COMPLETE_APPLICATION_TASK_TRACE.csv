@@ -1,0 +1,6 @@
+step,stage,task_id,approval_id,result,detail
+1,REQUEST_CREATED,task_v3b_exec,appr-3b9f6a411c084cc68457ba82dc3696c8,PENDING,visible_in_pending=1
+2,EXPLICIT_DECISION,task_v3b_exec,appr-3b9f6a411c084cc68457ba82dc3696c8,APPROVED,automated_test_owner_sim (not physical human)
+3,SINGLE_ATTEMPT_CLAIM,task_v3b_exec,appr-3b9f6a411c084cc68457ba82dc3696c8,True,duplicate_claim_blocked=True
+4,TOOL_DISPATCH_AND_EFFECT,task_v3b_exec,appr-3b9f6a411c084cc68457ba82dc3696c8,VERIFIED,file_exists=True
+5,ANNOTATION_CLEANUP,task_v3b_exec,appr-3b9f6a411c084cc68457ba82dc3696c8,CLEARED,hidden_immediately_on_complete

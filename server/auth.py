@@ -66,7 +66,11 @@ def verify_token(
             supplied_token = request.query_params.get("token")
 
         if not supplied_token or supplied_token != _session_token:
-            logger.warning(f"[AUTH] Invalid or missing session token from {client_host}")
+            reason = "missing_token" if not supplied_token else "token_mismatch"
+            logger.warning(
+                f"[AUTH] Invalid or missing session token from {client_host} "
+                f"route={request.url.path} reason={reason}"
+            )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unauthorized: Invalid or missing session token."
@@ -83,7 +87,10 @@ def verify_ws_token(token: Optional[str], client_host: str) -> bool:
 
     if _session_token:
         if not token or token != _session_token:
-            logger.warning(f"[AUTH] Invalid WebSocket session token from {client_host}")
+            reason = "missing_token" if not token else "token_mismatch"
+            logger.warning(
+                f"[AUTH] Invalid WebSocket session token from {client_host} reason={reason}"
+            )
             return False
 
     return True

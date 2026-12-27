@@ -440,10 +440,46 @@ class SpotifyVerifier(BaseVerifier):
             action_result.verification_status = VerificationStatus.VERIFIED.value if verified else VerificationStatus.UNAVAILABLE.value
             action_result.verification_details = {"playback_verified": verified, "track": track_name, "result_type": "GENERIC" if is_generic else r_type}
 
-        # Strategy 5: shortcut verification
+        # Strategy 5: shortcut verification (verify real Spotify playback state transitions)
         elif "shortcut" in action_name:
-            action_result.verified = True
-            action_result.verification_status = VerificationStatus.VERIFIED.value
+            sc_name = str(
+                ctx.get("shortcut")
+                or ctx.get("action")
+                or action_result.data.get("action")
+                or ""
+            ).lower().strip()
+            if sc_name in ("pause", "stop", "spotify_pause"):
+                state = SpotifyDriver.get_playback_state()
+                verified = (state == "PAUSED")
+                action_result.verified = verified
+                action_result.verification_status = VerificationStatus.VERIFIED.value if verified else VerificationStatus.FAILED.value
+                action_result.verification_details = {"playback_state": state, "expected_state": "PAUSED"}
+            elif sc_name in ("play", "resume", "spotify_resume"):
+                state = SpotifyDriver.get_playback_state()
+                verified = (state == "PLAYING")
+                action_result.verified = verified
+                action_result.verification_status = VerificationStatus.VERIFIED.value if verified else VerificationStatus.FAILED.value
+                action_result.verification_details = {"playback_state": state, "expected_state": "PLAYING"}
+            elif sc_name in ("next_track", "previous_track", "next", "prev", "spotify_next", "spotify_prev"):
+                curr = SpotifyDriver.get_current_track()
+                verified = bool(curr and curr != "None")
+                action_result.verified = verified
+                action_result.verification_status = VerificationStatus.VERIFIED.value if verified else VerificationStatus.UNAVAILABLE.value
+                action_result.verification_details = {"current_track": curr}
+            elif sc_name in ("current_track", "get_playback_info", "now_playing"):
+                verified = bool(action_result.data.get("spotify_pid_verified"))
+                action_result.verified = verified
+                action_result.verification_status = VerificationStatus.VERIFIED.value if verified else VerificationStatus.UNAVAILABLE.value
+                action_result.verification_details = {"spotify_pid_verified": verified}
+            elif action_result.data.get("scope") == "spotify_app_only":
+                action_result.verified = True
+                action_result.verification_status = VerificationStatus.VERIFIED.value
+                action_result.verification_details = {"scope": "spotify_app_only", "system_volume_changed": False}
+            else:
+                action_result.verified = bool(action_result.data.get("verified", True))
+                action_result.verification_status = (
+                    VerificationStatus.VERIFIED.value if action_result.verified else VerificationStatus.UNAVAILABLE.value
+                )
 
         else:
             action_result.verified = True

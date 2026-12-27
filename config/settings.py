@@ -1128,6 +1128,60 @@ def get_visual_escalation_max_per_task() -> int:
     return max(0, min(10, int(cfg.get("visual_escalation_max_per_task", 3))))
 
 
+def is_visual_scene_observer_enabled() -> bool:
+    """Feature flag gating Phase V1 read-only Visual Scene Observer.
+
+    Defaults to disabled ('0'); never grants action dispatch authority on its own.
+    """
+    raw = os.getenv("SAM_VISUAL_SCENE_OBSERVER_ENABLED")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    cfg = load_settings().get("browser", {})
+    return bool(cfg.get("visual_scene_observer_enabled", False))
+
+
+def is_visual_scene_shadow_mode() -> bool:
+    """Feature flag keeping Visual Scene Observer strictly in read-only shadow mode.
+
+    Defaults to enabled ('1') during Phase V1 pilot.
+    """
+    raw = os.getenv("SAM_VISUAL_SCENE_SHADOW_MODE")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    cfg = load_settings().get("browser", {})
+    return bool(cfg.get("visual_scene_shadow_mode", True))
+
+
+def get_browser_execution_mode() -> str:
+    """Returns configured browser execution routing mode.
+
+    Supported values: 'structured' (default), 'visual_primary', 'adaptive_hybrid'.
+    In Phase V1 pilot, non-structured modes remain design/shadow-only unless
+    visual coordinate execution is explicitly authorized in a later phase.
+    """
+    raw = (os.getenv("SAM_BROWSER_EXECUTION_MODE") or "").strip().lower()
+    if raw in ("structured", "visual_primary", "adaptive_hybrid"):
+        return raw
+    cfg_val = str(load_settings().get("browser", {}).get("execution_mode", "structured")).strip().lower()
+    if cfg_val in ("structured", "visual_primary", "adaptive_hybrid"):
+        return cfg_val
+    return "structured"
+
+
+def is_adaptive_scene_enforcement_enabled() -> bool:
+    """Feature flag gating Phase V1.2 adaptive observation, obstruction checks,
+    goal-aware reconciled verification, and trusted human handoff enforcement.
+
+    Defaults to disabled ('0') so existing structured production behavior is unchanged.
+    Does NOT enable visual coordinate execution or cloud vision.
+    """
+    raw = os.getenv("SAM_ADAPTIVE_SCENE_ENFORCEMENT_ENABLED")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes")
+    cfg = load_settings().get("browser", {})
+    return bool(cfg.get("adaptive_scene_enforcement_enabled", False))
+
+
 
 
 

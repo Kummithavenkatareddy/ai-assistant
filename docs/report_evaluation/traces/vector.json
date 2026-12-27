@@ -1,0 +1,21 @@
+{
+  "upsert": true,
+  "stats": {
+    "engine": "chromadb",
+    "collection_name": "persistent_memories",
+    "persist_directory": "<TEMP>\\chroma",
+    "count": 1,
+    "embedding_model": "sam-dense-v1",
+    "embedding_dimension": 384,
+    "embedding_version": "1.0.0"
+  },
+  "dimension": 384,
+  "hits": [
+    [
+      "synthetic",
+      1.0
+    ]
+  ],
+  "deleted": true,
+  "remaining": 0
+}

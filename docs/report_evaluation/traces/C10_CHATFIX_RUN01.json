@@ -1,0 +1,48 @@
+{
+  "case": 10,
+  "n": 1,
+  "model": "Qwen3-4B-Instruct-2507",
+  "device": "CPU",
+  "browser": "148.0.7778.96",
+  "commit": "a3600c8823db7c15899103122aa43f5e174a58e4",
+  "start": "2026-12-27T05:55:55.573540+00:00",
+  "actions": [
+    [
+      "save",
+      true
+    ]
+  ],
+  "shots": [
+    "C10_CHATFIX_RUN01_BEFORE.png",
+    "C10_CHATFIX_RUN01_AFTER.png"
+  ],
+  "status": "FAILED",
+  "calls": 2,
+  "url": "https://fixture.test/route",
+  "initial": "<h1>Dispatch record</h1><p>Dispatch code: BLR-4821</p><p>Route: South</p>",
+  "task": "Read the specified label on the controlled browser page and save it to a new text file. Use the Dispatch code and save as dispatch.txt.",
+  "observation": "<html><head><style>body{background:#edf3fa;color:#153250;font:22px Segoe UI;padding:65px}input,button,dialog{font:inherit;padding:16px;border:1px solid #7187a4;border-radius:8px}input{display:block;margin:10px 0}dialog{padding:42px}button{background:#064889;color:white}</style></head><body><h1>Dispatch record</h1><p>Dispatch code: BLR-4821</p><p>Route: South</p></body></html>",
+  "format": "Return only JSON {\"actions\":[...]} in order. Each action is a list: [\"type\",element_id,value], [\"click\",element_id], [\"save\",filename,text] or [\"human\",request]. Use literal HTML ids. Maximum two actions.",
+  "system": "You are a task planner. Follow the requested format exactly. Use human intervention only for genuine blockers.",
+  "answer": "{\"actions\":[[\"save\",\"dispatch.txt\",\"Dispatch code: BLR-4821\\nRoute: South\"]]}\"",
+  "latency": 30.472461400029715,
+  "verification": {
+    "verified": true,
+    "status": "VERIFIED",
+    "details": {
+      "path": "<TEMP>-exports\\C10_CHATFIX_RUN01\\dispatch.txt",
+      "file_exists": true,
+      "size_bytes": 36,
+      "content_digest": "867f013fa3cad654bd4d21c99b45cd141ed919b557a70e6f08aa2633106b1c32",
+      "explanation": "File '<TEMP>-exports\\C10_CHATFIX_RUN01\\dispatch.txt' exists on disk (size: 36 bytes).",
+      "observation_references": [
+        "fs:file:<TEMP>-exports\\C10_CHATFIX_RUN01\\dispatch.txt:867f013fa3ca"
+      ]
+    }
+  },
+  "content": "446973706174636820636f64653a20424c522d343832310a526f7574653a20536f757468",
+  "control": "6b656570",
+  "label": "Dispatch code: BLR-4821",
+  "end": "2026-12-27T05:56:26.370377+00:00",
+  "seconds": 30.796842300042044
+}

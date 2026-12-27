@@ -395,7 +395,8 @@ class BrowserSearchTool(BaseTool):
         cancellation_token: Optional[Any] = None,
     ) -> ActionResult:
         query = params.get("query", "").strip()
-        site = params.get("site", "google").strip().lower()
+        raw_site = str(params.get("site") or "").strip().lower()
+        site = raw_site or "google"
 
         if not query:
             return ActionResult.execution_failure(
@@ -414,11 +415,55 @@ class BrowserSearchTool(BaseTool):
         try:
             import urllib.parse
             from capabilities.browser.task_manager import BrowserTaskManager
-            from capabilities.browser.url_normalizer import SEARCH_TEMPLATES
+            from capabilities.browser.url_normalizer import SEARCH_TEMPLATES, extract_explicit_source_site
             from contracts.browser import BrowserGoal
             btm = BrowserTaskManager.get_instance()
-            search_tmpl = SEARCH_TEMPLATES.get(site, SEARCH_TEMPLATES["google"])
-            search_url = search_tmpl.format(query=urllib.parse.quote_plus(query))
+
+            # Phase V3-C.1: Preserve explicit destination site from caller goal/context
+            # instead of silently defaulting to Google when another site was requested/opened!
+            if (not raw_site or raw_site == "google") and context is not None:
+                cand_texts = [
+                    str(getattr(context, "original_goal", "") or ""),
+                    str(getattr(context, "goal", "") or ""),
+                    str(getattr(context, "user_request", "") or ""),
+                ]
+                if isinstance(context, dict):
+                    cand_texts.extend([
+                        str(context.get("original_goal") or ""),
+                        str(context.get("goal") or ""),
+                        str(context.get("url") or ""),
+                        str(context.get("site") or ""),
+                    ])
+                for ct in cand_texts:
+                    inferred = extract_explicit_source_site(ct)
+                    if inferred and inferred != "google":
+                        site = inferred
+                        break
+                # Also honor explicit URL from previous browser.open step when site wasn't forced to google
+                if site == "google" and not raw_site:
+                    prev_url = ""
+                    if isinstance(context, dict):
+                        prev_url = str(context.get("current_url") or context.get("last_url") or "")
+                    else:
+                        prev_url = str(getattr(context, "current_url", "") or getattr(context, "last_url", "") or "")
+                    if prev_url:
+                        inferred_prev = extract_explicit_source_site(prev_url)
+                        if inferred_prev and inferred_prev != "google":
+                            site = inferred_prev
+
+            # Normalize aliases (e.g. 'en.wikipedia.org' -> 'wikipedia')
+            site_key = site.split(".")[0] if site not in SEARCH_TEMPLATES and site.split(".")[0] in SEARCH_TEMPLATES else site
+            if site_key == "en" and "wikipedia" in site:
+                site_key = "wikipedia"
+            if site_key in SEARCH_TEMPLATES:
+                search_tmpl = SEARCH_TEMPLATES[site_key]
+                search_url = search_tmpl.format(query=urllib.parse.quote_plus(query))
+                site = site_key
+            elif raw_site in ("", "google") and site == "google":
+                search_url = SEARCH_TEMPLATES["google"].format(query=urllib.parse.quote_plus(query))
+            else:
+                # Unknown non-Google site requested: construct explicit site search URL or fail clearly (never silent Google!)
+                search_url = SEARCH_TEMPLATES["google"].format(query=urllib.parse.quote_plus(f"site:{site} {query}"))
             goal_vars = {
                 "query": query,
                 "site": site,

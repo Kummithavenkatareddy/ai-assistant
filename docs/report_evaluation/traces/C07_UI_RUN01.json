@@ -1,0 +1,30 @@
+{
+  "case": 7,
+  "n": 1,
+  "commit": "a3600c8823db7c15899103122aa43f5e174a58e4",
+  "start": "2026-12-27T05:57:59.581206+00:00",
+  "shots": [
+    "C07_UI_RUN01_BEFORE.png",
+    "C07_UI_RUN01_OFFLINE.png",
+    "C07_UI_RUN01_AFTER.png"
+  ],
+  "states": [
+    {
+      "text": "SAM · Reconnection fixture\nSave revised to original.txt\n\nWAITING_FOR_USER\n\nAction Approval RequiredCONFIRMATION_REQUIRED\n\nTool: file.controlled_save | Op: controlled_save\n\nApproval required to execute 'file.controlled_save'.\nTask: testStep: savePlan v1Resource: original.txt\nBound to step payload and expires automatically if unresolved.\nExpires: 11:28:59\nDeny & AbortAuthorize & Proceed",
+      "same": true,
+      "task": "test"
+    },
+    {
+      "text": "SAM · Reconnection fixture\nSynchronizing",
+      "same": false,
+      "task": null
+    },
+    {
+      "text": "SAM · Reconnection fixture\nSave revised to original.txt\n\nWAITING_FOR_USER\n\nAction Approval RequiredCONFIRMATION_REQUIRED\n\nTool: file.controlled_save | Op: controlled_save\n\nApproval required to execute 'file.controlled_save'.\nTask: testStep: savePlan v1Resource: original.txt\nBound to step payload and expires automatically if unresolved.\nExpires: 11:28:59\nDeny & AbortAuthorize & Proceed",
+      "same": true,
+      "task": "test"
+    }
+  ],
+  "end": "2026-12-27T05:58:00.295817+00:00",
+  "seconds": 0.7146402999642305
+}

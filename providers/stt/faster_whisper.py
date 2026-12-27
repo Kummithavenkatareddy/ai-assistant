@@ -34,11 +34,13 @@ class TranscriptionStatus(str, Enum):
 # Known subtitle and training artifact phrases commonly hallucinated on silence or low-energy audio
 _HALLUCINATION_PATTERNS = [
     re.compile(r"^(?:thank you(?:\s+very\s+much)?|thank you for watching|thanks for watching|please subscribe|subscribe|like and subscribe|watching)[\.\!\?]*$", re.IGNORECASE),
-    re.compile(r"^(?:you|bye|goodbye|see you|hello|hi|hey)[\.\!\?]*$", re.IGNORECASE),
+    re.compile(r"^(?:you)[\.\!\?]*$", re.IGNORECASE),
     re.compile(r"^\[(?:music|applause|laughter|silence|noise|sound|cheering|coughing|screaming|groaning)\]$", re.IGNORECASE),
     re.compile(r"^(?:yeah\s+okay\s+so|okay\s+so|so\s+yeah|um|uh|ah|oh|er|hmm)[\.\!\?]*$", re.IGNORECASE),
     re.compile(r"^(?:subtitles\s+by|translated\s+by|captioning\s+by|amara\.org|opensubtitles)[\.\!\?]*$", re.IGNORECASE),
 ]
+
+_SHORT_GREETING_PHANTOM_WORDS = frozenset({"hello", "hi", "hey", "bye", "goodbye", "see you"})
 
 
 @dataclass

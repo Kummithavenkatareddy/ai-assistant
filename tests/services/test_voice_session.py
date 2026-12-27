@@ -338,7 +338,7 @@ class TestVoiceRuntimeHardening:
 
         with pytest.raises(RuntimeError) as exc_info:
             out._resolve_realtek_device()
-        assert "Required Windows WASAPI device 'Speaker (Realtek(R) Audio)' was not found" in str(exc_info.value)
+        assert "physical Windows audio output device" in str(exc_info.value)
 
     def test_18_no_second_microphone_stream_can_be_opened(self):
         """18. No second microphone stream can be opened while AudioInputRuntime holds lock."""

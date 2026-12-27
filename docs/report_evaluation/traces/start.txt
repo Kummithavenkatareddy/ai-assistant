@@ -1,0 +1,45 @@
+## automation/browser...origin/automation/browser
+ M bootstrap/composition.py
+ M capabilities/browser/drivers/browser_lifecycle.py
+ M capabilities/browser/dynamic_ui_tracker.py
+ M capabilities/browser/task_manager.py
+ M capabilities/browser/verification.py
+ M capabilities/browser/visual_fallback.py
+ M config/settings.py
+ M contracts/perception.py
+ M core/vision_manager.py
+ M database/chroma/chroma.sqlite3
+ M frontend/src/components/approvals/BrowserInteractionCard.tsx
+ M interaction/routing/pending_resolver.py
+ M main.py
+ M perception/__init__.py
+ M perception/privacy.py
+ M server/router.py
+ M server/ws.py
+ M services/assistant_manager.py
+ M services/audio/audio_input_runtime.py
+ M tests/perception/test_perception_windows_integration.py
+?? capabilities/browser/obstruction_detector.py
+?? capabilities/browser/scene_shadow.py
+?? contracts/dock.py
+?? docs/audits/live_desktop_acceptance/
+?? docs/audits/phase_v1/
+?? docs/audits/phase_v1_1/
+?? docs/audits/phase_v1_2/
+?? docs/audits/phase_v2/
+?? docs/audits/phase_v2_readiness/
+?? docs/audits/phase_v3a/
+?? docs/audits/phase_v3a_1/
+?? docs/audits/phase_v3b/
+?? docs/audits/phase_v3c/
+?? execution/visualization/event_bus_backend.py
+?? perception/scene_observer.py
+?? scripts/launch_sam.bat
+?? scripts/launch_sam.ps1
+?? tests/perception/test_v12_adaptive_and_handoff.py
+?? tests/perception/test_v2_closure_postconditions.py
+?? tests/perception/test_v2_readiness.py
+?? tests/perception/test_v2a_integrated_app.py
+?? tests/perception/test_visual_scene_observer.py
+?? tests/ui/
+?? ui/

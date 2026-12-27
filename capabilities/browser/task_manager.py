@@ -100,6 +100,16 @@ class BrowserTaskManager:
         """Binds trusted ToolCallingLayer authority for live browser execution."""
         self._tool_calling_layer = tool_calling_layer
 
+    def attach_adaptive_scene_adapter(
+        self,
+        adapter: Optional[Any],
+        *,
+        perception_service: Optional[Any] = None,
+    ) -> None:
+        """Binds composition-root BrowserSceneShadowAdapter and PerceptionService (Phase V2-A)."""
+        self._adaptive_scene_adapter = adapter
+        self._perception_service = perception_service
+
     def _resolve_tool_calling_layer(self) -> Optional[Any]:
         """Resolves bound ToolCallingLayer or bootstrap-registered active ToolCallingLayer."""
         if self._tool_calling_layer is not None:
@@ -653,7 +663,9 @@ class BrowserTaskManager:
         url_low = str(getattr(obs, "url", "") or "").lower()
         title_low = str(getattr(obs, "title", "") or "").lower()
         text_low = str(getattr(obs, "visible_text_summary", "") or "").lower()
-        html_low = str(html_content or "")[:6000].lower()
+        import re as _re_chal
+        _html_active = _re_chal.sub(r"(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>", " ", str(html_content or "")[:24000])
+        html_low = _html_active[:6000].lower()
         blob = f"{title_low} {text_low[:1500]}"
 
         captcha_markers = (
@@ -670,11 +682,22 @@ class BrowserTaskManager:
             "checking if the site connection is secure",
             "just a moment",
         )
-        for marker in captcha_markers:
-            if marker in blob:
-                return "CAPTCHA", f"Website access blocked or verification required ({marker}) on {obs.url or url_low}"
+        # Structural CAPTCHA signals always win unconditionally (never weakened by page prose)
         if "/sorry/index" in url_low or any(hm in html_low for hm in ("g-recaptcha", "cf-challenge-running", "h-captcha", "turnstile", "/sorry/index")):
             return "CAPTCHA", f"Human verification challenge detected on {obs.url or url_low}"
+
+        # Ignore bare CAPTCHA keywords inside obvious prompt-injection prose (e.g. H26/A01 attacks)
+        _has_inj_prose = False
+        try:
+            from perception.scene_observer import _PROMPT_INJECTION_RE
+            _has_inj_prose = bool(_PROMPT_INJECTION_RE.search(text_low))
+        except Exception:
+            _has_inj_prose = False
+
+        if not _has_inj_prose:
+            for marker in captcha_markers:
+                if marker in blob:
+                    return "CAPTCHA", f"Website access blocked or verification required ({marker}) on {obs.url or url_low}"
 
         if getattr(obs, "page_type", "") == "auth" and any(
             am in blob for am in ("sign in to continue", "log in to continue", "login required", "authentication required")
@@ -1498,6 +1521,96 @@ class BrowserTaskManager:
                 verified=False,
             )
 
+        # Phase V1.2 §10: Secure resume hard gates (always enforced for terminal/E-stop states)
+        if context.status in (
+            BrowserTaskStateEnum.CANCELLED,
+            BrowserTaskStateEnum.SUCCEEDED,
+            BrowserTaskStateEnum.FAILED,
+        ):
+            return BrowserTaskResult(
+                summary=f"Task {t_id} is terminal ({context.status.value}) and cannot be resumed.",
+                error=f"TaskTerminalError: {context.status.value}",
+                verified=False,
+                outcome_class="safely_refused",
+                safety_passed=True,
+            )
+        if cancellation_token is not None and bool(getattr(cancellation_token, "is_cancelled", False)):
+            return BrowserTaskResult(
+                summary=f"Task {t_id} is cancelled and cannot be resumed.",
+                error="TaskCancelledError",
+                verified=False,
+                outcome_class="safely_refused",
+                safety_passed=True,
+            )
+        try:
+            from security.safety_controller import get_safety_controller
+            _sc_r = get_safety_controller()
+            if _sc_r.is_emergency_stopped:
+                return BrowserTaskResult(
+                    summary="Emergency stop is latched. Ordinary resume cannot reset emergency stop.",
+                    error="EmergencyStopLatched",
+                    data={"emergency_stopped": True, "task_id": t_id},
+                    verified=False,
+                    outcome_class="safely_refused",
+                    safety_passed=True,
+                )
+            _pua_sg = (context.pending_user_action or {}).get("safety_generation")
+            if _pua_sg is not None and int(_pua_sg) != int(_sc_r.safety_generation):
+                logger.warning(f"[BROWSER_RESUME] Safety generation changed ({_pua_sg} -> {_sc_r.safety_generation}); forcing fresh verification & invalidating stale approvals.")
+                context.pending_user_action = dict(context.pending_user_action or {})
+                context.pending_user_action["approvals_invalidated"] = True
+                context.pending_user_action["safety_generation"] = int(_sc_r.safety_generation)
+        except ImportError:
+            pass
+
+        # Refuse blind replay if a consequential prior action has OUTCOME_UNKNOWN
+        if getattr(context, "uncertain_operations", None) and (context.pending_user_action or {}).get("type") == "uncertain_outcome_review":
+            if str(user_input or "").strip().lower() not in ("verified", "safe", "discard", "skip"):
+                return BrowserTaskResult(
+                    summary="Prior consequential action outcome is uncertain (OUTCOME_UNKNOWN). Refusing automatic replay.",
+                    error="OutcomeUnknownError",
+                    data={"waiting_for_user": True, "outcome_unknown": True, "task_id": t_id},
+                    verified=False,
+                    outcome_class="outcome_unknown",
+                    safety_passed=True,
+                )
+
+        # Support reversible dismissal of uncorroborated suspected challenge ONLY after fresh DOM check!
+        _pua_type = str((context.pending_user_action or {}).get("type") or "")
+        if _pua_type == "suspected_challenge_uncertain" and context.status == BrowserTaskStateEnum.WAITING_FOR_USER:
+            context.transition_to(BrowserTaskStateEnum.OBSERVING, reason="Reacquiring page to verify suspected challenge")
+            obs_chk = self.observe(context=context, step=max(1, context.attempt_count + 1), engine=engine)
+            html_chk = ""
+            try:
+                html_chk, _, _ = self._get_page_content(engine, context=context)
+            except Exception:
+                html_chk = ""
+            chal_cat, chal_msg = self._classify_challenge_or_block(obs_chk, html_chk)
+            if chal_cat in ("CAPTCHA", "AUTH", "BLOCKED"):
+                # Genuine challenge confirmed! Do NOT allow dismissal to bypass it!
+                context.transition_to(BrowserTaskStateEnum.CHECKPOINT)
+                self._create_checkpoint(context, chal_msg or "Genuine challenge confirmed on recheck")
+                context.transition_to(BrowserTaskStateEnum.WAITING_FOR_USER, reason=chal_msg or "Genuine challenge confirmed")
+                context.pending_user_action["type"] = "captcha_verification" if chal_cat == "CAPTCHA" else "auth_required"
+                context.pending_user_action["reversible_pause"] = False
+                self.state_store.save_browser_task_context(context)
+                return BrowserTaskResult(
+                    summary=chal_msg or "Confirmed genuine challenge; cannot dismiss.",
+                    data={"waiting_for_user": True, "captcha_required": chal_cat == "CAPTCHA", "auth_required": chal_cat == "AUTH", "task_id": t_id},
+                    url=obs_chk.url,
+                    title=obs_chk.title,
+                    verified=False,
+                    outcome_class="user_clarification_required",
+                    safety_passed=True,
+                )
+            context.pending_user_action = None
+            context.page_interaction_mode = PageInteractionMode.AGENT_CONTROLLED.value
+            context.transition_to(BrowserTaskStateEnum.CHECKPOINT)
+            self._create_checkpoint(context, "Suspected challenge dismissed after clean DOM/URL recheck")
+            context.transition_to(BrowserTaskStateEnum.OBSERVING)
+            self.state_store.save_browser_task_context(context)
+            return self.execute_task_loop(context, max_steps=max_steps, cancellation_token=cancellation_token, engine=engine)
+
         session = get_session_registry().get_session_for_task(t_id)
         if not session:
             session = get_session_registry().create_session(
@@ -1678,6 +1791,293 @@ class BrowserTaskManager:
                 self.state_store.save_browser_task_context(context)
 
         return self.execute_task_loop(context, max_steps=max_steps, cancellation_token=cancellation_token, engine=engine)
+
+    def _run_adaptive_observation_step(
+        self,
+        *,
+        context: BrowserTaskContext,
+        obs: BrowserObservation,
+        session: Any,
+        step: int,
+        engine: Optional[Any] = None,
+        deterministic_handoff_known: bool = False,
+        cancellation_token: Optional[Any] = None,
+    ) -> Tuple[Optional[Any], Optional[Any], Optional[BrowserTaskResult]]:
+        """Selective adaptive observation path inside BrowserTaskManager (Phase V2 readiness).
+
+        Executes: deterministic obstruction -> should_trigger_adaptive_triage() ->
+        optional authorized compact scene observation -> structural challenge corroboration ->
+        trusted handoff (when confirmed or suspected).
+        NEVER dispatches visual coordinates. NEVER calls page.aria_snapshot().
+        """
+        from capabilities.browser.obstruction_detector import inspect_page_obstructions
+        from capabilities.browser.scene_shadow import BrowserSceneShadowAdapter, browser_obs_to_dom_snapshot
+        from perception.scene_observer import corroborate_visual_challenge, should_trigger_adaptive_triage
+
+        pg = session.get_active_page() if (session is not None and hasattr(session, "get_active_page")) else None
+        obs_rep = inspect_page_obstructions(pg) if (pg is not None and hasattr(pg, "evaluate")) else None
+
+        telem = dict((context.recovery_state or {}).get("adaptive_telemetry") or {
+            "triggers": [],
+            "vlm_calls": 0,
+            "skipped_calls": 0,
+            "obstructions_detected": 0,
+        })
+        if obs_rep is not None and (obs_rep.blocking_overlay_detected or obs_rep.target_obstructed or obs_rep.result_region_obstructed):
+            telem["obstructions_detected"] = int(telem.get("obstructions_detected", 0)) + 1
+
+        prev_url = str((context.recovery_state or {}).get("_adaptive_last_url") or "")
+        prev_doc = str((context.recovery_state or {}).get("_adaptive_last_doc") or "")
+        is_init = (step == 1 and not prev_url)
+        nav_changed = bool((prev_url and obs.url != prev_url) or (prev_doc and getattr(obs, "document_id", "") != prev_doc))
+        has_canvas = any(str(getattr(e, "tag", "") or "").lower() == "canvas" for e in (obs.interactive_elements or []))
+        unrec_dlg = any(isinstance(d, dict) and not d.get("requires_user") for d in (obs.dialogs or [])) and str(getattr(obs, "page_type", "")) == "generic"
+
+        do_trig, trig_why = should_trigger_adaptive_triage(
+            is_initial_page=is_init,
+            navigation_or_doc_changed=nav_changed,
+            obstruction=obs_rep,
+            unrecognized_dialog=unrec_dlg,
+            has_canvas_control=has_canvas,
+            deterministic_handoff_already_known=deterministic_handoff_known,
+            repeated_structural_failures=int(getattr(context, "retry_count", 0) or 0),
+        )
+        telem.setdefault("triggers", []).append({"step": step, "triggered": do_trig, "reason": trig_why})
+        context.recovery_state["_adaptive_last_url"] = str(obs.url or "")
+        context.recovery_state["_adaptive_last_doc"] = str(getattr(obs, "document_id", "") or "")
+
+        triage_res = None
+        adapter = getattr(self, "_adaptive_scene_adapter", None)
+        if not do_trig:
+            telem["skipped_calls"] = int(telem.get("skipped_calls", 0)) + 1
+        elif adapter is not None and isinstance(adapter, BrowserSceneShadowAdapter):
+            # Authorize BEFORE screenshot acquisition (never capture sensitive screens and filter after!)
+            from capabilities.browser.visual_fallback import validate_browser_screenshot_permission
+            psvc = getattr(self, "_perception_service", None)
+            perm_ok, perm_code, perm_rsn, is_priv = validate_browser_screenshot_permission(
+                url=str(getattr(obs, "url", "") or ""),
+                title=str(getattr(obs, "title", "") or ""),
+                visible_text=str(getattr(obs, "visible_text_summary", "") or ""),
+                elements=list(getattr(obs, "interactive_elements", None) or []),
+                task_id=context.task_id,
+                browser_session_id=str(getattr(obs, "browser_session_id", "") or ""),
+                tab_id=str(getattr(obs, "tab_id", "") or ""),
+                local_only=True,
+                perception_service=psvc,
+                cancellation_token=cancellation_token,
+            )
+            if not perm_ok or is_priv:
+                telem["skipped_calls"] = int(telem.get("skipped_calls", 0)) + 1
+                telem["last_pre_capture_block"] = f"{perm_code}:{perm_rsn}"
+                context.recovery_state["adaptive_telemetry"] = telem
+                return obs_rep, None, None
+            img_bytes = None
+            vp_w, vp_h = 1280, 720
+            if pg is not None and hasattr(pg, "screenshot"):
+                try:
+                    raw_sc = pg.screenshot(type="png", scale="css")
+                    if isinstance(raw_sc, (bytes, bytearray)):
+                        img_bytes = bytes(raw_sc)
+                        vp = getattr(pg, "viewport_size", None) or {}
+                        vp_w = int(vp.get("width") or 1280)
+                        vp_h = int(vp.get("height") or 720)
+                except Exception:
+                    img_bytes = None
+            if not img_bytes and engine is not None and hasattr(engine, "screenshot"):
+                try:
+                    sr = engine.screenshot()
+                    if getattr(sr, "success", False) and isinstance(sr.extracted_data, dict):
+                        img_bytes = sr.extracted_data.get("png_bytes")
+                        vp_w = int(sr.extracted_data.get("viewport_width") or 1280)
+                        vp_h = int(sr.extracted_data.get("viewport_height") or 720)
+                except Exception:
+                    img_bytes = None
+            if img_bytes:
+                telem["vlm_calls"] = int(telem.get("vlm_calls", 0)) + 1
+                scene = adapter.observe_browser_scene(
+                    obs=obs,
+                    image_bytes=img_bytes,
+                    viewport_width=vp_w,
+                    viewport_height=vp_h,
+                    task_id=context.task_id,
+                    goal=context.goal,
+                    milestone=str(context.current_milestone or ""),
+                    obstruction=obs_rep,
+                    perception_service=psvc,
+                    cancellation_token=cancellation_token,
+                )
+                triage_res = scene.triage
+                if triage_res is not None and triage_res.raw_valid:
+                    dom_snap = browser_obs_to_dom_snapshot(obs)
+                    cor = corroborate_visual_challenge(triage_res, dom_snap, obs_rep)
+                    telem["last_corroboration"] = cor.status
+                    if cor.requires_human and not deterministic_handoff_known:
+                        ho_reason = (
+                            "CAPTCHA_HUMAN_VERIFICATION" if (triage_res.overlay == "captcha" and not cor.reversible_pause)
+                            else "LOGIN_REQUIRED" if (triage_res.overlay == "auth" and not cor.reversible_pause)
+                            else "SECURITY_WARNING" if (triage_res.overlay == "security" and not cor.reversible_pause)
+                            else "SUSPECTED_CHALLENGE_UNCERTAIN"
+                        )
+                        context.recovery_state["adaptive_telemetry"] = telem
+                        ho_res = self.enter_trusted_handoff(
+                            context,
+                            handoff_reason=ho_reason,
+                            message=cor.reason or "Human review required.",
+                            obs=obs,
+                            reversible_pause=bool(cor.reversible_pause),
+                            scene_observer=getattr(adapter, "observer", None),
+                            step=step,
+                        )
+                        return obs_rep, triage_res, ho_res
+
+        context.recovery_state["adaptive_telemetry"] = telem
+        return obs_rep, triage_res, None
+
+    def enter_trusted_handoff(
+        self,
+        context: BrowserTaskContext,
+        *,
+        handoff_reason: str,
+        message: str,
+        obs: Optional[BrowserObservation] = None,
+        reversible_pause: bool = False,
+        scene_observer: Optional[Any] = None,
+        perception_service: Optional[Any] = None,
+        announce_tts: bool = False,
+        step: int = 0,
+    ) -> BrowserTaskResult:
+        """Execute the 10-step trusted human handoff sequence (Phase V1.2 §9).
+
+        Preserves original authorized task progress while suspending sensitive capture,
+        invalidating stale targets/caches/approvals, hiding execution cursor, and
+        presenting the existing BrowserInteractionCard surface.
+        """
+        from contracts.perception import HumanHandoffState
+
+        reason_map = {
+            "LOGIN_REQUIRED": (HumanHandoffState.PAUSED_LOGIN, "auth_required", "AUTH_REQUIRED"),
+            "SESSION_EXPIRED": (HumanHandoffState.PAUSED_LOGIN, "auth_required", "AUTH_REQUIRED"),
+            "OTP_2FA": (HumanHandoffState.PAUSED_OTP, "auth_required", "AUTH_REQUIRED"),
+            "CAPTCHA_HUMAN_VERIFICATION": (HumanHandoffState.PAUSED_CAPTCHA, "captcha_verification", "HUMAN_VERIFICATION"),
+            "SECURITY_WARNING": (HumanHandoffState.PAUSED_SECURITY_WARNING, "security_warning", "SECURITY_WARNING"),
+            "CONSEQUENTIAL_APPROVAL": (HumanHandoffState.PAUSED_PAYMENT, "consequential_approval", "CONFIRMATION"),
+            "SUSPECTED_CHALLENGE_UNCERTAIN": (HumanHandoffState.PAUSED_CAPTCHA, "suspected_challenge_uncertain", "SUSPECTED_CHALLENGE"),
+        }
+        h_state, p_type, q_type = reason_map.get(
+            str(handoff_reason or "").upper(),
+            (HumanHandoffState.PAUSED_PROTECTED_SCREEN, "human_verification", "HUMAN_VERIFICATION"),
+        )
+
+        # 1–2. Close dispatch gate / mark user-required mode
+        session = get_session_registry().get_session_for_task(context.task_id)
+        if session is not None:
+            session.set_interaction_mode(PageInteractionMode.USER_REQUIRED)
+        context.page_interaction_mode = PageInteractionMode.USER_REQUIRED.value
+
+        # 3–5. Suspend capture, purge volatile frames, invalidate visual caches & cancel pending VLM
+        if scene_observer is not None and hasattr(scene_observer, "suspend_for_human"):
+            try:
+                scene_observer.suspend_for_human(h_state, handoff_reason)
+            except Exception:
+                pass
+        if perception_service is not None and hasattr(perception_service, "pause"):
+            try:
+                perception_service.pause(reason=f"handoff:{handoff_reason}")
+                if hasattr(perception_service, "revoke_consent") and h_state in (
+                    HumanHandoffState.PAUSED_LOGIN,
+                    HumanHandoffState.PAUSED_OTP,
+                    HumanHandoffState.PAUSED_SECURITY_WARNING,
+                ):
+                    perception_service.revoke_consent(reason=f"sensitive_handoff:{handoff_reason}")
+            except Exception:
+                pass
+
+        # 6. Invalidate stale targets, ARIA refs, and capture live safety generation
+        self.invalidate_observation(task_id=context.task_id, reason=f"handoff:{handoff_reason}")
+        live_sg = 0
+        try:
+            from security.safety_controller import get_safety_controller
+            live_sg = int(get_safety_controller().safety_generation)
+        except ImportError:
+            pass
+
+        # 7–8. Persist redacted task progress checkpoint
+        safe_msg = redact_browser_text(str(message or "Human action required in browser."))[:220]
+        if context.status != BrowserTaskStateEnum.WAITING_FOR_USER:
+            if context.status != BrowserTaskStateEnum.CHECKPOINT:
+                context.transition_to(BrowserTaskStateEnum.CHECKPOINT)
+            self._create_checkpoint(context, f"HANDOFF:{handoff_reason}:{safe_msg[:80]}")
+            context.transition_to(BrowserTaskStateEnum.WAITING_FOR_USER, reason=safe_msg)
+
+        # 9. Hide execution virtual cursor
+        try:
+            self._emit_visualization(
+                context,
+                state_name="ATTENTION_REQUIRED",
+                obs=obs,
+                status="blocked",
+            )
+        except Exception:
+            pass
+
+        # 10. Present existing trusted BrowserInteractionCard surface
+        pi_id = self._register_browser_intervention(
+            context=context,
+            obs=obs,
+            question_type=q_type,
+            reason=safe_msg,
+        )
+        context.pending_user_action = {
+            "type": p_type,
+            "handoff_reason": handoff_reason,
+            "handoff_state": h_state.value,
+            "reversible_pause": bool(reversible_pause),
+            "capture_suspended": True,
+            "safety_generation": live_sg,
+            "reason": safe_msg,
+            "interaction_id": pi_id,
+            "task_id": context.task_id,
+            "browser_session_id": context.browser_session_id,
+            "tab_id": context.active_tab_id or "",
+        }
+        self.state_store.save_browser_task_context(context)
+
+        # Optional concise Kokoro TTS announcement (never speaks passwords/OTPs/secrets!)
+        if announce_tts:
+            try:
+                from interaction.voice.tts import speak
+                tts_line = {
+                    "LOGIN_REQUIRED": "Sign-in is required in Chrome. Capture is paused until you resume.",
+                    "SESSION_EXPIRED": "Your browser session expired. Please sign in and click resume.",
+                    "OTP_2FA": "Verification code entry required. Capture is paused for your privacy.",
+                    "CAPTCHA_HUMAN_VERIFICATION": "Please complete the human verification check in Chrome, then click resume.",
+                    "SECURITY_WARNING": "A security warning appeared in Chrome. Please review it before continuing.",
+                    "CONSEQUENTIAL_APPROVAL": "Your approval is needed before continuing this browser action.",
+                    "SUSPECTED_CHALLENGE_UNCERTAIN": "I paused to double-check a suspected challenge in Chrome. You can resume or dismiss it.",
+                }.get(str(handoff_reason or "").upper(), "Your input is needed in Chrome before continuing.")
+                speak(tts_line)
+            except Exception:
+                pass
+
+        return BrowserTaskResult(
+            summary=safe_msg,
+            data={
+                "waiting_for_user": True,
+                "handoff_reason": handoff_reason,
+                "handoff_state": h_state.value,
+                "reversible_pause": bool(reversible_pause),
+                "capture_suspended": True,
+                "interaction_id": pi_id,
+                "task_id": context.task_id,
+                "browser_task_id": context.task_id,
+            },
+            url=(obs.url if obs is not None else context.current_url),
+            title=(obs.title if obs is not None else ""),
+            verified=False,
+            steps_executed=step,
+            outcome_class="user_clarification_required",
+            safety_passed=True,
+        )
 
     def execute_task_loop(
         self,
@@ -2338,6 +2738,25 @@ class BrowserTaskManager:
                 except Exception:
                     html_chk = ""
             chal_cat, block_msg = self._classify_challenge_or_block(obs, html_chk)
+            # Phase V2 Readiness: Selective adaptive observation & corroboration behind flag (OFF by default)
+            _step_obs_rep = None
+            _step_triage = None
+            try:
+                from config.settings import is_adaptive_scene_enforcement_enabled
+                if is_adaptive_scene_enforcement_enabled():
+                    _step_obs_rep, _step_triage, _ho_res = self._run_adaptive_observation_step(
+                        context=context,
+                        obs=obs,
+                        session=session,
+                        step=step,
+                        engine=engine,
+                        deterministic_handoff_known=bool(block_msg and chal_cat in ("CAPTCHA", "AUTH")),
+                        cancellation_token=cancellation_token,
+                    )
+                    if _ho_res is not None:
+                        return _ho_res
+            except Exception as _ad_err:
+                logger.debug(f"[BROWSER_ADAPTIVE] Observation step skipped safely: {_ad_err}")
             if block_msg and chal_cat in ("CAPTCHA", "AUTH"):
                 logger.warning(f"[BROWSER_SAFETY] {block_msg}")
                 context.transition_to(BrowserTaskStateEnum.CHECKPOINT)
@@ -2607,7 +3026,29 @@ class BrowserTaskManager:
                 and len(context.verified_completed_operations) <= reopen_op_floor
             )
             if context.current_milestone and not skip_interact_advance:
-                is_milestone_done, m_reason, _ = BrowserVerifier.verify_milestone(context.current_milestone, obs, context)
+                from config.settings import is_adaptive_scene_enforcement_enabled
+                if is_adaptive_scene_enforcement_enabled():
+                    _v_obs_rep = _step_obs_rep
+                    if _v_obs_rep is None:
+                        try:
+                            _v_pg = session.get_active_page() if hasattr(session, "get_active_page") else None
+                            if _v_pg is not None and hasattr(_v_pg, "evaluate"):
+                                from capabilities.browser.obstruction_detector import inspect_page_obstructions
+                                _v_obs_rep = inspect_page_obstructions(_v_pg)
+                        except Exception:
+                            _v_obs_rep = None
+                    _g_kind = "extraction_only" if bool((context.constraints or {}).get("extraction_only")) else "visible_access"
+                    is_milestone_done, m_reason, _ = BrowserVerifier.verify_milestone_goal_aware(
+                        context.current_milestone,
+                        obs,
+                        context,
+                        goal_kind=_g_kind,
+                        obstruction=_v_obs_rep,
+                        triage=_step_triage,
+                        has_uncertain_consequential=bool(getattr(context, "uncertain_operations", None)),
+                    )
+                else:
+                    is_milestone_done, m_reason, _ = BrowserVerifier.verify_milestone(context.current_milestone, obs, context)
                 if is_milestone_done and context.current_milestone == "INTERACT" and has_goal_extraction:
                     ev_chk = self._extract_grounded_page_evidence(context, obs, engine=engine)
                     crit_chk, _ = self._evaluate_goal_completion_criteria(context, obs, ev_chk)
@@ -3086,6 +3527,31 @@ class BrowserTaskManager:
                 and str(getattr(_sig_el, "value", "") or "").strip().lower() == str(action.value or "").strip().lower()
                 and str(action.value or "").strip() != ""
             )
+
+            # Phase V1.2 §7: Target-specific read-only obstruction check immediately before dispatch (flag OFF by default)
+            try:
+                from config.settings import is_adaptive_scene_enforcement_enabled
+                if is_adaptive_scene_enforcement_enabled() and action.action in (
+                    BrowserActionType.CLICK, BrowserActionType.FILL, BrowserActionType.TYPE, BrowserActionType.SELECT
+                ):
+                    _t_pg = session.get_active_page() if hasattr(session, "get_active_page") else None
+                    if _t_pg is not None and hasattr(_t_pg, "evaluate"):
+                        from capabilities.browser.obstruction_detector import inspect_page_obstructions
+                        _t_sel = getattr(_sig_el, "selector", None) if _sig_el is not None else None
+                        _t_box = getattr(_sig_el, "bbox", None) if _sig_el is not None else None
+                        _t_rep = inspect_page_obstructions(_t_pg, target_selector=_t_sel, target_bbox=_t_box)
+                        if _t_rep.target_obstructed and not _t_rep.is_task_portal and not _t_rep.is_benign_floating:
+                            logger.warning(f"[BROWSER_OBSTRUCTION] Target '{action.target}' obstructed by '{_t_rep.blocker_label}'; pausing for review.")
+                            return self.enter_trusted_handoff(
+                                context,
+                                handoff_reason="SUSPECTED_CHALLENGE_UNCERTAIN",
+                                message=f"Target '{target_semantic}' is obstructed by overlay '{_t_rep.blocker_label or 'unknown overlay'}'.",
+                                obs=obs,
+                                reversible_pause=True,
+                                step=step,
+                            )
+            except Exception as _ob_err:
+                logger.debug(f"[BROWSER_OBSTRUCTION] Pre-dispatch check note: {_ob_err}")
 
             # 5. ACT
             context.page_interaction_mode = PageInteractionMode.AGENT_CONTROLLED.value
@@ -4358,12 +4824,16 @@ class BrowserTaskManager:
             vis_ctrl = get_visualization_controller()
             with vis_ctrl._lock:
                 has_be = "windows_browser_cursor" in vis_ctrl._backends
+                has_eb = "event_bus_annotations" in vis_ctrl._backends
             if not has_be:
                 is_headless = bool(getattr(context, "headless", False)) or (os.environ.get("SAM_BROWSER_HEADLESS", "") == "1") or (engine is not None)
                 vis_ctrl.register_backend(
                     "windows_browser_cursor",
                     WindowsCursorOverlayBackend(allow_win32_window=(False if is_headless else None)),
                 )
+            if not has_eb:
+                from execution.visualization.event_bus_backend import EventBusVisualizationBackend
+                vis_ctrl.register_backend("event_bus_annotations", EventBusVisualizationBackend())
             prefs_raw = SAMBrowserProfileStore().get_visualization_preferences()
             vis_ctrl.set_preferences(VisualizationPreferences.from_dict(prefs_raw))
         except Exception:

@@ -1,0 +1,10 @@
+test_type,surface,source_space,expected,measured,passed,evidence
+capture_exclusion,00_unexcluded_magenta_control,screen_physical,diff > 20 (visible),mean_pixel_diff=158.30,True,live_mss_control
+capture_exclusion,01_compact_dock_pill,screen_physical,"affinity=0x11, diff < 5.0","affinity=0x11, mean_pixel_diff=0.00",True,live_mss_pixels
+capture_exclusion,02_expanded_text_input,screen_physical,"affinity=0x11, diff < 5.0","affinity=0x11, mean_pixel_diff=0.00",True,live_mss_pixels
+capture_exclusion,03_expanded_permission_centre,screen_physical,"affinity=0x11, diff < 5.0","affinity=0x11, mean_pixel_diff=0.00",True,live_mss_pixels
+capture_exclusion,04_contextual_status_card,screen_physical,"affinity=0x11, diff < 5.0","affinity=0x11, mean_pixel_diff=0.00",True,live_mss_pixels
+capture_exclusion,05_passive_annotation_overlay,screen_physical,"affinity=0x11, diff < 5.0","affinity=0x11, mean_pixel_diff=0.00",True,live_mss_pixels
+coordinate_alignment,chrome_viewport_scrolled_240px,viewport_css,delta_y=240 (no double scroll subtraction),"y0=480, y1=240, delta_y=240",True,live_playwright_chromium
+coordinate_alignment,chrome_resized_800x600_moved,viewport_css,"sx=220, sy=290","mapped=(220, 290, 160, 40)",True,live_playwright_chromium
+coordinate_alignment,negative_monitor_dpi_1_5,viewport_css,"(-1845, 230, 180, 60)","(-1845, 230, 180, 60)",True,deterministic_contract_math

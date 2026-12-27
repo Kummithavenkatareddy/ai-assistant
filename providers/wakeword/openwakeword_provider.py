@@ -215,8 +215,9 @@ class OpenWakeWordDetector(WakeDetector):
             if score >= self.wake_threshold:
                 decision = "DEBOUNCE_COOLDOWN" if cooldown_active else "WAKE_ACCEPTED"
 
-            # Rate-limited periodic diagnostics (every 5.0 seconds)
-            if (now - self._last_diagnostic_time >= 5.0):
+            # Rate-limited periodic diagnostics (0.5s when score rises >0.05, 2.0s idle)
+            diag_interval = 0.5 if score > 0.05 else 2.0
+            if (now - self._last_diagnostic_time >= diag_interval):
                 self._last_diagnostic_time = now
                 sig = self._last_signal_stats or {}
                 logger.info(

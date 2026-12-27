@@ -31,10 +31,19 @@ export function useWebSocket(onMessage?: (msg: WebSocketEventMessage) => void) {
       }
     });
 
-    // Ensure connection is active
-    webSocketService.connect();
+    // Wait for auth bootstrap exchange BEFORE opening the WebSocket so the dashboard
+    // never races with token=null and triggers a spurious 4001 AUTH_FAILED close.
+    let cancelled = false;
+    import("../services/api").then(({ ensureApiReady }) =>
+      ensureApiReady().then(() => {
+        if (!cancelled) {
+          webSocketService.connect();
+        }
+      })
+    );
 
     return () => {
+      cancelled = true;
       unsubStatus();
       unsubState();
       unsubMessage();

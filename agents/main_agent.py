@@ -47,7 +47,7 @@ from providers.llm.pydantic_ai_adapter import (
 )
 from logs.logger import logger
 
-MAIN_AGENT_PROMPT_VERSION = "1.0.0"
+MAIN_AGENT_PROMPT_VERSION = "1.1.0"
 
 # ---------------------------------------------------------------------------
 # Scoped Dependency Injection Context
@@ -131,7 +131,12 @@ Classify the request into EXACTLY ONE canonical IntentType:
    - Conceptual knowledge questions and explanations (e.g., "What is machine learning?", "Explain how TCP works", "Difference between RAM and ROM").
    - Requests for advice, code explanation, summarization of concepts, or assistance without modifying external system state.
 2. ACTIONABLE_TASK:
-   - Explicit user requests requiring a computer action, external tool, or multi-step operation (e.g., "Open Spotify", "Create a folder on my desktop", "Send a WhatsApp message", "Search Google for research papers").
+   - Explicit user requests requiring a computer action, external tool, live local-system evidence, or multi-step operation.
+   - ALWAYS classify as ACTIONABLE_TASK even when phrased as a question:
+     * Project/repo status, branch, latest commit, staged/unstaged diff (e.g., "What is the status of my AI Assistant project?", "What was my last commit?", "What branch am I on?").
+     * Live Spotify/media state or playback controls (e.g., "Open Spotify", "Play Naatu Naatu from RRR", "What song is currently playing?", "Pause music").
+     * Reading, summarizing, replying to, or sending WhatsApp messages (e.g., "Read Rahul's latest messages", "Send a WhatsApp message").
+     * Filesystem, terminal, browser, or desktop operations.
    - This starts a NEW task.
 3. TASK_CONTROL:
    - Commands controlling an existing or active task (e.g., "What's the status?", "Cancel the current task", "Stop", "Pause", "Resume").
@@ -226,11 +231,30 @@ _DETERMINISTIC_ACTION_PATTERNS = [
     re.compile(r"^(?:please\s+)?(?:open|launch|start|browse(?:\s+to)?|go\s+to|navigate\s+to)\s+(?:https?://\S+|www\.\S+|[a-z0-9-]+(?:\.[a-z0-9-]+){1,3}(?:/\S*)?|.+?\s+(?:in|on|via|using)\s+(?:the\s+)?(?:(?:google\s+)?chrome|web\s+browser|browser|edge|msedge)|(?:wikipedia|github|youtube|gmail|reddit|stackoverflow|chatgpt|openai)(?:\s+website)?)\b", re.IGNORECASE),
     re.compile(r"^(?:please\s+)?(?:using\s+[a-z0-9.-]+\s*,\s*)?(?:search|google|look\s+up)\s+.+", re.IGNORECASE),
     re.compile(r"^(?:play|listen\s+to)\s+.+", re.IGNORECASE),
+    re.compile(r"^(?:next|previous|prev|skip|restart)\s+(?:song|track|music|it)\b", re.IGNORECASE),
+    re.compile(r"^(?:pause|resume)\s+(?:spotify|music|the\s+song|the\s+track|it)\b", re.IGNORECASE),
     re.compile(r"^(?:browse\s+to|go\s+to)\s+https?://\S+", re.IGNORECASE),
     re.compile(r"^(?:send\s+a\s+message\s+to|whatsapp\s+message\s+to)\s+\S+", re.IGNORECASE),
+    re.compile(r"^(?:read|summarize|show|check|get)\s+(?:the\s+|my\s+|.+?'s\s+)?(?:latest\s+|recent\s+|last\s+\d+\s+|unread\s+)?(?:whatsapp\s+)?messages?\b", re.IGNORECASE),
+    re.compile(r"^(?:reply\s+to|respond\s+to)\s+\S+", re.IGNORECASE),
+    re.compile(r"^(?:check|inspect|show|get)\s+(?:my\s+|the\s+)?(?:.+?\s+)?(?:project\s+status|git\s+status|repo(?:sitory)?\s+status|branch|latest\s+commit|last\s+commit|staged\s+changes|diff)\b", re.IGNORECASE),
     re.compile(r"^(?:create|make)\s+(?:a\s+)?(?:folder|directory|file)\b", re.IGNORECASE),
     re.compile(r"^(?:delete|remove)\s+(?:the\s+)?(?:folder|file)\b", re.IGNORECASE),
     re.compile(r"^(?:volume\s+(?:up|down)|mute|unmute|lock\s+screen)\b", re.IGNORECASE),
+]
+
+_LIVE_LOCAL_EVIDENCE_TASK_PATTERNS = [
+    re.compile(r"^(?:what(?:'s|\s+is)\s+(?:the\s+status\s+of\s+(?:my|the)\s+.+?(?:project|repo(?:sitory)?)|happening\s+(?:in|with)\s+(?:my|the)\s+.+?(?:project|repo(?:sitory)?)|branch\s+am\s+i\s+on|files?\s+(?:are|were)\s+modified|song\s+is\s+(?:currently\s+)?playing|track\s+is\s+(?:currently\s+)?playing|(?:currently\s+)?playing(?:\s+on\s+spotify)?))\b", re.IGNORECASE),
+    re.compile(r"^(?:what\s+(?:was\s+(?:my|the)\s+last(?:est)?\s+commit|branch\s+am\s+i\s+on|song\s+is\s+(?:currently\s+)?playing|track\s+is\s+(?:currently\s+)?playing|is\s+(?:currently\s+)?playing(?:\s+on\s+spotify)?))\b", re.IGNORECASE),
+    re.compile(r"^(?:what\s+did\s+i\s+commit\s+last|tell\s+me\s+how\s+(?:my|the)\s+.+?(?:project|repo(?:sitory)?)\s+is\s+(?:going|doing)|how\s+is\s+(?:my|the)\s+.+?(?:project|repo(?:sitory)?)\s+(?:going|doing))\b", re.IGNORECASE),
+    re.compile(r"^(?:are\s+there\s+any\s+(?:uncommitted|staged|unstaged|modified)\s+changes|is\s+(?:my|the)\s+(?:repo(?:sitory)?|project)\s+clean|show\s+(?:me\s+)?(?:staged|unstaged)\s+changes|show\s+(?:me\s+)?(?:my\s+)?latest\s+commit)\b", re.IGNORECASE),
+    re.compile(r"^(?:what\s+(?:are|were)\s+(?:my|the)\s+(?:latest|recent|unread)\s+(?:whatsapp\s+)?messages?)\b", re.IGNORECASE),
+    re.compile(r"^(?:which\s+(?:song|track)\s+is\s+(?:currently\s+)?playing|what'?s\s+(?:currently\s+)?playing(?:\s+on\s+spotify)?)\b", re.IGNORECASE),
+    re.compile(r"^(?:check|inspect|show|get)\s+(?:my\s+|the\s+)?(?:.+?\s+)?(?:project(?:\s+status)?|git\s+status|repo(?:sitory)?(?:\s+status)?|current\s+branch|latest\s+commit|last\s+commit|staged\s+changes|diff)\b", re.IGNORECASE),
+    re.compile(r"^(?:read|summarize|show|check|get)\s+(?:the\s+|my\s+|.+?'s\s+)?(?:latest\s+|recent\s+|last\s+\d+\s+|unread\s+)?(?:whatsapp\s+)?messages?\b", re.IGNORECASE),
+    re.compile(r"^(?:reply\s+to|respond\s+to)\s+\S+", re.IGNORECASE),
+    re.compile(r"^(?:next|previous|prev|skip|restart)\s+(?:song|track|music|it)\b", re.IGNORECASE),
+    re.compile(r"^(?:pause|resume)\s+(?:spotify|music|the\s+song|the\s+track|it)\b", re.IGNORECASE),
 ]
 
 _TASK_MODIFICATION_PATTERNS = [
@@ -572,7 +596,26 @@ class MainAgent:
                 )
 
         # 4. Explicit Task Control: Pause / Resume / Semantic Continue
-        for pat, action_type in _CONTROL_PAUSE_RESUME_PATTERNS:
+        # Never hijack explicit media-playback controls ("pause spotify", "resume music")
+        # or ambiguous "pause it"/"resume it" when there is no RUNNING non-media task.
+        _has_running_task = any(
+            str(t.get("status") or "").upper() in ("RUNNING", "EXECUTING", "IN_PROGRESS")
+            for t in (context.active_tasks or [])
+            if isinstance(t, dict)
+        )
+        _recent_media_ctx = any(
+            re.search(r"\b(spotify|music|song|track|playing|naatu|playlist|album)\b", str(turn.get("content") or turn.get("text") or ""), re.IGNORECASE)
+            for turn in (context.recent_turns or [])[-3:]
+            if isinstance(turn, dict)
+        )
+        _is_media_control = bool(
+            re.search(r"\b(spotify|music|song|track|playback|audio|video)\b", lower_text)
+            or (
+                re.match(r"^(?:pause|resume|unpause)\s+it$", lower_text)
+                and (_recent_media_ctx or not _has_running_task)
+            )
+        )
+        for pat, action_type in (() if _is_media_control else _CONTROL_PAUSE_RESUME_PATTERNS):
             if pat.search(lower_text):
                 if action_type == "CONTINUE":
                     candidates = self._resolve_active_parent_candidates(context)
@@ -662,6 +705,20 @@ class MainAgent:
                         classification_reason="Deterministic follow-up modification of active task",
                         metadata={"layer": "L1_DETERMINISTIC"},
                     )
+
+        # 5b. Live Local-System / App-Evidence Requests -> ACTIONABLE_TASK (BEFORE generic CHAT patterns!)
+        for live_pat in _LIVE_LOCAL_EVIDENCE_TASK_PATTERNS:
+            if live_pat.search(lower_text):
+                return IntentDecisionContract(
+                    intent_type=IntentType.ACTIONABLE_TASK,
+                    confidence=0.97,
+                    normalized_user_request=clean_text,
+                    original_text=text,
+                    session_id=context.session_id,
+                    conversation_id=context.conversation_id,
+                    classification_reason="Deterministic live local-system or application capability request",
+                    metadata={"layer": "L1_DETERMINISTIC", "category": "LOCAL_CAPABILITY_TASK"},
+                )
 
         # 6. Informational Questions & Explanations -> CHAT (Fast Path)
         # Preserve explicit website/browser research requirements ("Using Wikipedia, find out...", "Provide the source link")
@@ -1879,8 +1936,9 @@ class MainAgent:
             "Explicit/clear preference updates (e.g. 'Actually, I prefer Rust for programming.', 'Switch my coding language preference to Rust', 'My preferred database is DuckDB') MUST use intent_type='MEMORY_OPERATION', memory_operation='UPDATE' (or 'REMEMBER'), NEVER 'ACTIONABLE_TASK' or 'CLARIFICATION_REQUIRED' even if ActiveTasks>0. "
             "Set memory_targets=[category1, category2] if recalling multiple preferences (e.g. ['editor','programming_language']). "
             "CRITICAL: Do NOT guess a previous category like 'editor' if the utterance has conflicting or noisy/truncated words (e.g. 'rest for program', 'update my prefer data to'); use memory_operation='CLARIFY' or intent_type='CLARIFICATION_REQUIRED' instead, NEVER 'ACTIONABLE_TASK'.\n"
-            "- CHAT: general questions, conceptual explanations, greetings.\n"
-            "- ACTIONABLE_TASK: explicit command to act on computer/apps/browser/files now.\n"
+            "- CHAT: general conceptual questions, explanations, greetings (NOT live local state).\n"
+            "- ACTIONABLE_TASK: command OR question requiring live local-system/app evidence (project/git status, branch, commit, open/play/pause/read Spotify, read/send/reply WhatsApp, files, terminal, browser).\n"
+            "  Available capabilities: files.discover_project, terminal.git_inspect, terminal.execute, desktop.open_app, spotify.play, spotify.search, spotify.shortcut, whatsapp.search_contact, whatsapp.read_messages, whatsapp.send_message.\n"
             "- TASK_CONTROL: cancel, stop, pause, resume, status, mute/unmute mic.\n"
             "- TASK_MODIFICATION: update active task parameter (only when ActiveTasks>0).\n"
             "- CLARIFICATION_REQUIRED: ambiguous target, conflicting category/value, or PendingInteraction=True.\n"

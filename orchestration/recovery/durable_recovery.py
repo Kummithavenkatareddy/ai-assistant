@@ -336,11 +336,19 @@ class DurableQueueRecoveryService:
                                 pass
                             elif (step.get("input_context") or {}).get("preserved_verified") is True or step.get("status") == "COMPLETED":
                                 from contracts.action_result import ActionResult
+                                preserved_data = (
+                                    step.get("output_data")
+                                    or step.get("result_data")
+                                    or (step.get("input_context") or {}).get("preserved_output")
+                                    or {}
+                                )
+                                if not isinstance(preserved_data, dict):
+                                    preserved_data = {}
                                 child.verified = True
                                 child.result = ActionResult(
                                     success=True,
                                     action=child.tool_name or child.goal,
-                                    data={},
+                                    data=dict(preserved_data),
                                     message="Preserved verified completed step",
                                     verified=True,
                                     verification_status="VERIFIED",
@@ -348,6 +356,23 @@ class DurableQueueRecoveryService:
                                     tool_name=child.tool_name,
                                 )
                                 child.transition_to(TaskStatus.COMPLETED, force=True)
+                            if (
+                                child.tool_name == "files.discover_project"
+                                and child.verified
+                                and child.result is not None
+                                and isinstance(child.result.data, dict)
+                            ):
+                                _rp = str(child.result.data.get("repo_path") or child.result.data.get("path") or "").strip()
+                                if _rp and os.path.isdir(_rp):
+                                    try:
+                                        from capabilities.filesystem.project_discovery import get_project_context_cache
+                                        get_project_context_cache().record_verified(
+                                            parent.session_id,
+                                            _rp,
+                                            project_name=str(child.result.data.get("repo_name") or child.result.data.get("name") or ""),
+                                        )
+                                    except Exception:
+                                        pass
                             elif child.task_id in approved_by_child:
                                 child.confirmation_state = "CONFIRMED"
                                 child.execution_context["approved_approval_id"] = approved_by_child[child.task_id]["approval_id"]

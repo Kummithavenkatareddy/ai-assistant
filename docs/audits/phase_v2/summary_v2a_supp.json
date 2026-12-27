@@ -1,0 +1,21 @@
+{
+  "whisper_warm": {
+    "loaded": true,
+    "device": "NPU",
+    "cache_status": "HIT",
+    "load_sec": 8.41
+  },
+  "pipeline_submit": {
+    "returned_id": "req_1696e67e",
+    "voice_to_pipeline_ms": 589.1
+  },
+  "w1_live_vlm": {
+    "triggered": true,
+    "trigger_reason": "deterministic_obstruction:TARGET_OBSTRUCTED",
+    "vlm_invoked": true,
+    "geom_kind": "TARGET_OBSTRUCTED",
+    "triage_overlay": "cookie",
+    "triage_blocking": "yes",
+    "vlm_latency_ms": 3399.7
+  }
+}

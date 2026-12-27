@@ -122,6 +122,23 @@ class ConfirmationManager:
             except Exception as exc:
                 logger.debug(f"[ConfirmationManager] ApprovalManager bridge on mark_confirmed: {exc}")
 
+    def has_recorded_confirmation(self, goal_id: str, action_name: str) -> bool:
+        """Returns True if a confirmation record exists for (goal_id, action_name), even if mismatched/expired."""
+        if not goal_id or goal_id == "system":
+            return False
+        with self._lock:
+            actions = self._confirmed_actions.get(goal_id, {})
+            return action_name in actions
+
+    def get_approved_parameters(self, goal_id: str, action_name: str) -> Optional[Dict[str, Any]]:
+        """Returns a shallow copy of approved parameters for (goal_id, action_name), if recorded."""
+        if not goal_id or goal_id == "system":
+            return None
+        with self._lock:
+            actions = self._confirmed_actions.get(goal_id, {})
+            params = actions.get(action_name)
+            return dict(params) if isinstance(params, dict) else None
+
     def get_approval_id(self, goal_id: str, action_name: str) -> Optional[str]:
         """Returns the trusted approval_id for a confirmed action if available."""
         with self._lock:
@@ -179,21 +196,47 @@ class ConfirmationManager:
             if current_params is not None and isinstance(current_params, dict):
                 approved_params = actions[action_name]
                 if approved_params:
-                    # Verify contact/recipient
+                    # Verify contact/recipient (fail closed on missing or mismatched target)
                     curr_c = str(current_params.get("contact") or current_params.get("contact_name") or current_params.get("recipient") or "").strip().lower()
                     appr_c = str(approved_params.get("contact") or approved_params.get("contact_name") or approved_params.get("recipient") or "").strip().lower()
-                    if curr_c and appr_c and curr_c != appr_c:
+                    if (appr_c and not curr_c) or (curr_c and appr_c and curr_c != appr_c):
                         logger.warning(
                             f"[ConfirmationManager] Recipient mismatch for '{action_name}': approved='{appr_c}', current='{curr_c}'. "
                             f"Fresh confirmation required."
                         )
                         return False
-                    # Verify message
+                    # Verify group_jid if either side binds one
+                    curr_gj = str(current_params.get("group_jid") or "").strip()
+                    appr_gj = str(approved_params.get("group_jid") or "").strip()
+                    if (appr_gj and curr_gj != appr_gj) or (curr_gj and appr_gj and curr_gj != appr_gj):
+                        logger.warning(
+                            f"[ConfirmationManager] Group JID mismatch for '{action_name}'. Fresh confirmation required."
+                        )
+                        return False
+                    # Verify message (fail closed on missing or modified draft)
                     curr_m = str(current_params.get("message") or current_params.get("text") or "").strip()
                     appr_m = str(approved_params.get("message") or approved_params.get("text") or "").strip()
-                    if curr_m and appr_m and curr_m != appr_m:
+                    if (appr_m and not curr_m) or (curr_m and appr_m and curr_m != appr_m):
                         logger.warning(
                             f"[ConfirmationManager] Message text mismatch for '{action_name}'. "
+                            f"Fresh confirmation required."
+                        )
+                        return False
+                    # Verify reply_context_hash for contextual replies
+                    curr_ctx = str(current_params.get("reply_context_hash") or "").strip()
+                    appr_ctx = str(approved_params.get("reply_context_hash") or "").strip()
+                    if appr_ctx and curr_ctx != appr_ctx:
+                        logger.warning(
+                            f"[ConfirmationManager] Reply context hash mismatch for '{action_name}'. "
+                            f"Fresh confirmation required."
+                        )
+                        return False
+                    # Verify approval_binding_hash when bound
+                    curr_bind = str(current_params.get("approval_binding_hash") or "").strip()
+                    appr_bind = str(approved_params.get("approval_binding_hash") or "").strip()
+                    if appr_bind and curr_bind != appr_bind:
+                        logger.warning(
+                            f"[ConfirmationManager] Approval binding hash mismatch for '{action_name}'. "
                             f"Fresh confirmation required."
                         )
                         return False

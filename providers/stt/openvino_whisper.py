@@ -140,18 +140,24 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
     def _is_cache_valid(self, dev_cache_dir: str, dev: str) -> bool:
         """
         Validates whether the existing cache directory contains valid, compatible compiled artifacts.
+        Logs an explicit reason on EVERY miss/invalidation branch.
         Returns True if cache HIT is expected, False if MISS or invalid.
         """
         if not os.path.exists(dev_cache_dir):
+            logger.info(f"[OPENVINO_CACHE] validation=MISS reason=dir_missing path='{dev_cache_dir}'")
             return False
 
         # Must have compiled cache files (.blob, .cl_cache, etc.)
         cache_files = [f for f in os.listdir(dev_cache_dir) if not f.startswith("cache_manifest")]
         if not cache_files:
+            logger.info(f"[OPENVINO_CACHE] validation=MISS reason=no_compiled_blobs path='{dev_cache_dir}'")
             return False
 
         manifest_path = os.path.join(dev_cache_dir, "cache_manifest.json")
         if not os.path.exists(manifest_path):
+            logger.info(
+                f"[OPENVINO_CACHE] validation=MISS reason=manifest_missing blobs={len(cache_files)} path='{dev_cache_dir}'"
+            )
             return False
 
         try:
@@ -162,6 +168,7 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
             current_fingerprint = _compute_model_fingerprint(self.model_path)
 
             if manifest.get("device") != dev:
+                logger.info(f"[OPENVINO_CACHE] validation=MISS reason=device_mismatch ({manifest.get('device')} != {dev})")
                 return False
             if manifest.get("openvino_version") != ov_ver:
                 logger.info(f"[OPENVINO_CACHE] Invalidation: OpenVINO version changed ({manifest.get('openvino_version')} -> {ov_ver})")
@@ -170,7 +177,10 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
                 logger.info(f"[OPENVINO_CACHE] Invalidation: GenAI version changed ({manifest.get('openvino_genai_version')} -> {genai_ver})")
                 return False
             if manifest.get("model_fingerprint") != current_fingerprint:
-                logger.info("[OPENVINO_CACHE] Invalidation: Model files modified or fingerprint mismatch.")
+                logger.info(
+                    f"[OPENVINO_CACHE] Invalidation: Model files modified or fingerprint mismatch "
+                    f"({manifest.get('model_fingerprint')} != {current_fingerprint})."
+                )
                 return False
 
             return True
@@ -242,14 +252,47 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
 
             dev_cache_dir = self.get_device_cache_dir(dev) if self.enable_cache else None
             is_cache_hit = False
-            
+            needs_manifest_refresh = False
+
             if self.enable_cache and dev_cache_dir:
                 os.makedirs(dev_cache_dir, exist_ok=True)
+                manifest_path = os.path.join(dev_cache_dir, "cache_manifest.json")
+                ov_ver, genai_ver = self._get_openvino_versions()
+                version_isolated = False
+                if os.path.exists(manifest_path):
+                    try:
+                        with open(manifest_path, "r", encoding="utf-8") as mf:
+                            existing_manifest = json.load(mf)
+                        m_ov = existing_manifest.get("openvino_version")
+                        m_ga = existing_manifest.get("openvino_genai_version")
+                        if (m_ov and m_ov != ov_ver) or (m_ga and m_ga != genai_ver):
+                            safe_ov = re.sub(r"[^0-9A-Za-z_]+", "_", str(ov_ver).split("-")[0]).strip("_") or "alt"
+                            alt_cache_dir = f"{dev_cache_dir}__ov{safe_ov}"
+                            logger.warning(
+                                f"[OPENVINO_CACHE] Preserving existing cache '{dev_cache_dir}' "
+                                f"(ov={m_ov}, genai={m_ga}); isolating current runtime "
+                                f"(ov={ov_ver}, genai={genai_ver}) to '{alt_cache_dir}'."
+                            )
+                            dev_cache_dir = alt_cache_dir
+                            os.makedirs(dev_cache_dir, exist_ok=True)
+                            version_isolated = True
+                    except Exception as man_exc:
+                        logger.debug(f"[OpenVINOWhisperSTT] Could not inspect manifest for version isolation: {man_exc}")
+
                 is_cache_hit = self._is_cache_valid(dev_cache_dir, dev)
-                if not is_cache_hit:
-                    # Clean stale files before cold compilation
-                    self._clean_cache_dir(dev_cache_dir)
-                    os.makedirs(dev_cache_dir, exist_ok=True)
+                existing_blobs = [
+                    f for f in os.listdir(dev_cache_dir)
+                    if not f.startswith("cache_manifest") and f.endswith((".blob", ".cl_cache"))
+                ]
+                if not is_cache_hit and existing_blobs and not version_isolated:
+                    # Preserve persistent compiled blobs! Attempt load directly and refresh manifest on success;
+                    # only purge inside explicit corrupted-cache recovery if OpenVINO itself rejects the blob.
+                    logger.warning(
+                        f"[OPENVINO_CACHE] Manifest missing/stale but {len(existing_blobs)} compiled blob(s) exist in "
+                        f"'{dev_cache_dir}'. Preserving cache and attempting direct load before any purge."
+                    )
+                    is_cache_hit = True  # Attempt reuse with corrupted-cache fallback below
+                    needs_manifest_refresh = True
 
             logger.info(
                 f"[OPENVINO_STT_INIT] provider=OPENVINO device={dev} model=large-v3 "
@@ -285,6 +328,8 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
             if self.enable_cache and dev_cache_dir:
                 if is_cache_hit:
                     self.last_cache_status = "HIT"
+                    if needs_manifest_refresh:
+                        self._write_cache_manifest(dev_cache_dir, dev)
                     logger.info(
                         f"[OPENVINO_CACHE] status=HIT device={dev} model=large-v3 "
                         f"path={dev_cache_dir} cache_load_sec={self.load_duration_sec:.2f}"
@@ -384,6 +429,12 @@ class OpenVINOWhisperSTT(SpeechToTextEngine):
         for pattern in _HALLUCINATION_PATTERNS:
             if pattern.search(clean) or pattern.search(clean_lower):
                 return f"SUBTITLE_HALLUCINATION_PATTERN_{clean[:20]}"
+
+        # Short greetings are valid on clear speech; reject only on low-energy/short/borderline audio
+        if clean_lower in ("hello", "hi", "hey", "bye", "goodbye", "see you") and (
+            no_speech_prob > 0.40 or audio_dur < 0.6
+        ):
+            return f"SHORT_GREETING_LOW_CONFIDENCE_{clean_lower}"
 
         # Single word transcripts on short audio with borderline speech probability
         if len(words) == 1 and audio_dur < 1.0 and no_speech_prob > 0.40:

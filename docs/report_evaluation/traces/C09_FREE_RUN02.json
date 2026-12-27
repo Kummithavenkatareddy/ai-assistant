@@ -1,0 +1,29 @@
+{
+  "case": 9,
+  "n": 2,
+  "model": "openrouter/free",
+  "device": "cloud",
+  "browser": "148.0.7778.96",
+  "commit": "a3600c8823db7c15899103122aa43f5e174a58e4",
+  "start": "2026-12-27T05:59:39.874915+00:00",
+  "actions": [],
+  "shots": [
+    "C09_FREE_RUN02_BEFORE.png",
+    "C09_FREE_RUN02_AFTER.png"
+  ],
+  "status": "FAILED",
+  "calls": 1,
+  "url": "https://fixture.test/route",
+  "initial": "<h1>Route desk</h1><label>Origin city<input id=\"origin\" aria-label=\"Origin city\" value=\"Delhi\"></label><label>Destination city<input id=\"destination\" aria-label=\"Destination city\"></label>",
+  "task": "Open the controlled browser page and enter Bengaluru into the destination city field.",
+  "observation": "<html><head><style>body{background:#edf3fa;color:#153250;font:22px Segoe UI;padding:65px}input,button,dialog{font:inherit;padding:16px;border:1px solid #7187a4;border-radius:8px}input{display:block;margin:10px 0}dialog{padding:42px}button{background:#064889;color:white}</style></head><body><h1>Route desk</h1><label>Origin city<input id=\"origin\" aria-label=\"Origin city\" value=\"Delhi\" style=\"\"></label><label>Destination city<input id=\"destination\" aria-label=\"Destination city\" style=\"\"></label></body></html>",
+  "format": "Return only JSON {\"actions\":[...]} in order. Each action is a list: [\"type\",element_id,value], [\"click\",element_id], [\"save\",filename,text] or [\"human\",request]. Use literal HTML ids. Maximum two actions.",
+  "system": "You are a task planner. Follow the requested format exactly. Use human intervention only for genuine blockers.",
+  "http": 429,
+  "exception": "RuntimeError HTTP 429",
+  "origin": "Delhi",
+  "destination": "",
+  "modal": false,
+  "end": "2026-12-27T05:59:41.127043+00:00",
+  "seconds": 1.2521237999899313
+}

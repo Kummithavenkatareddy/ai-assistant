@@ -24,8 +24,8 @@ def minimum_playback_lifetime_seconds(frames: int, sample_rate: int, safety_marg
     return (frames / float(sample_rate)) + safety_margin
 
 
-def _resample_to_production_rate(pcm, sample_rate: int, channels: int, correlation: str):
-    target_rate = 48000
+def _resample_to_production_rate(pcm, sample_rate: int, channels: int, correlation: str, target_rate: int = 48000):
+    target_rate = int(target_rate or 48000)
     if sample_rate == target_rate:
         return pcm, sample_rate
     try:
@@ -132,6 +132,7 @@ class AudioOutput:
         self._stop_requested = threading.Event()
         self._active_request_id: Optional[str] = None
         self._worker_thread: Optional[threading.Thread] = None
+        self._last_playback_result: Dict = {}
 
     def initialize(self) -> AudioDeviceStatus:
         """Initializes PyAudio and resolves the verified Realtek speaker endpoint."""
@@ -159,9 +160,14 @@ class AudioOutput:
             return self._device_info
 
     def _resolve_realtek_device(self) -> Tuple[int, str, str, int, int]:
-        """Pins output strictly to physical Realtek speaker (Speaker (Realtek(R) Audio))."""
+        """Resolves active output device: explicit SAM_OUTPUT_DEVICE -> Windows default -> Realtek fallback.
+
+        Supports DirectSound, MME, and WASAPI (fixes silent output when Bluetooth headphones
+        such as OnePlus Buds 4 are active or when Realtek WASAPI is unavailable).
+        """
         dev_count = self._pa.get_device_count()
         candidates = []
+        pref_sub = os.getenv("SAM_OUTPUT_DEVICE", "").strip().lower()
 
         for i in range(dev_count):
             try:
@@ -171,29 +177,54 @@ class AudioOutput:
                 name = info.get("name", "")
                 host_api_idx = info.get("hostApi", 0)
                 api_name = self._pa.get_host_api_info_by_index(host_api_idx).get("name", "")
-                
-                # Check for physical Realtek speaker
-                is_realtek = "realtek" in name.lower() and "speaker" in name.lower()
-                is_directsound = "directsound" in api_name.lower()
-                is_primary_sound_driver = "primary sound driver" in name.lower()
-                
-                if is_primary_sound_driver:
-                    # Explicitly skip Primary Sound Driver
+                low = name.lower()
+                if "primary sound driver" in low or "microsoft sound mapper" in low:
                     continue
-
-                candidates.append((i, name, api_name, int(info.get("defaultSampleRate", 24000)), int(info.get("maxOutputChannels", 2)), is_realtek, is_directsound))
+                is_virtual = any(k in low for k in ("virtual", "voicemeeter", "cable"))
+                is_realtek = "realtek" in low and "speaker" in low
+                is_directsound = "directsound" in api_name.lower()
+                candidates.append((i, name, api_name, int(info.get("defaultSampleRate", 44100)), int(info.get("maxOutputChannels", 2)), is_realtek, is_directsound, is_virtual))
             except Exception:
                 continue
 
-        # Production is pinned to the physically verified WASAPI path.
-        for c in candidates:
-            if c[5] and "wasapi" in c[2].lower():
-                return c[0], c[1], c[2], c[3], c[4]
+        # 1. Explicit owner override
+        if pref_sub:
+            for c in candidates:
+                if pref_sub in c[1].lower() and c[6]:
+                    return c[0], c[1], c[2], c[3], c[4]
+            for c in candidates:
+                if pref_sub in c[1].lower():
+                    return c[0], c[1], c[2], c[3], c[4]
 
-        raise RuntimeError(
-            "[AUDIO_OUTPUT] Required Windows WASAPI device 'Speaker (Realtek(R) Audio)' was not found. "
-            "DirectSound fallback is disabled."
-        )
+        # 2. Active Windows default output device (e.g., Bluetooth headphones when plugged in!)
+        try:
+            def_info = self._pa.get_default_output_device_info()
+            def_name = str(def_info.get("name") or "").strip().lower() if isinstance(def_info, dict) else ""
+            if def_name and not any(k in def_name for k in ("virtual", "voicemeeter", "cable")):
+                # Match same physical device preferring DirectSound > MME > WASAPI for sample-rate reliability
+                matching = [c for c in candidates if def_name[:18] in c[1].lower() and not c[7]]
+                if matching:
+                    matching.sort(key=lambda c: (0 if c[6] else (1 if "mme" in c[2].lower() else 2)))
+                    m = matching[0]
+                    return m[0], m[1], m[2], m[3], m[4]
+                def_api = self._pa.get_host_api_info_by_index(def_info.get("hostApi", 0)).get("name", "Default")
+                return int(def_info["index"]), str(def_info["name"]), def_api, int(def_info.get("defaultSampleRate", 44100)), int(def_info.get("maxOutputChannels", 2))
+        except Exception:
+            pass
+
+        # 3. Physical Realtek speaker fallback (DirectSound > WASAPI > MME)
+        realtek_cands = [c for c in candidates if c[5]]
+        if realtek_cands:
+            realtek_cands.sort(key=lambda c: (0 if c[6] else (1 if "wasapi" in c[2].lower() else 2)))
+            r = realtek_cands[0]
+            return r[0], r[1], r[2], r[3], r[4]
+
+        # 4. Any non-virtual physical output device (NEVER silently route private voice to virtual cables!)
+        non_virt = [c for c in candidates if not c[7]]
+        if non_virt:
+            n = non_virt[0]
+            return n[0], n[1], n[2], n[3], n[4]
+        raise RuntimeError("[AUDIO_OUTPUT] No usable physical Windows audio output device found (virtual cables excluded).")
 
     def get_device_status(self) -> AudioDeviceStatus:
         if self._device_info is None:
@@ -251,14 +282,10 @@ class AudioOutput:
         original_pcm = pcm
         input_sample_rate = sample_rate
         try:
-            pcm, sample_rate = _resample_to_production_rate(pcm, sample_rate, channels, correlation)
-        except Exception:
-            return False
-        if "wasapi" not in self._device_info.host_api.lower():
-            logger.error(
-                f"[AUDIO][ERROR]\nExpected host API=Windows WASAPI\n"
-                f"Actual host API={self._device_info.host_api}"
-            )
+            target_sr = int(getattr(self._device_info, "sample_rate", 44100) or 44100)
+            pcm, sample_rate = _resample_to_production_rate(pcm, sample_rate, channels, correlation, target_rate=target_sr)
+        except Exception as exc:
+            self._last_playback_result = {"request_id": request_id, "status": "FAILED", "error": f"resample:{exc}"}
             return False
 
         # Prepare audio buffer
@@ -274,6 +301,9 @@ class AudioOutput:
             if int16_pcm.ndim == 1:
                 # Convert mono to stereo
                 int16_pcm = np.column_stack((int16_pcm, int16_pcm))
+            elif int16_pcm.ndim == 2 and int16_pcm.shape[1] == 1:
+                # Handle (N, 1) mono arrays from resample_poly cleanly as stereo!
+                int16_pcm = np.repeat(int16_pcm, 2, axis=1)
             channels = int16_pcm.shape[1] if int16_pcm.ndim > 1 else 1
             audio_bytes = int16_pcm.tobytes()
             total_frames = len(int16_pcm)
@@ -305,7 +335,7 @@ class AudioOutput:
             f"SAMPLE_RATE={sample_rate}\nCHANNELS={channels}\nFRAMES={total_frames}\nBYTES={len(audio_bytes)}\n"
             f"DTYPE=int16\nMIN={int(pcm_values.min()) if pcm_values.size else 0}\n"
             f"MAX={int(pcm_values.max()) if pcm_values.size else 0}\n"
-            f"RMS={float(np.sqrt(np.mean(np.square(pcm_values)))) if pcm_values.size else 0.0}\n"
+            f"RMS={float(np.sqrt(np.mean(np.square(pcm_values.astype(np.float64))))) if pcm_values.size else 0.0}\n"
             f"PEAK={int(np.max(np.abs(pcm_values))) if pcm_values.size else 0}\n"
             f"NONZERO_RATIO={float(np.count_nonzero(pcm_values) / pcm_values.size) if pcm_values.size else 0.0}"
         )
@@ -465,6 +495,18 @@ class AudioOutput:
                 logger.debug(f"[AUDIO][{correlation}][OUTPUT] STREAM_STOP STREAM_CLOSE {_stream_state(stream)}")
 
             elapsed = time.monotonic() - playback_begin
+            term_status = "INTERRUPTED" if interrupted else "COMPLETED"
+            self._last_playback_result = {
+                "request_id": request_id,
+                "status": term_status,
+                "device_name": self._device_info.name,
+                "host_api": self._device_info.host_api,
+                "sample_rate": sample_rate,
+                "channels": channels,
+                "frames": total_frames,
+                "expected_sec": round(duration_sec, 3),
+                "elapsed_sec": round(elapsed, 3),
+            }
             logger.debug(
                 f"[AUDIO_OUTPUT][{request_id}][AUDIO_OUTPUT_COMPLETED] "
                 f"interrupted={interrupted} elapsed_sec={elapsed:.3f} expected_sec={duration_sec:.3f}"

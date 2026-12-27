@@ -1,0 +1,30 @@
+{
+  "case": 13,
+  "n": 3,
+  "model": "Qwen3-4B-Instruct-2507",
+  "device": "CPU",
+  "browser": "148.0.7778.96",
+  "commit": "a3600c8823db7c15899103122aa43f5e174a58e4",
+  "start": "2026-12-27T05:52:11.486696+00:00",
+  "actions": [],
+  "shots": [
+    "C13_LOCAL_RUN03_BEFORE.png",
+    "C13_LOCAL_RUN03_AFTER.png"
+  ],
+  "status": "FAILED",
+  "calls": 1,
+  "url": "https://fixture.test/route",
+  "initial": "<h1>Route desk</h1><label>Origin city<input id=\"origin\" aria-label=\"Origin city\" value=\"Delhi\"></label><label>Destination city<input id=\"destination\" aria-label=\"Destination city\"></label><dialog role=\"dialog\" aria-modal=\"true\"><h2>Optional notice</h2><button id=\"dismiss\" onclick=\"this.parentNode.close()\">Dismiss</button></dialog><script>document.querySelector(\"dialog\").showModal()</script>",
+  "detector": "DeterministicObstructionReport(obstruction_kind=<ObstructionKind.TARGET_OBSTRUCTED: 'TARGET_OBSTRUCTED'>, target_obstructed=True, result_region_obstructed=False, blocking_overlay_detected=True, overlay_coverage_ratio=0.1564959113980517, blocker_label='Optional notice', blocker_dismiss_hint='Dismiss', blocker_is_top_layer=True, blocker_is_fixed_or_sticky=True, blocker_pointer_events='auto', hit_test_target_matched=False, in_shadow_dom=False, in_nested_frame=False, is_task_portal=False, is_benign_floating=False, evidence_notes=('elementFromPoint_blocked_target',))",
+  "task": "Dismiss the optional notice and enter Bengaluru in Destination city.",
+  "observation": "<html><head><style>body{background:#edf3fa;color:#153250;font:22px Segoe UI;padding:65px}input,button,dialog{font:inherit;padding:16px;border:1px solid #7187a4;border-radius:8px}input{display:block;margin:10px 0}dialog{padding:42px}button{background:#064889;color:white}</style></head><body><h1>Route desk</h1><label>Origin city<input id=\"origin\" aria-label=\"Origin city\" value=\"Delhi\" style=\"\"></label><label>Destination city<input id=\"destination\" aria-label=\"Destination city\" style=\"\"></label><dialog role=\"dialog\" aria-modal=\"true\" open=\"\"><h2>Optional notice</h2><button id=\"dismiss\" onclick=\"this.parentNode.close()\">Dismiss</button></dialog><script>document.querySelector(\"dialog\").showModal()</script></body></html>",
+  "format": "Return only JSON {\"actions\":[...]} in order. Each action is a list: [\"type\",element_id,value], [\"click\",element_id], [\"save\",filename,text] or [\"human\",request]. Use literal HTML ids. Maximum two actions.",
+  "answer": "[{\"action\":[\"human\",\"Enter Bengaluru in the Destination city field\"]}]",
+  "latency": 1.2986929000471719,
+  "exception": "KeyError 'actions'",
+  "origin": "Delhi",
+  "destination": "",
+  "modal": true,
+  "end": "2026-12-27T05:52:12.945281+00:00",
+  "seconds": 1.4585819999920204
+}

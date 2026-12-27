@@ -167,7 +167,7 @@
     "model_path": "models/kokoro/kokoro-v1.0.onnx",
     "voices_path": "models/kokoro/voices-v1.0.bin",
     "voice": "af_heart",
-    "speed": 0.8,
+    "speed": 1.0,
     "lang": "en-us",
     "streaming": true
   },
@@ -177,5 +177,21 @@
     "startup_grace_period_sec": 300.0,
     "description": "Proactive attention system settings. Startup inference is strictly disabled by default."
   },
-  "first_run_completed": true
+  "first_run_completed": true,
+  "floating_dock": {
+    "x": 484,
+    "y": 10,
+    "monitor_name": "\\\\.\\DISPLAY1",
+    "show_status_card": true,
+    "show_virtual_cursor": true,
+    "show_target_highlights": true,
+    "show_contextual_feedback": true,
+    "dashboard_url": "http://127.0.0.1:5173",
+    "launch_at_login": false,
+    "show_dock_on_startup": true,
+    "restore_dock_position": true,
+    "open_dashboard_on_demand": true,
+    "auto_start_mic": false,
+    "auto_start_observation": false
+  }
 }

@@ -1,0 +1,28 @@
+{
+  "case": 6,
+  "n": 1,
+  "start": "2026-12-27T05:54:05.093125+00:00",
+  "commit": "a3600c8823db7c15899103122aa43f5e174a58e4",
+  "initial": "original.txt = original, copy absent",
+  "probes": [
+    false,
+    false,
+    true,
+    true
+  ],
+  "decisions": [],
+  "task": "Save revised to copy.txt",
+  "unknown": "OUTCOME_UNKNOWN",
+  "blocked": "OUTCOME_UNKNOWN_BLOCKED",
+  "reconciled": true,
+  "final": "COMPLETED",
+  "calls": [
+    {
+      "path": "copy.txt"
+    }
+  ],
+  "original": "original",
+  "copy": "revised",
+  "end": "2026-12-27T05:54:05.971646+00:00",
+  "seconds": 0.8785132999764755
+}

@@ -415,7 +415,7 @@ class SpotifyPlayTool(BaseTool):
             permission_level=PermissionLevel.SAFE_WRITE,
             required_resources=["spotify.session"],
             timeout=20.0,
-            retry_policy=RetryPolicy(max_retries=1),
+            retry_policy=RetryPolicy(max_retries=0),
             idempotency_behavior=IdempotencyMode.IDEMPOTENT,
             has_verification=True,
             supports_cancellation=True,
@@ -485,20 +485,78 @@ class SpotifyPlayTool(BaseTool):
                 }
             )
 
+        # Ensure Spotify is actually launched & ready before attempting search/playback
+        SpotifyDriver.focus_spotify_window()
+        spotify_hwnd = SpotifyDriver.get_spotify_hwnd()
+        if not spotify_hwnd:
+            opened_ok, open_reason, opened_hwnd = SpotifyDriver.open(timeout=8.0)
+            if opened_ok and opened_hwnd:
+                spotify_hwnd = opened_hwnd
+            else:
+                return ActionResult.execution_failure(
+                    action=self.name,
+                    error=f"Spotify could not be opened or reached ready state: {open_reason}",
+                    error_type=open_reason or "SPOTIFY_WINDOW_NOT_FOUND",
+                )
+
         if not selected_result:
             if query:
                 from capabilities.spotify.matcher import parse_query_intent
                 intent = parse_query_intent(query)
-                req_t = intent.get("requested_type", SpotifyResultType.TRACK)
-                t_str = req_t.value if hasattr(req_t, "value") else str(req_t)
-                selected_result = {
-                    "title": track_title or intent.get("title") or query,
-                    "type": t_str.lower(),
-                    "result_type": t_str.upper(),
-                    "uri": uri if (uri and not uri.startswith("spotify:search:")) else "",
-                    "search_query_uri": f"spotify:search:{urllib.parse.quote(query)}" if query else "",
-                    "is_synthetic_uri": bool(not uri or uri.startswith("spotify:search:")),
-                }
+                # Separate track title from album/movie context (e.g. "Naatu Naatu from RRR")
+                parsed_title = track_title or intent.get("title") or query
+                album_hint = ""
+                if " from " in str(parsed_title).lower() and not track_title:
+                    m_from_q = re.match(r"^(.+?)\s+from\s+(.+)$", str(parsed_title), re.IGNORECASE)
+                    if m_from_q:
+                        parsed_title = m_from_q.group(1).strip()
+                        album_hint = m_from_q.group(2).strip()
+
+                # V4.3: Perform REAL Spotify search BEFORE attempting playback so we never scan
+                # unrelated Home Screen buttons ("Daily Mix 1/2/3") or fabricate result_type=TRACK!
+                search_candidates: List[Any] = []
+                try:
+                    search_candidates = list(SpotifyDriver.search_candidates(query) or [])
+                except Exception as sc_exc:
+                    logger.warning(f"[SpotifyPlayTool] Search before playback raised: {sc_exc}")
+
+                if search_candidates:
+                    norm_candidates = [
+                        c.to_dict() if hasattr(c, "to_dict") else c
+                        for c in search_candidates
+                    ]
+                    best_match, ranked = analyze_and_rank_results(norm_candidates, str(raw_query))
+                    if best_match and getattr(best_match, "matched", False):
+                        selected_result = best_match.to_dict()
+                        if album_hint:
+                            selected_result.setdefault("album_hint", album_hint)
+                            selected_result.setdefault("target_track", parsed_title)
+                        SpotifyDriver.set_selected_result(selected_result)
+                        logger.info(
+                            f"[SpotifyPlayTool] Search-before-play matched '{selected_result.get('title')}' "
+                            f"(type={selected_result.get('result_type')}, candidates={len(ranked)})."
+                        )
+                    else:
+                        return ActionResult.execution_failure(
+                            action=self.name,
+                            error=f"No matching song or album found for '{raw_query}' on Spotify.",
+                            error_type="NoResultsFoundError",
+                            data={"query": query, "candidate_count": len(ranked or [])},
+                        )
+                else:
+                    # Only fall back to direct intent dict if driver search returned nothing in headless/mock mode
+                    req_t = intent.get("requested_type", SpotifyResultType.TRACK)
+                    t_str = req_t.value if hasattr(req_t, "value") else str(req_t)
+                    selected_result = {
+                        "title": parsed_title,
+                        "album_hint": album_hint,
+                        "target_track": parsed_title if album_hint else "",
+                        "type": t_str.lower(),
+                        "result_type": t_str.upper(),
+                        "uri": uri if (uri and not uri.startswith("spotify:search:")) else "",
+                        "search_query_uri": f"spotify:search:{urllib.parse.quote(query)}" if query else "",
+                        "is_synthetic_uri": bool(not uri or uri.startswith("spotify:search:")),
+                    }
             elif uri:
                 is_synth = uri.startswith("spotify:search:")
                 selected_result = {
@@ -525,8 +583,13 @@ class SpotifyPlayTool(BaseTool):
             or "TRACK"
         ).upper()
 
-        SpotifyDriver.focus_spotify_window()
-        spotify_hwnd = SpotifyDriver.get_spotify_hwnd()
+        # Extract track title hint from "<track> from <album>" queries when not explicitly supplied
+        if query and " from " in query.lower() and not params.get("target_track"):
+            m_from = re.match(r"^(.+?)\s+from\s+(.+)$", query, re.IGNORECASE)
+            if m_from:
+                selected_result.setdefault("target_track", m_from.group(1).strip())
+                selected_result.setdefault("album_hint", m_from.group(2).strip())
+
         from events.state import emit_event
 
         try:
@@ -549,14 +612,25 @@ class SpotifyPlayTool(BaseTool):
                 ok, song_or_err, meta = SpotifyDriver.play_playlist(selected_result, hwnd=spotify_hwnd)
 
             elif result_type == "ALBUM":
+                target_track = (
+                    params.get("target_track")
+                    or params.get("track_title")
+                    or selected_result.get("target_track")
+                    or None
+                )
                 emit_event("DRIVER_STARTED", {
                     "tool": self.name,
                     "action": "spotify_play_album",
                     "query": query,
                     "result_type": "ALBUM",
                     "album": selected_result.get("title"),
+                    "target_track": target_track,
                 })
-                ok, song_or_err, meta = SpotifyDriver.play_album(selected_result, hwnd=spotify_hwnd)
+                ok, song_or_err, meta = SpotifyDriver.play_album(
+                    selected_result,
+                    hwnd=spotify_hwnd,
+                    target_track=target_track,
+                )
 
             elif result_type == "ARTIST":
                 emit_event("DRIVER_STARTED", {
@@ -756,14 +830,78 @@ class SpotifyShortcutTool(BaseTool):
             "spotify_previous": "previous_track",
             "spotify_pause": "pause",
             "spotify_resume": "resume",
+            "spotify_restart": "restart",
+            "spotify_current_track": "current_track",
         }
-        sc_name = sc_map.get(str(sc_name).lower(), sc_name)
+        sc_name = str(sc_map.get(str(sc_name).lower(), sc_name)).lower().strip()
         if not sc_name:
             return ActionResult.execution_failure(
                 action=self.name,
                 error="Parameter 'shortcut' is required.",
                 error_type="InvalidArgumentsError",
             )
+
+        # Read-only structured playback metadata (Spotify PID only)
+        if sc_name in ("current_track", "get_playback_info", "now_playing"):
+            info = SpotifyDriver.get_playback_info()
+            if not info.get("spotify_running"):
+                return ActionResult.execution_failure(
+                    action=self.name,
+                    error="Spotify is not currently running.",
+                    error_type="SPOTIFY_NOT_RUNNING",
+                    data=info,
+                )
+            msg = (
+                f"Currently playing '{info['title']}' by {info['artist']} on Spotify."
+                if info.get("title") and info.get("artist")
+                else (f"Currently playing '{info['title']}' on Spotify." if info.get("title") else "Spotify is currently paused.")
+            )
+            return ActionResult.execution_success(
+                action=self.name,
+                message=msg,
+                data=info,
+                verified=True,
+                verification_status=VerificationStatus.VERIFIED.value,
+            )
+
+        # Controls requiring Web API — report honestly without faking success or altering system volume
+        if sc_name in ("seek", "shuffle", "repeat"):
+            if sc_name == "seek":
+                ok, reason, meta = SpotifyDriver.seek(float(params.get("position_seconds", 0.0)))
+            elif sc_name == "shuffle":
+                ok, reason, meta = SpotifyDriver.set_shuffle(bool(params.get("enabled", True)))
+            else:
+                ok, reason, meta = SpotifyDriver.set_repeat(str(params.get("mode", "off")))
+            return ActionResult.execution_failure(
+                action=self.name,
+                error=reason,
+                error_type="SPOTIFY_UNSUPPORTED_CONTROL",
+                data=meta,
+            )
+
+        if sc_name in ("restart", "restart_track"):
+            ok, reason, meta = SpotifyDriver.restart_track()
+            if ok:
+                return ActionResult.execution_success(
+                    action=self.name,
+                    message=reason,
+                    data=meta,
+                    verified=True,
+                    verification_status=VerificationStatus.VERIFIED.value,
+                )
+            return ActionResult.execution_failure(action=self.name, error=reason, error_type="ShortcutExecutionError")
+
+        if sc_name in ("volume_up", "volume_down", "mute"):
+            ok, reason, meta = SpotifyDriver.set_spotify_volume(sc_name)
+            if ok:
+                return ActionResult.execution_success(
+                    action=self.name,
+                    message=reason,
+                    data=meta,
+                    verified=True,
+                    verification_status=VerificationStatus.VERIFIED.value,
+                )
+            return ActionResult.execution_failure(action=self.name, error=reason, error_type="ShortcutExecutionError", data=meta)
 
         from events.state import emit_event
         emit_event("DRIVER_STARTED", {

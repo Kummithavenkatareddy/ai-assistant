@@ -116,7 +116,151 @@ class PendingInteractionResolver:
                     # Check for affirmative or negative confirmation response
                     outcome = conf_mgr.is_confirmation_phrase(clean_text)
                     if outcome == "CONFIRMED":
-                        # Consume confirmation immediately
+                        # Phase V3-A.1 / V3-B Voice Approval Reliability:
+                        # 1. Reject TTS echo or untrusted non-user sources (webpage/tool/assistant text!)
+                        md = dict(metadata or {})
+                        src_up = str(md.get("source") or "").upper().strip()
+                        if md.get("is_tts_echo") is True or src_up in ("TTS", "TTS_ECHO"):
+                            logger.warning("[PendingInteractionResolver] Blocked TTS echo from approving pending request.")
+                            return InteractionDecision(
+                                interaction_type=InteractionType.CLARIFICATION,
+                                confidence=0.0,
+                                normalized_text=clean_text,
+                                original_text=text,
+                                reason="tts_echo_cannot_approve",
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                active_task_id=active_task_id or goal_id,
+                                metadata={"left_pending": True, **md},
+                            )
+                        if src_up in ("TOOL", "TOOL_OUTPUT", "WEB", "WEB_CONTENT", "DOCUMENT", "ASSISTANT", "UNTRUSTED", "SYSTEM"):
+                            logger.warning(f"[PendingInteractionResolver] Blocked untrusted confirmation source={src_up!r}.")
+                            return InteractionDecision(
+                                interaction_type=InteractionType.CLARIFICATION,
+                                confidence=0.0,
+                                normalized_text=clean_text,
+                                original_text=text,
+                                reason="untrusted_source_cannot_approve",
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                active_task_id=active_task_id or goal_id,
+                                metadata={"left_pending": True, "blocked_source": src_up, **md},
+                            )
+
+                        # 2. Reject missing OR low STT confidence on VOICE approvals (fail closed!)
+                        stt_conf = md.get("stt_confidence")
+                        if src_up == "VOICE" and stt_conf is None:
+                            logger.warning("[PendingInteractionResolver] Missing STT confidence on VOICE confirmation; leaving pending.")
+                            return InteractionDecision(
+                                interaction_type=InteractionType.CLARIFICATION,
+                                confidence=0.0,
+                                normalized_text=clean_text,
+                                original_text=text,
+                                reason="missing_stt_confidence_voice_approval_left_pending",
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                active_task_id=active_task_id or goal_id,
+                                metadata={"left_pending": True, "confirmation_id": conf_id, **md},
+                            )
+                        if stt_conf is not None:
+                            try:
+                                if float(stt_conf) < 0.70:
+                                    logger.warning(
+                                        f"[PendingInteractionResolver] Low STT confidence ({stt_conf}) on confirmation; leaving pending."
+                                    )
+                                    return InteractionDecision(
+                                        interaction_type=InteractionType.CLARIFICATION,
+                                        confidence=0.40,
+                                        normalized_text=clean_text,
+                                        original_text=text,
+                                        reason="low_confidence_voice_approval_left_pending",
+                                        session_id=session_id,
+                                        turn_id=turn_id,
+                                        active_task_id=active_task_id or goal_id,
+                                        metadata={"left_pending": True, "confirmation_id": conf_id, **md},
+                                    )
+                            except (TypeError, ValueError):
+                                return InteractionDecision(
+                                    interaction_type=InteractionType.CLARIFICATION,
+                                    confidence=0.0,
+                                    normalized_text=clean_text,
+                                    original_text=text,
+                                    reason="invalid_stt_confidence_voice_approval_left_pending",
+                                    session_id=session_id,
+                                    turn_id=turn_id,
+                                    active_task_id=active_task_id or goal_id,
+                                    metadata={"left_pending": True, "confirmation_id": conf_id, **md},
+                                )
+
+                        # 2b. Reject stale confirmation revision mismatch
+                        exp_rev = md.get("expected_revision")
+                        cur_rev = int(getattr(pending_conf, "revision", 1) or 1)
+                        if exp_rev is not None and int(exp_rev) != cur_rev:
+                            return InteractionDecision(
+                                interaction_type=InteractionType.CLARIFICATION,
+                                confidence=0.0,
+                                normalized_text=clean_text,
+                                original_text=text,
+                                reason="stale_approval_revision",
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                active_task_id=active_task_id or goal_id,
+                                metadata={"left_pending": True, "expected_revision": exp_rev, "current_revision": cur_rev, **md},
+                            )
+
+                        # 3. Refuse ambiguous confirmation when MULTIPLE requests are pending across stores!
+                        total_pending = 1
+                        try:
+                            from security.approval_manager import get_approval_manager
+                            am_pend = list(get_approval_manager().list_pending_approvals(session_id=session_id) or [])
+                            other_am = [
+                                a for a in am_pend
+                                if str(a.get("confirmation_id") or "") != str(conf_id)
+                                and str(a.get("approval_id") or "") != str(getattr(pending_conf, "approval_id", "") or "")
+                            ]
+                            total_pending += len(other_am)
+                        except Exception:
+                            pass
+                        try:
+                            pm_inst = self._pending_mgr
+                            if pm_inst is None:
+                                from interaction.pending.pending_interaction import get_pending_interaction_manager
+                                pm_inst = get_pending_interaction_manager()
+                            active_pis = [
+                                p for p in (pm_inst.get_all_active(session_id=session_id) if hasattr(pm_inst, "get_all_active") else [])
+                                if not getattr(p, "resolved", False)
+                                and str(getattr(p, "goal_id", "") or "") != str(goal_id)
+                            ]
+                            total_pending += len(active_pis)
+                        except Exception:
+                            pass
+
+                        if total_pending > 1:
+                            logger.info(
+                                f"[PendingInteractionResolver] Ambiguous voice confirmation ('{clean_text}') with "
+                                f"{total_pending} pending requests; leaving all pending."
+                            )
+                            return InteractionDecision(
+                                interaction_type=InteractionType.CLARIFICATION,
+                                confidence=0.50,
+                                normalized_text=clean_text,
+                                original_text=text,
+                                reason="ambiguous_multiple_pending_requests",
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                active_task_id=active_task_id or goal_id,
+                                metadata={
+                                    "left_pending": True,
+                                    "pending_count": total_pending,
+                                    "clarification_message": (
+                                        f"You have {total_pending} pending requests. "
+                                        "Please specify which one or approve it from the floating dock."
+                                    ),
+                                    **md,
+                                },
+                            )
+
+                        # Consume confirmation immediately (single unambiguous eligible request)
                         conf_mgr.resolve_with_answer(clean_text)
                         logger.info(
                             f"[PendingInteractionResolver] Confirmation id={conf_id} "

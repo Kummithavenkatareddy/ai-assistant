@@ -1,0 +1,20 @@
+{
+  "case": 11,
+  "n": 1,
+  "start": "2026-12-27T05:58:02.535316+00:00",
+  "commit": "a3600c8823db7c15899103122aa43f5e174a58e4",
+  "target": "Test Recipient",
+  "message": "Route ready 4821",
+  "approval": "CONFIRMED",
+  "reported": true,
+  "verification": "MESSAGE_SEND_VERIFIED",
+  "verified": true,
+  "stage": null,
+  "query": "Test Recipient",
+  "selected": false,
+  "header": "Test Recipient",
+  "typed": "Route ready 4821",
+  "activated": true,
+  "end": "2026-12-27T05:58:05.055067+00:00",
+  "seconds": 2.5198545000166632
+}

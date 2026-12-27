@@ -1,0 +1,13 @@
+id,scenario,kind,passed,detail
+1,no_pending_requests,unit+ui,True,"badge hidden, empty label shown"
+2,multiple_simultaneous_requests_across_tasks,unit+ui,True,3 cards across permission/action/handoff
+3,no_auto_expand_on_arrival,unit+ui,True,"panel stays collapsed, amber badge updates"
+4,no_approve_all_prohibited,unit+backend,True,stripped from contract & HTTP 400 on API
+5,no_optimistic_remove_on_failure,unit+ui,True,SESSION_ID_MISMATCH keeps card visible
+6,ambiguous_voice_approval_blocked,unit,True,2 pending requests -> leaves both pending
+7,low_confidence_stt_left_pending,unit,True,stt_confidence=0.45 left pending
+8,untrusted_web_source_blocked,unit,True,WEB_CONTENT rejected
+9,estop_blocks_approvals_and_resumes,backend+ui,True,EMERGENCY_STOP_LATCHED + red banner
+10,wda_excludefromcapture_expanded_panel,real_win32,True,affinity=0x11
+11,screenshots_captured_all_6,real_pyside6,True,6 PNGs saved
+12,physical_owner_safety_gate,physical_hardware,False,PHYSICAL_SAFETY_PENDING

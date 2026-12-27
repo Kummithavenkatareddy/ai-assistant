@@ -243,6 +243,17 @@ class CapabilityRegistry:
         logger.warning(f"[CapabilityRegistry] Application '{app_identifier}' is completely UNREGISTERED and unknown.")
         return (ApplicationRegistrationType.UNREGISTERED_APPLICATION, None, raw)
 
+    def list_capabilities(self) -> List[ApplicationCapability]:
+        """Returns unique registered ApplicationCapability records read-only."""
+        seen: set = set()
+        out: List[ApplicationCapability] = []
+        for cap in getattr(self, "_capabilities", {}).values():
+            key = getattr(cap, "app_name", None) or getattr(cap, "app_id", None) or id(cap)
+            if key not in seen:
+                seen.add(key)
+                out.append(cap)
+        return out
+
     def is_registered_app(self, app_identifier: str) -> bool:
         reg_type, cap, _ = self.resolve_application(app_identifier)
         return reg_type == ApplicationRegistrationType.REGISTERED_APPLICATION and cap is not None

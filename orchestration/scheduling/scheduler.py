@@ -1143,8 +1143,19 @@ class DeterministicScheduler(IScheduler):
                 # No durable ownership means no authority to dispatch a tool.
                 raise RuntimeError("Durable dispatch claim failed") from ce
 
-            # 3. Tool Calling Layer Invocation with Retries
-            max_retries = task.retry_policy.get("max_retries", 0)
+            # 3. Tool Calling Layer Invocation with Retries (honor tool-level max_retries=0 cap!)
+            max_retries = int(task.retry_policy.get("max_retries", 0) or 0)
+            try:
+                t_name = str(task.tool_name or "").strip()
+                tcl = getattr(self, "tool_calling_layer", None)
+                t_reg = getattr(self, "tool_registry", None) or (getattr(tcl, "registry", None) if tcl is not None else None) or (getattr(tcl, "tool_registry", None) if tcl is not None else None)
+                if t_name and t_reg is not None:
+                    t_obj = t_reg.get(t_name) if hasattr(t_reg, "get") else None
+                    t_rp = getattr(t_obj, "retry_policy", None) if t_obj is not None else None
+                    if t_rp is not None and hasattr(t_rp, "max_retries"):
+                        max_retries = min(max_retries, max(0, int(t_rp.max_retries)))
+            except Exception:
+                pass
             backoff_s = task.retry_policy.get("backoff_s", 0.5)
             attempt = 0
             final_res: Optional[ActionResult] = None

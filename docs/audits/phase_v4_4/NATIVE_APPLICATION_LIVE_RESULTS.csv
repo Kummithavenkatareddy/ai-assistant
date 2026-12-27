@@ -1,0 +1,30 @@
+gate,scenario,evidence_level,command_or_input,expected,actual,duration_ms,status,notes
+Gate1,mic_state_transitions,live_runtime,"OFF -> WAKE_STANDBY -> LISTENING -> MUTED","WAKE_STANDBY delivers frames; MUTED has streaming=False and 0 leak","OFF(False/False) -> WAKE_STANDBY(False/True, frames=1) -> ON(True/True) -> MUTED(False/False, leak=0)",N/A,PASS,Real AudioInputRuntime + AudioIngressGateway
+Gate1,wake_continuity_60s,live_model_transport,"750x1280 SAM1 @ 16kHz int16 w/ Kokoro Hey Sam @ 30s","0 drops, 960000 samples, Hey Sam confirmed once","750 frames, 960000/960000 samples, 0 drops, silence=0.0007-0.0008, Hey Sam score=0.963 confirmed=1",59930,PASS,Synthetic Kokoro wake phrase via real SAM1; live room mic pending owner
+Gate1,stt_project_status,live_model_transport,"What is the status of my AI Assistant project","Accurate transcript via Whisper NPU","What is the status of my AI assistant project?",1564.9,PASS,OpenVINO 2026.3.0 NPU cache HIT 11.83s RTF=0.56
+Gate1,stt_pause_spotify,live_model_transport,"Pause Spotify","Accurate transcript via Whisper NPU","Pause Spotify.",808.8,PASS,RTF=0.67
+Gate1,stt_play_telugu,live_model_transport,"Play Naatu Naatu from RRR","Recognizes track request","Play Naru Naru from RRR.",690.6,PARTIAL,Kokoro English voice anglicizes Naatu -> Naru; RTF=0.35
+Gate1,notify_completed_muted,live_model_egress,"TASK_COMPLETED while MUTED & typed","_is_active=False, gen invalidated -> still speaks","458752 bytes 24kHz float32 RMS=0.0745 chunks=1",N/A,PASS,Real Kokoro synthesis; physical speaker check pending owner
+Gate1,notify_failed_muted_dedup,live_model_egress,"TASK_FAILED twice while MUTED","Speaks once then suppresses duplicate","358400 bytes chunks=1; dup chunks=0",N/A,PASS,Verified dedup
+Gate2,discover_folder_typo,live_backend_api,"search for my ai assistant folder lcoation","files.discover_project COMPLETED (no Google search)","COMPLETED: Found project 'ai-assistant' at C:\Users\kvred\projects\ai-assistant",532.3,PASS,Verified via POST /api/commands + VerifierAgent
+Gate2,git_inspect_log,live_terminal_driver,"query_kind='log'","Matches independent git log -1 --oneline","ok=True branch=automation/browser commit_match=True",193.2,PASS,Down from >20s timeout
+Gate2,git_inspect_branch,live_terminal_driver,"query_kind='branch'","Matches independent git branch","ok=True branch=automation/browser",190.3,PASS,Read-only argv git runner
+Gate2,git_inspect_status,live_terminal_driver,"query_kind='status'","Matches repo status","ok=True branch=automation/browser",190.2,PASS,Read-only argv git runner
+Gate2,git_inspect_full,live_terminal_driver,"query_kind='full'","Full inspection w/ capped diff","ok=True branch=automation/browser commit_match=True",8550.1,PASS,diff --stat capped at 8s
+Gate2,l1_last_commit,live_routing,"What was my last commit?","ACTIONABLE_TASK -> terminal.git_inspect","ACTIONABLE_TASK -> [('terminal.git_inspect', {'query_kind': 'log'})]",N/A,PASS,Fixed broken regex in MainAgent
+Gate3,spotify_pause,live_routing,"pause spotify","ACTIONABLE_TASK -> spotify.shortcut(pause)","ACTIONABLE_TASK -> [('spotify.shortcut', {'shortcut': 'pause'})]",N/A,PASS,Not hijacked by WAITING_FOR_USER task
+Gate3,spotify_pause_it,live_routing,"pause it (w/ media ctx & WAITING_FOR_USER)","ACTIONABLE_TASK -> spotify.shortcut(pause)","ACTIONABLE_TASK -> [('spotify.shortcut', {'shortcut': 'pause'})]",N/A,PASS,Not hijacked
+Gate3,spotify_resume,live_routing,"resume spotify","ACTIONABLE_TASK -> spotify.shortcut(resume)","ACTIONABLE_TASK -> [('spotify.shortcut', {'shortcut': 'resume'})]",N/A,PASS,Spotify window confirmed running (spotify_running=true)
+Gate3,spotify_current_track,live_routing,"what is currently playing","ACTIONABLE_TASK -> spotify.shortcut(current_track)","ACTIONABLE_TASK -> [('spotify.shortcut', {'shortcut': 'current_track'})]",N/A,PASS,Also matches 'what song is currently playing on spotify'
+Gate3,spotify_unsupported_eq,live_routing,"set spotify equalizer to bass boost","Not forced to fake shortcut","l1_intent=None fast_plan=None",N/A,PASS,Honest unsupported handling
+Gate4,wa_unread_badge,live_helper,"1 unread message <REDACTED_CONTACT>","<REDACTED_CONTACT>","<REDACTED_CONTACT>",N/A,PASS,Also strips trailing '2 unread messages'
+Gate4,wa_rewrite_1,live_ovms,"i wont comming today","Grammatical English via local OVMS","I won’t be coming today.",1150.4,PASS,LOCAL_CONVERSATION Qwen3-VL-4B fallback=None
+Gate4,wa_rewrite_2,live_ovms,"i'll come late due to meetong","Grammatical English via local OVMS","I’ll come late due to a meeting.",334.6,PASS,fallback=None
+Gate4,wa_rewrite_3,live_ovms,"tommorow we will discus abt project","Grammatical English via local OVMS","Tomorrow we will discuss the project.",456.0,PASS,fallback=None
+Gate4,wa_rewrite_4,live_ovms,"hess late","Corrected message via local OVMS","Hess is late.",179.6,PARTIAL,Ambiguous typo (Hess vs He's); fallback=None
+Gate4,wa_rewrite_exact,live_ovms,"exact: hess late","Unchanged verbatim","hess late",N/A,PASS,mode=EXACT
+Gate4,wa_preserve_telugu,live_ovms,"నేను ఆలస్యంగా వస్తాను","Preserved Telugu script","నేను ఆలస్యంగా వస్తాను",N/A,PASS,mode=PRESERVE_SCRIPT
+Gate4,wa_rewrite_telugu_en,live_ovms,"repu meeting undi late avuthanu","Natural mixed Telugu-English","Repu meeting undi late avuthanu.",369.0,PASS,fallback=None
+Gate4,wa_fail_closed_auth,live_tool,"prepare_for_authorization(unknown contact)","Fail closed before send/approval","success=False status_code=UNKNOWN_CONTACT sent=False",0.0,PASS,Zero unsolicited third-party sends
+Gate5,dash_bootstrap_auth,live_backend_http,"POST /api/auth/bootstrap-issue + exchange","200/200","200/200; /api/tasks,/api/agents,/api/system/telemetry,/api/settings all 200",N/A,PASS,Served built frontend/dist on 127.0.0.1:5174
+Gate5,dash_ws_roles_live,live_backend_ws,"dashboard + dock dual WebSockets","has_active_audio_clients False/True + live events","dash_only=False with_dock=True events=88 reconnect_ok=True",N/A,PASS,Received live MAIN_AGENT/TASK_ADMITTED/EXECUTOR/CANONICAL_TASK_UPDATED

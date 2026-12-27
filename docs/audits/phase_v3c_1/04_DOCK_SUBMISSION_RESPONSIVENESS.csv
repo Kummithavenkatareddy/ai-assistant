@@ -1,0 +1,5 @@
+metric,before_v3c_ms,after_v3c1_ms,target_ms,passed,notes
+dock_text_panel_collapse,14840.0,17.29,100.0,True,"Immediate collapse on Enter/Send before MainAgent/PlannerAgent; draft preserved until early ACK"
+early_transport_ack_event,none,immediate_pre_pipeline,immediate,True,"COMMAND_RECEIVED emitted in server/ws.py before blocking asyncio.to_thread(pipeline.submit)"
+draft_recovery_on_failure,manual,automatic,automatic,True,"_on_command_failed restores _unsent_draft and prompts retry"
+send_pill_visual_clipping,clipped_sendir,clean_sending_ellipsis,no_clipping,True,"Fixed status_lbl.adjustSize()/setMinimumWidth(); visually verified in screenshots/02_dock_instant_sending_pill.png"

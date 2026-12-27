@@ -399,17 +399,26 @@ def validate_browser_screenshot_permission(
     except ImportError:
         pass
 
-    # If a live PerceptionService is supplied, verify its active consent is valid and unrevoked
+    # If a live PerceptionService is supplied, verify its active consent is valid and unrevoked (FAIL CLOSED!)
     if perception_service is not None:
         consent = getattr(perception_service, "active_consent", None)
         if consent is None and hasattr(perception_service, "get_status"):
             try:
                 st = perception_service.get_status()
-                if isinstance(st, dict) and st.get("consent_active") is False:
+                if not isinstance(st, dict):
                     return False, VisualGroundingStatus.PRIVACY_BLOCKED.value, "PERCEPTION_CONSENT_INACTIVE", True
+                # Real PerceptionService exposes `has_consent`; legacy mocks may expose `consent_active`.
+                if "has_consent" in st and not bool(st.get("has_consent")):
+                    return False, VisualGroundingStatus.PRIVACY_BLOCKED.value, "PERCEPTION_CONSENT_INACTIVE", True
+                if "consent_active" in st and not bool(st.get("consent_active")):
+                    return False, VisualGroundingStatus.PRIVACY_BLOCKED.value, "PERCEPTION_CONSENT_INACTIVE", True
+                if "has_consent" not in st and "consent_active" not in st:
+                    return False, VisualGroundingStatus.PRIVACY_BLOCKED.value, "PERCEPTION_CONSENT_MISSING", True
             except Exception:
                 return False, VisualGroundingStatus.PRIVACY_BLOCKED.value, "PERCEPTION_CONSENT_CHECK_FAILED", True
-        elif consent is not None and hasattr(consent, "is_valid"):
+        elif consent is None:
+            return False, VisualGroundingStatus.PRIVACY_BLOCKED.value, "PERCEPTION_CONSENT_INACTIVE", True
+        elif hasattr(consent, "is_valid"):
             ok_c, c_rsn = consent.is_valid()
             if not ok_c:
                 return False, VisualGroundingStatus.PRIVACY_BLOCKED.value, f"PERCEPTION_CONSENT_INVALID:{c_rsn}", True

@@ -1,0 +1,17 @@
+[SELECT_TESTS] Tier=T2 | Subsystems=['capabilities', 'orchestration'] | FoundationalEscalation=False
+[UNCERTAINTY] Modified modules have wide AST fan-in (171 test files); prioritizing subsystem/critical suite over exhaustive fan-in.
+[BACKEND TARGETS (12)]:
+  - tests/architecture/test_architecture_rules.py :: T2 impacted integration mapping (capabilities)
+  - tests/capabilities/test_capability_registry.py :: T0 essential runtime & contract smoke; T1 subsystem direct mapping (capabilities)
+  - tests/capabilities/test_phase9r_c8_capabilities.py :: T1 subsystem direct mapping (capabilities)
+  - tests/contracts/test_task_state_invariants.py :: T0 essential runtime & contract smoke
+  - tests/execution/test_phase9c_convergence_and_cancellation.py :: T2 impacted integration mapping (orchestration)
+  - tests/orchestration/test_phase9e_live_modification.py :: T2 impacted integration mapping (orchestration)
+  - tests/orchestration/test_phase9f_runtime_stabilization.py :: T2 impacted integration mapping (orchestration)
+  - tests/orchestration/test_phase9r_c4_planning_and_orchestration.py :: T1 subsystem direct mapping (orchestration)
+  - tests/orchestration/test_worker_projection.py :: T1 subsystem direct mapping (orchestration)
+  - tests/planning/test_planner_reliability.py :: T1 subsystem direct mapping (orchestration)
+  - tests/runtime/test_phase9r_c3_bootstrap.py :: T0 essential runtime & contract smoke
+  - tests/security/test_phase9e_security_and_terminal.py :: T2 impacted integration mapping (capabilities)
+[POLICY NOTE] Hardware/Live-App/Live-LLM/Benchmark tests (-m 'not hardware and not live_app and not live_llm and not benchmark') and subprocess crash torture tests remain T4 on-demand unless specifically selected.
+[HISTORICAL BASELINE] 1944 passed (scratch/pytest_9f_final.xml; T5 full regression requires explicit owner authorization)

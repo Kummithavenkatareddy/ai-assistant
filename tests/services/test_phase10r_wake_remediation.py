@@ -49,6 +49,7 @@ def test_10r_signal_integrity_end_to_end_and_silence_distinction():
     air.add_consumer("probe", lambda f32, r: received.append((f32.copy(), r)))
 
     sess = gw.start_session("sess_sig", client_id="desktop")
+    air.report_client_status(status="LISTENING", device_name="Test Mic", session_id="sess_sig")
     try:
         silence = np.zeros(1280, dtype=np.int16)
         ok_sil, err_sil = gw.process_binary_frame(_pack_sam1(silence, sequence=0, session_id="sess_sig"), session_id="sess_sig")

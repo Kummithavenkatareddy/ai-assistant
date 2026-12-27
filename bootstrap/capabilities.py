@@ -34,7 +34,7 @@ def create_default_tool_registry(*, wire_global_defaults: bool = True) -> ToolRe
         BrowserScrollTool,
     )
     from capabilities.utilities.weather import WeatherQueryTool
-    from capabilities.terminal.tools import TerminalExecuteTool
+    from capabilities.terminal.tools import TerminalExecuteTool, TerminalGitInspectTool
     from capabilities.filesystem.tools import (
         FileListTool,
         FileReadTool,
@@ -42,6 +42,7 @@ def create_default_tool_registry(*, wire_global_defaults: bool = True) -> ToolRe
         FileCreateTool,
         FileMoveTool,
         FileDeleteTool,
+        FileDiscoverProjectTool,
     )
     from capabilities.spotify.tools import (
         SpotifySearchTool,
@@ -86,6 +87,7 @@ def create_default_tool_registry(*, wire_global_defaults: bool = True) -> ToolRe
 
     # Terminal (isolated from generic desktop)
     registry.register(TerminalExecuteTool())
+    registry.register(TerminalGitInspectTool())
 
     # Filesystem
     registry.register(FileListTool())
@@ -94,6 +96,7 @@ def create_default_tool_registry(*, wire_global_defaults: bool = True) -> ToolRe
     registry.register(FileCreateTool())
     registry.register(FileMoveTool())
     registry.register(FileDeleteTool())
+    registry.register(FileDiscoverProjectTool())
 
     # Spotify
     registry.register(SpotifySearchTool())
@@ -165,15 +168,16 @@ def register_builtin_verifiers(verif_registry: Optional[object] = None) -> None:
     readonly_payload_verifier = ReadOnlyPayloadVerifier()
 
     for key in (
-        "file", "files", "filesystem", "file.create", "file.write", "file.delete", "file.move",
+        "file", "files", "filesystem", "files.list", "files.read", "files.discover_project",
+        "file.create", "file.write", "file.delete", "file.move",
         "file.read", "dir", "directory", "folder", "folder.create", "dir.create",
     ):
         reg.register_verifier(key, filesystem_verifier)
 
-    for key in ("spotify", "spotify.play", "spotify.open", "spotify.search", "spotify.pause"):
+    for key in ("spotify", "spotify.play", "spotify.open", "spotify.search", "spotify.pause", "spotify.shortcut", "spotify.select_result"):
         reg.register_verifier(key, spotify_verifier)
 
-    for key in ("whatsapp", "whatsapp.send_message", "whatsapp.search_contact", "whatsapp.open"):
+    for key in ("whatsapp", "whatsapp.send_message", "whatsapp.search_contact", "whatsapp.read_messages", "whatsapp.open"):
         reg.register_verifier(key, whatsapp_verifier)
 
     for key in (
@@ -195,7 +199,7 @@ def register_builtin_verifiers(verif_registry: Optional[object] = None) -> None:
     ):
         reg.register_verifier(key, browser_verifier)
 
-    for key in ("terminal", "terminal.execute"):
+    for key in ("terminal", "terminal.execute", "terminal.git_inspect"):
         reg.register_verifier(key, terminal_verifier)
 
     for key in (
@@ -246,12 +250,14 @@ _LAZY_TOOL_EXPORTS = {
     "BrowserScrollTool": "capabilities.browser.tools",
     "WeatherQueryTool": "capabilities.utilities.weather",
     "TerminalExecuteTool": "capabilities.terminal.tools",
+    "TerminalGitInspectTool": "capabilities.terminal.tools",
     "FileListTool": "capabilities.filesystem.tools",
     "FileReadTool": "capabilities.filesystem.tools",
     "FileWriteTool": "capabilities.filesystem.tools",
     "FileCreateTool": "capabilities.filesystem.tools",
     "FileMoveTool": "capabilities.filesystem.tools",
     "FileDeleteTool": "capabilities.filesystem.tools",
+    "FileDiscoverProjectTool": "capabilities.filesystem.tools",
     "SpotifySearchTool": "capabilities.spotify.tools",
     "SpotifySelectResultTool": "capabilities.spotify.tools",
     "SpotifyPlayTool": "capabilities.spotify.tools",

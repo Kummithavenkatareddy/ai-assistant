@@ -1,0 +1,6 @@
+task_id,trigger,scenario,actions,vis_events,terminal_state,verified_result,human_required,evidence
+task_v3c_01_travel,dock_text_simulated,multistep_travel_search_with_cookie_overlay,dismiss_cookie->fill_dest->click_search,1,COMPLETED,Results for Bengaluru (direct=false),False,live_playwright_headless_chromium
+task_v3c_02_audio_text,automated_transcript_not_physical_mic,automated_audio_initiated_search,transcript_input->fill_dest->click_search,1,COMPLETED,Results for Mysuru (direct=false),False,live_playwright_headless_chromium
+task_v3c_03_perm,dock_approval_sim,permission_gated_single_attempt_claim,pending(appr-bf77ba99f01c427e88553e0d6c9f5351)->approved->claim1->dup_blocked=True->write,1,COMPLETED,"file_verified=True,dup_blocked=True",True,real_sqlite_task_store_and_approval_mgr
+task_v3c_04_login,handoff_pause_resume,simulated_login_wall_and_clearance,detect_wall(True)->clear_overlay->manual_clear->verified_clear(True),1,COMPLETED,wall_cleared=True,True,live_playwright_headless_chromium
+task_v3c_05_filter,dock_text_simulated,dynamic_filter_live_dom_checked_verification,check_direct(True)->click_search->verify_results,1,COMPLETED,Results for Mysuru (direct=true),False,live_playwright_headless_chromium

@@ -1,0 +1,73 @@
+{
+  "ram_before_mb": 15222.6,
+  "ovms": {
+    "status": "started_owned",
+    "role": "unified",
+    "endpoint": "http://127.0.0.1:8101/v1",
+    "models": [
+      "Qwen3-VL-4B-Instruct"
+    ],
+    "model_verified": true,
+    "latency_sec": 7.65
+  },
+  "effective_config": {
+    "model_profile": "UNIFIED_MULTIMODAL",
+    "reasoning_endpoint": "http://127.0.0.1:8101/v1",
+    "reasoning_model": "Qwen3-VL-4B-Instruct",
+    "vision_provider": "local_1",
+    "cloud_inference_allowed": false
+  },
+  "reasoning_probe": {
+    "http_status": 200,
+    "model": "Qwen3-VL-4B-Instruct",
+    "latency_ms": 981.7,
+    "response_ok": true,
+    "endpoint": "http://127.0.0.1:8101/v1"
+  },
+  "vision_probe": {
+    "http_status": 200,
+    "model": "Qwen3-VL-4B-Instruct",
+    "latency_ms": 2118.7,
+    "response_ok": true,
+    "endpoint": "http://127.0.0.1:8101/v1"
+  },
+  "backend_launch": {
+    "status": "started_owned",
+    "pid": 32368,
+    "base_url": "http://127.0.0.1:8765",
+    "probe": {
+      "ready": true,
+      "phase": "ready",
+      "url": "http://127.0.0.1:8765/health",
+      "http_status": 200,
+      "system_state": "INITIALIZING",
+      "version": "2.0.0",
+      "uptime_seconds": 3.65
+    },
+    "ready_latency_sec": 8.11
+  },
+  "dock_state_probe": {
+    "http_status": 200,
+    "mic_status": "OFF",
+    "mic_capturing": false,
+    "state": "IDLE"
+  },
+  "dashboard_probe": {
+    "url": "http://127.0.0.1:63480",
+    "http_status": 200,
+    "served_ok": true
+  },
+  "command_probe": {
+    "http_status": 200,
+    "accepted": true,
+    "request_id_present": true
+  },
+  "ram_peak_free_mb": 8519.9,
+  "shutdown": {
+    "dashboard": "stopped_owned",
+    "backend": "stopped_owned",
+    "ovms": "stopped_owned_unified"
+  },
+  "ovms_after_shutdown_services": {},
+  "ram_after_shutdown_mb": 18433.9
+}

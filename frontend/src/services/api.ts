@@ -6,6 +6,19 @@ import { webSocketService } from "./websocketService";
 let BASE_URL = import.meta.env.VITE_BACKEND_URL || "http://127.0.0.1:8765";
 let sessionToken: string | null = null;
 let initPromise: Promise<void> | null = null;
+let authInvalidated: boolean = false;
+
+export function isAuthInvalidated(): boolean {
+  return authInvalidated;
+}
+
+export function clearInvalidSession(): void {
+  authInvalidated = true;
+  sessionToken = null;
+  try { window.sessionStorage.removeItem("sam_dash_token"); } catch {}
+  webSocketService.setSessionToken(null);
+  webSocketService.disconnect();
+}
 
 export async function ensureApiReady(): Promise<void> {
   if (sessionToken && BASE_URL) return;
@@ -28,6 +41,39 @@ export async function ensureApiReady(): Promise<void> {
         } catch (err) {
           console.warn("[API] Failed to initialize Tauri auth context:", err);
         }
+        return;
+      }
+      // Browser-hosted dashboard (Phase V3-C.1): exchange single-use #bootstrap=<code> fragment
+      try {
+        const hash = typeof window !== "undefined" ? window.location.hash || "" : "";
+        const m = hash.match(/bootstrap=([A-Za-z0-9_-]{8,128})/);
+        if (m) {
+          const code = m[1];
+          // Immediately clear fragment so it never lingers in browser history
+          window.history.replaceState(null, "", window.location.pathname + window.location.search);
+          const ex = await fetch(`${BASE_URL}/api/auth/bootstrap-exchange`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code }),
+          });
+          if (ex.ok) {
+            const data = await ex.json();
+            if (data?.token) {
+              sessionToken = String(data.token);
+              try { window.sessionStorage.setItem("sam_dash_token", sessionToken); } catch {}
+              webSocketService.setSessionToken(sessionToken);
+              return;
+            }
+          }
+        }
+        // Refresh resilience within same browser tab ONLY (never localStorage)
+        const cached = typeof window !== "undefined" ? window.sessionStorage.getItem("sam_dash_token") : null;
+        if (cached) {
+          sessionToken = cached;
+          webSocketService.setSessionToken(cached);
+        }
+      } catch (err) {
+        console.warn("[API] Browser bootstrap exchange failed:", err);
       }
     })();
   }
@@ -74,6 +120,11 @@ function getHeaders(extraHeaders?: HeadersInit): HeadersInit {
  */
 async function authenticatedFetch(input: string, init?: RequestInit): Promise<Response> {
   await ensureApiReady();
+  // Fail-closed: stop repeated unauthorized REST polling storm on invalid browser session.
+  if (!isTauri() && (authInvalidated || !sessionToken)) {
+    throw new Error("Unauthorized: dashboard session expired or missing; reopen Dashboard from SAM tray.");
+  }
+
   const headers = getHeaders(init?.headers);
 
   let res: Response;
@@ -93,12 +144,17 @@ async function authenticatedFetch(input: string, init?: RequestInit): Promise<Re
   }
 
   // Handle ephemeral token mismatch in Tauri desktop runtime
-  if (res.status === 401 && isTauri()) {
-    const token = await getNativeSessionToken();
-    if (token && token !== sessionToken) {
-      setApiSessionToken(token);
-      const retryHeaders = getHeaders(init?.headers);
-      return fetch(input, { ...init, headers: retryHeaders });
+  if (res.status === 401) {
+    if (isTauri()) {
+      const token = await getNativeSessionToken();
+      if (token && token !== sessionToken) {
+        setApiSessionToken(token);
+        const retryHeaders = getHeaders(init?.headers);
+        return fetch(input, { ...init, headers: retryHeaders });
+      }
+    } else {
+      // Browser dashboard: immediately stop polling storm until reopened with fresh #bootstrap=<code>
+      clearInvalidSession();
     }
   }
 

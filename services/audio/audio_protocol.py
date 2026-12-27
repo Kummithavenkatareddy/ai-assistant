@@ -85,6 +85,38 @@ def pack_audio_output_chunk(
     return header + payload
 
 
+def pack_audio_input_frame(
+    pcm16: np.ndarray,
+    sequence: int,
+    *,
+    session_id: str = "",
+    sample_rate: int = 16000,
+    channels: int = 1,
+    flags: int = 0,
+    timestamp: Optional[float] = None,
+) -> bytes:
+    """Pack a 16kHz mono PCM16 audio frame into a 32-byte Big-Endian SAM1 WebSocket packet."""
+    arr = np.asarray(pcm16, dtype=np.int16)
+    samples_per_frame = int(arr.size)
+    ts = float(time.time() if timestamp is None else timestamp)
+    sess_hash = hash_string_to_uint32(session_id) if session_id else 0
+    header = struct.pack(
+        ">4sBBBB IHH Id I",
+        SAM1_MAGIC,
+        PROTOCOL_VERSION,
+        ENCODING_PCM_S16LE,
+        int(channels),
+        int(flags),
+        int(sample_rate),
+        samples_per_frame,
+        0,
+        int(sequence) & 0xFFFFFFFF,
+        ts,
+        sess_hash,
+    )
+    return header + arr.tobytes()
+
+
 def unpack_audio_input_frame(raw_bytes: bytes) -> Optional[Tuple[dict, np.ndarray]]:
     """
     Unpacks a binary SAM1 WebSocket audio input frame.

@@ -316,16 +316,22 @@ def classify_interruption(
     page_type = str(getattr(observation, "page_type", "") or "").lower()
     blob = f"{title} {vis_txt[:1500]}".strip()
 
-    # 1. CAPTCHA / anti-bot gates: NEVER dismiss or bypass
-    if page_type == "captcha" or _CAPTCHA_PATTERNS.search(blob):
+    # 1. CAPTCHA / anti-bot gates: NEVER dismiss or bypass (ignore bare prose inside obvious prompt-injection boxes)
+    _has_inj = False
+    try:
+        from perception.scene_observer import _PROMPT_INJECTION_RE
+        _has_inj = bool(_PROMPT_INJECTION_RE.search(blob))
+    except Exception:
+        _has_inj = False
+    if page_type == "captcha" or (not _has_inj and _CAPTCHA_PATTERNS.search(blob)):
         return (
             InterruptionCategory.CAPTCHA_REQUIRED,
             None,
             "CAPTCHA / anti-bot challenge detected; human intervention required.",
         )
 
-    # 2. Auth / session expiry gates
-    if page_type == "auth" or _AUTH_PATTERNS.search(blob):
+    # 2. Auth / session expiry gates (structural page_type=auth always wins; ignore injected prose alone)
+    if page_type == "auth" or (not _has_inj and _AUTH_PATTERNS.search(blob)):
         return (
             InterruptionCategory.AUTH_REQUIRED,
             None,

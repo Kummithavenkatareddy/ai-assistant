@@ -1,0 +1,18 @@
+{
+  "elapsed_sec": 5.28,
+  "rss_start_mb": 77.1,
+  "rss_end_mb": 182.1,
+  "system_available_ram_mb": 15481.1,
+  "system_total_ram_mb": 32384.6,
+  "ovms_status": {
+    "system_total_ram_mb": 32384.6,
+    "system_available_ram_mb": 15445.2,
+    "services": {}
+  },
+  "capture_exclusion_passed": 6,
+  "capture_exclusion_total": 6,
+  "coordinate_passed": 3,
+  "coordinate_total": 3,
+  "tasks_passed": 5,
+  "tasks_total": 5
+}

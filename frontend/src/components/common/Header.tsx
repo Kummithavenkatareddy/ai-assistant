@@ -23,7 +23,7 @@ export const Header: React.FC<HeaderProps> = ({
   onEmergencyStop,
   onSafetyReset,
 }) => {
-  const tabs = ["SAM", "AGENTS", "TASKS", "SYSTEM", "FILES", "SETTINGS"];
+  const tabs = ["OVERVIEW", "AGENTS", "TASKS", "SYSTEM", "SETTINGS"];
 
   const getStateBadge = (state: SystemState) => {
     switch (state) {
@@ -133,7 +133,7 @@ export const Header: React.FC<HeaderProps> = ({
               SAM
             </span>
             <span className="text-[10px] px-1.5 py-0.5 rounded bg-graphite-800 text-sam-text-muted font-mono border border-graphite-700">
-              Desktop
+              Dashboard
             </span>
           </div>
         </div>
@@ -151,7 +151,7 @@ export const Header: React.FC<HeaderProps> = ({
       <nav className="flex items-center gap-1">
         {tabs.map((tab) => {
           const isActive = activeTab === tab;
-          const isPending = (tab === "TASKS" || tab === "SAM") && pendingApprovalsCount > 0;
+          const isPending = (tab === "TASKS" || tab === "OVERVIEW") && pendingApprovalsCount > 0;
 
           return (
             <button

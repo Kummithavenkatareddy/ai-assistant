@@ -252,6 +252,8 @@ class ObservationPrivacyPolicy:
         pclass, preason = self.classify_surface(post_surface)
         if pclass != PrivacyClassification.PUBLIC:
             return False, pclass, CaptureFailureReason.PRIVACY_BLOCKED, f"post_grab_{preason}"
+        if post_surface is not None and post_surface.is_minimized:
+            return False, PrivacyClassification.PUBLIC, CaptureFailureReason.MINIMIZED_WINDOW, "window_minimized_during_capture"
 
         scope = consent.allowed_scope
         if scope.kind == CaptureScopeKind.WINDOW and post_surface is not None:

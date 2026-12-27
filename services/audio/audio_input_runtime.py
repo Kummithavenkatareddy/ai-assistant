@@ -10,6 +10,7 @@ Invariants:
 
 from __future__ import annotations
 
+import os
 import time
 import math
 import threading
@@ -25,6 +26,16 @@ from services.audio.pyaudio_compat import pyaudio
 from events.state import emit_event
 
 
+def resolve_effective_audio_mode(explicit_mode: Optional[str] = None) -> str:
+    """Single authoritative resolver for audio ownership mode ('BACKEND_MIC' | 'CLIENT_INGRESS')."""
+    raw = str(explicit_mode or os.getenv("SAM_AUDIO_MODE") or "").strip().upper()
+    if raw in ("STANDALONE_HARDWARE", "BACKEND_MIC", "HARDWARE", "PYAUDIO"):
+        return "BACKEND_MIC"
+    if raw in ("CLIENT_INGRESS", "FRONTEND", "BROWSER", "WEB"):
+        return "CLIENT_INGRESS"
+    return "CLIENT_INGRESS"
+
+
 class AudioInputRuntime:
     """
     Master microphone hardware controller and continuous audio frame producer.
@@ -35,11 +46,11 @@ class AudioInputRuntime:
     CHUNK_MS = 80
     CHUNK_SAMPLES = int(SAMPLE_RATE * CHUNK_MS / 1000)  # 1280 samples at 16kHz
 
-    def __init__(self, sample_rate: int = 16000, chunk_ms: int = 80, mode: str = "CLIENT_INGRESS"):
+    def __init__(self, sample_rate: int = 16000, chunk_ms: int = 80, mode: Optional[str] = None):
         self.sample_rate = sample_rate
         self.chunk_ms = chunk_ms
         self.chunk_samples = int(sample_rate * chunk_ms / 1000)
-        self.mode = mode
+        self.mode = resolve_effective_audio_mode(mode)
 
         self._pa: Optional[pyaudio.PyAudio] = None
         self._stream = None
@@ -56,12 +67,17 @@ class AudioInputRuntime:
         self._native_channels = self.CHANNELS
         self._device_index: Optional[int] = None
         self._device_name: str = "Frontend Microphone (Client Ingress)"
-        self._listening_enabled: bool = True
-        self._client_mic_status: str = "READY"  # READY | LISTENING | MUTED | STOPPED | PERMISSION_REQUIRED | PERMISSION_DENIED | DEVICE_LOST | ERROR
+        # Privacy-safe default: NEVER record/listen until explicit authorization or SAM_AUTO_START_MIC=1
+        _auto_mic = os.getenv("SAM_AUTO_START_MIC", "0").strip().lower() in ("1", "true", "yes")
+        self._listening_enabled: bool = _auto_mic
+        self._client_mic_status: str = "IDLE"  # IDLE | READY | LISTENING | MUTED | STOPPED | PERMISSION_REQUIRED | PERMISSION_DENIED | DEVICE_LOST | ERROR
         self._client_mic_error: Optional[str] = None
         self._active_ingress_session_id: Optional[str] = None
         self._client_track_meta: Dict[str, Any] = {}
         self._last_signal_stats: Dict[str, Any] = {}
+        self._last_frame_at: float = 0.0
+        self._silent_frames_streak: int = 0
+        self._zero_signal_warning: bool = False
         self._last_output_log_mono: float = 0.0
 
     @staticmethod
@@ -113,7 +129,7 @@ class AudioInputRuntime:
                 self._listening_enabled = False
             elif norm_status == "MUTED":
                 self._listening_enabled = False
-            elif norm_status == "LISTENING":
+            elif norm_status in ("LISTENING", "WAKE_STANDBY"):
                 self._listening_enabled = True
                 if not self._running and self.mode == "CLIENT_INGRESS":
                     self._running = True
@@ -146,7 +162,7 @@ class AudioInputRuntime:
                 return {
                     "status": self._client_mic_status,
                     "listening": False,
-                    "streaming": bool(self._running),
+                    "streaming": False,
                     "mode": self.mode,
                     "device_name": self._device_name,
                     "error": self._client_mic_error,
@@ -154,11 +170,41 @@ class AudioInputRuntime:
                     "track_meta": dict(self._client_track_meta),
                     "signal": dict(self._last_signal_stats),
                 }
-            effective_status = "ON" if self.is_listening else ("MUTED" if self.is_streaming() else "OFF")
+            frames_arriving = bool(self._last_frame_at > 0.0 and (time.time() - self._last_frame_at) < 2.0)
+            client_connected = bool(
+                self._active_ingress_session_id
+                or self._client_mic_status in ("LISTENING", "WAKE_STANDBY", "MUTED")
+                or frames_arriving
+            )
+            if self.mode == "CLIENT_INGRESS" and not client_connected:
+                return {
+                    "status": "OFF" if self._client_mic_status in ("IDLE", "READY", "STOPPED") else self._client_mic_status,
+                    "listening": False,
+                    "streaming": False,
+                    "capture_active": False,
+                    "frames_arriving": False,
+                    "mode": self.mode,
+                    "device_name": self._device_name,
+                    "error": self._client_mic_error,
+                    "total_frames": self._total_frames,
+                    "track_meta": dict(self._client_track_meta),
+                    "signal": dict(self._last_signal_stats),
+                }
+            if self.mode == "CLIENT_INGRESS" and self._client_mic_status == "WAKE_STANDBY" and self._listening_enabled:
+                effective_status = "WAKE_STANDBY"
+            elif self.is_listening:
+                effective_status = "ON"
+            elif self._client_mic_status == "MUTED" or (self.is_streaming() and not self._listening_enabled):
+                effective_status = "MUTED"
+            else:
+                effective_status = "OFF"
             return {
                 "status": effective_status,
-                "listening": self.is_listening,
-                "streaming": self.is_streaming(),
+                "listening": bool(self.is_listening and effective_status != "WAKE_STANDBY"),
+                "streaming": bool(self._running and self._listening_enabled),
+                "capture_active": bool(self._running and (self._stream is not None or frames_arriving)),
+                "frames_arriving": frames_arriving,
+                "zero_signal_warning": bool(self._zero_signal_warning),
                 "mode": self.mode,
                 "device_name": self._device_name,
                 "error": self._client_mic_error,
@@ -232,7 +278,7 @@ class AudioInputRuntime:
                 emit_event("MIC_STATUS_CHANGED", {
                     "status": status_str,
                     "listening": self._listening_enabled,
-                    "streaming": self._running,
+                    "streaming": bool(self._running and self._listening_enabled),
                     "device_name": self._device_name,
                 })
                 if not self._listening_enabled:
@@ -262,6 +308,7 @@ class AudioInputRuntime:
             return
 
         self._total_frames += 1
+        self._last_frame_at = time.time()
 
         if not self._listening_enabled:
             return
@@ -301,32 +348,33 @@ class AudioInputRuntime:
         - BACKEND_MIC: acquires exclusive physical microphone lock and opens PyAudio stream.
         """
         with self._lock:
-            if mode:
-                self.mode = self._normalize_mode(mode)
+            target_mode = resolve_effective_audio_mode(mode or self.mode)
             if self._running:
-                return True
+                if target_mode == self.mode:
+                    return True
+                logger.info(f"[AUDIO] Switching running AudioInputRuntime mode {self.mode} -> {target_mode}")
+                self.stop()
+            self.mode = target_mode
+            if self.mode == "BACKEND_MIC" and "Client Ingress" in str(self._device_name):
+                self._device_name = "Backend Microphone (Pending Resolve)"
 
             # In CLIENT_INGRESS mode (unless _pa is explicitly injected by hardware unit tests),
             # the frontend owns physical microphone hardware exclusively.
+            # Privacy-safe startup: NEVER claim listening=True or streaming=True before a client
+            # actually connects and reports authorized LISTENING state.
             if self.mode == "CLIENT_INGRESS" and self._pa is None:
                 self._running = True
-                self._listening_enabled = self._client_mic_status not in (
-                    "PERMISSION_REQUIRED",
-                    "PERMISSION_DENIED",
-                    "STOPPED",
-                    "DEVICE_LOST",
-                    "DEVICE_UNAVAILABLE",
-                    "MUTED",
-                    "ERROR",
-                )
+                if self._client_mic_status not in ("LISTENING", "WAKE_STANDBY"):
+                    self._listening_enabled = False
                 self._device_name = "Frontend Microphone (Client Ingress)"
-                logger.info("[AUDIO] AudioInputRuntime started in exclusive CLIENT_INGRESS mode (no backend PyAudio stream).")
+                logger.info("[AUDIO] AudioInputRuntime started in exclusive CLIENT_INGRESS mode (awaiting authorized client stream; no backend PyAudio stream).")
                 try:
                     snap = self.get_status()
                     emit_event("MIC_STATUS_CHANGED", {
                         "status": snap["status"],
                         "listening": snap["listening"],
-                        "streaming": True,
+                        "streaming": snap["streaming"],
+                        "frames_arriving": snap.get("frames_arriving", False),
                         "device_name": self._device_name,
                         "mode": self.mode,
                     })
@@ -420,7 +468,7 @@ class AudioInputRuntime:
                 emit_event("MIC_STATUS_CHANGED", {
                     "status": "ON" if self._listening_enabled else "MUTED",
                     "listening": self._listening_enabled,
-                    "streaming": True,
+                    "streaming": bool(self._listening_enabled),
                     "device_name": self._device_name,
                 })
             except Exception:
@@ -429,9 +477,20 @@ class AudioInputRuntime:
             return True
 
     def _capture_loop(self) -> None:
-        """Continuous physical microphone capture and distribution loop."""
-        native_chunk_samples = int(self.chunk_samples * (self._native_rate / self.SAMPLE_RATE))
-        logger.debug("[AudioInputRuntime] Capture loop entered.")
+        """Continuous physical microphone capture paced accurately to real wall-clock sample duration.
+
+        Fixes DirectSound ring-buffer catch-up bursts (~381 chunks/sec -> exact ~12.5 unique 80ms frames/sec).
+        """
+        from math import gcd
+        from scipy.signal import resample_poly
+
+        frame_dur_sec = float(self.chunk_samples) / float(self.SAMPLE_RATE)
+        native_chunk_samples = max(256, int(round(self._native_rate * frame_dur_sec)))
+        g = gcd(self.SAMPLE_RATE, int(self._native_rate))
+        up, down = self.SAMPLE_RATE // g, int(self._native_rate) // g
+        fifo = np.empty(0, dtype=np.int16)
+        next_emit_mono = time.monotonic() + frame_dur_sec
+        logger.debug("[AudioInputRuntime] Capture loop entered (paced 80ms FIFO).")
 
         while self._running:
             try:
@@ -443,69 +502,103 @@ class AudioInputRuntime:
                 time.sleep(0.01)
                 continue
 
-            self._total_frames += 1
+            if not raw_chunk:
+                time.sleep(0.005)
+                continue
 
-            # Convert to 16kHz mono int16 array in memory
             raw_int16 = np.frombuffer(raw_chunk, dtype=np.int16)
             if self._native_channels > 1 and len(raw_int16) % self._native_channels == 0:
-                raw_int16 = raw_int16.reshape(-1, self._native_channels).mean(axis=1).astype(np.int16)
-
-            if self._native_rate != self.SAMPLE_RATE:
-                raw_float = raw_int16.astype(np.float32)
-                num_target = int(len(raw_float) * self.SAMPLE_RATE / self._native_rate)
-                resampled = scipy.signal.resample(raw_float, num_target)
-                audio_int16 = np.clip(resampled, -32768, 32767).astype(np.int16)
+                mono_f = raw_int16.reshape(-1, self._native_channels).astype(np.float32).mean(axis=1)
             else:
-                audio_int16 = raw_int16
+                mono_f = raw_int16.astype(np.float32)
 
-            float_chunk = audio_int16.astype(np.float32) / 32768.0
-            rms = float(np.sqrt(np.mean(float_chunk ** 2))) if len(float_chunk) > 0 else 0.0
+            if self._native_rate != self.SAMPLE_RATE and mono_f.size > 0:
+                resampled = resample_poly(mono_f, up, down)
+                chunk_16k = np.clip(np.rint(resampled), -32768, 32767).astype(np.int16)
+            else:
+                chunk_16k = np.clip(np.rint(mono_f), -32768, 32767).astype(np.int16)
 
-            # When listening is muted/disabled, do not distribute audio to speech or wakeword consumers
-            if not self._listening_enabled:
+            if chunk_16k.size == 0:
+                continue
+
+            fifo = np.concatenate((fifo, chunk_16k))
+            if fifo.size > self.chunk_samples * 10:
+                fifo = fifo[-(self.chunk_samples * 2):]
+
+            while fifo.size >= self.chunk_samples and self._running:
+                sleep_s = next_emit_mono - time.monotonic()
+                if sleep_s > 0.002:
+                    time.sleep(min(sleep_s, 0.08))
+                if time.monotonic() - next_emit_mono > 0.5:
+                    next_emit_mono = time.monotonic()
+                audio_int16 = fifo[:self.chunk_samples].copy()
+                fifo = fifo[self.chunk_samples:]
+                next_emit_mono += frame_dur_sec
+
+                self._total_frames += 1
+                self._last_frame_at = time.time()
+
+                float_chunk = audio_int16.astype(np.float32) / 32768.0
+                rms = float(np.sqrt(np.mean(float_chunk ** 2))) if len(float_chunk) > 0 else 0.0
+                peak = float(np.max(np.abs(float_chunk))) if len(float_chunk) > 0 else 0.0
+                nz = float(np.mean(np.abs(float_chunk) > 1e-6)) if len(float_chunk) > 0 else 0.0
+                if self._listening_enabled:
+                    if peak < 0.0005:
+                        self._silent_frames_streak += 1
+                        if self._silent_frames_streak >= 30:  # ~2.4s of dead/near-zero input
+                            self._zero_signal_warning = True
+                    else:
+                        self._silent_frames_streak = 0
+                        self._zero_signal_warning = False
+                    self._last_signal_stats = {
+                        "rms": round(rms, 6),
+                        "peak": round(peak, 6),
+                        "nonzero_ratio": round(nz, 4),
+                        "zero_signal_warning": bool(self._zero_signal_warning),
+                    }
+
+                if not self._listening_enabled:
+                    now = time.monotonic()
+                    if now - self._last_level_emit >= 0.5:
+                        self._last_level_emit = now
+                        try:
+                            emit_event("AUDIO_LEVEL", {
+                                "source": "MIC",
+                                "level": 0.0,
+                                "rms": 0.0,
+                                "is_speech": False,
+                                "muted": True,
+                                "timestamp": time.time(),
+                            })
+                        except Exception:
+                            pass
+                    continue
+
                 now = time.monotonic()
-                if now - self._last_level_emit >= 0.5:
+                if now - self._last_level_emit >= 0.05:
                     self._last_level_emit = now
                     try:
+                        from events.state import get_vad_active
+                        is_speech = bool(rms > 0.025 or get_vad_active())
+                        norm_level = min(1.0, float(rms * 4.5))
                         emit_event("AUDIO_LEVEL", {
                             "source": "MIC",
-                            "level": 0.0,
-                            "rms": 0.0,
-                            "is_speech": False,
-                            "muted": True,
+                            "level": round(norm_level, 3),
+                            "rms": round(rms, 4),
+                            "is_speech": is_speech,
                             "timestamp": time.time(),
                         })
                     except Exception:
                         pass
-                continue
 
-            # Emit throttled real microphone level for UI voice orb visualization (20Hz)
-            now = time.monotonic()
-            if now - self._last_level_emit >= 0.05:
-                self._last_level_emit = now
-                try:
-                    from events.state import get_vad_active
-                    is_speech = bool(rms > 0.025 or get_vad_active())
-                    norm_level = min(1.0, float(rms * 4.5))
-                    emit_event("AUDIO_LEVEL", {
-                        "source": "MIC",
-                        "level": round(norm_level, 3),
-                        "rms": round(rms, 4),
-                        "is_speech": is_speech,
-                        "timestamp": time.time(),
-                    })
-                except Exception:
-                    pass
+                with self._consumer_lock:
+                    consumers_snapshot = list(self._consumers.values())
 
-            # Distribute frame to registered consumers
-            with self._consumer_lock:
-                consumers_snapshot = list(self._consumers.values())
-
-            for consumer in consumers_snapshot:
-                try:
-                    consumer(float_chunk, rms)
-                except Exception as consumer_exc:
-                    logger.debug(f"[AudioInputRuntime] Consumer exception: {consumer_exc}")
+                for consumer in consumers_snapshot:
+                    try:
+                        consumer(float_chunk, rms)
+                    except Exception as consumer_exc:
+                        logger.debug(f"[AudioInputRuntime] Consumer exception: {consumer_exc}")
 
         logger.debug("[AudioInputRuntime] Capture loop exited.")
 

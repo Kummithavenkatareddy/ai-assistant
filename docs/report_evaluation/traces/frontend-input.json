@@ -1,0 +1,56 @@
+{
+  "tasks": [
+    {
+      "task_id": "test",
+      "session_id": "owner",
+      "goal": "Save revised to original.txt",
+      "status": "WAITING_FOR_USER",
+      "active_agent": null,
+      "active_tool": "file.controlled_save",
+      "created_at": 1798350839.2927487,
+      "updated_at": 1798350839.4586635,
+      "completed_at": null,
+      "duration_seconds": 0.25,
+      "task_version": 4,
+      "context_version": 2,
+      "parent_task_id": null,
+      "correlation_id": "test",
+      "activity_phase": null,
+      "activity_summary": null,
+      "step_index": null,
+      "step_count": null,
+      "verification_state": "unknown",
+      "active_plan_id": "plan_test_v1",
+      "active_plan_version": 1,
+      "modification_pending": false,
+      "modification_status": null,
+      "is_parked_historical": false,
+      "browser_progress": null
+    }
+  ],
+  "pending_approvals": [
+    {
+      "approval_id": "appr-772414ec88744b0abe56478a01780463",
+      "confirmation_id": null,
+      "task_id": "test:v1:save",
+      "parent_task_id": "test",
+      "step_id": "save",
+      "plan_id": "plan_test_v1",
+      "plan_version": "1",
+      "session_id": "owner",
+      "tool_name": "file.controlled_save",
+      "operation": "controlled_save",
+      "arguments": {
+        "path": "original.txt"
+      },
+      "canonical_resource_id": "original.txt",
+      "canonical_arg_digest": "c54e9e87aeca848ca433eb5831be94bd0816351497538c980536dff48096cc6a",
+      "human_preview_text": "Approval required to execute 'file.controlled_save'.",
+      "risk_level": "CONFIRMATION_REQUIRED",
+      "status": "PENDING",
+      "reason": null,
+      "created_at_utc": "2026-12-27T05:53:59.412332+00:00",
+      "expires_at_utc": "2026-12-27T05:58:59.412332+00:00"
+    }
+  ]
+}

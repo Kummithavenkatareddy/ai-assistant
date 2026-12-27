@@ -1,0 +1,27 @@
+{
+  "case": 5,
+  "n": 3,
+  "start": "2026-12-27T05:53:50.312711+00:00",
+  "commit": "a3600c8823db7c15899103122aa43f5e174a58e4",
+  "expected": "expected",
+  "verification": {
+    "verified": false,
+    "status": "FAILED",
+    "details": {
+      "path": "<TEMP>\\probe.txt",
+      "file_exists": true,
+      "size_bytes": 5,
+      "content_digest": "d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa",
+      "content_matched": false,
+      "explanation": "File content does not contain expected string.",
+      "observation_references": [
+        "fs:file:<TEMP>\\probe.txt:d9298a10d1b0"
+      ]
+    }
+  },
+  "actual": "6f74686572",
+  "digest": "d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa",
+  "truth": false,
+  "end": "2026-12-27T05:53:50.319591+00:00",
+  "seconds": 0.006917899998370558
+}

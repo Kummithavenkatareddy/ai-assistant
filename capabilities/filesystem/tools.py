@@ -862,6 +862,93 @@ class FileDeleteTool(BaseTool):
         return result
 
 
+class FileDiscoverProjectTool(BaseTool):
+    """Read-only contextual Git project discovery without hardcoded paths."""
+
+    def __init__(self) -> None:
+        schema = ToolSchema(
+            name="files.discover_project",
+            description="Discover a local Git project by natural-language name using bounded dev-root search.",
+            parameters={
+                "query": ToolParameter(
+                    name="query",
+                    type_name="string",
+                    description="Project name or natural-language phrase (e.g., 'AI Assistant').",
+                    required=True,
+                ),
+                "workspace_hint": ToolParameter(
+                    name="workspace_hint",
+                    type_name="string",
+                    description="Optional current workspace directory hint.",
+                    required=False,
+                    default="",
+                ),
+            },
+        )
+        super().__init__(
+            name="files.discover_project",
+            description="Discover a local Git project safely.",
+            input_schema=schema,
+            permission_level=PermissionLevel.READ_ONLY,
+            required_resources=["filesystem"],
+            timeout=10.0,
+            retry_policy=RetryPolicy(max_retries=0),
+            idempotency_behavior=IdempotencyMode.IDEMPOTENT,
+            has_verification=False,
+            supports_cancellation=True,
+        )
+
+    def _do_execute(
+        self,
+        params: Dict[str, Any],
+        context: Optional[Any] = None,
+        cancellation_token: Optional[Any] = None,
+    ) -> ActionResult:
+        from capabilities.filesystem.project_discovery import discover_project
+
+        query = (params.get("query") or "").strip()
+        if not query:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error="Parameter 'query' must not be empty.",
+                error_type="InvalidParameterError",
+            )
+        session_id = getattr(context, "session_id", "default_session") if context else "default_session"
+        hint = (params.get("workspace_hint") or "").strip() or None
+        roots = params.get("roots")
+        res = discover_project(
+            query,
+            workspace_hint=hint,
+            roots=roots if isinstance(roots, list) else None,
+            session_id=session_id,
+        )
+        if res.status == "RESOLVED" and res.selected is not None:
+            return ActionResult.execution_success(
+                action=self.name,
+                message=f"Found project '{res.selected.name}' at {res.selected.path}",
+                data=res.to_dict(),
+                verified=True,
+                verification_status=VerificationStatus.VERIFIED.value,
+            )
+        if res.status == "AMBIGUOUS":
+            return ActionResult(
+                success=False,
+                action=self.name,
+                message=res.clarification_question or f"Multiple repositories matched '{query}'.",
+                error_type="AMBIGUOUS_PROJECT",
+                status="AMBIGUOUS_PROJECT",
+                execution_status=ExecutionStatus.WAITING_FOR_CONFIRMATION.value,
+                verification_status=VerificationStatus.UNAVAILABLE.value,
+                data=res.to_dict(),
+            )
+        return ActionResult.execution_failure(
+            action=self.name,
+            error=f"No matching Git project found for '{query}'.",
+            error_type="ProjectNotFoundError",
+            data=res.to_dict(),
+        )
+
+
 __all__ = [
     "FileListTool",
     "FileReadTool",
@@ -869,4 +956,5 @@ __all__ = [
     "FileCreateTool",
     "FileMoveTool",
     "FileDeleteTool",
+    "FileDiscoverProjectTool",
 ]

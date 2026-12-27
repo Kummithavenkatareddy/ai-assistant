@@ -84,6 +84,7 @@ class TestAudioIngressGateway:
 
         air = gw._get_air()
         air.start()
+        air.report_client_status(status="LISTENING", device_name="Test Mic", session_id="sess_test")
         air.add_consumer("test_consumer", dummy_consumer)
 
         try:

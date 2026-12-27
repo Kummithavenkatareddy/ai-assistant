@@ -1,0 +1,44 @@
+{
+  "calibration_rf_supported": true,
+  "heldout": {
+    "total_scenarios": 32,
+    "privacy_blocked": 2,
+    "eligible_vlm": 30,
+    "valid_json": "29/30 (96.7%)",
+    "truncated": 0,
+    "malformed": 1,
+    "exact_scene_match_eligible": "17/30 (56.7%)",
+    "critical_blockers_visual_eligible": "9/11",
+    "critical_blockers_any_total": "12/12",
+    "adaptive_vlm_calls": "8/30 (avoided 22)",
+    "adaptive_missed_critical": 1,
+    "lat_mean_ms": 1102.5,
+    "lat_median_ms": 1102.7,
+    "lat_p95_linear_ms": 1119.9,
+    "lat_max_ms": 1140.0,
+    "s11_verifier_shadow": {
+      "reconciled_verified": false,
+      "status": "BLOCKED_BY_OVERLAY",
+      "reason": "DOM verified results, but blocking overlay obscures visible access (both).",
+      "source": "both",
+      "production_gate_changed": false
+    }
+  },
+  "sustained": {
+    "duration_s": 182.7,
+    "requests": 109,
+    "valid_json": "91/109 (83.5%)",
+    "truncated": 0,
+    "cold_lat_ms": 1018.5,
+    "mean_lat_ms": 968.0,
+    "median_lat_ms": 960.5,
+    "p95_linear_ms": 978.0,
+    "max_lat_ms": 1882.1,
+    "rss_start_mb": 6164.8,
+    "rss_peak_mb": 6166.3,
+    "rss_end_mb": 6166.3,
+    "rss_delta_mb": 1.5,
+    "avail_ram_start_mb": 8214.4,
+    "avail_ram_end_mb": 8327.7
+  }
+}

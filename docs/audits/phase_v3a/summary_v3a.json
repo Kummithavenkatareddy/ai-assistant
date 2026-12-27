@@ -1,0 +1,47 @@
+{
+  "capture_exclusion": {
+    "ok": true,
+    "affinity": "0x11"
+  },
+  "resources": {
+    "qt_app_and_dock_startup_ms": 91.7,
+    "dock_window_show_ms": 72.6,
+    "rss_before_qt_mb": 295.0,
+    "rss_after_qt_mb": 301.2,
+    "rss_after_dock_mb": 313.6,
+    "dock_incremental_rss_mb": 18.7,
+    "dock_idle_cpu_pct": 0.0,
+    "win32_display_affinity": "0x11"
+  },
+  "w2_filter_closure": {
+    "without_live_js": {
+      "ok": false,
+      "msg": "Filter control 'free cancellation' is not committed/checked."
+    },
+    "with_live_js": {
+      "ok": true,
+      "msg": "Filter 'free cancellation' committed and verified (live_dom_property).",
+      "checked_source": "live_dom_property"
+    },
+    "live_control_count": 1,
+    "sample_control": {
+      "id": "flt-cancel",
+      "name": "",
+      "label": "Free Cancellation",
+      "checked": true,
+      "selected": false,
+      "role": "checkbox"
+    }
+  },
+  "prefs_roundtrip_ok": true,
+  "screenshots": [
+    "dock_completed.png",
+    "dock_emergency_stopped.png",
+    "dock_expanded_input.png",
+    "dock_idle_compact.png",
+    "dock_listening_waveform.png",
+    "dock_thinking.png",
+    "dock_waiting_handoff.png",
+    "dock_working.png"
+  ]
+}

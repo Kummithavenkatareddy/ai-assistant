@@ -299,7 +299,7 @@ class ConversationSession:
                 (phrase, exp) for (phrase, exp) in self._recent_tts_utterances
                 if exp > now
             ][-8:]
-            self._recent_tts_utterances.append((clean, now + self._echo_decay_seconds + 8.0))
+            self._recent_tts_utterances.append((clean, now + self._echo_decay_seconds + 15.0))
 
     def _is_self_echo(self, transcript: str) -> bool:
         """Detects whether a recognized phrase matches SAM's own recent/ongoing speech."""
@@ -319,22 +319,30 @@ class ConversationSession:
             pass
 
         with self._lock:
+            recent_valid = [
+                (spoken, exp) for (spoken, exp) in self._recent_tts_utterances
+                if exp > now
+            ]
+            self._recent_tts_utterances = recent_valid
             if (
-                (now - self._last_tts_end_mono) <= self._echo_decay_seconds
-                or (now - self._last_tts_recorded_mono) <= (self._echo_decay_seconds + 2.0)
+                (now - self._last_tts_end_mono) <= (self._echo_decay_seconds + 4.0)
+                or (now - self._last_tts_recorded_mono) <= (self._echo_decay_seconds + 12.0)
                 or self.state == ConversationSessionState.SPEAKING
             ):
                 speaking_or_decay = True
-            if not speaking_or_decay:
+            if not speaking_or_decay and not recent_valid:
                 return False
 
             words = set(clean.split())
             if not words:
                 return False
-            for spoken, exp in self._recent_tts_utterances:
-                if exp < now:
+            for spoken, _exp in recent_valid:
+                # Exact match of SAM's own speech within the bounded echo window (even after long STT capture).
+                if clean == spoken:
+                    return True
+                if not speaking_or_decay:
                     continue
-                if clean == spoken or (len(words) >= 3 and clean in spoken):
+                if len(words) >= 3 and clean in spoken:
                     return True
                 spoken_words = set(spoken.split())
                 if spoken_words and len(words) >= 3:
@@ -600,7 +608,14 @@ class ConversationSession:
             if (
                 request_id
                 and request_id in self._submitted_requests
-                and norm_status not in ("REJECTED", "FAILED", "CANCELLED")
+                and norm_status not in (
+                    "REJECTED",
+                    "FAILED",
+                    "CANCELLED",
+                    "WAITING_FOR_USER",
+                    "CLARIFICATION_REQUIRED",
+                    "WAITING_APPROVAL",
+                )
                 and not self._submitted_requests[request_id].get("admitted_announced")
             ):
                 self._submitted_requests[request_id]["admitted_announced"] = True
@@ -847,10 +862,16 @@ class ConversationSession:
                     logger.info(f"[SESSION] Task finished ({event_type}) with no active TTS -> WAITING_FOR_USER")
                     self._transition_to_waiting_for_user(reason=f"task_finished:{event_type}")
 
-            # Deduplicated spoken terminal outcome notification for session-owned voice tasks
+            # Deduplicated spoken terminal outcome notification for session-owned tasks
+            # (both voice-initiated and typed-dock tasks), independent of mic mute state.
             dedup_key = f"{task_id_str or req_id_str}:{status}"
+            is_known_session_task = bool(
+                rec is not None
+                or (task_id_str and task_id_str in self._task_to_request)
+                or (ev_sess and ev_sess == self.session_id)
+            )
             should_announce = (
-                bool(self._is_active or rec is not None)
+                bool(self._is_active or is_known_session_task)
                 and bool(task_id_str or rec is not None)
                 and dedup_key not in self._announced_task_outcomes
                 and (status != "CANCELLED" or rec is not None)
@@ -883,7 +904,9 @@ class ConversationSession:
                     notify_text = phrase
                     notify_req_id = notif_id
                     notify_turn_id = str(target_turn_id) if target_turn_id else None
-                    notify_gen = self._response_generation
+                    # Independent terminal task notifications MUST NEVER inherit a muted mic's
+                    # invalidated response_generation (which silently drops speaker output!).
+                    notify_gen = None
 
         notifications_allowed = (not os.getenv("TESTING")) or bool(getattr(self, "_enable_notifications_in_test", False))
         if notify_text and notifications_allowed:
@@ -1014,11 +1037,11 @@ class ConversationSession:
         except Exception as exc:
             logger.debug(f"[ConversationSession] Conversational warmup skipped: {exc}")
 
-    def activate(self, async_ack: Optional[bool] = None) -> None:
+    def activate(self, async_ack: Optional[bool] = None, skip_spoken_ack: bool = False) -> None:
         """
-        Activates conversation session upon wake detection.
-        Non-blocking by default when called from AudioInputRuntimeCaptureThread to
-        prevent freezing physical microphone streaming.
+        Activates conversation session upon wake detection or manual dock activation.
+        When `skip_spoken_ack=True` (manual dock click), transitions immediately to command
+        listening without feeding an "I'm here" spoken ack back into the microphone!
         """
         with self._lock:
             if self.state != ConversationSessionState.IDLE:
@@ -1034,7 +1057,8 @@ class ConversationSession:
             self._last_wake_ack_time = now
             self._last_wake_ack_mono = time.monotonic()
             self._wake_detected_mono = time.perf_counter()
-            self.record_assistant_speech(self._get_next_wake_ack() if self._wake_response_enabled else "")
+            if not skip_spoken_ack:
+                self.record_assistant_speech(self._get_next_wake_ack() if self._wake_response_enabled else "")
 
             if self.wake_detector:
                 if hasattr(self.wake_detector, "reset"):
@@ -1057,6 +1081,18 @@ class ConversationSession:
             self._set_state(ConversationSessionState.ACTIVATING)
             self._cancel_inactivity_timer()
             self._activation_audio_buffer.clear()
+
+            if skip_spoken_ack:
+                # Distinct event for explicit manual mic click — NEVER emit WAKE_WORD_DETECTED!
+                logger.info("[WAKE_TRACE] MANUAL_ACTIVATE -> ACTIVE_LISTENING (spoken ack skipped)")
+                emit_event("MANUAL_LISTEN_ACTIVATED", {
+                    "session_id": self.session_id,
+                    "timestamp": now,
+                    "source": "MANUAL_MIC",
+                })
+                self._set_state(ConversationSessionState.ACTIVE_LISTENING)
+                emit_event("VOICE_STATE", {"state": ConversationSessionState.ACTIVE_LISTENING.value, "session_id": self.session_id})
+                return
 
             emit_event("WAKE_WORD_DETECTED", {
                 "session_id": self.session_id,
@@ -1344,15 +1380,16 @@ class ConversationSession:
             if current_state in (ConversationSessionState.PROCESSING, ConversationSessionState.SPEAKING):
                 is_speaking_state = (current_state == ConversationSessionState.SPEAKING)
 
-                # Check if physical TTS playback is active
-                is_playback_active = False
-                try:
-                    from services.tts_service import get_tts_service
-                    tts_svc = get_tts_service()
-                    if tts_svc and (tts_svc.is_playback_active() or tts_svc.is_speaking()):
-                        is_playback_active = True
-                except Exception:
-                    pass
+                # Check if physical TTS playback is active (includes dock-owned CLIENT_INGRESS playback!)
+                is_playback_active = bool(self._active_playback_request_id)
+                if not is_playback_active:
+                    try:
+                        from services.tts_service import get_tts_service
+                        tts_svc = get_tts_service()
+                        if tts_svc and (tts_svc.is_playback_active() or tts_svc.is_speaking()):
+                            is_playback_active = True
+                    except Exception:
+                        pass
 
                 # Self-interruption protection (Part 2 & Part 3)
                 rms_thresh = (
@@ -1938,13 +1975,14 @@ class ConversationSession:
     def _on_tts_completed(self, event_type: str, data: Any) -> None:
         payload = extract_event_payload(data)
         with self._lock:
+            # Always update TTS end timestamp for echo suppression even on cross-turn NOTIFY-* speech.
+            self._last_tts_end_mono = time.monotonic()
             if not self._is_tts_event_current_locked(payload):
                 logger.debug(
                     f"[SESSION] Ignoring stale {event_type} (turn={payload.get('turn_id')}, "
                     f"gen={payload.get('response_generation')}, current_gen={self._response_generation})"
                 )
                 return
-            self._last_tts_end_mono = time.monotonic()
             req_id = payload.get("request_id")
             if req_id and req_id == self._active_playback_request_id:
                 self._active_playback_request_id = None

@@ -364,19 +364,44 @@ class SamGatewayModel(Model):
         if self.mock_inference is not None:
             return await self.mock_inference(messages, model_settings, model_request_parameters)
 
-        # 3. Assemble system prompt and user prompt from PydanticAI message stream
+        # 3. Assemble system prompt and user/retry prompt from PydanticAI message stream
+        #    (reads msg.instructions, msg.parts including RetryPromptPart, and preserves prior attempt feedback)
+        from pydantic_ai.messages import ModelResponse as PydanticModelResponse
+
         system_prompts: List[str] = []
         user_prompts: List[str] = []
         for msg in messages:
             if isinstance(msg, ModelRequest):
+                # PydanticAI v2.x may place @agent.instructions / system text on msg.instructions
+                msg_instr = getattr(msg, "instructions", None)
+                if isinstance(msg_instr, str) and msg_instr.strip() and msg_instr not in system_prompts:
+                    system_prompts.append(msg_instr)
                 for part in msg.parts:
-                    content = getattr(part, "content", "")
-                    if isinstance(content, str):
-                        part_name = type(part).__name__.lower()
+                    part_name = type(part).__name__.lower()
+                    content = getattr(part, "content", None)
+                    if "retry" in part_name:
+                        # Preserve schema validation error feedback for retry turns!
+                        retry_text = (
+                            content if isinstance(content, str)
+                            else json.dumps(content, ensure_ascii=True, default=str) if content is not None
+                            else ""
+                        )
+                        if retry_text:
+                            user_prompts.append(
+                                f"[SCHEMA VALIDATION RETRY FEEDBACK]\nYour previous output was invalid. Fix these errors and return ONLY valid JSON:\n{retry_text}"
+                            )
+                    elif isinstance(content, str) and content.strip():
                         if "system" in part_name or "instruction" in part_name:
                             system_prompts.append(content)
                         else:
                             user_prompts.append(content)
+            elif isinstance(msg, PydanticModelResponse):
+                # Summarize prior model output minimally during validation retry turns
+                for part in msg.parts:
+                    if hasattr(part, "args"):
+                        user_prompts.append(f"[PREVIOUS INVALID OUTPUT]: {getattr(part, 'args', '')}")
+                    elif hasattr(part, "content") and isinstance(part.content, str) and part.content.strip():
+                        user_prompts.append(f"[PREVIOUS OUTPUT]: {part.content[:1200]}")
 
         combined_system = self._augment_system_with_output_schema(
             "\n\n".join(system_prompts),
@@ -423,6 +448,8 @@ class SamGatewayModel(Model):
             "policy": eff_policy,
             "privacy_sensitive": self.privacy_sensitive,
         }
+        if model_request_parameters and getattr(model_request_parameters, "output_tools", None):
+            gw_kwargs["response_format"] = {"type": "json_object"}
         if self.routing_role is not None:
             gw_kwargs["role"] = self.routing_role
         if cancel_tok is not None:

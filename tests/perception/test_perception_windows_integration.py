@@ -89,14 +89,12 @@ _TK_SUBPROCESS_SCRIPT = textwrap.dedent(
                 lbl.configure(bg=bg, fg=fg)
                 root.update()
             elif cmd == "MINIMIZE":
-                root.wm_state("iconic")
                 ctypes.windll.user32.ShowWindow(ctypes.c_void_p(hwnd), 6)
-                root.update()
+                root.update_idletasks()
             elif cmd == "RESTORE":
-                root.wm_state("normal")
                 ctypes.windll.user32.ShowWindow(ctypes.c_void_p(hwnd), 9)
                 root.lift()
-                root.update()
+                root.update_idletasks()
             elif cmd.startswith("RESIZE "):
                 root.geometry(cmd[7:])
                 root.update()
@@ -146,12 +144,18 @@ class _SyntheticDesktopHarness:
         time.sleep(0.2)
 
     def minimize(self) -> None:
+        if self._hwnd:
+            import ctypes
+            ctypes.windll.user32.ShowWindow(ctypes.c_void_p(self._hwnd), 6)
         self._send("MINIMIZE")
-        time.sleep(0.25)
+        time.sleep(0.1)
 
     def restore(self) -> None:
+        if self._hwnd:
+            import ctypes
+            ctypes.windll.user32.ShowWindow(ctypes.c_void_p(self._hwnd), 9)
         self._send("RESTORE")
-        time.sleep(0.25)
+        time.sleep(0.1)
 
     def move_resize(self, geom: str) -> None:
         self._send(f"RESIZE {geom}")
@@ -227,21 +231,27 @@ def test_real_win32_window_capture_minimize_move_resize_and_overlay_exclusion():
 
             # Minimized window returns explicit MINIMIZED_WINDOW (never silent monitor fallback)
             harness.minimize()
-            deadline = time.monotonic() + 2.5
+            deadline = time.monotonic() + 5.0
+            min_confirmed = False
             while time.monotonic() < deadline:
                 s_chk = inspect_win32_window(hwnd)
                 if s_chk is not None and s_chk.is_minimized:
+                    min_confirmed = True
                     break
                 time.sleep(0.05)
+            assert min_confirmed, "Disposable Win32 harness window did not reach minimized state within 5.0s"
             r_min = svc.run_single_tick_for_test()
             assert r_min == CaptureFailureReason.MINIMIZED_WINDOW
             harness.restore()
-            deadline = time.monotonic() + 2.5
+            deadline = time.monotonic() + 5.0
+            restored_confirmed = False
             while time.monotonic() < deadline:
                 s_chk = inspect_win32_window(hwnd)
                 if s_chk is not None and not s_chk.is_minimized:
+                    restored_confirmed = True
                     break
                 time.sleep(0.05)
+            assert restored_confirmed, "Disposable Win32 harness window did not restore within 5.0s"
 
             # Sensitive foreground switch -> PRIVACY_BLOCKED + buffer purge
             fg_state["surface"] = WindowSurfaceInfo(

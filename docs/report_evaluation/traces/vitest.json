@@ -1,0 +1,6 @@
+{
+  "title": "restores canonical state from mocked WebSocket reconnect and rejects late HTTP snapshots",
+  "status": "passed",
+  "duration": 27.45809999999983,
+  "startTime": null
+}

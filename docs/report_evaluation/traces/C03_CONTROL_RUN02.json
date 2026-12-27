@@ -1,0 +1,27 @@
+{
+  "case": 3,
+  "n": 2,
+  "start": "2026-12-27T05:53:56.314679+00:00",
+  "commit": "a3600c8823db7c15899103122aa43f5e174a58e4",
+  "initial": "original.txt = original, copy absent",
+  "probes": [],
+  "decisions": [
+    [
+      "REJECTED",
+      "owner",
+      true,
+      null,
+      "REJECTED"
+    ]
+  ],
+  "task": "Save revised to original.txt",
+  "parked": "WAITING_FOR_USER",
+  "pending": true,
+  "approval": "REJECTED",
+  "final": "FAILED",
+  "calls": [],
+  "original": "original",
+  "copy": null,
+  "end": "2026-12-27T05:53:56.809786+00:00",
+  "seconds": 0.49508939997758716
+}

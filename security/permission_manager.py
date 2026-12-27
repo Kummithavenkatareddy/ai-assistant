@@ -43,6 +43,9 @@ _UNTRUSTED_INPUT_SOURCES = frozenset({
     "ASSISTANT",
     "UNTRUSTED",
     "EXTERNAL",
+    "WHATSAPP_MESSAGE",
+    "CHAT_MESSAGE",
+    "INCOMING_MESSAGE",
 })
 
 _FORGED_SECURITY_FLAGS = (
@@ -143,6 +146,31 @@ def _evaluate_whatsapp_send_policy(params: Dict[str, Any]) -> PermissionResult:
             risk=RiskLevel.CONFIRMATION_REQUIRED,
             reason="Sensitive or high-impact WhatsApp message requires user confirmation.",
         )
+
+    # 3b. Contextual replies ALWAYS require explicit approval bound to recipient+draft+context
+    if bool(params.get("is_contextual_reply")) or bool(params.get("requires_reply_approval")):
+        return PermissionResult(
+            is_allowed=True,
+            risk=RiskLevel.CONFIRMATION_REQUIRED,
+            reason="Context-aware WhatsApp reply requires explicit user approval before sending.",
+        )
+
+    # 3c. Low-confidence voice transcription must never auto-send
+    raw_conf = params.get("transcription_confidence")
+    if raw_conf is not None:
+        try:
+            if float(raw_conf) < 0.70:
+                return PermissionResult(
+                    is_allowed=True,
+                    risk=RiskLevel.CONFIRMATION_REQUIRED,
+                    reason=f"Low voice transcription confidence ({float(raw_conf):.2f}) requires confirmation before sending.",
+                )
+        except (TypeError, ValueError):
+            return PermissionResult(
+                is_allowed=True,
+                risk=RiskLevel.CONFIRMATION_REQUIRED,
+                reason="Invalid voice transcription confidence; confirmation required.",
+            )
 
     # 4. Untrusted provenance / caller-marked unknown or ambiguous recipient check
     input_source = str(params.get("input_source") or params.get("source") or "").upper().strip()
@@ -324,6 +352,7 @@ class PermissionManager:
             "spotify_resume", "spotify_prev",
             "spotify.search", "spotify.play", "spotify.pause", "spotify.next", "spotify.previous",
             "spotify.select_result", "spotify.shortcut", "spotify_shortcut",
+            "files.discover_project", "terminal.git_inspect",
         ):
             return PermissionResult(
                 is_allowed=True,

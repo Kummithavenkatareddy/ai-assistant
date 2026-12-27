@@ -1,0 +1,10 @@
+check,adapter,device,frames,unique_or_samples,duplicates,metric,status,evidence
+pyaudio_directsound_dup_repro,PyAudio_DirectSound,Microphone Array (Intel SST),30,5_unique,25,"83.3% stale DMA replay, rms=0.24..0.31",REPRODUCED_FAIL,live_hardware
+qt_multimedia_fresh_capture,Qt_QAudioSource,Microphone Array (Intel SST),31,31_unique_39680_samples,0,"native 16kHz mono Int16, rms=0.00001..0.00028",PASS,live_hardware
+qt_multimedia_sink_drain,Qt_QAudioSink,Speaker (Realtek(R) Audio),1,0.35s_expected,0,"status=COMPLETED elapsed=0.500s events_elapsed=0.329s",PASS,live_hardware
+sam2_out_of_order_reassembly,DockSpeakerPlayback,Windows_Default,2,2_chunks,0,"START->COMPLETE elapsed>=0.20s",PASS,automated_hardware_test
+follow_system_default_mgr,DockAudioDeviceManager,QMediaDevices,n/a,stable_hex_ids,0,"audioInputsChanged+audioOutputsChanged wired",PASS,live_python
+waveform_no_fake_sine,FloatingDockWindow,Qt_QPainter,n/a,real_rms_only,0,"quiet room flat (rms<=0.001)",PASS,source_verified
+manual_activate_skip_ack,ConversationSession,CLIENT_INGRESS,n/a,skip_spoken_ack=True,0,"immediate ACTIVE_LISTENING",PASS,source_verified
+standalone_audio_diag,ui/launcher.py,--audio-diag,n/a,no_ovms_needed,0,"standalone Qt dialog ready",WIRED,source_verified
+physical_owner_speech_and_hearing,Owner,end_to_end,live_app,n/a,n/a,"awaiting owner test",PENDING,owner_required

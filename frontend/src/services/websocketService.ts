@@ -92,9 +92,15 @@ class WebSocketService {
     }
 
     const token = this.sessionToken || getApiSessionToken();
-    const targetUrl = token
-      ? `${this.wsUrl}${this.wsUrl.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`
-      : this.wsUrl;
+    if (!token) {
+      // Never spam /ws with missing token — wait for fresh bootstrap exchange.
+      this.updateStatus("AUTH_FAILED");
+      return;
+    }
+    const params = new URLSearchParams();
+    params.set("client_role", "dashboard");
+    params.set("token", token);
+    const targetUrl = `${this.wsUrl}${this.wsUrl.includes("?") ? "&" : "?"}${params.toString()}`;
 
     try {
       const socket = new WebSocket(targetUrl);
@@ -182,6 +188,8 @@ class WebSocketService {
         }
 
         if (event.code === 4001) {
+          this.sessionToken = null;
+          try { window.sessionStorage.removeItem("sam_dash_token"); } catch {}
           this.updateStatus("AUTH_FAILED");
           // Do not aggressive-loop reconnect on 4001 until token changes
           return;

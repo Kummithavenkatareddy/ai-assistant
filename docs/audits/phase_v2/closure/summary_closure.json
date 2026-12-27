@@ -1,0 +1,81 @@
+{
+  "desktop_locked_or_secure": false,
+  "boot_ms": 2990.6,
+  "runtime_id": "rt_80b709bee8",
+  "mem_after_boot": {
+    "counts": {
+      "chrome": 15,
+      "ovms": 1,
+      "python": 3
+    },
+    "ovms_rss_mb": 3378.7,
+    "chrome_rss_mb": 1748.1,
+    "sam_rss_mb": 390.6,
+    "avail_ram_mb": 15590.3
+  },
+  "whisper": {
+    "loaded": true,
+    "device": "NPU",
+    "cache_status": "HIT",
+    "load_sec": 7.04
+  },
+  "chrome_hwnd": 2099546,
+  "chrome_surface_found": true,
+  "chrome_rect": [
+    80,
+    60,
+    1296,
+    788
+  ],
+  "real_perception_consent": {
+    "active": true,
+    "reason": "CaptureFailureReason.NONE",
+    "status": {
+      "runtime_id": "rt_80b709bee8",
+      "runtime_generation": 1,
+      "isolated": false,
+      "enabled": true,
+      "state": "OBSERVING",
+      "active_mode": true,
+      "has_consent": true,
+      "consent_id": "v2_closure_localhost",
+      "consent_generation": 1,
+      "capture_session_id": "pc_2aa829cb40ed",
+      "capture_session_generation": 1,
+      "scope": {
+        "kind": "WINDOW",
+        "target_hwnd": 2099546,
+        "target_pid": 23316,
+        "target_app_name": "",
+        "monitor_index": null,
+        "region_bounds": null,
+        "allow_monitor_fallback": false
+      },
+      "backend_name": "mss",
+      "cloud_vision_allowed": false,
+      "last_failure_reason": "NONE",
+      "last_failure_detail": "",
+      "ring_retained_frames": 0,
+      "ring_retained_bytes": 0,
+      "ring_generation": 2
+    }
+  },
+  "revocation_blocked": true,
+  "revocation_reason": "PRIVACY_BLOCKED:PERCEPTION_CONSENT_INACTIVE",
+  "mem_after_workflows": {
+    "counts": {
+      "chrome": 23,
+      "ovms": 1,
+      "python": 3
+    },
+    "ovms_rss_mb": 5853.0,
+    "chrome_rss_mb": 2293.2,
+    "sam_rss_mb": 3414.3,
+    "avail_ram_mb": 9852.1
+  },
+  "canonical_voice_pipeline": {
+    "request_id": "req_79efe7d2",
+    "waited_ms": 25162.0,
+    "observed_task_statuses": "UNKNOWN"
+  }
+}

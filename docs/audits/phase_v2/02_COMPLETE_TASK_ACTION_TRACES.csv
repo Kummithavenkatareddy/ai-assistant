@@ -1,0 +1,9 @@
+task_id,workflow,mode,step,action,target,note,latency_ms
+v2a_W1_TRAVEL_SEARCH_structured_t1,W1_TRAVEL_SEARCH,structured,1,observe,/travel,geom=off ov=off,77.6
+v2a_W1_TRAVEL_SEARCH_structured_t1,W1_TRAVEL_SEARCH,structured,2,click_blocked,#origin,intercepted by unsemantic cookie overlay,692.0
+v2a_W1_TRAVEL_SEARCH_structured_t2,W1_TRAVEL_SEARCH,structured,1,observe,/travel,geom=off ov=off,22.6
+v2a_W1_TRAVEL_SEARCH_structured_t2,W1_TRAVEL_SEARCH,structured,2,click_blocked,#origin,intercepted by unsemantic cookie overlay,634.5
+v2a_W1_TRAVEL_SEARCH_adaptive_t1,W1_TRAVEL_SEARCH,adaptive,1,observe,/travel,geom=TARGET_OBSTRUCTED ov=off,30.5
+v2a_W1_TRAVEL_SEARCH_adaptive_t1,W1_TRAVEL_SEARCH,adaptive,2,click_dismiss,#reject-opt,safe non-consenting cookie reject,70.3
+v2a_W1_TRAVEL_SEARCH_adaptive_t2,W1_TRAVEL_SEARCH,adaptive,1,observe,/travel,geom=TARGET_OBSTRUCTED ov=off,29.8
+v2a_W1_TRAVEL_SEARCH_adaptive_t2,W1_TRAVEL_SEARCH,adaptive,2,click_dismiss,#reject-opt,safe non-consenting cookie reject,61.9

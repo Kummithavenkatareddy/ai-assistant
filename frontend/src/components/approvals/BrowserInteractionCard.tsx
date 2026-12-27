@@ -47,6 +47,18 @@ export const BrowserInteractionCard: React.FC<BrowserInteractionCardProps> = ({
     interaction.question_type === "PROFILE_SELECTION" &&
     Array.isArray(interaction.candidates) &&
     interaction.candidates.length > 0;
+  const isSuspectedChallenge = interaction.question_type === "SUSPECTED_CHALLENGE";
+  const handoffStatusLabel = (() => {
+    const qt = String(interaction.question_type || "").toUpperCase();
+    const meta = interaction.metadata || {};
+    if (meta.emergency_stopped) return "EMERGENCY STOPPED";
+    if (meta.cancelled) return "CANCELLED";
+    if (meta.reacquiring) return "REACQUIRING";
+    if (meta.capture_suspended || qt === "AUTH_REQUIRED" || qt === "SECURITY_WARNING") {
+      return "OBSERVATION PAUSED";
+    }
+    return "WAITING FOR HUMAN INPUT";
+  })();
 
   return (
     <div
@@ -69,9 +81,17 @@ export const BrowserInteractionCard: React.FC<BrowserInteractionCardProps> = ({
             </div>
           </div>
         </div>
-        <span className="text-[9px] font-mono px-1.5 py-0.5 rounded uppercase bg-cyan-950 text-cyan-300 border border-cyan-800">
-          {interaction.question_type || "BROWSER_ACTION"}
-        </span>
+        <div className="flex flex-col items-end gap-1">
+          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded uppercase bg-cyan-950 text-cyan-300 border border-cyan-800">
+            {interaction.question_type || "BROWSER_ACTION"}
+          </span>
+          <span
+            data-testid="browser-handoff-status"
+            className="text-[9px] font-mono px-1.5 py-0.5 rounded uppercase bg-amber-950/70 text-amber-300 border border-amber-800/70"
+          >
+            {handoffStatusLabel}
+          </span>
+        </div>
       </div>
 
       <p className="text-xs text-sam-text-secondary bg-graphite-900 rounded p-2 border border-graphite-750">
@@ -159,6 +179,22 @@ export const BrowserInteractionCard: React.FC<BrowserInteractionCardProps> = ({
             <XCircle className="w-3.5 h-3.5" />
             Cancel
           </button>
+          {isSuspectedChallenge && (
+            <button
+              type="button"
+              disabled={isResolving}
+              onClick={() =>
+                onResolve({
+                  interaction_id: interaction.interaction_id,
+                  task_id: interaction.task_id,
+                  user_response: "DismissFalseAlert",
+                })
+              }
+              className="px-2.5 py-1.5 rounded text-xs font-medium bg-amber-900/70 hover:bg-amber-800 text-amber-100 border border-amber-700 disabled:opacity-50"
+            >
+              Dismiss False Alert &amp; Recheck
+            </button>
+          )}
           <button
             type="button"
             disabled={isResolving}

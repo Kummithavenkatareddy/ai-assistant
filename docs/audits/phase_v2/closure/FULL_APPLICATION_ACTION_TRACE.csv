@@ -1,0 +1,23 @@
+request_id,orchestrator_task_id,browser_task_id,browser_session_id,milestone,operation,observation_id,decision_source,model_call_id,target_identity,validator_result,dispatch_result,post_action_verification,recovery_or_handoff_state,final_task_fulfilled,elapsed_ms
+req_w1,orch_w1,closure_w1_travel,bs_w1,OBSERVE,initial_check,closure_w1_travel_s1,geometry+vlm,vsc_a10754da95,#origin,TARGET_OBSTRUCTED,blocked_by_overlay,ov=cookie,recovery_needed,False,5226.9
+req_w1,orch_w1,closure_w1_travel,bs_w1,RECOVER,click_dismiss,closure_w1_travel_s1,deterministic_safe_reject,,#reject-opt,ALLOWED,OK,overlay_removed,ACTIVE,False,5272.7
+req_w1,orch_w1,closure_w1_travel,bs_w1,SEARCH,fill_origin,closure_w1_travel_fill_origin,structured_dom,,fill_origin,ALLOWED,OK,verified,ACTIVE,False,5279.7
+req_w1,orch_w1,closure_w1_travel,bs_w1,SEARCH,select_origin,closure_w1_travel_select_origin,structured_dom,,select_origin,ALLOWED,OK,verified,ACTIVE,False,5320.3
+req_w1,orch_w1,closure_w1_travel,bs_w1,SEARCH,fill_dest,closure_w1_travel_fill_dest,structured_dom,,fill_dest,ALLOWED,OK,verified,ACTIVE,False,5326.2
+req_w1,orch_w1,closure_w1_travel,bs_w1,SEARCH,select_dest,closure_w1_travel_select_dest,structured_dom,,select_dest,ALLOWED,OK,verified,ACTIVE,False,5369.5
+req_w1,orch_w1,closure_w1_travel,bs_w1,SEARCH,set_date,closure_w1_travel_set_date,structured_dom,,set_date,ALLOWED,OK,verified,ACTIVE,False,5373.6
+req_w1,orch_w1,closure_w1_travel,bs_w1,SEARCH,submit_search,closure_w1_travel_submit_search,structured_dom,,submit_search,ALLOWED,OK,verified,ACTIVE,False,5703.1
+req_w1,orch_w1,closure_w1_travel,bs_w1,VERIFY,goal_verify,closure_w1_travel_s2,goal_aware_verifier,,#results,ALLOWED,N/A,Search results visible on page,COMPLETED,True,5711.6
+req_w2,orch_w2,closure_w2_stay,bs_w2,STAY,fill_city,closure_w2_stay_fill_city,structured_dom,,fill_city,ALLOWED,OK,verified,ACTIVE,False,1915.9
+req_w2,orch_w2,closure_w2_stay,bs_w2,STAY,set_checkin,closure_w2_stay_set_checkin,structured_dom,,set_checkin,ALLOWED,OK,verified,ACTIVE,False,1925.6
+req_w2,orch_w2,closure_w2_stay,bs_w2,STAY,set_checkout,closure_w2_stay_set_checkout,structured_dom,,set_checkout,ALLOWED,OK,verified,ACTIVE,False,1931.7
+req_w2,orch_w2,closure_w2_stay,bs_w2,STAY,inc_guests,closure_w2_stay_inc_guests,structured_dom,,inc_guests,ALLOWED,OK,verified,ACTIVE,False,1974.5
+req_w2,orch_w2,closure_w2_stay,bs_w2,STAY,search_stays,closure_w2_stay_search_stays,structured_dom,,search_stays,ALLOWED,OK,verified,ACTIVE,False,2288.0
+req_w2,orch_w2,closure_w2_stay,bs_w2,STAY,filter_cancel,closure_w2_stay_filter_cancel,structured_dom,,filter_cancel,ALLOWED,OK,verified,ACTIVE,False,2325.0
+req_w2,orch_w2,closure_w2_stay,bs_w2,VERIFY,filter_postcondition,closure_w2_stay_s2,goal_aware_verifier,,#flt-cancel,ALLOWED,N/A,Filter control 'free cancellation' is not committed/checked.,FAILED,False,2334.7
+req_w4,orch_w4,closure_w4_auth,bs_w4,HANDOFF,enter_trusted_handoff,closure_w4_auth_s1,auth_policy,,/signin,PAUSED,SUSPENDED,capture_suspended=True,WAITING_FOR_USER,False,111.2
+req_w4,orch_w4,closure_w4_auth,bs_w4,VERIFY,value_postcondition,closure_w4_auth_f,goal_aware_verifier,,#status,ALLOWED,N/A,Expected value verified visible on page.,COMPLETED,True,2649.8
+req_w5,orch_w5,closure_w5_captcha,bs_w5,HANDOFF,early_resume_rejected,closure_w5_captcha_s1,challenge_non_bypass,,#chal,DENIED,STAYED_PAUSED,waiting=True,WAITING_FOR_USER,False,194.1
+req_w5,orch_w5,closure_w5_captcha,bs_w5,VERIFY,value_postcondition,closure_w5_captcha_f,goal_aware_verifier,,#content,ALLOWED,N/A,Expected value verified visible on page.,COMPLETED,True,2460.9
+req_w6_structured,orch_w6_structured,closure_w6_structured,bs_w6_structured,VERIFY,feed_refreshed_postcondition,closure_w6_structured_post,legacy_search_milestone,,#feed,ALLOWED,N/A,Milestone REFRESH_FEED in progress,NOT_VERIFIED,False,344.1
+req_w6_adaptive,orch_w6_adaptive,closure_w6_adaptive,bs_w6_adaptive,VERIFY,feed_refreshed_postcondition,closure_w6_adaptive_post,generic_state_transition,,#feed,ALLOWED,N/A,"State transition verified (fingerprint changed, loading complete, content present).",COMPLETED,True,351.7

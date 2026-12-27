@@ -614,9 +614,12 @@ class TestPhase3BargeIn:
         session._set_state(ConversationSessionState.SPEAKING)
 
         with patch("interaction.voice.speak.interrupt_speech") as mock_interrupt:
-            speech_frame = np.full(1280, 0.04, dtype=np.float32)
-            session.on_audio_frame(speech_frame, rms=0.03)
-            session.on_audio_frame(speech_frame, rms=0.03)
+            # Realistic speech-like modulated waveform (300 Hz + 600 Hz, rms~0.032) instead of flat DC
+            t = np.linspace(0, 1280 / 16000, 1280, endpoint=False, dtype=np.float32)
+            speech_frame = (0.032 * np.sin(2 * np.pi * 300 * t) + 0.032 * np.sin(2 * np.pi * 600 * t)).astype(np.float32)
+            rms_val = float(np.sqrt(np.mean(speech_frame ** 2)))
+            session.on_audio_frame(speech_frame, rms=rms_val)
+            session.on_audio_frame(speech_frame, rms=rms_val)
             assert session.state == ConversationSessionState.TRANSCRIBING
             mock_interrupt.assert_called_once()
         session.stop()

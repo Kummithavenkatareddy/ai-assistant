@@ -81,9 +81,16 @@ def create_app() -> FastAPI:
         websocket: WebSocket,
         token: Optional[str] = Query(None),
         session_id: Optional[str] = Query(None),
+        client_role: Optional[str] = Query(None),
     ):
+        connected = False
         try:
-            connected = await ws_manager.connect(websocket, token=token, session_id=session_id)
+            connected = await ws_manager.connect(
+                websocket,
+                token=token,
+                session_id=session_id,
+                client_role=client_role,
+            )
             if not connected:
                 return
 
@@ -102,7 +109,8 @@ def create_app() -> FastAPI:
         except Exception as e:
             logger.debug(f"[WS_ENDPOINT] Connection closed with error: {e}")
         finally:
-            ws_manager.disconnect(websocket)
+            if connected:
+                ws_manager.disconnect(websocket)
 
     return app
 

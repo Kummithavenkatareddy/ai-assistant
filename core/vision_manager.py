@@ -71,7 +71,16 @@ class VisionManager:
         self._cache = ObjectCache(ttl_seconds=cache_ttl)
         self._tracker = SceneTracker()
         self._lock = threading.Lock()
-        logger.info(f"[VisionManager] Initialized — provider='{provider_name}', cache_ttl={cache_ttl}s")
+        try:
+            from config.settings import get_vision_provider, get_model_profile  # noqa: PLC0415
+            eff_vp = get_vision_provider()
+            eff_prof = get_model_profile()
+            logger.info(
+                f"[VisionManager] Initialized — legacy_fallback_provider='{provider_name}', "
+                f"effective_gateway_vision_provider='{eff_vp}', model_profile='{eff_prof}', cache_ttl={cache_ttl}s"
+            )
+        except Exception:
+            logger.info(f"[VisionManager] Initialized — provider='{provider_name}', cache_ttl={cache_ttl}s")
 
     # ── Provider management ─────────────────────────────────────────────
 

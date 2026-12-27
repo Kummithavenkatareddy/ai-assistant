@@ -1,0 +1,8 @@
+check,kind,passed,detail
+single_attempt_approval_claim,real_sqlite,True,"claim1=True, claim2=False"
+authorized_effect_verified,real_filesystem,True,temp file created & read back
+wda_excludefromcapture_flag,real_win32,True,affinity=0x11
+mss_pixel_capture_exclusion_proof,real_mss_pixels,True,mean_pixel_diff=0.00
+overlay_cleanup_on_complete,real_pyside6,True,hidden & active_count=0
+screenshots_rendered_4,real_pyside6,True,4 PNGs saved
+physical_owner_safety_gate,physical_hardware,False,PHYSICAL_SAFETY_PENDING

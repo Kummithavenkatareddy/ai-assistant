@@ -4,6 +4,7 @@ Provides endpoints for health checks, command submission, pending approvals, and
 """
 
 import time
+import threading
 import os
 import difflib
 import psutil
@@ -73,6 +74,47 @@ from server.schemas import (
 
 router = APIRouter()
 _server_start_time = time.time()
+_BOOTSTRAP_CODES: Dict[str, float] = {}
+_BOOTSTRAP_LOCK = threading.Lock()
+
+
+class BootstrapExchangeRequest(BaseModel):
+    code: str = Field(..., min_length=8, max_length=128)
+
+
+@router.post("/api/auth/bootstrap-issue", dependencies=[Depends(verify_token)])
+def issue_dashboard_bootstrap_code() -> Dict[str, Any]:
+    """Issue a single-use, short-lived (30s) loopback bootstrap code for the React dashboard.
+
+    Called exclusively by authenticated launcher/client; avoids placing SAM_AUTH_TOKEN
+    in URL query parameters, CLI arguments, or JS bundles.
+    """
+    import secrets
+    now = time.time()
+    with _BOOTSTRAP_LOCK:
+        for k, exp in list(_BOOTSTRAP_CODES.items()):
+            if exp <= now:
+                _BOOTSTRAP_CODES.pop(k, None)
+        while len(_BOOTSTRAP_CODES) >= 16:
+            _BOOTSTRAP_CODES.pop(next(iter(_BOOTSTRAP_CODES)))
+        code = secrets.token_urlsafe(24)
+        _BOOTSTRAP_CODES[code] = now + 30.0
+    return {"code": code, "expires_in": 30}
+
+
+@router.post("/api/auth/bootstrap-exchange")
+def exchange_dashboard_bootstrap_code(req: BootstrapExchangeRequest, request: Request) -> Dict[str, Any]:
+    """Exchange a single-use bootstrap code (loopback-only) for the active session token."""
+    from server.auth import get_session_token
+    client_host = request.client.host if request.client else "unknown"
+    if client_host not in ("127.0.0.1", "localhost", "::1", "testclient"):
+        raise HTTPException(status_code=403, detail="Loopback only")
+    now = time.time()
+    with _BOOTSTRAP_LOCK:
+        exp = _BOOTSTRAP_CODES.pop(req.code, None)
+    if exp is None or exp <= now:
+        raise HTTPException(status_code=401, detail="Invalid or expired bootstrap code")
+    return {"token": get_session_token() or ""}
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -1172,10 +1214,12 @@ def resolve_browser_interaction(req: BrowserInteractionResolveRequest) -> Dict[s
     payload = resolve_pending_browser_interaction(
         interaction_id=req.interaction_id,
         task_id=req.task_id,
+        session_id=getattr(req, "session_id", None),
         profile_id=req.profile_id,
         remember_preference=req.remember_preference,
         user_response=req.user_response,
         scheduler=sched,
+        caller_trusted=True,
     )
     try:
         from server.ws import ws_manager
@@ -1446,6 +1490,556 @@ def reset_safety_latch(req: SafetyActionRequest, request: Request) -> SafetyActi
         reason=msg,
         detail="safety_latch_reset",
     )
+
+
+class DockPreferencesRequest(BaseModel):
+    x: Optional[int] = Field(default=None)
+    y: Optional[int] = Field(default=None)
+    monitor_name: Optional[str] = Field(default=None)
+    show_status_card: Optional[bool] = Field(default=None)
+    show_virtual_cursor: Optional[bool] = Field(default=None)
+    show_target_highlights: Optional[bool] = Field(default=None)
+    show_contextual_feedback: Optional[bool] = Field(default=None)
+    dashboard_url: Optional[str] = Field(default=None)
+    launch_at_login: Optional[bool] = Field(default=None)
+    show_dock_on_startup: Optional[bool] = Field(default=None)
+    restore_dock_position: Optional[bool] = Field(default=None)
+    open_dashboard_on_demand: Optional[bool] = Field(default=None)
+    auto_start_mic: Optional[bool] = Field(default=None)
+    auto_start_observation: Optional[bool] = Field(default=None)
+
+
+@router.get("/api/dock/preferences", dependencies=[Depends(verify_token)])
+def get_dock_preferences() -> Dict[str, Any]:
+    """Return persisted floating-dock UI preferences ONLY (never task state)."""
+    from contracts.dock import DockPreferences
+    from services.config_manager import get_config_manager
+
+    cm = get_config_manager()
+    raw = (cm.settings or {}).get("floating_dock") if cm is not None else {}
+    return DockPreferences.from_dict(raw if isinstance(raw, dict) else {}).to_dict()
+
+
+@router.post("/api/dock/preferences", dependencies=[Depends(verify_token)])
+def update_dock_preferences(req: DockPreferencesRequest) -> Dict[str, Any]:
+    """Persist floating-dock position/display preferences via existing ConfigManager."""
+    from contracts.dock import DockPreferences
+    from services.config_manager import get_config_manager
+
+    cm = get_config_manager()
+    cur = DockPreferences.from_dict((cm.settings or {}).get("floating_dock") if cm is not None else {})
+    merged = {
+        "x": req.x if req.x is not None else cur.x,
+        "y": req.y if req.y is not None else cur.y,
+        "monitor_name": req.monitor_name if req.monitor_name is not None else cur.monitor_name,
+        "show_status_card": req.show_status_card if req.show_status_card is not None else cur.show_status_card,
+        "show_virtual_cursor": req.show_virtual_cursor if req.show_virtual_cursor is not None else cur.show_virtual_cursor,
+        "show_target_highlights": req.show_target_highlights if req.show_target_highlights is not None else cur.show_target_highlights,
+        "show_contextual_feedback": req.show_contextual_feedback if req.show_contextual_feedback is not None else cur.show_contextual_feedback,
+        "dashboard_url": req.dashboard_url if req.dashboard_url is not None else cur.dashboard_url,
+        "launch_at_login": req.launch_at_login if req.launch_at_login is not None else cur.launch_at_login,
+        "show_dock_on_startup": req.show_dock_on_startup if req.show_dock_on_startup is not None else cur.show_dock_on_startup,
+        "restore_dock_position": req.restore_dock_position if req.restore_dock_position is not None else cur.restore_dock_position,
+        "open_dashboard_on_demand": req.open_dashboard_on_demand if req.open_dashboard_on_demand is not None else cur.open_dashboard_on_demand,
+        "auto_start_mic": req.auto_start_mic if req.auto_start_mic is not None else cur.auto_start_mic,
+        "auto_start_observation": req.auto_start_observation if req.auto_start_observation is not None else cur.auto_start_observation,
+    }
+    clean = DockPreferences.from_dict(merged).to_dict()
+    if cm is not None:
+        with cm._lock:  # noqa: SLF001
+            cm.settings["floating_dock"] = clean
+            cm._save(cm.settings_path, cm.settings)  # noqa: SLF001
+    return {"success": True, **clean}
+
+
+def _collect_unified_pending_requests(
+    request: Request,
+    *,
+    session_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Read-only aggregation of ALL unresolved requests across authoritative stores (Phase V3-A.1).
+
+    ZERO new approval database. Never acts as an authorization authority.
+    """
+    from contracts.dock import PendingRequestCategory, build_safe_pending_request_item
+    from interaction.pending.pending_interaction import get_pending_interaction_manager
+    from security.approval_manager import get_approval_manager
+
+    sc, _ = _resolve_safety_authorities(request)
+    safety_st = sc.get_status() if sc is not None else {}
+    e_stop = bool(safety_st.get("emergency_stop_latched", False))
+    safety_gen = int(safety_st.get("safety_generation") or 0)
+    unavail = "EMERGENCY_STOP_LATCHED" if e_stop else ""
+
+    items: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    # 1. Authoritative consequential action approvals (ApprovalManager SQLite)
+    try:
+        am = get_approval_manager()
+        try:
+            am.expire_overdue_approvals()
+        except Exception:
+            pass
+        for app in (am.list_pending_approvals(session_id=session_id) or []):
+            aid = str(app.get("approval_id") or "").strip()
+            if not aid or aid in seen_ids:
+                continue
+            seen_ids.add(aid)
+            tool_nm = str(app.get("tool_name") or "action")
+            op_nm = str(app.get("operation") or tool_nm)
+            desc = str(app.get("human_preview_text") or f"Authorize {tool_nm}")
+            scope = str(app.get("canonical_resource_id") or "Specified action only")
+            it = build_safe_pending_request_item(
+                request_id=aid,
+                request_type=PendingRequestCategory.ACTION_APPROVAL,
+                source_store="approval_manager",
+                task_id=str(app.get("task_id") or ""),
+                session_id=str(app.get("session_id") or ""),
+                task_label=tool_nm,
+                description=desc,
+                capability_or_action=op_nm,
+                target_resource=str(app.get("resource_type") or ""),
+                permission_scope=scope,
+                risk_level=str(app.get("risk_level") or "CONFIRMATION_REQUIRED"),
+                resolution_options=("Deny", "Approve once"),
+                created_at=float(app.get("created_at_utc") or 0.0) if isinstance(app.get("created_at_utc"), (int, float)) else 0.0,
+                expires_at=float(app.get("expires_at_utc")) if isinstance(app.get("expires_at_utc"), (int, float)) else None,
+                status=str(app.get("status") or "PENDING"),
+                state_revision=int(app.get("version") or 1),
+                safety_generation=safety_gen,
+                unavailable_reason=unavail,
+            )
+            items.append(it.to_dict())
+    except Exception:
+        pass
+
+    # 2. Active ConfirmationManager item (deduplicated against ApprovalManager)
+    try:
+        cm = get_confirmation_manager()
+        pending_cm = cm.get_pending()
+        if pending_cm is not None and not getattr(pending_cm, "resolved", False) and not getattr(pending_cm, "is_expired", False):
+            cid = str(getattr(pending_cm, "approval_id", "") or getattr(pending_cm, "confirmation_id", "") or "")
+            cm_sess = str(getattr(pending_cm, "session_id", "") or "")
+            if cid and cid not in seen_ids and (not session_id or not cm_sess or cm_sess == session_id):
+                seen_ids.add(cid)
+                act_nm = str(getattr(pending_cm, "action_name", "") or "action")
+                it = build_safe_pending_request_item(
+                    request_id=cid,
+                    request_type=PendingRequestCategory.ACTION_APPROVAL,
+                    source_store="confirmation_manager",
+                    task_id=str(getattr(pending_cm, "goal_id", "") or ""),
+                    session_id=cm_sess,
+                    task_label=act_nm,
+                    description=str(getattr(pending_cm, "prompt_text", "") or f"Authorize {act_nm}"),
+                    capability_or_action=act_nm,
+                    permission_scope="This action only",
+                    risk_level=str(getattr(pending_cm, "risk_level", "CONFIRMATION_REQUIRED") or "CONFIRMATION_REQUIRED"),
+                    resolution_options=("Deny", "Approve once"),
+                    created_at=float(getattr(pending_cm, "created_at", 0.0) or 0.0),
+                    status="PENDING",
+                    state_revision=1,
+                    safety_generation=safety_gen,
+                    unavailable_reason=unavail,
+                )
+                items.append(it.to_dict())
+    except Exception:
+        pass
+
+    # 3. PendingInteractionManager (human intervention, permission requests & clarifications)
+    try:
+        pim = get_pending_interaction_manager()
+        for pi in (pim.get_all_active(session_id=session_id) or []):
+            if getattr(pi, "resolved", False):
+                continue
+            pid = str(getattr(pi, "interaction_id", "") or getattr(pi, "task_id", "") or getattr(pi, "goal_id", "") or "")
+            if not pid or pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            q_type = str(getattr(pi, "question_type", "") or "").upper()
+            w_for = str(getattr(pi, "waiting_for", "") or "").lower()
+            is_human_int = q_type in ("AUTH_REQUIRED", "HUMAN_VERIFICATION", "SECURITY_WARNING", "SUSPECTED_CHALLENGE") or w_for in ("human_verification", "user_action")
+            is_perm = q_type in ("PERMISSION_REQUEST", "OBSERVATION_CONSENT", "CAPABILITY_PERMISSION") or w_for == "permission"
+            if is_perm:
+                cat = PendingRequestCategory.PERMISSION_REQUEST
+                opts: Tuple[str, ...] = ("Deny", "Allow once")
+                scope_txt = "Current window · Current task" if "window" in str(getattr(pi, "question", "") or "").lower() else "Current task only"
+            elif is_human_int:
+                cat = PendingRequestCategory.HUMAN_INTERVENTION
+                opts = ("Cancel task", "Completed & Resume")
+                scope_txt = "Observation suspended"
+            else:
+                cat = PendingRequestCategory.CLARIFICATION
+                opts = ("Cancel task",)
+                scope_txt = "Clarification required"
+            cands_raw = list(getattr(pi, "candidates", None) or [])
+            cands = [
+                str(c.get("label") or c.get("title") or c) if isinstance(c, dict) else str(c)
+                for c in cands_raw
+            ]
+            it = build_safe_pending_request_item(
+                request_id=pid,
+                request_type=cat,
+                source_store="pending_interaction_manager",
+                task_id=str(getattr(pi, "task_id", "") or getattr(pi, "goal_id", "") or ""),
+                session_id=str(getattr(pi, "session_id", "") or ""),
+                task_label=str(getattr(pi, "objective", "") or getattr(pi, "workflow_type", "") or q_type or "Task"),
+                description=str(getattr(pi, "question", "") or ""),
+                capability_or_action=str(getattr(pi, "action", "") or q_type),
+                permission_scope=scope_txt,
+                risk_level="HIGH" if is_human_int else "CONFIRMATION_REQUIRED",
+                resolution_options=opts,
+                created_at=float(getattr(pi, "created_at", 0.0) or 0.0),
+                expires_at=float(getattr(pi, "expires_at")) if getattr(pi, "expires_at", None) is not None else None,
+                status=str(getattr(pi, "status", "WAITING_FOR_USER") or "WAITING_FOR_USER"),
+                state_revision=int(getattr(pi, "task_version", 1) or 1),
+                safety_generation=safety_gen,
+                observation_suspended=is_human_int,
+                unavailable_reason=unavail,
+                candidates=cands,
+            )
+            items.append(it.to_dict())
+    except Exception:
+        pass
+
+    return items
+
+
+class DockResolveRequest(BaseModel):
+    request_id: str = Field(..., min_length=1)
+    source_store: str = Field(..., min_length=1)
+    decision: str = Field(..., min_length=1)
+    task_id: Optional[str] = Field(default=None)
+    session_id: Optional[str] = Field(default=None)
+    state_revision: Optional[int] = Field(default=None)
+
+
+@router.get("/api/dock/pending-requests", dependencies=[Depends(verify_token)])
+def get_dock_pending_requests(
+    request: Request,
+    session_id: Optional[str] = Query(None, description="Optional session filter"),
+) -> Dict[str, Any]:
+    """Authenticated read-only unified pending-request projection for the floating dock."""
+    items = _collect_unified_pending_requests(request, session_id=session_id)
+    sc, _ = _resolve_safety_authorities(request)
+    safety_st = sc.get_status() if sc is not None else {}
+    return {
+        "count": len(items),
+        "emergency_stopped": bool(safety_st.get("emergency_stop_latched", False)),
+        "safety_generation": int(safety_st.get("safety_generation") or 0),
+        "items": items,
+        "timestamp": time.time(),
+    }
+
+
+@router.post("/api/dock/pending-requests/resolve", dependencies=[Depends(verify_token)])
+def resolve_dock_pending_request(req: DockResolveRequest, request: Request) -> Dict[str, Any]:
+    """Route a floating-dock resolution atomically to the exact authoritative backend store."""
+    dec_raw = str(req.decision or "").strip()
+    dec_low = dec_raw.lower()
+    src = str(req.source_store or "").strip().lower()
+    if "approve all" in dec_low:
+        raise HTTPException(status_code=400, detail="Approve All is prohibited; resolve each request individually.")
+
+    sc, _ = _resolve_safety_authorities(request)
+    e_stop = bool((sc.get_status() if sc is not None else {}).get("emergency_stop_latched", False))
+    is_cancel = dec_low in ("cancel", "cancel task", "deny", "rejected", "reject")
+    if e_stop and not is_cancel:
+        return {
+            "success": False,
+            "request_id": req.request_id,
+            "error_code": "EMERGENCY_STOP_LATCHED",
+            "message": "Emergency stop is active; approvals and resumes are blocked until trusted reset.",
+        }
+
+    if src in ("approval_manager", "confirmation_manager"):
+        if dec_low not in ("approve once", "approved", "allow once", "deny", "rejected", "reject"):
+            raise HTTPException(status_code=400, detail=f"Unsupported approval decision: {dec_raw!r}")
+        mapped = "APPROVED" if dec_low in ("approve once", "approved", "allow once") else "REJECTED"
+        from orchestration.orchestrator import get_orchestrator
+        res = get_orchestrator().resolve_approval(
+            decision=mapped,
+            approval_id=req.request_id,
+            confirmation_id=req.request_id if src == "confirmation_manager" else None,
+            session_id=req.session_id,
+            approval_method="UI_BUTTON",
+            reason="Resolved via floating dock Permission Centre",
+        )
+        return {
+            "success": bool(res.get("success") or res.get("idempotent")),
+            "request_id": req.request_id,
+            "decision": mapped,
+            "status": str(res.get("status") or ""),
+            "error_code": res.get("error_code"),
+            "message": str(res.get("message") or ""),
+            "idempotent": bool(res.get("idempotent", False)),
+        }
+
+    if src == "pending_interaction_manager":
+        from capabilities.browser.drivers.browser_lifecycle import resolve_pending_browser_interaction
+        from interaction.pending.pending_interaction import get_pending_interaction_manager
+        pim = get_pending_interaction_manager()
+        matched = None
+        for pi in (pim.get_all_active() or []):
+            if str(getattr(pi, "interaction_id", "") or "") == req.request_id:
+                matched = pi
+                break
+        if matched is None:
+            return {
+                "success": False,
+                "request_id": req.request_id,
+                "error_code": "STALE_OR_UNKNOWN_INTERACTION_ID",
+                "message": "Pending request no longer exists or was already resolved.",
+            }
+        pi_sess = str(getattr(matched, "session_id", "") or "")
+        if req.session_id and pi_sess and pi_sess != req.session_id:
+            return {
+                "success": False,
+                "request_id": req.request_id,
+                "error_code": "SESSION_ID_MISMATCH",
+                "message": "Request belongs to a different session.",
+            }
+        if getattr(matched, "workflow_type", "") == "browser" or str(getattr(matched, "question_type", "")).upper() in (
+            "AUTH_REQUIRED", "HUMAN_VERIFICATION", "SECURITY_WARNING", "SUSPECTED_CHALLENGE",
+        ):
+            user_resp = "Done" if "resume" in dec_low or dec_low in ("allow once", "approve once") else (
+                "Cancel" if is_cancel else dec_raw
+            )
+            br = resolve_pending_browser_interaction(
+                interaction_id=req.request_id,
+                task_id=req.task_id or str(getattr(matched, "task_id", "") or ""),
+                session_id=req.session_id or pi_sess,
+                user_response=user_resp,
+                caller_trusted=True,
+            )
+            return {
+                "success": bool(br.get("success", False)),
+                "request_id": req.request_id,
+                "decision": user_resp,
+                "error_code": br.get("error"),
+                "message": str(br.get("message") or ""),
+            }
+        # Generic permission / clarification interaction
+        resolved = pim.resolve(
+            goal_id=str(getattr(matched, "goal_id", "") or ""),
+            session_id=pi_sess,
+            user_response=dec_raw,
+        )
+        return {
+            "success": bool(resolved),
+            "request_id": req.request_id,
+            "decision": dec_raw,
+            "status": "RESOLVED" if resolved else "NOT_FOUND",
+            "message": "Request resolved." if resolved else "Request already resolved or expired.",
+        }
+
+    raise HTTPException(status_code=400, detail=f"Unsupported source_store: {src!r}")
+
+
+@router.get("/api/dock/state", dependencies=[Depends(verify_token)])
+def get_dock_state(request: Request) -> Dict[str, Any]:
+    """Authoritative sanitized floating-dock snapshot mapped from existing runtime services."""
+    from contracts.dock import DockStatusSnapshot, map_runtime_events_to_dock_state, sanitize_dock_status_text
+    from events.state import get_system_state
+
+    sc, _ = _resolve_safety_authorities(request)
+    safety_st = sc.get_status() if sc is not None else {}
+    e_stop = bool(safety_st.get("emergency_stop_latched", False))
+
+    # Perception paused check
+    obs_paused = False
+    try:
+        psvc = _resolve_perception_service(request)
+        pst = psvc.get_status() if psvc is not None else {}
+        obs_paused = str(pst.get("state") or "").upper() in ("PAUSED", "PRIVACY_BLOCKED")
+    except Exception:
+        pass
+
+    # Voice & mic status
+    mic_status = "OFF"
+    mic_capturing = False
+    mic_rms = 0.0
+    voice_state = "IDLE"
+    try:
+        from services.audio.audio_input_runtime import get_audio_input_runtime
+        air = get_audio_input_runtime()
+        raw_st = air.get_status() if hasattr(air, "get_status") else {}
+        if isinstance(raw_st, dict):
+            mic_status = str(raw_st.get("status") or ("ON" if air.is_listening else "OFF"))
+            mic_capturing = bool(raw_st.get("listening", False))
+            sig = raw_st.get("signal") if isinstance(raw_st.get("signal"), dict) else {}
+            mic_rms = float(sig.get("rms", 0.0) or 0.0)
+        import interaction.voice.session as vs_mod
+        cs = getattr(vs_mod, "_global_conversation_session", None)
+        if cs is not None and getattr(cs, "state", None) is not None:
+            voice_state = str(getattr(cs.state, "value", cs.state))
+    except Exception:
+        pass
+
+    # Unified pending requests (authoritative read-only projection!)
+    pending_items = _collect_unified_pending_requests(request)
+    pi_id = ""
+    pi_type = ""
+    pi_question = ""
+    waiting_user = False
+    for pit in pending_items:
+        if pit.get("request_type") == "human_intervention":
+            waiting_user = True
+            pi_id = str(pit.get("request_id") or "")
+            pi_type = str(pit.get("capability_or_action") or "")
+            pi_question = str(pit.get("description") or "")
+            break
+    if not waiting_user and pending_items:
+        pi_id = str(pending_items[0].get("request_id") or "")
+        pi_type = str(pending_items[0].get("request_type") or "")
+        pi_question = str(pending_items[0].get("description") or "")
+
+    # Staged startup readiness (task services vs voice/STT initializing vs fully ready)
+    readiness: Dict[str, Any] = {
+        "backend_alive": True,
+        "http_reachable": True,
+        "dock_connected": True,
+        "task_services_ready": True,
+        "tts_ready": True,
+        "stt_ready": True,
+        "voice_initializing": False,
+        "voice_ready": True,
+        "fully_ready": True,
+        "voice_state_label": "VOICE_READY",
+    }
+    try:
+        import services.assistant_manager as am_mod  # noqa: PLC0415
+        mgr = getattr(am_mod, "_assistant_instance", None) or getattr(request.app.state, "assistant_manager", None)
+        if mgr is not None and hasattr(mgr, "get_startup_readiness"):
+            r_info = mgr.get_startup_readiness()
+            if isinstance(r_info, dict):
+                readiness.update(r_info)
+                readiness["dock_connected"] = True
+    except Exception:
+        pass
+
+    # Active or latest task summary from TaskStateStore
+    active_tid = ""
+    active_goal = ""
+    active_status = ""
+    last_terminal = ""
+    try:
+        from persistence.task_state_store import get_task_state_store
+        store = get_task_state_store()
+        all_tasks = store.list_tasks() if hasattr(store, "list_tasks") else []
+        for t in reversed(list(all_tasks or [])[-20:]):
+            tst = str(getattr(t, "status", "") or (t.get("status") if isinstance(t, dict) else "")).upper()
+            tid = str(getattr(t, "task_id", "") or (t.get("task_id") if isinstance(t, dict) else ""))
+            gl = sanitize_dock_status_text(getattr(t, "goal", "") or (t.get("goal") if isinstance(t, dict) else ""))
+            if tst in ("RUNNING", "EXECUTING", "PLANNING", "THINKING", "VERIFYING", "OBSERVING", "PENDING", "WAITING_FOR_USER"):
+                active_tid, active_goal, active_status = tid, gl, tst
+                break
+            if not last_terminal and tst in ("COMPLETED", "FAILED", "CANCELLED"):
+                last_terminal = tst
+                active_tid, active_goal = tid, gl
+    except Exception:
+        pass
+
+    d_state, d_label = map_runtime_events_to_dock_state(
+        connected=True,
+        emergency_stopped=e_stop,
+        voice_state=voice_state,
+        mic_capturing=mic_capturing,
+        observation_paused=obs_paused,
+        waiting_for_user=waiting_user,
+        active_task_status=active_status,
+        system_state=str(get_system_state() or ""),
+        last_terminal_status=last_terminal,
+    )
+    detail = pi_question if waiting_user else active_goal
+    snap_dict = DockStatusSnapshot(
+        state=d_state,
+        label=d_label,
+        detail=sanitize_dock_status_text(detail),
+        active_task_id=active_tid,
+        active_task_goal=active_goal,
+        pending_interaction_id=pi_id,
+        pending_interaction_type=pi_type,
+        pending_count=len(pending_items),
+        pending_requests=tuple(pending_items),
+        mic_status=mic_status,
+        mic_capturing=mic_capturing,
+        mic_rms=round(max(0.0, min(1.0, mic_rms)), 4),
+        voice_state=voice_state,
+        observation_paused=obs_paused,
+        emergency_stopped=e_stop,
+        connected=True,
+    ).to_dict()
+    snap_dict["readiness"] = readiness
+    return snap_dict
+
+
+class AudioSpeakerTestRequest(BaseModel):
+    mode: str = Field(default="tone")  # "tone" | "voice"
+
+
+@router.get("/api/audio/diagnostics", dependencies=[Depends(verify_token)])
+def get_audio_diagnostics() -> Dict[str, Any]:
+    """Read-only native audio mode, stream status, signal telemetry, and last playback outcome."""
+    from services.audio.audio_input_runtime import get_audio_input_runtime, resolve_effective_audio_mode
+    from services.audio.audio_output import AudioOutput
+    from services.audio.audio_utils import AudioDeviceManager
+
+    eff_mode = resolve_effective_audio_mode()
+    air = get_audio_input_runtime()
+    mic_st = air.get_status()
+    out_dev = None
+    last_pb: Dict[str, Any] = {}
+    try:
+        d = AudioDeviceManager.get_output_device(caller="diagnostics", purpose="audio_panel")
+        out_dev = {"name": d.name, "hostapi": d.hostapi, "index": d.device_index, "samplerate": d.samplerate, "channels": d.channels}
+    except Exception:
+        pass
+    try:
+        from services.audio.audio_runtime import get_audio_runtime
+        ao = getattr(get_audio_runtime(), "_output", None)
+        if isinstance(ao, AudioOutput):
+            last_pb = dict(getattr(ao, "_last_playback_result", {}) or {})
+    except Exception:
+        pass
+    return {
+        "effective_audio_mode": eff_mode,
+        "runtime_mode": getattr(air, "mode", eff_mode),
+        "mode_consistent": (eff_mode == getattr(air, "mode", eff_mode)),
+        "mic": mic_st,
+        "output_device": out_dev,
+        "last_playback_result": last_pb,
+    }
+
+
+@router.post("/api/audio/test-speaker", dependencies=[Depends(verify_token)])
+def run_native_speaker_test(req: AudioSpeakerTestRequest) -> Dict[str, Any]:
+    """Play a short moderate-volume 440Hz tone or fixed Kokoro sentence via production AudioOutput (bypasses LLM)."""
+    import numpy as np
+    from services.audio.audio_output import AudioOutput
+
+    ao = AudioOutput()
+    try:
+        dev = ao.initialize()
+        if str(req.mode).lower() == "voice":
+            from interaction.voice.tts import get_tts_runtime
+            rt = get_tts_runtime()
+            res = rt.synthesize("Sam native audio output test complete.") if hasattr(rt, "synthesize") else None
+            if res is not None and isinstance(res, tuple) and len(res) >= 2:
+                samples, sr = res[0], int(res[1])
+                ok = ao.play(np.asarray(samples, dtype=np.float32), sample_rate=sr, channels=1, request_id="DIAG-VOICE", blocking=True)
+                return {"success": bool(ok), "mode": "voice", "device": dev.name, "host_api": dev.host_api, "result": dict(ao._last_playback_result)}
+        # Default: short 0.3s 440Hz sine tone at moderate volume
+        sr = int(dev.sample_rate or 44100)
+        t = np.linspace(0, 0.3, int(sr * 0.3), endpoint=False, dtype=np.float32)
+        tone = (0.18 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+        ok = ao.play(tone, sample_rate=sr, channels=1, request_id="DIAG-TONE", blocking=True)
+        return {"success": bool(ok), "mode": "tone", "device": dev.name, "host_api": dev.host_api, "result": dict(ao._last_playback_result)}
+    except Exception as exc:
+        return {"success": False, "mode": req.mode, "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        ao.shutdown()
+
 
 
 

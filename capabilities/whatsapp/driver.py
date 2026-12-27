@@ -775,8 +775,10 @@ class WhatsAppSearchResultExtractor:
             current_section = "Chats"
             # Visual row clustering: group items by bounding box top coordinate (~68px row height)
             clustered_rows: List[Dict[str, Any]] = []
+            seen_row_keys: set = set()
+            raw_nodes_seen = min(items.Length, max_items)
 
-            for i in range(min(items.Length, max_items)):
+            for i in range(raw_nodes_seen):
                 try:
                     it = items.GetElement(i)
                     name = (it.CachedName or "").strip()
@@ -791,6 +793,14 @@ class WhatsAppSearchResultExtractor:
 
                     cx = (rect.left + rect.right) // 2
                     cy = (rect.top + rect.bottom) // 2
+
+                    # Global deduplication: repeated UIA DataItem/ListItem nodes for the same
+                    # (section, normalized_name, row_bucket) must never inflate candidate count
+                    # or act as independent corroboration.
+                    row_key = (current_section, normalize_name(name), rect.left // 20, rect.top // 25)
+                    if row_key in seen_row_keys:
+                        continue
+                    seen_row_keys.add(row_key)
 
                     # Check if this element belongs to the previous cluster (within 25px top difference)
                     if clustered_rows and abs(rect.top - clustered_rows[-1]["top"]) <= 25:
@@ -809,6 +819,10 @@ class WhatsAppSearchResultExtractor:
                         })
                 except Exception:
                     continue
+
+            logger.info(
+                f"[WHATSAPP][SEARCH][DEDUP] raw_nodes_seen={raw_nodes_seen} deduped_rows={len(clustered_rows)}"
+            )
 
             for row in clustered_rows:
                 handle = WhatsAppCandidateHandle(
@@ -872,6 +886,7 @@ class WhatsAppAutomation:
         self._uia = None
         self._uia_client = None
         self._last_resolved_identity: Optional[ContactIdentity] = None
+        self._last_search_cache: Optional[Dict[str, Any]] = None
 
     def _get_uia(self):
         if self._uia is not None:
@@ -960,24 +975,30 @@ class WhatsAppAutomation:
                 self.current_state = WhatsAppState.WHATSAPP_LAUNCH_TIMEOUT
                 return False, "WHATSAPP_LAUNCH_TIMEOUT", None
 
-        # 3. Bounded polling for window identification
-        t0 = time.time()
-        target_win = None
-        while time.time() - t0 < max_wait:
-            windows = find_whatsapp_windows(pids)
-            logger.info(f"[FOREGROUND][ACTION] state=WHATSAPP_WINDOWS_ENUMERATED count={len(windows)}")
-            if windows:
-                target_win = windows[0]
-                logger.info(
-                    f"[FOREGROUND][ACTION] state=WHATSAPP_WINDOW_IDENTIFIED hwnd={target_win['hwnd']} "
-                    f"title={target_win['title']!r} class={target_win['class']!r} pid={target_win.get('pid')}"
-                )
-                logger.info(
-                    f"[FOREGROUND][ACTION] whatsapp_window_found hwnd={target_win['hwnd']} "
-                    f"title={target_win['title']!r} class={target_win['class']!r}"
-                )
-                break
-            time.sleep(0.2)
+        # 3. Reuse already-enumerated windows if available; otherwise poll within max_wait
+        target_win = existing_windows[0] if existing_windows else None
+        if target_win is not None:
+            logger.info(
+                f"[FOREGROUND][ACTION] state=WHATSAPP_WINDOW_IDENTIFIED hwnd={target_win['hwnd']} "
+                f"title={target_win['title']!r} class={target_win['class']!r} pid={target_win.get('pid')} (reused=true)"
+            )
+        else:
+            t0 = time.time()
+            while time.time() - t0 < max_wait:
+                windows = find_whatsapp_windows(pids)
+                logger.info(f"[FOREGROUND][ACTION] state=WHATSAPP_WINDOWS_ENUMERATED count={len(windows)}")
+                if windows:
+                    target_win = windows[0]
+                    logger.info(
+                        f"[FOREGROUND][ACTION] state=WHATSAPP_WINDOW_IDENTIFIED hwnd={target_win['hwnd']} "
+                        f"title={target_win['title']!r} class={target_win['class']!r} pid={target_win.get('pid')}"
+                    )
+                    logger.info(
+                        f"[FOREGROUND][ACTION] whatsapp_window_found hwnd={target_win['hwnd']} "
+                        f"title={target_win['title']!r} class={target_win['class']!r}"
+                    )
+                    break
+                time.sleep(0.2)
 
         if not target_win:
             logger.error("[FOREGROUND][ACTION] whatsapp_launch result=WINDOW_TIMEOUT")
@@ -1208,8 +1229,17 @@ class WhatsAppAutomation:
                     max_timeout_sec=self.SEARCH_MAX_TIMEOUT_SEC,
                     target_type=target_type,
                 )
-                session_state, resolution, _ = session.execute_search_session(query=clean_q)
+                session_state, resolution, cand_map = session.execute_search_session(query=clean_q)
                 if resolution:
+                    if resolution.selected_contact and cand_map:
+                        self._last_search_cache = {
+                            "hwnd": hwnd,
+                            "query_norm": normalize_name(clean_q),
+                            "display_name_norm": normalize_name(resolution.selected_contact.display_name),
+                            "resolution": resolution,
+                            "candidate_map": cand_map,
+                            "timestamp": time.monotonic(),
+                        }
                     return resolver.to_resolved_recipient(clean_q, resolution)
 
         return ResolvedWhatsAppRecipient(
@@ -1275,10 +1305,16 @@ class WhatsAppAutomation:
                 time.sleep(0.3)
                 self._open_candidate_live(hwnd, None)
 
-        # Verify active conversation
+        # Verify active conversation strictly (NEVER substitute contact_name when header is unreadable!)
         active_title = self._get_active_chat_header_title(root) if root is not None else self._get_active_chat_title_live(hwnd)
+        if not active_title or not str(active_title).strip():
+            return False, "WHATSAPP_ACCESSIBILITY_UNAVAILABLE: Could not read active WhatsApp chat header to verify recipient.", {
+                "header": active_title,
+                "verified": False,
+                "status_code": "WHATSAPP_ACCESSIBILITY_UNAVAILABLE",
+            }
         from capabilities.whatsapp.chat_verification import verify_active_chat
-        ok, reason = verify_active_chat(resolved.name, active_title or contact_name)
+        ok, reason = verify_active_chat(resolved.name, active_title)
         if ok:
             return True, f"Conversation '{resolved.name}' opened and verified.", {
                 "header": active_title,
@@ -1300,40 +1336,60 @@ class WhatsAppAutomation:
     ) -> Tuple[bool, str, List[Dict[str, Any]]]:
         """
         Reads recent messages from the active or specified WhatsApp conversation.
-        Non-destructive (READ_ONLY).
+        Non-destructive intent, though opening a chat may trigger read receipts.
+        Never fabricates placeholder messages when no messages are available.
+        All returned message text is marked `untrusted_content=True`.
         Returns: (success, status_message, list_of_message_dicts)
         """
+        bounded_limit = max(1, min(int(limit or 5), 50))
+
         # If contact_name is specified, open and verify the conversation first
         if contact_name:
             opened, open_msg, meta = self.open_conversation(contact_name)
             if not opened:
                 return False, open_msg, []
 
+        def _classify_message_type(text: str) -> str:
+            low = (text or "").lower().strip()
+            if low in ("photo", "image", "video", "audio", "voice message", "sticker", "gif", "document", "attachment") or low.startswith(("[image", "[photo", "[video", "[audio", "[document", "[attachment")):
+                return "attachment"
+            return "text"
+
+        def _format_entry(txt: str, sender: str, timestamp: str, is_incoming: bool) -> Dict[str, Any]:
+            msg_type = _classify_message_type(txt)
+            return {
+                "sender": sender,
+                "text": txt,
+                "timestamp": timestamp,
+                "is_incoming": bool(is_incoming),
+                "direction": "incoming" if is_incoming else "outgoing",
+                "message_type": msg_type,
+                "attachment_accessible": msg_type == "text",
+                "conversation_id": contact_name or "active",
+                "untrusted_content": True,
+                "read_receipt_warning": True,
+            }
+
         root = self.root_control
         messages: List[Dict[str, Any]] = []
 
         if root is not None:
-            # Mock or provided root element
             msg_list = self._find_control(root, ["ListControl", "PaneControl"], name_contains="message") or root
             raw_cands = self._find_all_candidates(msg_list)
-            for m in raw_cands[-limit:]:
+            for m in raw_cands[-bounded_limit:]:
                 txt = getattr(m, "Name", "") or getattr(m, "Value", "") or getattr(m, "typed_text", "")
                 if txt:
-                    messages.append({
-                        "sender": getattr(m, "sender", contact_name or "Contact"),
-                        "text": txt,
-                        "timestamp": getattr(m, "timestamp", "recently"),
-                        "is_incoming": getattr(m, "is_incoming", True)
-                    })
-            if not messages:
-                # Default mock message if none attached
-                messages.append({
-                    "sender": contact_name or "Contact",
-                    "text": "Hey, where are you?",
-                    "timestamp": "10:30 AM",
-                    "is_incoming": True
-                })
-            return True, f"Successfully read {len(messages)} message(s).", messages
+                    is_in = bool(getattr(m, "is_incoming", True))
+                    default_sender = (contact_name or "Contact") if is_in else "You"
+                    messages.append(
+                        _format_entry(
+                            str(txt),
+                            str(getattr(m, "sender", default_sender) or default_sender),
+                            str(getattr(m, "timestamp", "") or ""),
+                            is_in,
+                        )
+                    )
+            return True, f"Read {len(messages)} message(s).", messages
 
         # Live UIA mode
         focused, hwnd = self.focus_whatsapp_window()
@@ -1356,30 +1412,20 @@ class WhatsAppAutomation:
             )
             found_items = items_to_scan.FindAll(self._uia_client.TreeScope_Descendants, cond_items)
 
-            raw_texts = []
+            raw_texts: List[str] = []
             for i in range(found_items.Length):
                 it = found_items.GetElement(i)
                 txt = (it.CurrentName or "").strip()
                 if txt and len(txt) > 1 and not txt.startswith("Type a message") and txt not in ("Send", "Voice message", "Attach"):
                     raw_texts.append(txt)
 
-            for txt in raw_texts[-limit:]:
-                messages.append({
-                    "sender": contact_name or "Contact",
-                    "text": txt,
-                    "timestamp": "recently",
-                    "is_incoming": True
-                })
+            for txt in raw_texts[-bounded_limit:]:
+                # UIA text alone cannot reliably prove outgoing direction; default conservatively to incoming
+                is_outgoing = txt.lower().startswith("you:")
+                sender = "You" if is_outgoing else (contact_name or "Contact")
+                messages.append(_format_entry(txt, sender, "", not is_outgoing))
 
-            if not messages:
-                messages.append({
-                    "sender": contact_name or "Contact",
-                    "text": "No recent text messages found in active conversation.",
-                    "timestamp": "now",
-                    "is_incoming": True
-                })
-
-            return True, f"Successfully read {len(messages)} message(s).", messages
+            return True, f"Read {len(messages)} message(s).", messages
         except Exception as exc:
             logger.warning(f"[WhatsAppAutomation] Live message reading error: {exc}")
             return False, f"Failed to read messages: {exc}", []
@@ -1549,66 +1595,88 @@ class WhatsAppAutomation:
             self.current_state = WhatsAppState.CONVERSATION_OPENED
 
         if not already_in_correct_chat:
-            # 2. Locate, Clear, and Activate Search Control
-            search_activated = False
-            if root is not None:
-                search_box = self._find_control(root, ["EditControl", "SearchControl"], name_contains="search")
-                if search_box:
-                    search_box.SetFocus()
-                    if hasattr(search_box, "Value"):
-                        search_box.Value = ""
-                    elif hasattr(search_box, "value"):
-                        search_box.value = ""
-                    if hasattr(search_box, "typed_text"):
-                        search_box.typed_text = ""
-                    search_box.SendKeys(clean_type_query)
-                    search_activated = True
-                else:
-                    logger.warning(
-                        "[WHATSAPP][SEARCH]\n"
-                        "search_control_found=False\n"
-                        "reason=\"No EditControl/SearchControl with name containing 'search' found in mock tree\""
-                    )
-                    # Fallback: try typing directly on root (for mock compatibility)
-                    root.SendKeys(clean_type_query)
-                    search_activated = True
-                self.current_state = WhatsAppState.SEARCH_CONTROL_FOUND
-                self.current_state = WhatsAppState.SEARCH_QUERY_ENTERED
+            # Reuse fresh verified search cache from resolve_recipient() (15s TTL, same hwnd)
+            # to eliminate redundant double search while STILL verifying active chat header freshly!
+            _cache = self._last_search_cache
+            _reuse_search = bool(
+                root is None
+                and hwnd
+                and _cache
+                and _cache.get("hwnd") == hwnd
+                and (time.monotonic() - float(_cache.get("timestamp", 0.0))) <= 15.0
+                and _cache.get("display_name_norm") == normalize_name(contact_name)
+                and _cache.get("resolution") is not None
+                and _cache.get("candidate_map")
+            )
+            if _reuse_search:
+                logger.info(
+                    f"[WHATSAPP][SEARCH] Reusing verified candidate cache for '{contact_name}' (skipping duplicate search)."
+                )
+                resolution = _cache["resolution"]
+                candidate_map = _cache["candidate_map"]
+                session_state = ContactResolutionSessionState.RESOLVED
+                self._last_search_cache = None
             else:
-                search_ok = self._activate_and_type_search_live(hwnd, clean_type_query)
-                if not search_ok:
-                    self.current_state = WhatsAppState.SEARCH_CONTROL_NOT_FOUND
-                    return WhatsAppExecutionResult(
-                        success=False,
-                        contact=contact_name,
-                        message=message,
-                        verified=False,
-                        verification_status="FAILED",
-                        verification_reason="Failed to find or activate WhatsApp search control.",
-                        failure_stage="SEARCH_CONTROL_NOT_FOUND",
-                        error="SEARCH_CONTROL_NOT_FOUND",
-                        state=self.current_state.value
-                    )
-                self.current_state = WhatsAppState.SEARCH_CONTROL_FOUND
-                self.current_state = WhatsAppState.SEARCH_QUERY_ENTERED
+                # 2. Locate, Clear, and Activate Search Control
+                search_activated = False
+                if root is not None:
+                    search_box = self._find_control(root, ["EditControl", "SearchControl"], name_contains="search")
+                    if search_box:
+                        search_box.SetFocus()
+                        if hasattr(search_box, "Value"):
+                            search_box.Value = ""
+                        elif hasattr(search_box, "value"):
+                            search_box.value = ""
+                        if hasattr(search_box, "typed_text"):
+                            search_box.typed_text = ""
+                        search_box.SendKeys(clean_type_query)
+                        search_activated = True
+                    else:
+                        logger.warning(
+                            "[WHATSAPP][SEARCH]\n"
+                            "search_control_found=False\n"
+                            "reason=\"No EditControl/SearchControl with name containing 'search' found in mock tree\""
+                        )
+                        # Fallback: try typing directly on root (for mock compatibility)
+                        root.SendKeys(clean_type_query)
+                        search_activated = True
+                    self.current_state = WhatsAppState.SEARCH_CONTROL_FOUND
+                    self.current_state = WhatsAppState.SEARCH_QUERY_ENTERED
+                else:
+                    search_ok = self._activate_and_type_search_live(hwnd, clean_type_query)
+                    if not search_ok:
+                        self.current_state = WhatsAppState.SEARCH_CONTROL_NOT_FOUND
+                        return WhatsAppExecutionResult(
+                            success=False,
+                            contact=contact_name,
+                            message=message,
+                            verified=False,
+                            verification_status="FAILED",
+                            verification_reason="Failed to find or activate WhatsApp search control.",
+                            failure_stage="SEARCH_CONTROL_NOT_FOUND",
+                            error="SEARCH_CONTROL_NOT_FOUND",
+                            state=self.current_state.value
+                        )
+                    self.current_state = WhatsAppState.SEARCH_CONTROL_FOUND
+                    self.current_state = WhatsAppState.SEARCH_QUERY_ENTERED
 
-            # 3. Enumerate and Resolve Search Candidates with Async Stabilization Session
-            self.current_state = WhatsAppState.SEARCH_RESULTS_READY
-            target_type = "GROUP" if recipient_type == "GROUP" else ("PERSON" if recipient_type in ("PERSON", "PHONE_NUMBER") else "ANY")
-            session = WhatsAppContactResolutionSession(
-                automation=self,
-                hwnd_or_root=root if root is not None else hwnd,
-                is_mock=(root is not None),
-                debounce_sec=self.SEARCH_DEBOUNCE_SEC,
-                poll_interval_sec=self.SEARCH_POLL_INTERVAL_SEC,
-                stabilization_window_sec=self.SEARCH_STABILIZATION_WINDOW_SEC,
-                max_timeout_sec=self.SEARCH_MAX_TIMEOUT_SEC,
-                target_type=target_type,
-            )
-            session_state, resolution, candidate_map = session.execute_search_session(
-                query=contact_name,
-                requested_phone=requested_phone
-            )
+                # 3. Enumerate and Resolve Search Candidates with Async Stabilization Session
+                self.current_state = WhatsAppState.SEARCH_RESULTS_READY
+                target_type = "GROUP" if recipient_type == "GROUP" else ("PERSON" if recipient_type in ("PERSON", "PHONE_NUMBER") else "ANY")
+                session = WhatsAppContactResolutionSession(
+                    automation=self,
+                    hwnd_or_root=root if root is not None else hwnd,
+                    is_mock=(root is not None),
+                    debounce_sec=self.SEARCH_DEBOUNCE_SEC,
+                    poll_interval_sec=self.SEARCH_POLL_INTERVAL_SEC,
+                    stabilization_window_sec=self.SEARCH_STABILIZATION_WINDOW_SEC,
+                    max_timeout_sec=self.SEARCH_MAX_TIMEOUT_SEC,
+                    target_type=target_type,
+                )
+                session_state, resolution, candidate_map = session.execute_search_session(
+                    query=contact_name,
+                    requested_phone=requested_phone
+                )
 
             if session_state == ContactResolutionSessionState.AMBIGUOUS or (resolution and resolution.status == ResolutionStatus.AMBIGUOUS):
                 self.current_state = WhatsAppState.CONTACT_AMBIGUOUS
@@ -1839,30 +1907,33 @@ class WhatsAppAutomation:
                     state=self.current_state.value
                 )
 
-        # Check if phone identity is verified
+        # Honest provenance (V4.2): NEVER report phone_identity_verified=true when only a display name
+        # matched without verified phone digits! Track chat_identity_verified separately.
         phone_identity_verified = False
+        chat_identity_verified = False
         if verified_phone:
             phone_identity_verified = True
+            chat_identity_verified = True
             eff_phone_verified = True
             eff_phone_source = "WHATSAPP_VERIFIED"
-        elif eff_phone_verified and eff_phone_source in ("WHATSAPP_VERIFIED", "USER_PROVIDED", "WHATSAPP_SEARCH", "WHATSAPP_UI"):
+        elif eff_phone_verified and sel_phone and eff_phone_source in ("WHATSAPP_VERIFIED", "USER_PROVIDED"):
             phone_identity_verified = True
+            chat_identity_verified = bool(header_verified)
         elif not cached_phone and not requested_phone and header_verified and eff_phone_source in ("WHATSAPP_VERIFIED", "USER_PROVIDED", "WHATSAPP_SEARCH", "WHATSAPP_UI"):
-            # P0.4: For a name-based WhatsApp request where no unverified cached/requested phone was provided
-            # and the candidate is from verified WhatsApp search UI,
-            # the active chat header matching the resolved contact is the authoritative verification.
-            phone_identity_verified = True
+            # Name-based match verified against active chat header only (no phone number verified).
+            chat_identity_verified = True
         elif (getattr(selected_identity, "is_group", False) or recipient_type == "GROUP") and header_verified:
-            # Group chats do not have individual phone numbers; verified active header is authoritative
-            phone_identity_verified = True
+            # Group chats do not have individual phone numbers; verified active header is authoritative.
+            chat_identity_verified = True
 
         logger.info(
             f"[WHATSAPP][IDENTITY]\n"
             f"name_match=true\n"
+            f"chat_identity_verified={str(chat_identity_verified).lower()}\n"
             f"phone_identity_verified={str(phone_identity_verified).lower()}"
         )
 
-        if not phone_identity_verified:
+        if not (phone_identity_verified or chat_identity_verified):
             logger.warning("[WHATSAPP][SEND]\nBLOCKED reason=CONTACT_IDENTITY_UNVERIFIED")
             self.current_state = WhatsAppState.CONTACT_IDENTITY_UNVERIFIED
             safe_msg = f"I found {selected_identity.display_name}, but I couldn't verify the contact identity, so I didn't send the message."

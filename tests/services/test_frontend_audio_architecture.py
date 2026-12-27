@@ -55,6 +55,7 @@ class TestFrontendOwnedAudioArchitecture:
         gateway = AudioIngressGateway()
         air = gateway._get_air()
         air.start()
+        air.report_client_status(status="LISTENING", device_name="Test Mic", session_id="test_sess_02")
 
         session = ConversationSession(audio_input_runtime=air)
         mock_detector = MagicMock()
@@ -85,6 +86,7 @@ class TestFrontendOwnedAudioArchitecture:
         gateway = AudioIngressGateway()
         air = gateway._get_air()
         air.start()
+        air.report_client_status(status="WAKE_STANDBY", device_name="Test Mic", session_id="test_sess_03")
 
         session = ConversationSession(audio_input_runtime=air)
         mock_detector = MagicMock()

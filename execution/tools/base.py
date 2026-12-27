@@ -91,6 +91,18 @@ class BaseTool(ToolContract):
             cls._do_execute = cls.__dict__["execute"]
             delattr(cls, "execute")
 
+    def prepare_for_authorization(
+        self,
+        params: Dict[str, Any],
+        context: Optional[TaskContext] = None,
+        cancellation_token: Optional[CancellationToken] = None,
+    ) -> tuple[Dict[str, Any], Optional[ActionResult]]:
+        """
+        Optional domain-neutral hook run BEFORE permission evaluation and approval creation
+        so tools can perform read-only target resolution / composition prior to binding.
+        """
+        return params, None
+
     def execute(
         self,
         params: Dict[str, Any],

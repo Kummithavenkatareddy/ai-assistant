@@ -1,0 +1,9 @@
+metric,value,unit,note
+qt_app_and_dock_startup_ms,91.7,ms,PySide6 QApplication + FloatingDockWindow init & first show
+dock_window_show_ms,72.6,ms,FloatingDockWindow construction + show + Win32 affinity
+rss_before_qt_mb,295.0,MB,baseline Python process
+rss_after_qt_mb,301.2,MB,incremental PySide6 runtime
+rss_after_dock_mb,313.6,MB,incremental FloatingDockWindow + widgets
+dock_incremental_rss_mb,18.7,MB,total dock RAM overhead
+dock_idle_cpu_pct,0.0,%,1.5s idle measurement with 120ms animation timer
+win32_display_affinity,0x11,flag,WDA_EXCLUDEFROMCAPTURE(0x11) active=True

@@ -58,6 +58,7 @@ def get_spotify_capability() -> ApplicationCapability:
         description="Pause Spotify playback",
         executor_delegate="DeterministicScheduler",
         verification_strategy="playback_state_check",
+        tool_name="spotify.shortcut",
     ))
     spotify.register_action(CapabilityActionSpec(
         action_name="resume",
@@ -65,6 +66,64 @@ def get_spotify_capability() -> ApplicationCapability:
         executor_delegate="DeterministicScheduler",
         verification_strategy="playback_state_check",
         tool_name="spotify.play",
+    ))
+    spotify.register_action(CapabilityActionSpec(
+        action_name="next",
+        description="Skip to next Spotify track",
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="playback_state_check",
+        tool_name="spotify.shortcut",
+    ))
+    spotify.register_action(CapabilityActionSpec(
+        action_name="previous",
+        description="Return to previous Spotify track",
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="playback_state_check",
+        tool_name="spotify.shortcut",
+    ))
+    spotify.register_action(CapabilityActionSpec(
+        action_name="restart",
+        description="Restart the current Spotify track from the beginning",
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="playback_state_check",
+        tool_name="spotify.shortcut",
+    ))
+    spotify.register_action(CapabilityActionSpec(
+        action_name="current_track",
+        description="Inspect currently playing Spotify track metadata (Spotify PID only)",
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="playback_state_check",
+        tool_name="spotify.shortcut",
+    ))
+    spotify.register_action(CapabilityActionSpec(
+        action_name="volume",
+        description="Adjust Spotify-app volume only (never mutates system master volume)",
+        optional_inputs=["direction"],
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="ui_focus_check",
+        tool_name="spotify.shortcut",
+    ))
+    spotify.register_action(CapabilityActionSpec(
+        action_name="seek",
+        description="Seek within current track (reports unsupported when desktop API lacks seek)",
+        optional_inputs=["position_seconds"],
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="playback_state_check",
+        tool_name="spotify.shortcut",
+    ))
+    spotify.register_action(CapabilityActionSpec(
+        action_name="shuffle",
+        description="Toggle shuffle mode (Spotify-scoped)",
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="playback_state_check",
+        tool_name="spotify.shortcut",
+    ))
+    spotify.register_action(CapabilityActionSpec(
+        action_name="repeat",
+        description="Toggle repeat mode (Spotify-scoped)",
+        executor_delegate="DeterministicScheduler",
+        verification_strategy="playback_state_check",
+        tool_name="spotify.shortcut",
     ))
     spotify.register_action(CapabilityActionSpec(
         action_name="verify_playback",

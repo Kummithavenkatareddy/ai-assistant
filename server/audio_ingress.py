@@ -45,6 +45,8 @@ class IngressSessionState:
         self.frames_received = 0
         self.frames_dropped = 0
         self.last_sequence = -1
+        self.sequence_restarts = 0
+        self.total_samples_received = 0
         self.is_active = True
         self.is_muted = False
         self.mute_pause_pending = False
@@ -69,6 +71,7 @@ class IngressSessionState:
             # Handle clean WS reconnect sequence restart without inflating dropped frame counts
             if sequence == 0 and self.last_sequence > 0:
                 self.last_sequence = -1
+                self.sequence_restarts += 1
             if self.mute_pause_pending:
                 # Intentional client-side mute suspension resets sequence continuity cleanly
                 self.mute_pause_pending = False
@@ -199,6 +202,7 @@ class AudioIngressGateway:
                         if sess_hash != hash_string_to_uint32(session_id):
                             return False, "Stale or mismatched session hash on SAM1 audio frame"
                     _, gap, resumed_from_mute = sess_state.record_frame(sequence)
+                    sess_state.total_samples_received += int(samples_per_frame)
                     if resumed_from_mute:
                         logger.info(
                             f"[AUDIO_INGRESS] Resumed audio stream after intentional mute suspension (seq={sequence})."

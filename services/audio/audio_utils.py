@@ -366,8 +366,17 @@ class AudioDeviceManager:
                     except Exception:
                         continue
 
-                # Choose physical microphone strictly before virtual fallback
-                chosen = phys_wasapi_mic or phys_dsound_mic or phys_mme_mic or phys_any or virt_fallback
+                # Choose physical microphone strictly before virtual fallback.
+                # Phase V3-C.1: Prefer DirectSound > WASAPI > MME because Intel SST WASAPI shared-mode
+                # returned near-zero signal (rms=0.00001) while DirectSound delivered live signal (rms=0.14971).
+                # Explicit SAM_INPUT_API=WASAPI overrides if needed.
+                pref_api = os.getenv("SAM_INPUT_API", "DIRECTSOUND").strip().lower()
+                if pref_api == "wasapi":
+                    chosen = phys_wasapi_mic or phys_dsound_mic or phys_mme_mic or phys_any or virt_fallback
+                elif pref_api == "mme":
+                    chosen = phys_mme_mic or phys_dsound_mic or phys_wasapi_mic or phys_any or virt_fallback
+                else:
+                    chosen = phys_dsound_mic or phys_wasapi_mic or phys_mme_mic or phys_any or virt_fallback
 
                 if chosen is None:
                     try:

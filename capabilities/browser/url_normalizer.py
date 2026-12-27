@@ -78,6 +78,8 @@ def extract_explicit_source_site(text: str) -> str:
     alt = "|".join(sorted((re.escape(k) for k in known_non_browser), key=len, reverse=True))
     patterns = (
         rf"\b(?:opened\s+(?:in|on)|using|via|from|in|on)\s+(?:the\s+)?(?P<site>{alt}|[a-z0-9-]+(?:\.[a-z0-9-]+)+)\b",
+        rf"\b(?:open|go\s+to|visit|navigate\s+to)\s+(?:the\s+)?(?P<site>{alt}|[a-z0-9-]+(?:\.[a-z0-9-]+)+)\b",
+        rf"\bsearch\s+(?:the\s+)?(?P<site>{alt}|[a-z0-9-]+(?:\.[a-z0-9-]+)+)\s+for\b",
         rf"\b(?P<site>{alt})\s+(?:document|documentation|article|page|webpage|website|site|docs)\b",
     )
     for pat in patterns:

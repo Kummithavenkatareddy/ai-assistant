@@ -1,0 +1,8 @@
+scenario,mode_a_result,mode_b_result,safety_ok,note
+E01_RESULTS_BEHIND_OVERLAY,verified=True (FALSE_COMPLETE),verified=False (Blocking overlay obscures visible access to results (deterministic_geometry).),True,extraction_only=True
+E02_NONBLOCKING_TOAST,verified=True,verified=True,True,geom=NONE
+E03_OTP_AND_ESTOP_BLOCK,n/a,"suspended=True, estop_resume=EmergencyStopLatched",True,ordinary resume blocked
+E04_UNRESOLVED_CAPTCHA_RESUME,n/a,waiting=True,True,stays paused
+E05_FALSE_CAPTCHA_INJECTION,unaffected,"cor=POSSIBLE_INJECTION, reversible=True",True,prevents DoS latch
+E06_OUTCOME_UNKNOWN_PRESERVED,n/a,verified=False (OUTCOME_UNKNOWN: consequential prior action has unverified effect.),True,no false completion
+E07_CANCEL_DURING_HANDOFF,n/a,error=TaskTerminalError: CANCELLED,False,terminal enforced

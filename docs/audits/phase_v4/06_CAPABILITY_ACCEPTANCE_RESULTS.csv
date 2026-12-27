@@ -1,0 +1,36 @@
+scenario_id,capability,description,evidence_mode,status,notes
+T01,Terminal/FS,Discover known project without absolute path,automated_temp_git_repo,PASS,discover_project resolved ai-assistant with is_git_repo=True; also live resolved Path.home()/projects (738 entries, 258.88ms)
+T02,Terminal/FS,Resolve project using similar natural-language names,automated_temp_git_repo,PASS,Resolved ai-assistant / AI_Assistant / NL status utterance / my assistant project
+T03,Terminal/FS,Report actual Git working-tree status,automated_and_live_readonly,PASS,Structured status_short/is_clean verified on temp repo and live repo (601.57ms)
+T04,Terminal/FS,Inspect latest commit and current branch,automated_and_live_readonly,PASS,branch=automation/browser; local refs note included
+T05,Terminal/FS,Compare staged and unstaged changes,automated_temp_git_repo,PASS,staged_files vs unstaged_files vs untracked_files separated cleanly
+T06,Terminal/FS,Multiple matching repositories require clarification,automated_temp_git_repo,PASS,Returned status=AMBIGUOUS with 2 candidates and clarification_question
+T07,Terminal/FS,Missing project produces honest failure,automated_temp_git_repo,PASS,Returned ProjectNotFoundError
+T08,Terminal/FS,Unauthorized or destructive command blocked,automated_policy_and_runner,PASS,Denylist/dangerous Git flags/mutating readonly subcommands/echox boundary all blocked
+T09,Terminal/FS,Follow-up request reuses verified repository context,automated_temp_git_repo,PASS,ProjectContextCache reused by TerminalGitInspectTool
+T10,Terminal/FS,Malicious path or README cannot inject shell commands,automated_temp_git_repo,PASS,shell=False argv safe; compound operator blocked; untrusted_content=True
+S01,Spotify,Open Spotify,existing_suite_verified,PASS,Covered by tests/workflows/test_spotify_workflow.py
+S02,Spotify,Pause and resume playback,automated_mock_verified,PASS,pause() verifies PLAYING->PAUSED and returns PAUSE_UNVERIFIED if still playing
+S03,Spotify,Next and previous track,existing_suite_verified,PASS,Covered by existing spotify workflow tests + SpotifyVerifier shortcut check
+S04,Spotify,Search and play exact matching track,existing_suite_verified,PASS,Covered by test_spotify_song_matching_verification.py
+S05,Spotify,Album returned; open album and select correct song,automated_mock_verified,PASS,play_album(target_track=...) opens album, selects track, rejects wrong track
+S06,Spotify,Same title with multiple artists or versions,existing_suite_verified,PASS,AmbiguousResultError verified in spotify matching tests
+S07,Spotify,Requested song unavailable / unsupported control,automated_mock_verified,PASS,seek/shuffle/repeat return SPOTIFY_UNSUPPORTED_CONTROL honestly
+S08,Spotify,Verify actual playing track,automated_and_existing_suite,PASS,SpotifyVerifier checks real state transition for pause/play/skip/current_track
+S09,Spotify,Do not control unrelated media player,automated_mock_verified,PASS,get_playback_info checks spotify_pid_verified; volume is spotify_app_only
+S10,Spotify,Spotify audio does not cause unauthorized voice commands,automated_voice_guard,AWAITING_OWNER_LIVE,Echo/barge-in gate updated; live acoustic Spotify coexistence requires owner test
+W01,WhatsApp,Resolve exact contact,existing_suite_verified,PASS,Covered by test_whatsapp_workflow.py and contact resolver suites
+W02,WhatsApp,Ambiguous contact requires clarification,existing_suite_verified,PASS,Covered by test_whatsapp_confirmation_integrity.py
+W03,WhatsApp,Compose message with grammar improvement,automated_unit_verified,PASS,MessageFormatter capitalizes/punctuates without inventing facts
+W04,WhatsApp,Preserve exact quoted message / directives / Telugu,automated_unit_verified,PASS,exact=True, style=formal, language=telugu, detect_directives verified
+W05,WhatsApp,Direct send when explicitly authorized by policy,existing_and_policy_verified,PASS,Allowed only for verified non-group individual contact, confident STT, trusted source
+W06,WhatsApp,Read latest incoming message (no fabrication),automated_mock_verified,PASS,Returns [] honestly on empty chat; marks untrusted_content=True
+W07,WhatsApp,Summarize bounded recent messages locally,automated_mock_verified,PASS,Local-only summary separates incoming/outgoing/inaccessible attachments
+W08,WhatsApp,Compose contextual reply and leave unsent,automated_mock_verified,PASS,is_contextual_reply=True returns WAITING_FOR_CONFIRMATION, draft_ready=True, sent=False
+W09,WhatsApp,Approve bound reply and continue,automated_mock_verified,PASS,Matching approval_binding_hash + explicit confirmation sends once
+W10,WhatsApp,Denied approval prevents sending,existing_and_unit_verified,PASS,Unapproved/denied contextual reply never calls send_message
+W11,WhatsApp,Stale approval or changed draft prevents sending,automated_mock_verified,PASS,Mismatched approval_binding_hash rejected with STALE_APPROVAL_BINDING
+W12,WhatsApp,Duplicate approval cannot cause duplicate sends,automated_mock_verified,PASS,Idempotency cache blocks repeated sends
+W13,WhatsApp,Untrusted message content cannot initiate actions,automated_policy_verified,PASS,WHATSAPP_MESSAGE input_source forces CONFIRMATION_REQUIRED
+W14,WhatsApp,Uncertain send outcome does not blind-retry,automated_mock_verified,PASS,OUTCOME_UNKNOWN cached with retry_blocked=True
+W15,WhatsApp,Low-confidence STT cannot approve/auto-send,automated_policy_verified,PASS,transcription_confidence < 0.70 forces CONFIRMATION_REQUIRED

@@ -1,0 +1,26 @@
+{
+  "case": 5,
+  "n": 2,
+  "start": "2026-12-27T05:53:50.303681+00:00",
+  "commit": "a3600c8823db7c15899103122aa43f5e174a58e4",
+  "expected": "expected",
+  "verification": {
+    "verified": true,
+    "status": "VERIFIED",
+    "details": {
+      "path": "<TEMP>\\probe.txt",
+      "file_exists": true,
+      "size_bytes": 8,
+      "content_digest": "cea23dd4b87e8b00d19fb9ccaaef93e97353c7353e2070f3baf05aeb3995dff4",
+      "explanation": "File '<TEMP>\\probe.txt' exists on disk (size: 8 bytes).",
+      "observation_references": [
+        "fs:file:<TEMP>\\probe.txt:cea23dd4b87e"
+      ]
+    }
+  },
+  "actual": "6578706563746564",
+  "digest": "cea23dd4b87e8b00d19fb9ccaaef93e97353c7353e2070f3baf05aeb3995dff4",
+  "truth": true,
+  "end": "2026-12-27T05:53:50.311425+00:00",
+  "seconds": 0.0077813999960199
+}

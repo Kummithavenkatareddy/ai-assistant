@@ -430,10 +430,90 @@ class SpotifyController:
         return track if track and track != "None" else None
 
     @classmethod
+    def get_readiness_state(cls, hwnd: Optional[int] = None) -> str:
+        """Distinguish Spotify application readiness states honestly.
+
+        Returns one of:
+        - NOT_RUNNING
+        - RUNNING_NO_WINDOW
+        - LOGIN_REQUIRED
+        - PLAYING
+        - READY_IDLE
+        """
+        target_hwnd = hwnd or cls.get_spotify_hwnd()
+        if not target_hwnd:
+            try:
+                import psutil
+                has_proc = any(
+                    "spotify" in (p.info.get("name") or "").lower()
+                    for p in psutil.process_iter(["name"])
+                )
+                return "RUNNING_NO_WINDOW" if has_proc else "NOT_RUNNING"
+            except Exception:
+                return "NOT_RUNNING"
+
+        track = cls.get_current_track(hwnd=target_hwnd)
+        if track:
+            return "PLAYING"
+
+        try:
+            import win32gui
+            title = (win32gui.GetWindowText(target_hwnd) or "").lower()
+            if "log in" in title or "sign in" in title:
+                return "LOGIN_REQUIRED"
+        except Exception:
+            pass
+        return "READY_IDLE"
+
+    @classmethod
     def get_playback_state(cls, hwnd: Optional[int] = None) -> str:
-        """Returns 'PLAYING' if Spotify reports an active track title, else 'PAUSED'."""
+        """Returns 'PLAYING' if active track exists, 'PAUSED' when window is present/idle, else 'NOT_RUNNING'."""
         track = cls.get_current_track(hwnd=hwnd)
-        return "PLAYING" if track else "PAUSED"
+        if track:
+            return "PLAYING"
+        target_hwnd = hwnd or cls.get_spotify_hwnd()
+        if not target_hwnd:
+            return "NOT_RUNNING"
+        return "PAUSED"
+
+    @classmethod
+    def get_playback_info(cls, hwnd: Optional[int] = None) -> Dict[str, Any]:
+        """Return structured Spotify-only playback info (never queries unrelated players)."""
+        target_hwnd = hwnd or cls.get_spotify_hwnd()
+        if not target_hwnd:
+            return {
+                "spotify_running": False,
+                "spotify_pid_verified": False,
+                "state": "NOT_RUNNING",
+                "title": None,
+                "artist": None,
+                "raw_title": None,
+                "source": "spotify_window",
+                "position_supported": False,
+            }
+        raw = cls.get_playing_track(hwnd=target_hwnd)
+        active = bool(raw and raw != "None" and raw not in ("Spotify", "Spotify Free", "Spotify Premium"))
+        artist = None
+        title = None
+        if active:
+            if " - " in raw:
+                parts = raw.split(" - ", 1)
+                artist = parts[0].strip() or None
+                title = parts[1].strip() or None
+            else:
+                title = raw.strip()
+        return {
+            "spotify_running": True,
+            "spotify_pid_verified": True,
+            "hwnd": target_hwnd,
+            "state": "PLAYING" if active else "PAUSED",
+            "title": title,
+            "artist": artist,
+            "album": None,
+            "raw_title": raw if active else None,
+            "source": "spotify_window",
+            "position_supported": False,
+        }
 
     # ---------------------------------------------------------------------------
     # Windows UI Automation Semantic Helpers
@@ -1288,10 +1368,13 @@ class SpotifyController:
     def play_album(
         cls,
         result: Dict[str, Any] | SpotifySearchResult,
-        hwnd: Optional[int] = None
+        hwnd: Optional[int] = None,
+        target_track: Optional[str] = None,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
-        Plays an ALBUM candidate, starts album playback, and verifies PLAYING state.
+        Opens an ALBUM candidate and plays either a specific requested track from the
+        album tracklist (`target_track`) or the album itself, verifying PLAYING state.
+        When `target_track` is supplied, merely opening the album is NOT treated as success.
         Returns: (success, track_title_or_error, metadata)
         """
         target_hwnd = hwnd or cls.get_spotify_hwnd()
@@ -1304,12 +1387,25 @@ class SpotifyController:
         res_dict = result.to_dict() if hasattr(result, "to_dict") else dict(result)
         title = res_dict.get("title") or ""
         uri = res_dict.get("uri") or ""
+        req_track = (target_track or res_dict.get("target_track") or "").strip()
 
         if uri and uri.startswith("spotify:album:"):
             cls.launch_uri(uri)
             time.sleep(1.2)
+            # If a specific song inside this album was requested, inspect & select it!
+            if req_track:
+                selected_ok = cls.select_and_play_track_uia(req_track, hwnd=target_hwnd, timeout=4.0)
+                if not selected_ok:
+                    return False, "SPOTIFY_ALBUM_TRACK_NOT_FOUND", {
+                        "error": "SPOTIFY_ALBUM_TRACK_NOT_FOUND",
+                        "album": title,
+                        "requested_track": req_track,
+                        "result_type": "ALBUM",
+                        "opened": True,
+                    }
+                time.sleep(0.8)
         else:
-            cls.select_and_play_track_uia(title, hwnd=target_hwnd, timeout=3.0)
+            cls.select_and_play_track_uia(req_track or title, hwnd=target_hwnd, timeout=3.0)
             time.sleep(1.0)
 
         t0 = time.time()
@@ -1318,22 +1414,36 @@ class SpotifyController:
             state = cls.get_playback_state(hwnd=target_hwnd)
             curr_track = cls.get_current_track(hwnd=target_hwnd)
             if state == "PLAYING" and curr_track and curr_track != "None":
-                break
+                if not req_track:
+                    break
+                if req_track.lower() in curr_track.lower():
+                    break
             time.sleep(0.4)
 
         state = cls.get_playback_state(hwnd=target_hwnd)
         if state == "PLAYING" and curr_track and curr_track != "None":
+            if req_track and req_track.lower() not in curr_track.lower():
+                return False, "SPOTIFY_WRONG_ALBUM_TRACK_PLAYING", {
+                    "error": "SPOTIFY_WRONG_ALBUM_TRACK_PLAYING",
+                    "album": title,
+                    "requested_track": req_track,
+                    "playing_track": curr_track,
+                    "result_type": "ALBUM",
+                }
             return True, curr_track, {
                 "playback_state": "PLAYING",
                 "track": curr_track,
                 "album": title,
+                "requested_track": req_track or None,
                 "result_type": "ALBUM",
             }
 
         return False, SPOTIFY_ALBUM_OPENED_BUT_NOT_PLAYING, {
             "error": SPOTIFY_ALBUM_OPENED_BUT_NOT_PLAYING,
             "album": title,
+            "requested_track": req_track or None,
             "result_type": "ALBUM",
+            "opened": True,
         }
 
     @classmethod
@@ -1749,7 +1859,7 @@ class SpotifyController:
     @classmethod
     def pause(cls, hwnd: Optional[int] = None) -> Tuple[bool, str, Dict[str, Any]]:
         """
-        Pauses Spotify playback deterministically.
+        Pauses Spotify playback deterministically and verifies PLAYING -> PAUSED state.
         Returns: (success, message, metadata)
         """
         target_hwnd = hwnd or cls.get_spotify_hwnd()
@@ -1762,10 +1872,102 @@ class SpotifyController:
         if state == "PLAYING":
             from execution.native_input import dispatch_press_key
             dispatch_press_key('space')
-            time.sleep(0.3)
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                time.sleep(0.2)
+                state = cls.get_playback_state(hwnd=target_hwnd)
+                if state == "PAUSED":
+                    break
 
-        return True, "Paused playback", {
-            "playback_state": "PAUSED",
+        if state == "PAUSED":
+            return True, "Paused playback", {
+                "playback_state": "PAUSED",
+                "verified": True,
+            }
+        return False, "Spotify pause dispatched but playback remained active", {
+            "playback_state": state,
+            "verified": False,
+            "error": "PAUSE_UNVERIFIED",
+        }
+
+    @classmethod
+    def restart_track(cls, hwnd: Optional[int] = None) -> Tuple[bool, str, Dict[str, Any]]:
+        """Restart current Spotify track from the beginning via Spotify-focused hotkey."""
+        target_hwnd = hwnd or cls.get_spotify_hwnd()
+        if not target_hwnd:
+            return False, SPOTIFY_WINDOW_NOT_FOUND, {}
+        cls.focus(target_hwnd)
+        curr_track = cls.get_current_track(hwnd=target_hwnd)
+        from execution.native_input import dispatch_hotkey
+        dispatch_hotkey('ctrl', 'left')
+        time.sleep(0.2)
+        return True, f"Restarted track '{curr_track or 'current track'}'", {
+            "current_track": curr_track,
+            "action": "restart_track",
+            "spotify_pid_verified": True,
+        }
+
+    @classmethod
+    def set_shuffle(cls, enabled: bool = True, hwnd: Optional[int] = None) -> Tuple[bool, str, Dict[str, Any]]:
+        """Toggle shuffle only on focused Spotify window (absolute state not readable via title)."""
+        target_hwnd = hwnd or cls.get_spotify_hwnd()
+        if not target_hwnd:
+            return False, SPOTIFY_WINDOW_NOT_FOUND, {}
+        return False, "SPOTIFY_UNSUPPORTED_CONTROL: Absolute shuffle state requires Spotify Web API.", {
+            "error": "SPOTIFY_UNSUPPORTED_CONTROL",
+            "control": "shuffle",
+            "requested_enabled": bool(enabled),
+            "system_modified": False,
+        }
+
+    @classmethod
+    def set_repeat(cls, mode: str = "off", hwnd: Optional[int] = None) -> Tuple[bool, str, Dict[str, Any]]:
+        """Report honest unsupported control for programmatic repeat mode on desktop-only adapter."""
+        target_hwnd = hwnd or cls.get_spotify_hwnd()
+        if not target_hwnd:
+            return False, SPOTIFY_WINDOW_NOT_FOUND, {}
+        return False, "SPOTIFY_UNSUPPORTED_CONTROL: Programmatic repeat mode requires Spotify Web API.", {
+            "error": "SPOTIFY_UNSUPPORTED_CONTROL",
+            "control": "repeat",
+            "requested_mode": str(mode),
+            "system_modified": False,
+        }
+
+    @classmethod
+    def seek(cls, position_seconds: float, hwnd: Optional[int] = None) -> Tuple[bool, str, Dict[str, Any]]:
+        """Report honest unsupported control for absolute seek on desktop-only adapter."""
+        target_hwnd = hwnd or cls.get_spotify_hwnd()
+        if not target_hwnd:
+            return False, SPOTIFY_WINDOW_NOT_FOUND, {}
+        return False, "SPOTIFY_UNSUPPORTED_CONTROL: Exact seek requires Spotify Web API / SMTC support.", {
+            "error": "SPOTIFY_UNSUPPORTED_CONTROL",
+            "control": "seek",
+            "requested_seconds": float(position_seconds),
+            "system_modified": False,
+        }
+
+    @classmethod
+    def set_spotify_volume(cls, direction: str, hwnd: Optional[int] = None) -> Tuple[bool, str, Dict[str, Any]]:
+        """Adjust Spotify-app volume only (never mutates Windows master volume)."""
+        target_hwnd = hwnd or cls.get_spotify_hwnd()
+        if not target_hwnd:
+            return False, SPOTIFY_WINDOW_NOT_FOUND, {}
+        cls.focus(target_hwnd)
+        from execution.native_input import dispatch_hotkey
+        d = str(direction or "").lower().strip()
+        if d in ("up", "volume_up", "louder"):
+            dispatch_hotkey('ctrl', 'up')
+            return True, "Increased Spotify-only volume", {"scope": "spotify_app_only", "system_volume_changed": False}
+        if d in ("down", "volume_down", "quieter"):
+            dispatch_hotkey('ctrl', 'down')
+            return True, "Decreased Spotify-only volume", {"scope": "spotify_app_only", "system_volume_changed": False}
+        if d == "mute":
+            dispatch_hotkey('ctrl', 'shift', 'down')
+            return True, "Muted Spotify-only volume", {"scope": "spotify_app_only", "system_volume_changed": False}
+        return False, "SPOTIFY_UNSUPPORTED_CONTROL: Exact percentage volume requires Spotify Web API; use volume_up/volume_down/mute for Spotify-only adjustment.", {
+            "error": "SPOTIFY_UNSUPPORTED_CONTROL",
+            "scope": "spotify_app_only",
+            "system_volume_changed": False,
         }
 
     @classmethod

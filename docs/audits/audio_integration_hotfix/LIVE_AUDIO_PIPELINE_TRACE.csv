@@ -1,0 +1,8 @@
+stage,component,effective_mode,device,host_api,sample_rate,channels,metric,terminal_status,evidence_type
+mode_resolution,resolve_effective_audio_mode,BACKEND_MIC,n/a,n/a,n/a,n/a,consistent=True,PASS,live_python
+mic_startup_muted,AudioInputRuntime.start,BACKEND_MIC,"Microphone Array (Intel® Smart Sound Technology)",Windows DirectSound,44100,2,listening=False streaming=True,MUTED,live_hardware
+mic_active_capture,AudioInputRuntime._capture_loop,BACKEND_MIC,"Microphone Array (Intel® Smart Sound Technology)",Windows DirectSound,44100,2,total_frames=11215 rms=0.238629 peak=0.82489 nz=1.0,ON_FRAMES_ARRIVING,live_hardware
+mic_release,AudioInputRuntime.stop,BACKEND_MIC,"Microphone Array (Intel® Smart Sound Technology)",Windows DirectSound,44100,2,owner_released=True,STOPPED,live_hardware
+output_resolve,AudioOutput.initialize,BACKEND_MIC,"Headphones (OnePlus Buds 4)",Windows DirectSound,44100,2,active_windows_default=True,RESOLVED,live_hardware
+output_playback_stereo,AudioOutput.play,BACKEND_MIC,"Headphones (OnePlus Buds 4)",Windows DirectSound,44100,2,frames=15435 expected=0.35s elapsed=0.691s,COMPLETED,live_hardware
+greeting_route,TTSRuntime,BACKEND_MIC,backend_native_output,Windows DirectSound,44100,2,is_client_ingress_mode=False,NO_WS_ACK_WAIT,source_verified

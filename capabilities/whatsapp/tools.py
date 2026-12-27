@@ -9,6 +9,7 @@ contact disambiguation to WhatsAppContactResolver.
 
 from __future__ import annotations
 
+import hashlib
 import time
 import threading
 from typing import Dict, Any, Optional, List
@@ -185,6 +186,55 @@ class WhatsAppSendMessageTool(BaseTool):
                     required=False,
                     default=None,
                 ),
+                "is_contextual_reply": ToolParameter(
+                    name="is_contextual_reply",
+                    type_name="boolean",
+                    description="True when replying based on read conversation context (MANDATORY approval before send).",
+                    required=False,
+                    default=False,
+                ),
+                "reply_context_hash": ToolParameter(
+                    name="reply_context_hash",
+                    type_name="string",
+                    description="SHA-256 hash of bounded read messages used to bind contextual reply approval.",
+                    required=False,
+                    default="",
+                ),
+                "approval_binding_hash": ToolParameter(
+                    name="approval_binding_hash",
+                    type_name="string",
+                    description="Expected SHA-256 approval binding hash (recipient + draft + context_hash).",
+                    required=False,
+                    default="",
+                ),
+                "draft_only": ToolParameter(
+                    name="draft_only",
+                    type_name="boolean",
+                    description="When True, prepare draft metadata and approval binding without sending.",
+                    required=False,
+                    default=False,
+                ),
+                "exact": ToolParameter(
+                    name="exact",
+                    type_name="boolean",
+                    description="When True, preserve message verbatim without rewriting.",
+                    required=False,
+                    default=False,
+                ),
+                "original_goal": ToolParameter(
+                    name="original_goal",
+                    type_name="string",
+                    description="Original user request used to detect formatting directives pre-approval.",
+                    required=False,
+                    default="",
+                ),
+                "transcription_confidence": ToolParameter(
+                    name="transcription_confidence",
+                    type_name="number",
+                    description="Optional STT confidence score (0.0..1.0); <0.70 requires confirmation.",
+                    required=False,
+                    default=None,
+                ),
             },
         )
         super().__init__(
@@ -202,12 +252,156 @@ class WhatsAppSendMessageTool(BaseTool):
         self._sent_cache: Dict[str, Any] = {}
         self._cache_lock = threading.Lock()
 
+    @staticmethod
+    def compute_approval_binding_hash(contact_name: str, message: str, reply_context_hash: str = "") -> str:
+        """Compute deterministic SHA-256 binding hash across recipient, exact draft, and context."""
+        payload = f"{(contact_name or '').strip().lower()}\x1f{(message or '').strip()}\x1f{(reply_context_hash or '').strip()}"
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def prepare_for_authorization(
+        self,
+        params: Dict[str, Any],
+        context: Optional[TaskContext] = None,
+        cancellation_token: Optional[CancellationToken] = None,
+    ) -> tuple[Dict[str, Any], Optional[ActionResult]]:
+        """
+        Resolve recipient (read-only) and compose final outgoing message BEFORE permission
+        evaluation or approval creation, so authorization binds strictly to the resolved
+        identity and exact outgoing text (never to an unresolved label or raw typo draft).
+        """
+        out = dict(params or {})
+        contact_name = (out.get("contact_name") or out.get("contact") or "").strip()
+        message = (out.get("message") or out.get("text") or "").strip()
+        requested_phone = out.get("phone")
+        recipient_type = str(out.get("recipient_type", "NAME") or "NAME").strip()
+
+        if not contact_name and not requested_phone:
+            return out, None
+
+        # Respect existing approval/confirmation records (do NOT rewrite or mutate already-approved targets!)
+        task_id = out.get("task_id") or (getattr(context, "task_id", "") if context else "")
+        goal_id = out.get("goal_id") or (getattr(context, "goal_id", "") if context else "")
+        from interaction.pending.confirmation_manager import get_confirmation_manager
+        cm = get_confirmation_manager()
+        already_has_cm = bool(
+            (goal_id and (cm.has_recorded_confirmation(goal_id, self.name) or cm.has_recorded_confirmation(goal_id, "whatsapp_send")))
+            or (task_id and (cm.has_recorded_confirmation(task_id, self.name) or cm.has_recorded_confirmation(task_id, "whatsapp_send")))
+        )
+        has_cap = bool(context and getattr(context, "capability", None) is not None)
+        if already_has_cm or has_cap or bool(out.get("approval_binding_hash")):
+            return out, None
+
+        # 1. Read-only recipient discovery if unresolved (never asks for send approval just to search!)
+        _pre_resolved_obj = out.get("_resolved_identity") or out.get("pre_resolved_identity")
+        _already_resolved = (
+            bool(out.get("_recipient_validated"))
+            or bool(_pre_resolved_obj)
+            or bool(requested_phone)
+            or recipient_type.upper() == "GROUP"
+            or (contact_name.startswith("+") and contact_name[1:].isdigit())
+            or (contact_name.isdigit() and len(contact_name) >= 10)
+        )
+        if not _already_resolved and contact_name:
+            try:
+                resolved = self._automation.resolve_recipient(contact_name, recipient_type=recipient_type)
+                r_status = getattr(resolved, "status", None)
+                if r_status == "AMBIGUOUS_CONTACT":
+                    return out, ActionResult(
+                        success=False,
+                        action=self.name,
+                        message=getattr(resolved, "clarification_question", None) or f"I found multiple contacts matching '{contact_name}'. Which one should I message?",
+                        error_type="AMBIGUOUS_CONTACT",
+                        status="AMBIGUOUS_CONTACT",
+                        execution_status=ExecutionStatus.WAITING_FOR_CONFIRMATION.value,
+                        verification_status=VerificationStatus.UNAVAILABLE.value,
+                        data={
+                            "contact": contact_name,
+                            "message": message,
+                            "candidates": list(getattr(resolved, "candidates", None) or []),
+                            "ambiguity": True,
+                            "status_code": "AMBIGUOUS_CONTACT",
+                            "sent": False,
+                        },
+                    )
+                if r_status == "NOT_FOUND":
+                    return out, ActionResult.execution_failure(
+                        action=self.name,
+                        error=f"Contact '{contact_name}' could not be resolved in WhatsApp.",
+                        error_type="UNKNOWN_CONTACT",
+                        data={"status_code": "UNKNOWN_CONTACT", "sent": False},
+                    )
+                if r_status == "RESOLVED":
+                    out.setdefault("original_query", contact_name)
+                    out["_resolved_identity"] = resolved
+                    raw_dn = getattr(resolved, "display_name", None)
+                    raw_nm = getattr(resolved, "name", None)
+                    res_name = (
+                        raw_dn if isinstance(raw_dn, str) and raw_dn.strip()
+                        else (raw_nm if isinstance(raw_nm, str) and raw_nm.strip() else contact_name)
+                    )
+                    out["contact_name"] = res_name
+                    if isinstance(raw_dn, str) and raw_dn.strip():
+                        out["display_name"] = raw_dn
+                    raw_gj = getattr(resolved, "group_jid", None)
+                    if isinstance(raw_gj, str) and raw_gj.strip():
+                        out["group_jid"] = raw_gj
+                    raw_pc = getattr(resolved, "participant_count", None)
+                    if isinstance(raw_pc, int) and not isinstance(raw_pc, bool):
+                        out["participant_count"] = raw_pc
+                    raw_ig = getattr(resolved, "is_group", False)
+                    raw_rt = getattr(resolved, "recipient_type", None)
+                    if (isinstance(raw_ig, bool) and raw_ig) or raw_rt == "GROUP":
+                        out["recipient_type"] = "GROUP"
+                        out["is_group"] = True
+                    else:
+                        out["recipient_type"] = raw_rt if isinstance(raw_rt, str) and raw_rt else "CONTACT"
+                        out["is_group"] = False
+                    out["_recipient_validated"] = True
+                    contact_name = res_name
+            except Exception as res_exc:
+                logger.debug(f"[WhatsAppSendMessageTool] Pre-auth recipient discovery skipped: {res_exc}")
+
+        # 2. Compose final outgoing message ONLY for natural-language goal commands (original_goal set)
+        #    BEFORE authorization binding; never mutate pre-composed structured API calls or post-approval!
+        if (
+            message
+            and str(out.get("original_goal") or "").strip()
+            and not bool(out.get("exact"))
+            and not bool(out.get("draft_only"))
+            and not bool(out.get("_message_composed"))
+            and not bool(out.get("is_contextual_reply"))
+        ):
+            try:
+                from capabilities.whatsapp.message_formatter import MessageFormatter
+                composed_msg, _meta = MessageFormatter.compose_outgoing_message(
+                    message,
+                    instruction=str(out.get("original_goal") or ""),
+                    exact=bool(out.get("exact")),
+                )
+                if composed_msg:
+                    message = composed_msg
+                    out["message"] = message
+                    out["_message_composed"] = True
+            except Exception as comp_exc:
+                logger.debug(f"[WhatsAppSendMessageTool] Pre-auth composition skipped: {comp_exc}")
+
+        return out, None
+
     def evaluate_dynamic_risk(self, params: Dict[str, Any]) -> PermissionLevel:
         contact_name = (params.get("contact_name") or params.get("contact") or "").lower()
         recipient_type = str(params.get("recipient_type", "NAME") or "").upper().strip()
         resolved_obj = params.get("_resolved_identity") or params.get("pre_resolved_identity")
         resolved_group_jid = str(getattr(resolved_obj, "group_jid", "") or "").strip() if resolved_obj else ""
         resolved_is_group = bool(getattr(resolved_obj, "is_group", False)) if resolved_obj else False
+        raw_conf = params.get("transcription_confidence")
+        low_conf = False
+        if raw_conf is not None:
+            try:
+                low_conf = float(raw_conf) < 0.70
+            except (TypeError, ValueError):
+                low_conf = True
+        input_source = str(params.get("input_source") or params.get("source") or "").upper().strip()
+        untrusted_src = input_source in ("WHATSAPP_MESSAGE", "CHAT_MESSAGE", "INCOMING_MESSAGE", "TOOL_OUTPUT", "WEB_CONTENT", "DOCUMENT", "UNTRUSTED")
         if (
             recipient_type == "GROUP"
             or bool(params.get("is_group", False))
@@ -217,6 +411,10 @@ class WhatsAppSendMessageTool(BaseTool):
             or bool(params.get("is_bulk", False))
             or bool(params.get("bulk", False))
             or bool(params.get("sensitive", False))
+            or bool(params.get("is_contextual_reply", False))
+            or bool(params.get("draft_only", False))
+            or low_conf
+            or untrusted_src
             or any(k in contact_name.split() for k in ("group", "batch", "class", "team", "family", "all", "broadcast"))
         ):
             return PermissionLevel.CONFIRMATION_REQUIRED
@@ -392,28 +590,209 @@ class WhatsAppSendMessageTool(BaseTool):
             cand_pc = getattr(_pre_resolved_obj, "participant_count", None)
         participant_count = cand_pc if (isinstance(cand_pc, int) and not isinstance(cand_pc, bool)) else None
 
-        # Stage 2: Enforce group confirmation requirement
+        # Stage 2: Enforce authorization integrity, composition-before-approval, and policy checks
         task_id = params.get("task_id") or (getattr(context, "task_id", "") if context else "")
         goal_id = params.get("goal_id") or (getattr(context, "goal_id", "") if context else "")
+        is_contextual_reply = bool(params.get("is_contextual_reply", False))
+        draft_only = bool(params.get("draft_only", False))
+        exact_directive = bool(params.get("exact", False))
+        reply_context_hash = str(params.get("reply_context_hash") or "").strip()
+        expected_binding = str(params.get("approval_binding_hash") or "").strip()
+
         from interaction.pending.confirmation_manager import get_confirmation_manager
         cm = get_confirmation_manager()
+        had_cm_record = bool(
+            (goal_id and (cm.has_recorded_confirmation(goal_id, self.name) or cm.has_recorded_confirmation(goal_id, "whatsapp_send")))
+            or (task_id and (cm.has_recorded_confirmation(task_id, self.name) or cm.has_recorded_confirmation(task_id, "whatsapp_send")))
+        )
+        has_verified_capability = bool(capability is not None or (context and getattr(context, "capability", None) is not None))
+
+        # Compose final message ONLY for natural-language goal commands BEFORE authorization binding
+        # (never mutate pre-composed structured API calls, post-approval args, or draft_only!)
+        composition_meta: Dict[str, Any] = {}
+        if (
+            str(params.get("original_goal") or "").strip()
+            and not expected_binding
+            and not had_cm_record
+            and not has_verified_capability
+            and not draft_only
+            and not exact_directive
+            and not bool(params.get("_message_composed"))
+            and not bool(params.get("is_contextual_reply"))
+        ):
+            try:
+                from capabilities.whatsapp.message_formatter import MessageFormatter
+                composed_msg, composition_meta = MessageFormatter.compose_outgoing_message(
+                    message,
+                    instruction=str(params.get("original_goal") or ""),
+                    exact=exact_directive,
+                )
+                if composed_msg:
+                    message = composed_msg
+                    params["message"] = message
+                    params["_message_composed"] = True
+            except Exception as comp_exc:
+                logger.debug(f"[WhatsAppSendMessageTool] Message composition skipped: {comp_exc}")
+
+        current_binding = self.compute_approval_binding_hash(contact_name, message, reply_context_hash)
+
+        # Fail closed if caller supplies a stale/mismatched approval binding hash (changed recipient/draft/context)
+        if expected_binding and expected_binding != current_binding:
+            return ActionResult.execution_failure(
+                action=self.name,
+                error="Approval binding mismatch: recipient, draft text, or conversation context changed.",
+                error_type="STALE_APPROVAL_BINDING",
+                data={
+                    "status_code": "STALE_APPROVAL_BINDING",
+                    "contact_name": contact_name,
+                    "sent": False,
+                    "expected_binding": expected_binding,
+                    "current_binding": current_binding,
+                },
+            )
+
         is_cm_confirmed = bool(
             (goal_id and (cm.is_action_confirmed(goal_id, self.name, params) or cm.is_action_confirmed(goal_id, "whatsapp_send", params)))
             or (task_id and (cm.is_action_confirmed(task_id, self.name, params) or cm.is_action_confirmed(task_id, "whatsapp_send", params)))
         )
+
+        # CRITICAL FAIL-CLOSED GUARD (V4.2):
+        # If a confirmation/approval record existed for this task/goal and failed recipient, message,
+        # group_jid, reply_context_hash, expiry, or binding verification, NEVER allow dispatch—
+        # even if a stale capability or context.is_confirmed flag was attached from the old approval!
+        if had_cm_record and not is_cm_confirmed:
+            logger.error(
+                f"[WhatsAppSendMessageTool] Authorization FAILED CLOSED: confirmation record for "
+                f"goal_id='{goal_id}' task_id='{task_id}' did not match resolved target/message."
+            )
+            return ActionResult.execution_failure(
+                action=self.name,
+                error="Authorization mismatch: approved recipient, message, or context no longer matches resolved target. Fresh approval required.",
+                error_type="RECIPIENT_MISMATCH",
+                data={
+                    "status_code": "APPROVAL_MISMATCH",
+                    "contact_name": contact_name,
+                    "display_name": display_name,
+                    "sent": False,
+                    "approval_binding_hash": current_binding,
+                    "fresh_approval_required": True,
+                },
+            )
+
+        # Cross-check authoritative ApprovalManager approved_arguments for any supplied ExecutionCapability
+        eff_cap = capability if capability is not None else (getattr(context, "capability", None) if context else None)
+        if eff_cap is not None and getattr(eff_cap, "approval_id", ""):
+            try:
+                from security.approval_manager import get_approval_manager
+                appr_rec = get_approval_manager().get_approval(str(eff_cap.approval_id))
+                appr_args = (appr_rec or {}).get("approved_arguments")
+                if isinstance(appr_args, dict) and appr_args:
+                    appr_c = str(appr_args.get("contact") or appr_args.get("contact_name") or appr_args.get("recipient") or "").strip().lower()
+                    curr_c = str(contact_name or "").strip().lower()
+                    if appr_c and curr_c and appr_c != curr_c:
+                        logger.error(
+                            f"[WhatsAppSendMessageTool] Capability approval recipient mismatch: "
+                            f"approved='{appr_c}' != resolved='{curr_c}'. Blocking send."
+                        )
+                        return ActionResult.execution_failure(
+                            action=self.name,
+                            error=f"Approval recipient mismatch: approved '{appr_c}' does not match resolved '{curr_c}'. Fresh approval required.",
+                            error_type="RECIPIENT_MISMATCH",
+                            data={
+                                "status_code": "APPROVAL_RECIPIENT_MISMATCH",
+                                "approved_contact": appr_c,
+                                "resolved_contact": curr_c,
+                                "sent": False,
+                                "fresh_approval_required": True,
+                            },
+                        )
+                    appr_m = str(appr_args.get("message") or appr_args.get("text") or "").strip()
+                    if appr_m and appr_m != message.strip():
+                        logger.error(
+                            "[WhatsAppSendMessageTool] Capability approval message mismatch. Blocking send."
+                        )
+                        return ActionResult.execution_failure(
+                            action=self.name,
+                            error="Approval message mismatch: outgoing draft differs from approved text. Fresh approval required.",
+                            error_type="MESSAGE_MISMATCH",
+                            data={
+                                "status_code": "APPROVAL_MESSAGE_MISMATCH",
+                                "sent": False,
+                                "fresh_approval_required": True,
+                            },
+                        )
+                    appr_ctx = str(appr_args.get("reply_context_hash") or "").strip()
+                    if appr_ctx and appr_ctx != reply_context_hash:
+                        return ActionResult.execution_failure(
+                            action=self.name,
+                            error="Approval context mismatch: conversation changed since approval. Fresh approval required.",
+                            error_type="STALE_APPROVAL_BINDING",
+                            data={"status_code": "STALE_APPROVAL_BINDING", "sent": False, "fresh_approval_required": True},
+                        )
+            except Exception as cap_exc:
+                logger.warning(f"[WhatsAppSendMessageTool] Failed to verify capability approval record: {cap_exc}")
+                return ActionResult.execution_failure(
+                    action=self.name,
+                    error="Unable to verify approval binding for capability; failing closed.",
+                    error_type="APPROVAL_VERIFICATION_ERROR",
+                    data={"status_code": "APPROVAL_VERIFICATION_ERROR", "sent": False},
+                )
+
         is_group_requested = (
             recipient_type == "GROUP"
             or bool(params.get("is_group", False))
             or bool(group_jid)
             or any(k in contact_name.lower().split() for k in ("group", "batch", "class", "team", "family"))
         )
+        raw_conf = params.get("transcription_confidence")
+        low_stt_conf = False
+        if raw_conf is not None:
+            try:
+                low_stt_conf = float(raw_conf) < 0.70
+            except (TypeError, ValueError):
+                low_stt_conf = True
+        input_source = str(params.get("input_source") or params.get("source") or "").upper().strip()
+        untrusted_src = input_source in ("WHATSAPP_MESSAGE", "CHAT_MESSAGE", "INCOMING_MESSAGE", "TOOL_OUTPUT", "WEB_CONTENT", "DOCUMENT", "UNTRUSTED")
+
         # BaseTool.execute has already verified any supplied capability cryptographically before entering _do_execute.
-        has_verified_capability = bool(capability is not None or (context and getattr(context, "capability", None) is not None))
         is_confirmed = bool(
             has_verified_capability
             or is_cm_confirmed
             or (context and getattr(context, "is_confirmed", False))
         )
+
+        # Contextual replies, drafts, low-confidence voice, or untrusted origins ALWAYS require approval
+        if draft_only or (is_contextual_reply and not is_confirmed) or (low_stt_conf and not is_confirmed) or (untrusted_src and not is_confirmed):
+            reason_label = (
+                "Draft prepared (not sent)" if draft_only else
+                "Context-aware reply requires approval before sending" if is_contextual_reply else
+                "Untrusted content cannot auto-send WhatsApp messages" if untrusted_src else
+                "Low voice transcription confidence requires confirmation before sending"
+            )
+            prompt_msg = f'{reason_label}.\n\nTo: "{contact_name}"\nMessage:\n"{message}"\n\nApprove to send?'
+            return ActionResult(
+                success=False,
+                action=self.name,
+                message=prompt_msg,
+                error_type="APPROVAL_REQUIRED",
+                status="WAITING_FOR_CONFIRMATION",
+                execution_status=ExecutionStatus.WAITING_FOR_CONFIRMATION.value,
+                verification_status=VerificationStatus.UNAVAILABLE.value,
+                data={
+                    "contact": contact_name,
+                    "contact_name": contact_name,
+                    "display_name": display_name,
+                    "message": message,
+                    "draft_ready": True,
+                    "sent": False,
+                    "is_contextual_reply": is_contextual_reply,
+                    "reply_context_hash": reply_context_hash,
+                    "approval_binding_hash": current_binding,
+                    "recipient_type": "GROUP" if is_group_requested else recipient_type,
+                    "is_group": bool(is_group_requested),
+                    "_recipient_validated": True,
+                },
+            )
 
         if is_group_requested and not is_confirmed:
             from security.permission_manager import get_permission_manager
@@ -519,11 +898,25 @@ class WhatsAppSendMessageTool(BaseTool):
                 )
 
         except Exception as exc:
-            return ActionResult.execution_failure(
+            # Uncertain send outcome: cache to prevent blind retry causing duplicate sends!
+            uncertain_res = ActionResult(
+                success=False,
                 action=self.name,
-                error=f"WhatsApp automation exception: {str(exc)}",
-                error_type=type(exc).__name__,
+                message=f"WhatsApp send outcome uncertain ({type(exc).__name__}); blind retry blocked.",
+                error=str(exc),
+                error_type="OUTCOME_UNKNOWN",
+                execution_status=ExecutionStatus.OUTCOME_UNKNOWN.value,
+                verification_status=VerificationStatus.UNAVAILABLE.value,
+                data={
+                    "contact_name": contact_name,
+                    "sent": None,
+                    "retry_blocked": True,
+                    "status_code": "OUTCOME_UNKNOWN",
+                },
             )
+            with self._cache_lock:
+                self._sent_cache[idempotency_key] = (time.time(), uncertain_res)
+            return uncertain_res
 
     def verify(
         self,
@@ -559,6 +952,13 @@ class WhatsAppReadMessagesTool(BaseTool):
                     description="Maximum number of recent messages to read (default 5).",
                     required=False,
                     default=5,
+                ),
+                "summarize": ToolParameter(
+                    name="summarize",
+                    type_name="boolean",
+                    description="When True, include a bounded local-only summary of incoming/outgoing messages.",
+                    required=False,
+                    default=False,
                 ),
             },
         )
@@ -624,12 +1024,61 @@ class WhatsAppReadMessagesTool(BaseTool):
         try:
             success, reason, messages = self._automation.read_recent_messages(contact_name, limit=limit)
             if success:
-                latest_text = messages[-1]["text"] if messages else ""
-                summary_msg = f"Last message from {contact_name}: \"{latest_text}\"" if latest_text else f"Read {len(messages)} messages from {contact_name}."
+                safe_msgs: List[Dict[str, Any]] = []
+                for m in messages:
+                    entry = dict(m)
+                    entry.setdefault("untrusted_content", True)
+                    entry.setdefault("read_receipt_warning", True)
+                    entry.setdefault("direction", "incoming" if entry.get("is_incoming", True) else "outgoing")
+                    entry.setdefault("message_type", "text")
+                    safe_msgs.append(entry)
+
+                latest_text = safe_msgs[-1].get("text", "") if safe_msgs else ""
+                ctx_digest = hashlib.sha256(
+                    "|".join(f"{m.get('direction')}:{m.get('text','')}" for m in safe_msgs).encode("utf-8")
+                ).hexdigest()
+
+                summary_text = None
+                if bool(params.get("summarize", False)):
+                    if not safe_msgs:
+                        summary_text = f"No recent messages found in {contact_name or 'this conversation'}."
+                    else:
+                        inc = [m for m in safe_msgs if m.get("direction") == "incoming"]
+                        out = [m for m in safe_msgs if m.get("direction") == "outgoing"]
+                        att = [m for m in safe_msgs if m.get("message_type") == "attachment"]
+                        parts = [
+                            f"{len(safe_msgs)} recent message(s) ({len(inc)} incoming, {len(out)} outgoing)"
+                        ]
+                        if att:
+                            parts.append(f"{len(att)} attachment/media placeholder(s) (contents inaccessible)")
+                        if latest_text:
+                            parts.append(f"latest: \"{latest_text[:120]}\"")
+                        summary_text = "; ".join(parts)
+
+                summary_msg = (
+                    summary_text
+                    if summary_text
+                    else (
+                        f"Last message from {contact_name}: \"{latest_text}\""
+                        if latest_text
+                        else f"No recent messages found from {contact_name}."
+                    )
+                )
                 return ActionResult.execution_success(
                     action=self.name,
                     message=summary_msg,
-                    data={"messages": messages, "contact": contact_name, "count": len(messages), "latest_message": latest_text},
+                    data={
+                        "messages": safe_msgs,
+                        "contact": contact_name,
+                        "count": len(safe_msgs),
+                        "latest_message": latest_text,
+                        "summary": summary_text,
+                        "reply_context_hash": ctx_digest,
+                        "untrusted_content": True,
+                        "data_boundary": "local_only",
+                        "read_receipt_warning": True,
+                        "read_receipt_note": "Opening a WhatsApp conversation may send read receipts.",
+                    },
                     verified=True,
                     verification_status="MESSAGES_READ_VERIFIED",
                 )

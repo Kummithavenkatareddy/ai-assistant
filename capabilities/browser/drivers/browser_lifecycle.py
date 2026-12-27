@@ -1273,14 +1273,47 @@ def resolve_pending_browser_interaction(
     *,
     interaction_id: str = "",
     task_id: str = "",
+    session_id: Optional[str] = None,
     profile_id: Optional[str] = None,
     remember_preference: bool = False,
     user_response: str = "Done",
     resume_async: bool = True,
     scheduler: Optional[Any] = None,
+    caller_trusted: bool = True,
 ) -> Dict[str, Any]:
-    """Resolves a pending browser profile-selection or manual user pause and resumes canonical execution cleanly."""
+    """Resolves a pending browser profile-selection or manual user pause and resumes canonical execution cleanly.
+
+    V2 Security Enforcement (backend-authoritative, never relies on frontend hiding buttons):
+    - Rejects untrusted callers (`caller_trusted=False`).
+    - Rejects latched Emergency Stop for any non-cancel action (ordinary resume NEVER resets E-Stop).
+    - Rejects stale/mismatched `interaction_id`, cross-task mismatches, and cross-session mismatches.
+    - Rejects `DismissFalseAlert` unless `question_type == "SUSPECTED_CHALLENGE"` AND
+      `reversible_pause` is explicitly True on the persisted context.
+    - Rejects resume/dismiss on terminal/cancelled tasks.
+    """
     from interaction.pending.pending_interaction import get_pending_interaction_manager
+
+    if not caller_trusted:
+        return {"success": False, "error": "UNTRUSTED_CALLER", "resumed": False}
+
+    resp_low = str(user_response or "").strip().lower()
+    is_cancel = resp_low in ("cancel", "abort", "reject", "stop")
+    is_dismiss_false = resp_low in ("dismissfalsealert", "dismiss_false_alert", "dismiss false alert")
+
+    # Reject non-cancel actions while Emergency Stop is latched
+    if not is_cancel:
+        try:
+            from security.safety_controller import get_safety_controller
+            if get_safety_controller().is_emergency_stopped:
+                return {
+                    "success": False,
+                    "error": "EMERGENCY_STOP_LATCHED",
+                    "interaction_id": interaction_id,
+                    "task_id": task_id,
+                    "resumed": False,
+                }
+        except ImportError:
+            pass
 
     pim = get_pending_interaction_manager()
     pi = pim.get_by_task_id(task_id) if task_id else None
@@ -1289,8 +1322,39 @@ def resolve_pending_browser_interaction(
             if getattr(cand, "interaction_id", cand.task_id) == interaction_id:
                 pi = cand
                 break
-    if pi is None:
+    if pi is None and not interaction_id and not task_id:
         pi = pim.get_active()
+
+    # Reject explicit stale or mismatched interaction_id / task_id / session_id
+    if interaction_id:
+        if pi is None or getattr(pi, "interaction_id", pi.task_id) != interaction_id:
+            return {
+                "success": False,
+                "error": "STALE_OR_UNKNOWN_INTERACTION_ID",
+                "interaction_id": interaction_id,
+                "task_id": task_id,
+                "resumed": False,
+            }
+    if pi is not None and task_id and str(pi.task_id) != str(task_id):
+        known_tid = str((getattr(pi, "known_entities", None) or {}).get("browser_task_id") or "")
+        if known_tid != str(task_id):
+            return {
+                "success": False,
+                "error": "TASK_ID_MISMATCH",
+                "interaction_id": interaction_id,
+                "task_id": task_id,
+                "resumed": False,
+            }
+    if pi is not None and session_id:
+        pi_sess = str(getattr(pi, "session_id", "") or "")
+        if pi_sess and pi_sess != "default_session" and pi_sess != str(session_id):
+            return {
+                "success": False,
+                "error": "SESSION_ID_MISMATCH",
+                "interaction_id": interaction_id,
+                "task_id": task_id,
+                "resumed": False,
+            }
 
     if pi is not None and getattr(pi, "resolved", False):
         return {
@@ -1306,7 +1370,51 @@ def resolve_pending_browser_interaction(
     known = dict(getattr(pi, "known_entities", None) or {}) if pi is not None else {}
     target_task_id = task_id or str(known.get("browser_task_id") or (pi.task_id if pi else "")).strip()
     scheduler_step_id = str(known.get("scheduler_step_id") or "").strip()
-    is_cancel = str(user_response or "").strip().lower() in ("cancel", "abort", "reject", "stop")
+
+    # Backend enforcement: DismissFalseAlert ONLY allowed on reversible SUSPECTED_CHALLENGE!
+    if is_dismiss_false:
+        qtype = str(getattr(pi, "question_type", "") or "").upper() if pi is not None else ""
+        if qtype != "SUSPECTED_CHALLENGE":
+            return {
+                "success": False,
+                "error": "DISMISS_NOT_ELIGIBLE_GENUINE_CHALLENGE",
+                "question_type": qtype,
+                "interaction_id": interaction_id or (getattr(pi, "interaction_id", pi.task_id) if pi else ""),
+                "task_id": target_task_id,
+                "resumed": False,
+            }
+
+    # Check task state BEFORE mutating/resolving PendingInteraction
+    ctx = None
+    btm = None
+    try:
+        from capabilities.browser.task_manager import get_browser_task_manager
+        from contracts.browser import BrowserTaskStateEnum
+        btm = get_browser_task_manager()
+        ctx = btm.state_store.load_browser_task_context(target_task_id) if target_task_id else None
+        if ctx is not None:
+            if not is_cancel and ctx.status in (
+                BrowserTaskStateEnum.CANCELLED,
+                BrowserTaskStateEnum.SUCCEEDED,
+                BrowserTaskStateEnum.FAILED,
+            ):
+                return {
+                    "success": False,
+                    "error": f"TASK_TERMINAL:{ctx.status.value}",
+                    "interaction_id": interaction_id or (getattr(pi, "interaction_id", pi.task_id) if pi else ""),
+                    "task_id": target_task_id,
+                    "resumed": False,
+                }
+            if is_dismiss_false and not bool((ctx.pending_user_action or {}).get("reversible_pause", False)):
+                return {
+                    "success": False,
+                    "error": "DISMISS_NOT_ELIGIBLE_NON_REVERSIBLE",
+                    "interaction_id": interaction_id or (getattr(pi, "interaction_id", pi.task_id) if pi else ""),
+                    "task_id": target_task_id,
+                    "resumed": False,
+                }
+    except Exception as exc:
+        logger.debug(f"[BROWSER_ROUTER] Pre-resolve context check: {exc}")
 
     if pi is not None and (not interaction_id or getattr(pi, "interaction_id", pi.task_id) == interaction_id):
         pim.resolve(
@@ -1324,11 +1432,8 @@ def resolve_pending_browser_interaction(
     resumed_via_scheduler = False
     task_updated = False
     try:
-        from capabilities.browser.task_manager import get_browser_task_manager
         from contracts.browser import BrowserTaskStateEnum
-        btm = get_browser_task_manager()
-        ctx = btm.state_store.load_browser_task_context(target_task_id) if target_task_id else None
-        if ctx is not None:
+        if btm is not None and ctx is not None:
             scheduler_step_id = scheduler_step_id or str((ctx.variables or {}).get("scheduler_step_id") or "").strip()
             if profile_id:
                 ctx.profile_id = profile_id
@@ -1368,6 +1473,7 @@ def resolve_pending_browser_interaction(
         "task_updated": task_updated,
         "resumed": resumed_via_scheduler,
         "cancelled": is_cancel,
+        "dismiss_false_alert": is_dismiss_false,
     }
 
 

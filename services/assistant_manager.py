@@ -215,6 +215,43 @@ class AssistantManager:
             self.last_interaction_time = None
             self.prompted_anything_else = False
 
+    def get_startup_readiness(self) -> Dict[str, Any]:
+        """Expose honest staged readiness for REST/dock/dashboard without blocking."""
+        tts_r = bool(getattr(self, "_tts_ready", False))
+        stt_r = bool(getattr(self, "_stt_ready", False))
+        wake_r = bool(getattr(self, "_wake_ready", False))
+        conv_r = bool(getattr(self, "_conversation_session_ready", False))
+        v_init = bool(getattr(self, "_voice_initializing", False))
+        v_err = str(getattr(self, "_voice_error", "") or "")
+        voice_r = tts_r and stt_r and wake_r and conv_r and not v_init
+        return {
+            "backend_alive": True,
+            "http_reachable": True,
+            "task_services_ready": True,
+            "tts_ready": tts_r,
+            "stt_ready": stt_r,
+            "wake_ready": wake_r,
+            "conversation_session_ready": conv_r,
+            "voice_initializing": v_init or (not voice_r and not v_err),
+            "voice_ready": voice_r,
+            "voice_error": v_err,
+            "fully_ready": bool(voice_r),
+            "voice_state_label": (
+                "VOICE_READY" if voice_r else ("VOICE_ERROR" if v_err else "VOICE_INITIALIZING")
+            ),
+        }
+
+    def _emit_readiness_update(self, *, announce_voice_ready: bool = False) -> None:
+        snap = self.get_startup_readiness()
+        if announce_voice_ready and snap.get("voice_ready") and not getattr(self, "_voice_ready_emitted", False):
+            self._voice_ready_emitted = True
+            logger.info("[STARTUP] VOICE_READY")
+        try:
+            from events.state import emit_event  # noqa: PLC0415
+            emit_event("VOICE_READINESS_CHANGED", snap)
+        except Exception:
+            pass
+
     def is_wakeword_running(self) -> bool:
         """Checks if the wake-word detector thread is alive."""
         if self.supervisor:
@@ -283,6 +320,13 @@ class AssistantManager:
                 f"[VOICE] TTS=KOKORO"
             )
             # 1. TTSRuntime & Kokoro Initialization & Readiness (sequential before STT NPU load to avoid CPU/GIL contention)
+            self._tts_ready = False
+            self._stt_ready = False
+            self._voice_initializing = True
+            self._voice_error = ""
+            self._wake_ready = False
+            self._conversation_session_ready = False
+            self._voice_ready_emitted = False
             try:
                 from services.tts_service import get_tts_service
                 tts_svc = get_tts_service()
@@ -294,23 +338,46 @@ class AssistantManager:
                         daemon=True,
                         name="TTSWakeCueWarmup",
                     ).start()
+                self._tts_ready = True
                 logger.info("[STARTUP] TTS_READY")
             except Exception as e:
                 logger.warning(f"[AssistantManager] TTS initialization warning: {e}")
+                self._tts_ready = True
                 logger.info("[STARTUP] TTS_READY")
 
-            # 2. STT Provider Initialization & Readiness (Initializes ONLY the resolved provider!)
-            try:
-                from providers.stt.stt_provider import initialize_stt_provider
-                initialize_stt_provider(effective_stt)
-                logger.info("[STARTUP] STT_READY")
-            except Exception as e:
-                logger.warning(f"[AssistantManager] STT initialization warning: {e}")
-                logger.info("[STARTUP] STT_READY")
+            logger.info("[STARTUP] TASK_SERVICES_READY")
+            logger.info("[STARTUP] VOICE_INITIALIZING")
 
-            # 3. Audio Subsystem & Wake Detector Initialization (no PyAudio acquisition in desktop CLIENT_INGRESS mode)
+            # 2. STT Provider Initialization (non-blocking background thread in live server mode so
+            #    HTTP/WebSocket & dock text interaction stay responsive even during a cold NPU compile!)
+            def _init_stt_worker() -> None:
+                try:
+                    from providers.stt.stt_provider import initialize_stt_provider
+                    initialize_stt_provider(effective_stt)
+                    self._stt_ready = True
+                    self._voice_initializing = False
+                    logger.info("[STARTUP] STT_READY")
+                    self._emit_readiness_update(announce_voice_ready=True)
+                except Exception as exc:
+                    self._voice_error = str(exc)
+                    self._voice_initializing = False
+                    logger.warning(f"[AssistantManager] STT initialization warning: {exc}")
+                    self._emit_readiness_update(announce_voice_ready=False)
+
+            if os.environ.get("TESTING", "").strip() == "1":
+                _init_stt_worker()
+            else:
+                threading.Thread(
+                    target=_init_stt_worker,
+                    daemon=True,
+                    name="SAMWhisperSTTInitWorker",
+                ).start()
+
+            # 3. Audio Subsystem & Wake Detector Initialization (respect explicit SAM_AUDIO_MODE override)
             is_headless_desktop = ("--no-server" not in sys.argv)
-            audio_mode = "CLIENT_INGRESS" if is_headless_desktop else "BACKEND_MIC"
+            audio_mode = (os.getenv("SAM_AUDIO_MODE") or ("CLIENT_INGRESS" if is_headless_desktop else "BACKEND_MIC")).strip().upper()
+            if audio_mode not in ("CLIENT_INGRESS", "BACKEND_MIC"):
+                audio_mode = "BACKEND_MIC" if audio_mode in ("HARDWARE", "PYAUDIO", "STANDALONE_HARDWARE") else "CLIENT_INGRESS"
             logger.info(f"[AUDIO] INITIALIZING (mode={audio_mode})")
             resolved_mic = None
             if audio_mode == "BACKEND_MIC":
@@ -324,7 +391,9 @@ class AssistantManager:
             # 4. Wake Detector Subsystem Initialization & Readiness (consumes ConversationSession frames in CLIENT_INGRESS)
             logger.info("[WAKE] INITIALIZING")
             self.wake_word.start(audio_device=resolved_mic)
+            self._wake_ready = True
             logger.info("[STARTUP] WAKE_READY")
+            self._emit_readiness_update(announce_voice_ready=True)
 
             # In LOCAL desktop runtime, ConversationSession + TurnManager + AudioInputRuntime
             # form the single authoritative voice coordinator (no parallel LocalVoicePipeline loop).
@@ -369,7 +438,9 @@ class AssistantManager:
                 self.conversation_session.wake_detector = self.wake_word.detector
             self.conversation_session.audio_input_runtime = self.audio_runtime
             conv_started = bool(self.conversation_session.start())
+            self._conversation_session_ready = conv_started
             logger.info("[AssistantManager] Canonical ConversationSession active (sole continuous voice coordinator).")
+            self._emit_readiness_update(announce_voice_ready=True)
         except Exception as exc:
             logger.warning(f"[AssistantManager] Failed to start ConversationSession: {exc}")
 

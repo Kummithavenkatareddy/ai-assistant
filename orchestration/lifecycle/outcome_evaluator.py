@@ -167,7 +167,16 @@ class OutcomeEvaluationService:
                 "error_type": primary_error_type or "ExecutionError",
                 "errors_by_step": errors_by_step,
             }
-        if step_summaries:
+        if outcome == FinalTaskOutcome.PARTIALLY_COMPLETED and primary_error:
+            done_part = " ".join(step_summaries).strip()
+            goal_label = str(getattr(req, "goal", "") or "").strip()
+            if done_part and goal_label:
+                summary_text = f"{done_part}, but could not complete '{goal_label}': {primary_error}"
+            elif done_part:
+                summary_text = f"{done_part}, but a step failed: {primary_error}"
+            else:
+                summary_text = f"Task partially completed with error: {primary_error}"
+        elif step_summaries:
             summary_text = " ".join(step_summaries)
         elif outcome == FinalTaskOutcome.FAILED and primary_error:
             summary_text = f"Task failed: {primary_error}"

@@ -92,25 +92,37 @@ FAST_ACTION_PATTERNS = [
     (r"^(?:write|save)\s+[\"'](.+?)[\"']\s+to\s+(?:file\s+)?([^\s]+)$", "files.write", lambda m: {"file_path": m.group(2).strip().strip("'\""), "content": m.group(1)}),
     (r"^(?:delete|remove)\s+(?:the\s+)?file\s+([^\s]+)$", "files.delete", lambda m: {"path": m.group(1).strip().strip("'\"")}),
     (r"^(?:move|rename)\s+(?:the\s+)?file\s+([^\s]+)\s+to\s+([^\s]+)$", "files.move", lambda m: {"source_path": m.group(1).strip().strip("'\""), "destination_path": m.group(2).strip().strip("'\"")}),
+    (r"^(?:open|launch|start)\s+spotify$", "desktop.open_app", {"app_name": "spotify"}),
+    (r"^(?:what\s+(?:song|track)\s+is\s+(?:currently\s+)?playing(?:\s+on\s+spotify)?|which\s+(?:song|track)\s+is\s+(?:currently\s+)?playing(?:\s+on\s+spotify)?|what(?:'s|\s+is)\s+(?:currently\s+)?playing(?:\s+on\s+spotify)?)$", "spotify.shortcut", {"shortcut": "current_track"}),
+    (r"^(?:pause|stop)\s+(?:spotify|music|the\s+song|the\s+track|it)$", "spotify.shortcut", {"shortcut": "pause"}),
+    (r"^(?:resume|unpause)\s+(?:spotify|music|the\s+song|the\s+track|it)$", "spotify.shortcut", {"shortcut": "resume"}),
+    (r"^(?:next|skip)\s+(?:song|track|music|it)$", "spotify.shortcut", {"shortcut": "next_track"}),
+    (r"^(?:previous|prev)\s+(?:song|track|music|it)$", "spotify.shortcut", {"shortcut": "previous_track"}),
+    (r"^(?:restart)\s+(?:song|track|music|it)$", "spotify.shortcut", {"shortcut": "restart"}),
     (r"^(?:open|launch|start)\s+spotify\s+(?:and|then|\,)\s+(?:play|listen\s+to)\s+(.+)$", "spotify.play", lambda m: {"query": re.sub(r'^(?:the\s+)?(?:song\s+)?', '', m.group(1).strip(), flags=re.IGNORECASE).strip()}),
     (r"^(?:play|listen\s+to)\s+(.+?)\s+(?:on|in)\s+spotify$", "spotify.play", lambda m: {"query": m.group(1).strip()}),
     (r"^(?:play|listen\s+to)\s+(?:the\s+song\s+|songs?\s+by\s+)?(.+?)$", "spotify.play", lambda m: {"query": re.sub(r'^(?:the\s+)?(?:song\s+)?', '', m.group(1).strip(), flags=re.IGNORECASE).strip() if m.group(1).strip().lower() not in ("spotify", "music", "the music", "songs", "some songs", "result", "the first result", "first result") else ""}),
-    (r"^(?:open\s+spotify|play\s+spotify|play\s+music)$", "spotify.play", {}),
+    (r"^(?:play\s+spotify|play\s+music)$", "spotify.play", {}),
     (r"^.*\b(?:bus|buses)\b.*\bfrom\s+[A-Za-z][A-Za-z\s]*\s+to\s+[A-Za-z][A-Za-z\s]*.*$", "browser.perform_web_task", lambda m: _extract_bus_search_args(m.group(0))),
     (r"^(?:open|launch|start)\s+(?:google\s+chrome|chrome)$", "browser.open", {"url": "about:blank"}),
     (r"^(?:open|launch|start)\s+(?:the\s+)?(?:web\s+)?browser$", "browser.open", {"url": "https://www.google.com"}),
     (r"^(?:browse(?:\s+to)?|go\s+to|navigate\s+to)\s+(.+)$", "browser.open", lambda m: {"url": ((lambda r: r["url"] if r else m.group(1).strip())(__import__("capabilities.browser.url_normalizer", fromlist=["resolve_navigation_target"]).resolve_navigation_target(m.group(1))) or m.group(1).strip())}),
     (r"^(?:open|launch|start)\s+(https?://\S+|www\.\S+|[a-z0-9-]+(?:\.[a-z0-9-]+){1,3}(?:/\S*)?|.+?\s+(?:in|on|via|using)\s+(?:the\s+)?(?:(?:google\s+)?chrome|web\s+browser|browser|edge|msedge))$", "browser.open", lambda m: {"url": (__import__("capabilities.browser.url_normalizer", fromlist=["resolve_navigation_target"]).resolve_navigation_target(m.group(1)) or {"url": m.group(1).strip()})["url"]}),
     (r"^(?:using|on|in|via)\s+[a-z0-9.-]+\s*,\s*(?:please\s+)?(?:search|look\s+up)\s+.+$", "browser.perform_web_task", lambda m: {"goal": m.group(0).strip(), **__import__("capabilities.browser.url_normalizer", fromlist=["extract_browser_search_args"]).extract_browser_search_args(m.group(0))}),
+    (r"^(?:search\s+for|find|locate|where\s+is|show\s+me)\s+(?:the\s+|my\s+)?(.+?)\s+(?:project|repo|repository|folder|directory)(?:\s+(?:l(?:oc|co)ation|path))?$", "files.discover_project", lambda m: {"query": m.group(1).strip()}),
     (r"^(?:search|google|look\s+up)\s+.+$", "browser.search", lambda m: __import__("capabilities.browser.url_normalizer", fromlist=["extract_browser_search_args"]).extract_browser_search_args(m.group(0))),
     (r"^(?:(?:check\s+|what\s+is\s+)?(?:the\s+)?weather)(?:\s+(?:in|for|at)\s+(.+))?$", "weather.query", lambda m: {"location": (m.group(1).strip() if m.group(1) else "current location")}),
     (r"^(?:open\s+(?:my\s+)?project\s+in\s+vs\s*code|open\s+vs\s*code|open\s+code)$", "vscode.open_workspace", {"workspace_path": "."}),
     (r"^(?:check\s+)?(?:vs\s*code|vscode)\s+status$", "vscode.get_status", {}),
     (r"^(?:check\s+)?antigravity(?:\s+status)?$", "antigravity.status", {}),
     (r"^(?:run|execute)\s+(?:the\s+)?(?:shell|terminal)\s+command\s+(.+)$", "terminal.execute", lambda m: {"command": m.group(1).strip()}),
+    (r"^(?:read|summarize|show|check|get)\s+(?:the\s+|my\s+)?(?:latest|recent|last\s+\d+|unread)\s+(?:whatsapp\s+)?messages?\s+(?:in|from)\s+(?:my\s+)?(?:authorized\s+)?(?:whatsapp\s+)?(?:test\s+)?(?:conversation|chat)?\s*(.*)$", "whatsapp.read_messages", lambda m: {"contact_name": m.group(1).strip(), "limit": 5, "summarize": "summarize" in m.group(0).lower()}),
+    (r"^(?:read|summarize|show|check)\s+([A-Za-z0-9_ ]+?)'s\s+(?:latest\s+|recent\s+|last\s+\d+\s+)?(?:whatsapp\s+)?messages?$", "whatsapp.read_messages", lambda m: {"contact_name": m.group(1).strip(), "limit": 5, "summarize": "summarize" in m.group(0).lower()}),
+    (r"^(?:read|summarize|show|check)\s+(?:the\s+|my\s+)?(?:latest\s+|recent\s+|unread\s+)?whatsapp\s+messages?\s+(?:from|in|with)\s+(.+)$", "whatsapp.read_messages", lambda m: {"contact_name": m.group(1).strip(), "limit": 5, "summarize": "summarize" in m.group(0).lower()}),
+    (r"^(?:read|summarize|show|check)\s+(?:the\s+|my\s+)?(?:latest|recent|unread)\s+(?:whatsapp\s+)?messages?$", "whatsapp.read_messages", lambda m: {"contact_name": "", "limit": 5, "summarize": "summarize" in m.group(0).lower()}),
     (r"^(?:find|search|lookup)\s+(?:contact\s+|whatsapp\s+contact\s+)?((?!.*\b(?:bus|buses|ticket|tickets|train|flight|flights|hotel|hotels|weather|file|files|folder|song|songs|music|track|playlist|album|google|youtube|bing|abhibus|redbus|makemytrip|ixigo)\b)[A-Za-z0-9_\s]+)$", "whatsapp.search_contact", lambda m: {"query": m.group(1).strip()}),
-    (r"^(?:send\s+(?:a\s+)?whatsapp\s+message\s+to|send\s+whatsapp\s+to|send\s+(?:a\s+)?message\s+to)\s+([A-Za-z0-9_ ]+?)\s+(?:saying|with\s+text|with\s+message|that|:)\s+(.+)$", "whatsapp.send_message", lambda m: {"contact_name": m.group(1).strip(), "message": m.group(2).strip()}),
-    (r"^whatsapp\s+([A-Za-z0-9_ ]+?)\s+(?:saying|with\s+text|with\s+message|:)\s+(.+)$", "whatsapp.send_message", lambda m: {"contact_name": m.group(1).strip(), "message": m.group(2).strip()}),
+    (r"^(?:send\s+(?:a\s+)?whatsapp\s+message\s+to|send\s+whatsapp\s+to|send\s+(?:a\s+)?message\s+to)\s+([A-Za-z0-9_ ]+?)\s+(?:saying|with\s+text|with\s+message|that|:)\s+(.+)$", "whatsapp.send_message", lambda m: {"contact_name": m.group(1).strip(), "message": m.group(2).strip(), "exact": bool(__import__("capabilities.whatsapp.message_formatter", fromlist=["MessageFormatter"]).MessageFormatter.detect_directives(m.group(0)).get("exact")), "original_goal": m.group(0).strip()}),
+    (r"^whatsapp\s+([A-Za-z0-9_ ]+?)\s+(?:saying|with\s+text|with\s+message|:)\s+(.+)$", "whatsapp.send_message", lambda m: {"contact_name": m.group(1).strip(), "message": m.group(2).strip(), "exact": bool(__import__("capabilities.whatsapp.message_formatter", fromlist=["MessageFormatter"]).MessageFormatter.detect_directives(m.group(0)).get("exact")), "original_goal": m.group(0).strip()}),
 ]
 
 
@@ -794,6 +806,73 @@ class Planner(IPlanner):
         vars_in = dict(variables or {})
         # Clean compound-query handling for multi-step web research before naive " and " splitting
         clean_goal = (goal or "").strip()
+        low_clean = clean_goal.lower().rstrip(".!?")
+
+        # V4.1 deterministic multi-step project discovery -> read-only Git inspection
+        m_proj_status = re.match(
+            r"^(?:what(?:'s|\s+is)\s+the\s+status\s+of\s+|what(?:'s|\s+is)\s+happening\s+(?:in|with)\s+|tell\s+me\s+how\s+|how\s+is\s+|check\s+(?:the\s+status\s+of\s+)?|inspect\s+|show\s+)(?:my\s+|the\s+)?(.+?)\s+(?:project|repo(?:sitory)?)(?:\s+(?:status|is\s+going|is\s+doing))?$",
+            low_clean,
+            re.IGNORECASE,
+        )
+        if m_proj_status:
+            proj_q = m_proj_status.group(1).strip()
+            if proj_q and proj_q not in ("this", "the", "my", "current"):
+                return PlannerOutput(
+                    plan_id=f"plan_{uuid.uuid4().hex[:8]}",
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    goal=goal,
+                    tasks=[
+                        PlannedTask(
+                            task_id="step_1",
+                            goal=f"Discover local Git repository for '{proj_q}'",
+                            tool_name="files.discover_project",
+                            tool_args={"query": proj_q},
+                        ),
+                        PlannedTask(
+                            task_id="step_2",
+                            goal=f"Inspect Git status, branch, and latest commit for '{proj_q}'",
+                            tool_name="terminal.git_inspect",
+                            tool_args={"query_kind": "full"},
+                            dependencies=["step_1"],
+                        ),
+                    ],
+                )
+        if re.match(r"^(?:check\s+the\s+status\s+of\s+my\s+project|are\s+there\s+any\s+(?:uncommitted|staged|unstaged|modified)\s+changes(?:\s+in\s+my\s+(?:project|repo(?:sitory)?))?)$", low_clean):
+            return PlannerOutput(
+                plan_id=f"plan_{uuid.uuid4().hex[:8]}",
+                session_id=session_id,
+                turn_id=turn_id,
+                goal=goal,
+                tasks=[PlannedTask(task_id="step_1", goal=goal, tool_name="terminal.git_inspect", tool_args={"query_kind": "status"})],
+            )
+
+        # V4.1 deterministic follow-up Git inspection (reuses session ProjectContextCache)
+        if re.match(r"^(?:what\s+branch\s+am\s+i\s+on|check\s+(?:my\s+|the\s+)?current\s+branch)$", low_clean):
+            return PlannerOutput(
+                plan_id=f"plan_{uuid.uuid4().hex[:8]}",
+                session_id=session_id,
+                turn_id=turn_id,
+                goal=goal,
+                tasks=[PlannedTask(task_id="step_1", goal=goal, tool_name="terminal.git_inspect", tool_args={"query_kind": "branch"})],
+            )
+        if re.match(r"^(?:what\s+was\s+(?:my|the)\s+last(?:est)?\s+commit|what\s+did\s+i\s+commit\s+last|show\s+(?:me\s+)?(?:my\s+|the\s+)?latest\s+commit)$", low_clean):
+            return PlannerOutput(
+                plan_id=f"plan_{uuid.uuid4().hex[:8]}",
+                session_id=session_id,
+                turn_id=turn_id,
+                goal=goal,
+                tasks=[PlannedTask(task_id="step_1", goal=goal, tool_name="terminal.git_inspect", tool_args={"query_kind": "log"})],
+            )
+        if re.match(r"^(?:is\s+(?:my|the)\s+(?:repo(?:sitory)?|project)\s+clean|what\s+files?\s+(?:are|were)\s+modified|show\s+(?:me\s+)?(?:staged|unstaged)\s+changes|check\s+(?:my\s+)?git\s+status)$", low_clean):
+            return PlannerOutput(
+                plan_id=f"plan_{uuid.uuid4().hex[:8]}",
+                session_id=session_id,
+                turn_id=turn_id,
+                goal=goal,
+                tasks=[PlannedTask(task_id="step_1", goal=goal, tool_name="terminal.git_inspect", tool_args={"query_kind": "status"})],
+            )
+
         if looks_like_autonomous_web_task(clean_goal, variables=vars_in):
             from capabilities.browser.url_normalizer import extract_browser_goal_metadata
             from capabilities.browser.date_normalizer import extract_and_normalize_date_from_text
@@ -871,6 +950,18 @@ class Planner(IPlanner):
             resolver = get_app_resolver()
             if resolver.is_known_app(norm_app) or norm_app.lower().endswith(".exe") or "\\" in norm_app or "/" in norm_app:
                 return "desktop.open_app", {"app_name": norm_app}
+            # Conservative typo recovery for common desktop apps (e.g. "open wahtssapp" -> "whatsapp")
+            try:
+                import difflib
+                known_cfg = list(getattr(resolver, "apps", {}).keys()) or [
+                    "whatsapp", "spotify", "chrome", "notepad", "calculator",
+                    "vscode", "paint", "word", "excel", "powerpoint", "file_explorer",
+                ]
+                matches = difflib.get_close_matches(norm_app.lower(), [str(k).lower() for k in known_cfg], n=1, cutoff=0.72)
+                if matches:
+                    return "desktop.open_app", {"app_name": matches[0]}
+            except Exception:
+                pass
             return None, {}
 
         patterns = [
@@ -905,6 +996,29 @@ class Planner(IPlanner):
         if not clauses:
             t_tool, t_args = _match_pattern(goal)
             if t_tool:
+                # V4.1: Always launch/focus Spotify as an explicit prerequisite before spotify.play
+                if t_tool == "spotify.play":
+                    return PlannerOutput(
+                        plan_id=f"plan_{uuid.uuid4().hex[:8]}",
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        goal=goal,
+                        tasks=[
+                            PlannedTask(
+                                task_id="step_1",
+                                goal="Open and focus Spotify",
+                                tool_name="desktop.open_app",
+                                tool_args={"app_name": "spotify"},
+                            ),
+                            PlannedTask(
+                                task_id="step_2",
+                                goal=goal,
+                                tool_name="spotify.play",
+                                tool_args=t_args or {},
+                                dependencies=["step_1"],
+                            ),
+                        ],
+                    )
                 return PlannerOutput(
                     plan_id=f"plan_{uuid.uuid4().hex[:8]}",
                     session_id=session_id,

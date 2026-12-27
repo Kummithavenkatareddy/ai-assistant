@@ -1,0 +1,7 @@
+scenario,task_or_request_id,provider_or_store,endpoint_or_target,status,latency_ms,evidence_type,notes
+live_ovms_reasoning_probe,direct_ovms_01,local_1/Qwen3-VL-4B-Instruct,http://127.0.0.1:8101/v1,COMPLETED,981.7,live_ovms_gpu,LOCAL_OK verified; zero cloud fallback
+live_ovms_vision_probe,direct_ovms_02,local_1/Qwen3-VL-4B-Instruct,http://127.0.0.1:8101/v1,COMPLETED,2118.7,live_ovms_gpu,"PNG text 'SAM TEST OK' verified"
+live_backend_startup_command,req_ea1c5c15,LOCAL_CONVERSATION/Qwen3-VL-4B-Instruct,POST /api/commands -> UnifiedInputPipeline,COMPLETED,3054.2,live_backend_and_ovms,"'hello sam' -> 'Hello, Venkata Reddy. How can I assist you today?' (Kokoro TTS enqueued)"
+live_dashboard_on_demand,dash_static_01,stdlib_http_server,http://127.0.0.1:63480,COMPLETED,10,live_backend_static_dist,"Served frontend/dist HTTP 200; stopped_owned on quit"
+v3c_perm_continuation,appr-bf77ba99f01c427e88553e0d6c9f5351,TaskStateStore+ApprovalManager,temp_file_write,COMPLETED,50,prior_v3c_sqlite_proof,"dup_blocked=True, file_verified=True (owner_dock_sim)"
+v3c_travel_overlay_filter_login,task_v3c_01..05,Playwright+EventBus,localhost_fixture,COMPLETED,5280,prior_v3c_headless_chrome,"Not re-run as headed live OVMS task in this hotfix"

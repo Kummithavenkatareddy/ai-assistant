@@ -809,6 +809,244 @@ class BrowserVerifier(BaseVerifier):
             completion_tokens=o_toks,
         )
 
+    @staticmethod
+    def _evaluate_expected_postcondition(
+        expected_postcondition: Dict[str, Any],
+        observation: Any,
+        *,
+        live_control_states: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Evaluate generic state-transition postcondition (zero hardcoded domain phrases).
+
+        Supported kinds:
+          - `content_changed_and_loaded` / `feed_refreshed`: requires fingerprint change,
+            non-loading state, non-empty visible content, and any caller-specified substrings.
+          - `filter_committed`: requires named filter control checked/selected or state transition.
+          - `document_retrieved`: requires URL change from previous_url and required qualifiers.
+          - `value_visible` / `code_visible`: requires exact expected value visible in DOM text.
+        """
+        pc = dict(expected_postcondition or {})
+        kind = str(pc.get("kind") or "").strip().lower()
+        obs_fp = str(getattr(observation, "fingerprint", "") or "")
+        obs_url = str(getattr(observation, "url", "") or "")
+        obs_title = str(getattr(observation, "title", "") or "")
+        obs_text = str(getattr(observation, "visible_text_summary", "") or "")
+        obs_text_low = obs_text.lower()
+        obs_loading = str(getattr(observation, "loading_state", "idle") or "idle").strip().lower()
+        meta: Dict[str, Any] = {"postcondition_kind": kind, "observed_fingerprint": obs_fp}
+
+        if obs_loading in ("loading", "spinner", "navigating"):
+            return False, f"Loading state '{obs_loading}' still active before postcondition '{kind}'.", meta
+
+        if kind in ("content_changed_and_loaded", "feed_refreshed"):
+            prev_fp = str(pc.get("previous_fingerprint") or "")
+            if not prev_fp:
+                return False, "Missing previous_fingerprint baseline; cannot prove state transition.", meta
+            if obs_fp == prev_fp:
+                return False, "Observed DOM fingerprint did not change from pre-action baseline.", meta
+            if not obs_text.strip():
+                return False, "Refreshed content area is empty.", meta
+            req_subs = [str(s).strip() for s in (pc.get("required_substrings") or []) if str(s).strip()]
+            missing = [s for s in req_subs if s.lower() not in obs_text_low]
+            if missing:
+                meta["missing_substrings"] = missing
+                return False, f"Required postcondition text missing: {missing}", meta
+            prev_len = int(pc.get("previous_text_len") or 0)
+            if pc.get("require_content_growth") and len(obs_text.strip()) <= prev_len:
+                return False, "Visible content did not grow after refresh.", meta
+            meta["fingerprint_changed"] = True
+            return True, f"State transition verified (fingerprint changed, loading complete, content present).", meta
+
+        if kind == "filter_committed":
+            flt_label = str(pc.get("filter_label") or "").strip().lower()
+            flt_id = str(pc.get("control_id") or "").strip()
+            committed = False
+            checked_source = ""
+            # Prefer live JS `.checked`/`.selected`/`aria-checked` properties (Playwright page.check does not mutate HTML attribute!)
+            if live_control_states:
+                for cs in live_control_states:
+                    if not isinstance(cs, dict):
+                        continue
+                    eid = str(cs.get("id") or "")
+                    ename = f"{cs.get('label') or ''} {cs.get('name') or ''}".lower()
+                    if (flt_id and eid == flt_id) or (flt_label and flt_label in ename):
+                        if bool(cs.get("checked", False)) or bool(cs.get("selected", False)):
+                            committed = True
+                            checked_source = "live_dom_property"
+                            break
+            if not committed:
+                for el in (getattr(observation, "interactive_elements", None) or []):
+                    eid = str(getattr(el, "id", "") or getattr(el, "attributes", {}).get("id", "") or "")
+                    ename = str(getattr(el, "name", "") or getattr(el, "label", "") or "").lower()
+                    if (flt_id and eid == flt_id) or (flt_label and flt_label in ename):
+                        if bool(getattr(el, "checked", False)) or bool(getattr(el, "selected", False)):
+                            committed = True
+                            checked_source = "serialized_attribute"
+                            break
+            if not committed:
+                return False, f"Filter control '{flt_label or flt_id}' is not committed/checked.", meta
+            meta["checked_source"] = checked_source
+            excluded = [str(s).strip() for s in (pc.get("excluded_substrings") or []) if str(s).strip()]
+            present_bad = [s for s in excluded if s.lower() in obs_text_low]
+            if present_bad:
+                meta["unexpected_unfiltered"] = present_bad
+                return False, f"Filtered output still contains excluded items: {present_bad}", meta
+            return True, f"Filter '{flt_label or flt_id}' committed and verified ({checked_source}).", meta
+
+        if kind == "document_retrieved":
+            prev_url = str(pc.get("previous_url") or "")
+            if prev_url and obs_url == prev_url:
+                return False, "URL did not change from search/index page.", meta
+            quals = [str(q).strip() for q in (pc.get("required_qualifiers") or []) if str(q).strip()]
+            blob = f"{obs_url} {obs_title} {obs_text}".lower()
+            missing_q = [q for q in quals if q.lower() not in blob]
+            if missing_q:
+                meta["missing_qualifiers"] = missing_q
+                return False, f"Retrieved document missing required qualifiers: {missing_q}", meta
+            return True, f"Document retrieved and qualifiers verified ({obs_url}).", meta
+
+        if kind in ("value_visible", "code_visible"):
+            expected_val = str(pc.get("expected_value") or "").strip()
+            if not expected_val:
+                return False, "Missing expected_value for value_visible postcondition.", meta
+            if expected_val.lower() not in obs_text_low:
+                return False, f"Expected value '{expected_val}' not visible in DOM text.", meta
+            return True, f"Expected value verified visible on page.", meta
+
+        return False, f"Unsupported expected_postcondition kind: '{kind}'.", meta
+
+    @staticmethod
+    def verify_milestone_goal_aware(
+        milestone: str,
+        observation: Any,
+        context: Optional[Any] = None,
+        *,
+        goal_kind: str = "visible_access",
+        obstruction: Optional[Any] = None,
+        triage: Optional[Any] = None,
+        expected_postcondition: Optional[Dict[str, Any]] = None,
+        live_control_states: Optional[List[Dict[str, Any]]] = None,
+        material_error: bool = False,
+        unrelated_error: bool = False,
+        has_uncertain_consequential: bool = False,
+        force_enabled: Optional[bool] = None,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Goal-aware reconciled milestone verification (Phase V1.2 / V2 Closure).
+
+        Strictly gated behind `SAM_ADAPTIVE_SCENE_ENFORCEMENT_ENABLED=0` (default OFF).
+        Preserves all existing `verify_milestone()` invariants when disabled.
+        Separates `visible_access`, `extraction_only`, and `ui_state_check` objectives.
+        Supports generic state-transition `expected_postcondition` without hardcoded keywords.
+        """
+        from config.settings import is_adaptive_scene_enforcement_enabled
+
+        enabled = is_adaptive_scene_enforcement_enabled() if force_enabled is None else bool(force_enabled)
+        eff_pc = expected_postcondition
+        if eff_pc is None and context is not None:
+            consts = getattr(context, "constraints", None)
+            if isinstance(consts, dict) and isinstance(consts.get("expected_postcondition"), dict):
+                eff_pc = consts["expected_postcondition"]
+
+        if eff_pc is not None and enabled:
+            pc_ok, pc_msg, pc_meta = BrowserVerifier._evaluate_expected_postcondition(
+                eff_pc, observation, live_control_states=live_control_states,
+            )
+            base_ok, base_msg = pc_ok, pc_msg
+            details: Dict[str, Any] = {
+                "milestone": str(milestone or "").upper().strip(),
+                "page_type": getattr(observation, "page_type", "generic"),
+                "url": getattr(observation, "url", ""),
+                "title": getattr(observation, "title", ""),
+                **pc_meta,
+            }
+        else:
+            base_ok, base_msg, details = BrowserVerifier.verify_milestone(milestone, observation, context)
+
+        if not enabled:
+            details["goal_aware_enabled"] = False
+            return base_ok, base_msg, details
+
+        details["goal_aware_enabled"] = True
+        details["goal_kind"] = goal_kind
+        details["dom_milestone_verified"] = base_ok
+
+        # 1. Consequential operation with uncertain prior effect stays OUTCOME_UNKNOWN
+        if has_uncertain_consequential:
+            details["outcome_class"] = "outcome_unknown"
+            return False, "OUTCOME_UNKNOWN: consequential prior action has unverified effect.", details
+
+        # 2. Structured failure can NEVER be reversed by a positive VLM response
+        if not base_ok:
+            details["outcome_class"] = "not_verified_dom"
+            return False, base_msg, details
+
+        # 3. Access / auth / CAPTCHA / security / privacy restrictions apply even to extraction_only!
+        obs_page_type = str(getattr(observation, "page_type", "") or "").lower()
+        triage_valid = bool(triage is not None and getattr(triage, "raw_valid", False))
+        triage_ov = str(getattr(triage, "overlay", "unknown") or "unknown").lower() if triage is not None else "none"
+        triage_ho = str(getattr(triage, "handoff", "unknown") or "unknown").lower() if triage is not None else "none"
+        if obs_page_type in ("auth", "captcha") or (triage_valid and (triage_ov in ("auth", "captcha", "security") or triage_ho in ("auth", "captcha", "security"))):
+            details["outcome_class"] = "user_clarification_required"
+            return False, "Blocked by authentication, CAPTCHA, or security restriction (never bypassed for extraction).", details
+
+        # 4. Material visible error blocks completion (unrelated error does NOT!)
+        obs_errors = [str(e).strip() for e in (getattr(observation, "errors", None) or []) if str(e).strip()]
+        if (material_error or obs_errors) and not unrelated_error:
+            details["outcome_class"] = "partial_result"
+            if obs_errors and not material_error:
+                details["dom_errors"] = obs_errors[:3]
+                return False, f"Material DOM error prevents milestone completion: {obs_errors[0][:120]}", details
+            return False, "Material error prevents milestone completion.", details
+        if triage_valid and str(getattr(getattr(triage, "error", None), "value", "no")).lower() == "yes" and not unrelated_error:
+            details["outcome_class"] = "partial_result"
+            return False, "Material visible error reported by compact visual triage.", details
+
+        # 5. Loading indicator prevents premature completion
+        obs_loading = str(getattr(observation, "loading_state", "idle") or "idle").strip().lower()
+        if obs_loading in ("loading", "spinner", "navigating"):
+            details["outcome_class"] = "partial_result"
+            return False, f"DOM loading state '{obs_loading}' still active; refusing premature completion.", details
+        if triage_valid and str(getattr(getattr(triage, "loading", None), "value", "no")).lower() == "yes":
+            details["outcome_class"] = "partial_result"
+            return False, "Visible loading state still active; refusing premature completion.", details
+
+        # 6. Obstruction check (harmless floating widget/toast/task portal do NOT block!)
+        obs_kind_val = str(getattr(getattr(obstruction, "obstruction_kind", None), "value", "NONE") or "NONE") if obstruction is not None else "NONE"
+        obs_blk = bool(
+            obstruction is not None
+            and (
+                getattr(obstruction, "blocking_overlay_detected", False)
+                or getattr(obstruction, "result_region_obstructed", False)
+                or getattr(obstruction, "target_obstructed", False)
+            )
+        )
+        vis_blk = bool(
+            triage_valid
+            and str(getattr(getattr(triage, "blocking", None), "value", "no")).lower() == "yes"
+            and triage_ov in ("cookie", "modal", "unknown")
+        )
+        if goal_kind == "visible_access" and (obs_blk or vis_blk):
+            src = "both" if (obs_blk and vis_blk) else ("deterministic_geometry" if obs_blk else "visual_triage")
+            details["outcome_class"] = "partial_result"
+            details["obstruction_source"] = src
+            return False, f"Blocking overlay obscures visible access to results ({src}).", details
+
+        # 7. Malformed / truncated / contradictory visual triage is NOT clear proof
+        if triage is not None and (not triage_valid or getattr(triage, "malformed", False) or getattr(triage, "truncated", False)):
+            details["outcome_class"] = "outcome_unknown"
+            return False, "Visual triage invalid/truncated; refusing to assert clear visibility.", details
+
+        if goal_kind == "extraction_only" and (obs_blk or vis_blk):
+            details["outcome_class"] = "goal_fulfilled"
+            details["extraction_overlay_noted"] = True
+            return True, f"Extraction-only goal fulfilled from DOM ({base_msg}); non-security overlay noted.", details
+
+        if obs_kind_val in ("BENIGN_FLOATING_WIDGET", "NONBLOCKING_NOTIFICATION", "ACTIVE_TASK_PORTAL"):
+            details["benign_widget_ignored"] = obs_kind_val
+
+        details["outcome_class"] = "goal_fulfilled"
+        return True, base_msg, details
+
 
 __all__ = [
     "BrowserOutcomeStage",

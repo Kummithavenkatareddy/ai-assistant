@@ -1,0 +1,5 @@
+step,stage,task_id,approval_id,status,source,detail
+1,REQUEST_CREATED,task_v3a1_demo,appr-9c157d3e9cc447cb9b2cc2c7e378b045,PENDING,ApprovalManager,listed=1
+2,EXPLICIT_OWNER_DECISION,task_v3a1_demo,appr-9c157d3e9cc447cb9b2cc2c7e378b045,APPROVED,dock_permission_centre,one_time_approval
+3,AUTHORITATIVE_STATE_VERIFIED,task_v3a1_demo,appr-9c157d3e9cc447cb9b2cc2c7e378b045,APPROVED,ApprovalManager,ready_for_single_attempt_claim
+4,REMOVED_FROM_PENDING,task_v3a1_demo,appr-9c157d3e9cc447cb9b2cc2c7e378b045,OK,ApprovalManager,remaining_pending=0

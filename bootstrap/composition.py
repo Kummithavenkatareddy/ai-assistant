@@ -72,6 +72,7 @@ class AppRuntime:
         perception_service: Optional[PerceptionService] = None,
         safety_controller: Optional[SafetyController] = None,
         input_arbiter: Optional[WindowsInputArbiter] = None,
+        adaptive_scene_adapter: Optional[Any] = None,
         runtime_generation: Optional[int] = None,
     ) -> None:
         self.runtime_id = runtime_id
@@ -99,6 +100,7 @@ class AppRuntime:
         self.perception_service = perception_service
         self.safety_controller = safety_controller
         self.input_arbiter = input_arbiter
+        self.adaptive_scene_adapter = adaptive_scene_adapter
         self._started = False
         self._shutdown = False
         self._state_lock = threading.RLock()
@@ -474,6 +476,20 @@ def build_runtime(
             safety_controller.register_held_input_releaser(_safety_release_held_inputs)
             safety_controller.register_resource_releaser(_safety_release_resources)
 
+            # 2d. Lazy read-only adaptive scene adapter (zero network/model calls at startup;
+            # gated at runtime by SAM_ADAPTIVE_SCENE_ENFORCEMENT_ENABLED / SAM_VISUAL_SCENE_OBSERVER_ENABLED)
+            adaptive_scene_adapter = None
+            try:
+                from capabilities.browser.scene_shadow import (  # noqa: PLC0415
+                    BrowserSceneShadowAdapter,
+                    make_local_gateway_scene_analyzer,
+                )
+                adaptive_scene_adapter = BrowserSceneShadowAdapter(
+                    analyzer=make_local_gateway_scene_analyzer()
+                )
+            except Exception as _asa_err:
+                logger.debug(f"[Bootstrap] Adaptive scene adapter init notice: {_asa_err}")
+
             runtime = AppRuntime(
                 runtime_id=runtime_id,
                 config=config,
@@ -500,6 +516,7 @@ def build_runtime(
                 perception_service=perception_service,
                 safety_controller=safety_controller,
                 input_arbiter=input_arbiter,
+                adaptive_scene_adapter=adaptive_scene_adapter,
                 runtime_generation=runtime_gen,
             )
             _ACTIVE_RUNTIMES.add(runtime)
@@ -530,7 +547,12 @@ def build_runtime(
                 set_tool_calling_layer(tool_calling_layer)
                 try:
                     from capabilities.browser.task_manager import BrowserTaskManager
-                    BrowserTaskManager.get_instance().set_tool_calling_layer(tool_calling_layer)
+                    _btm = BrowserTaskManager.get_instance()
+                    _btm.set_tool_calling_layer(tool_calling_layer)
+                    _btm.attach_adaptive_scene_adapter(
+                        adaptive_scene_adapter,
+                        perception_service=perception_service,
+                    )
                 except Exception as _btm_err:
                     logger.warning(f"[Bootstrap] BrowserTaskManager ToolCallingLayer binding notice: {_btm_err}")
                 try:

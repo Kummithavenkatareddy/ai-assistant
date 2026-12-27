@@ -33,6 +33,7 @@ class WebSocketConnectionManager:
         self._client_sessions: Dict[WebSocket, str] = {}
         self._client_bound_sessions: Dict[WebSocket, str] = {}
         self._client_bound_users: Dict[WebSocket, str] = {}
+        self._client_roles: Dict[WebSocket, str] = {}
         self._command_tasks: Dict[WebSocket, Set[asyncio.Task]] = {}
         self._control_queues: Dict[WebSocket, asyncio.Queue] = {}
         self._control_workers: Dict[WebSocket, asyncio.Task] = {}
@@ -57,6 +58,10 @@ class WebSocketConnectionManager:
     def has_active_clients(self) -> bool:
         """Returns True if at least one authenticated frontend WebSocket is connected."""
         return len(self._active_connections) > 0
+
+    def has_active_audio_clients(self) -> bool:
+        """Returns True if at least one non-dashboard audio-owning client (dock/client) is connected."""
+        return any(self._client_roles.get(w, "dock") != "dashboard" for w in self._active_connections)
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Sets the active asyncio event loop for thread-safe cross-thread dispatch."""
@@ -89,7 +94,7 @@ class WebSocketConnectionManager:
         try:
             from interaction.voice.tts import register_audio_egress_handler
             register_audio_egress_handler(
-                has_clients=self.has_active_clients,
+                has_clients=self.has_active_audio_clients,
                 send_audio=self.send_tts_audio_sync,
                 cancel_audio=self.cancel_tts_audio_sync,
             )
@@ -233,6 +238,7 @@ class WebSocketConnectionManager:
         websocket: WebSocket,
         token: Optional[str] = None,
         session_id: Optional[str] = None,
+        client_role: Optional[str] = None,
     ) -> bool:
         """Accepts and registers a new WebSocket client if authenticated."""
         client_host = websocket.client.host if websocket.client else "unknown"
@@ -241,6 +247,10 @@ class WebSocketConnectionManager:
             return False
 
         await websocket.accept()
+        role_norm = str(client_role or "dock").strip().lower()
+        if role_norm not in ("dock", "dashboard", "client"):
+            role_norm = "client"
+        self._client_roles[websocket] = role_norm
         self._connection_locks[websocket] = asyncio.Lock()
         self._client_bound_users[websocket] = resolve_server_user_id(token)
         explicit_session: Optional[str] = None
@@ -249,7 +259,7 @@ class WebSocketConnectionManager:
             if normalized and normalized != "default_session":
                 explicit_session = normalized
                 self._client_bound_sessions[websocket] = normalized
-        logger.info(f"[WS_MANAGER] Client connected ({client_host}). Active count: {len(self._active_connections)}")
+        logger.info(f"[WS_MANAGER] Client connected ({client_host}, role={role_norm}). Active count: {len(self._active_connections) + 1}")
 
         # Query current microphone status
         mic_status = {"status": "ON", "listening": True, "streaming": True}
@@ -292,6 +302,8 @@ class WebSocketConnectionManager:
 
     def disconnect(self, websocket: WebSocket) -> None:
         """Removes a disconnected client, cleans up per-connection workers/ingress, and wakes TTS."""
+        was_active = websocket in self._active_connections
+        client_role = self._client_roles.pop(websocket, "dock")
         self._active_connections.discard(websocket)
         self._connection_locks.pop(websocket, None)
         ctrl_worker = self._control_workers.pop(websocket, None)
@@ -305,6 +317,11 @@ class WebSocketConnectionManager:
         self._client_bound_users.pop(websocket, None)
         sess_id = self._client_sessions.pop(websocket, None)
         effective_sess = sess_id or bound_sess
+        if not was_active:
+            return
+        if client_role == "dashboard":
+            logger.info(f"[WS_MANAGER] Dashboard client disconnected (audio untouched). Active count: {len(self._active_connections)}")
+            return
         if sess_id:
             try:
                 from server.audio_ingress import get_audio_ingress_gateway
@@ -324,7 +341,7 @@ class WebSocketConnectionManager:
             if existing_tts is not None:
                 existing_tts.on_client_disconnected(
                     session_id=effective_sess,
-                    has_remaining_clients=len(self._active_connections) > 0,
+                    has_remaining_clients=self.has_active_audio_clients(),
                 )
         except Exception:
             pass
@@ -732,6 +749,28 @@ class WebSocketConnectionManager:
             client_msg_id = msg.get("client_message_id") or metadata.get("client_message_id")
             if client_msg_id:
                 metadata["client_message_id"] = client_msg_id
+                dedup = getattr(self, "_cmd_dedup", None)
+                if dedup is None:
+                    from contracts.dock import ClientMessageDeduplicator
+                    dedup = ClientMessageDeduplicator()
+                    self._cmd_dedup = dedup
+                existing_req_id = dedup.lookup(str(client_msg_id))
+                if existing_req_id is not None:
+                    dup_payload = {
+                        "type": "COMMAND_ACCEPTED",
+                        "request_id": existing_req_id,
+                        "client_message_id": client_msg_id,
+                        "text": text,
+                        "deduplicated": True,
+                        "timestamp": time.time(),
+                    }
+                    lock = self._connection_locks.get(websocket)
+                    if lock:
+                        async with lock:
+                            await websocket.send_text(json.dumps(dup_payload))
+                    else:
+                        await websocket.send_text(json.dumps(dup_payload))
+                    return
             metadata.setdefault("source", "REACT_DESKTOP")
             if not metadata.get("session_id") or metadata.get("session_id") == "default_session":
                 resolved_ws_sess = (
@@ -750,9 +789,32 @@ class WebSocketConnectionManager:
                         resolved_ws_sess = None
                 if resolved_ws_sess:
                     metadata["session_id"] = resolved_ws_sess
+            # Phase V3-C.1: Emit prompt early transport ACK BEFORE blocking classification/planning!
+            # Does NOT change semantics of later COMMAND_ACCEPTED / INPUT_ACCEPTED milestones.
+            early_ack = {
+                "type": "COMMAND_RECEIVED",
+                "text": text,
+                "timestamp": time.time(),
+            }
+            if client_msg_id:
+                early_ack["client_message_id"] = client_msg_id
+            lock = self._connection_locks.get(websocket)
+            try:
+                if lock:
+                    async with lock:
+                        await websocket.send_text(json.dumps(early_ack))
+                else:
+                    await websocket.send_text(json.dumps(early_ack))
+            except Exception:
+                pass
+
             pipeline = get_unified_pipeline()
             # Offload blocking classification/planning/LLM calls off the WS event loop so audio ingress never stalls
             req_id = await asyncio.to_thread(pipeline.submit, source="TEXT", text=text, metadata=metadata)
+            if client_msg_id:
+                dedup = getattr(self, "_cmd_dedup", None)
+                if dedup is not None:
+                    dedup.record(str(client_msg_id), str(req_id))
 
             resp_payload = {
                 "type": "COMMAND_ACCEPTED",
@@ -864,14 +926,37 @@ class WebSocketConnectionManager:
             await self.broadcast(ws_msg)
 
         elif msg_type == "RESOLVE_BROWSER_INTERACTION":
+            bound_session = self._client_bound_sessions.get(websocket) or self._client_sessions.get(websocket)
+            req_session = str(msg.get("session_id") or "").strip() or None
+            if bound_session and req_session and req_session != bound_session:
+                await websocket.send_text(json.dumps({
+                    "type": "BROWSER_INTERACTION_RESOLVED",
+                    "success": False,
+                    "error": "SESSION_ID_MISMATCH",
+                    "message": "Cannot resolve browser interaction belonging to a different session.",
+                    "timestamp": time.time(),
+                }))
+                return
+            is_authenticated_ws = websocket in self._client_bound_sessions or websocket in self._client_sessions
+            if not is_authenticated_ws:
+                await websocket.send_text(json.dumps({
+                    "type": "BROWSER_INTERACTION_RESOLVED",
+                    "success": False,
+                    "error": "UNTRUSTED_CALLER",
+                    "message": "WebSocket connection is not authenticated/registered.",
+                    "timestamp": time.time(),
+                }))
+                return
             from capabilities.browser.drivers.browser_lifecycle import resolve_pending_browser_interaction
             res = await asyncio.to_thread(
                 resolve_pending_browser_interaction,
                 interaction_id=str(msg.get("interaction_id") or ""),
                 task_id=str(msg.get("task_id") or ""),
+                session_id=(bound_session or req_session),
                 profile_id=msg.get("profile_id"),
                 remember_preference=bool(msg.get("remember_preference", False)),
                 user_response=str(msg.get("user_response") or "Done"),
+                caller_trusted=True,
             )
             ws_res = {
                 "type": "BROWSER_INTERACTION_RESOLVED",
@@ -923,8 +1008,8 @@ class WebSocketConnectionManager:
             except Exception as e:
                 logger.debug(f"[WS_MANAGER] release_initial_greeting notice: {e}")
 
-            # 2. Get authoritative microphone status
-            mic_status = {"status": "ON", "listening": True, "streaming": True, "device_name": ""}
+            # 2. Get authoritative microphone status (honest OFF default!)
+            mic_status = {"status": "OFF", "listening": False, "streaming": False, "device_name": ""}
             try:
                 from services.audio.audio_input_runtime import get_audio_input_runtime
                 air = get_audio_input_runtime()
@@ -1025,6 +1110,20 @@ class WebSocketConnectionManager:
             }
             await self.broadcast(broadcast_msg)
 
+        elif msg_type == "MANUAL_LISTEN_START":
+            # Dock-owned manual command listening: transition canonical ConversationSession
+            # directly into active listening without requiring wake-word detection first.
+            try:
+                from interaction.voice.session import get_conversation_session
+                cs = get_conversation_session()
+                if cs is not None and hasattr(cs, "activate"):
+                    try:
+                        cs.activate(async_ack=False, skip_spoken_ack=True)
+                    except TypeError:
+                        cs.activate(async_ack=False)
+            except Exception as e:
+                logger.warning(f"[WS_MANAGER] MANUAL_LISTEN_START error: {e}")
+
         elif msg_type == "TOGGLE_MIC":
             mic_status = {"status": "ON", "listening": True, "streaming": True, "device_name": ""}
             try:
@@ -1086,7 +1185,7 @@ class WebSocketConnectionManager:
                         existing_cs.set_muted(True)
                     elif upper_st in ("PERMISSION_DENIED", "DEVICE_LOST", "DEVICE_UNAVAILABLE", "ERROR"):
                         existing_cs.report_recoverable_error(mic_err or upper_st)
-                    elif upper_st == "LISTENING":
+                    elif upper_st in ("LISTENING", "WAKE_STANDBY"):
                         existing_cs.set_muted(False)
                         existing_cs.recover_from_error()
             except Exception:
@@ -1094,7 +1193,7 @@ class WebSocketConnectionManager:
             try:
                 from server.audio_ingress import get_audio_ingress_gateway
                 upper_st = mic_st.upper()
-                if upper_st in ("MUTED", "LISTENING", "ACTIVE"):
+                if upper_st in ("MUTED", "LISTENING", "ACTIVE", "WAKE_STANDBY"):
                     get_audio_ingress_gateway().set_muted(ws_sess, upper_st == "MUTED")
             except Exception:
                 pass
@@ -1314,6 +1413,10 @@ class WebSocketConnectionManager:
         Stops immediately if should_abort() indicates this TTS generation was interrupted.
         """
         if not self._active_connections or not self._loop or not self._loop.is_running():
+            return False
+        # Route audio egress only to non-dashboard clients (dock / legacy client), never React dashboard tabs!
+        audio_targets = [w for w in self._active_connections if self._client_roles.get(w, "dock") != "dashboard"]
+        if not audio_targets:
             return False
         if should_abort and should_abort():
             return False

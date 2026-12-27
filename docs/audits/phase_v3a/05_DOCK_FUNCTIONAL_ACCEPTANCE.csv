@@ -1,0 +1,9 @@
+check,kind,passed,detail
+dock_launch_and_clean_shutdown,real_win32,True,startup=72.6ms
+wda_excludefromcapture,real_win32,True,affinity=0x11
+position_persistence_via_config_manager,isolated_config,True,"restored=(520,24,DISPLAY1)"
+screenshots_rendered_all_states,real_pyside6,True,8 PNGs saved under screenshots/
+w2_filter_committed_live_js_property,real_playwright,True,Filter 'free cancellation' committed and verified (live_dom_property).
+w2_filter_committed_refuses_missing_attr,real_playwright,True,Filter control 'free cancellation' is not committed/checked.
+physical_mic_owner_test,physical_hardware,False,PENDING_OWNER
+physical_safety_12_check_gate,physical_hardware,False,PHYSICAL_SAFETY_PENDING

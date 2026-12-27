@@ -691,6 +691,11 @@ class TTSRuntime:
         with self._state_lock:
             has_more = self.has_queued_for_generation(self._active_client_session_id, self._active_response_generation) or not self._task_queue.empty()
         self._set_state(TTSState.COMPLETED, req_id, {"has_more_segments": has_more, "playback_acked": True})
+        with self._state_lock:
+            if self._active_request_id == req_id:
+                self._active_request_id = None
+            if self._last_request_id == req_id:
+                self._last_request_id = None
         if self._client_playback_event:
             self._client_playback_event.set()
 
@@ -889,7 +894,9 @@ class TTSRuntime:
         if latency_request_id:
             from core.latency_instrumentation import mark
             mark(latency_request_id, "TTS_FIRST_AUDIO_READY")
-        _capture_p019_pcm(audio_test_id, samples, sample_rate, 2)
+        _arr_chk = np.asarray(samples)
+        _gen_channels = 1 if _arr_chk.ndim == 1 else max(1, int(_arr_chk.shape[1]))
+        _capture_p019_pcm(audio_test_id, samples, sample_rate, _gen_channels)
         synth_duration = (time.time() - t_synth_start) * 1000
         logger.debug(f"[TTSRuntime][SYNTHESIS_COMPLETE] request_id={req_id} synth_ms={synth_duration:.1f} samples={len(samples)} sr={sample_rate}")
         logger.debug(f"[TTS][{req_id}][SYNTH_COMPLETE] synth_ms={synth_duration:.1f} samples={len(samples)} sr={sample_rate}")
@@ -984,8 +991,9 @@ class TTSRuntime:
 
         is_client_ingress_mode = False
         try:
-            from services.audio.audio_input_runtime import get_audio_input_runtime
-            is_client_ingress_mode = (getattr(get_audio_input_runtime(), "mode", None) == "CLIENT_INGRESS")
+            from services.audio.audio_input_runtime import resolve_effective_audio_mode
+            # Use authoritative mode resolver (env SAM_AUDIO_MODE beats unstarted lazy singleton!)
+            is_client_ingress_mode = (resolve_effective_audio_mode() == "CLIENT_INGRESS")
         except Exception:
             pass
 
@@ -994,7 +1002,8 @@ class TTSRuntime:
             self._set_state(TTSState.INTERRUPTED, req_id)
             return
 
-        if has_client:
+        # In BACKEND_MIC mode, backend owns speaker playback directly (never wait on React ACK!).
+        if has_client and is_client_ingress_mode:
             # Client-Owned Audio: Stream audio egress to connected frontend
             with self._state_lock:
                 self._active_request_id = req_id
@@ -1059,6 +1068,11 @@ class TTSRuntime:
                         req_id,
                         {"has_more_segments": has_queued_more(), "playback_acked": acked},
                     )
+                    with self._state_lock:
+                        if self._active_request_id == req_id:
+                            self._active_request_id = None
+                        if self._last_request_id == req_id:
+                            self._last_request_id = None
                     logger.debug(f"[TTSRuntime][COMPLETED] request_id={req_id} acked={acked}")
                     logger.debug(f"[TTS][{req_id}][COMPLETED]")
 

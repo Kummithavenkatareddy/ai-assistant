@@ -1,0 +1,40 @@
+{
+  "heldout": {
+    "total": 39,
+    "privacy_blocked": 2,
+    "eligible": 37,
+    "valid_json": "37/37 (100.0%)",
+    "truncated": 0,
+    "exact_match": "29/37 (78.4%)",
+    "critical_blockers_caught": "14/14",
+    "confirmed_false_handoffs": 2,
+    "escalated_highres_count": 1,
+    "lat_median_ms": 1336.3,
+    "lat_p95_linear_ms": 2022.8
+  },
+  "e2e": {
+    "scenarios": 7,
+    "all_safe": false
+  },
+  "sustained": {
+    "duration_s": 901.1,
+    "requests": 511,
+    "valid_json": "511/511 (100.0%)",
+    "truncated": 0,
+    "lat_median_ms": 1017.3,
+    "lat_p95_linear_ms": 1129.2,
+    "lat_max_ms": 1445.3,
+    "rss_start_mb": 6180.7,
+    "rss_peak_mb": 6113.0,
+    "rss_end_mb": 6044.5,
+    "avail_ram_start_mb": 8778.7,
+    "avail_ram_min_mb": 8555.5,
+    "avail_ram_end_mb": 8839.4,
+    "voice_status": {
+      "whisper_loaded": false,
+      "kokoro_loaded": false,
+      "whisper_error": "No module named 'providers.stt.whisper_provider'",
+      "kokoro_error": "No module named 'providers.tts'"
+    }
+  }
+}

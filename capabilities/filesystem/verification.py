@@ -44,6 +44,38 @@ class FilesystemVerifier(BaseVerifier):
         if not isinstance(params, dict):
             params = {}
 
+        action_name = (action_result.action or ctx.get("tool_name") or "").lower()
+
+        # 0. Contextual Git Project Discovery Verification (read-only)
+        if "discover_project" in action_name:
+            selected = raw_res.get("selected") if isinstance(raw_res, dict) else None
+            sel_path = selected.get("path") if isinstance(selected, dict) else None
+            if (
+                action_result.is_success
+                and isinstance(raw_res, dict)
+                and raw_res.get("status") == "RESOLVED"
+                and isinstance(sel_path, str)
+                and os.path.isdir(sel_path)
+                and os.path.exists(os.path.join(sel_path, ".git"))
+            ):
+                action_result.verified = True
+                action_result.verification_status = VerificationStatus.VERIFIED.value
+                action_result.verification_details = {
+                    "path": os.path.normpath(sel_path),
+                    "is_git_repo": True,
+                    "explanation": f"Discovered valid Git repository at '{sel_path}'.",
+                    "observation_references": [f"fs:git_repo:{sel_path}"],
+                }
+            else:
+                action_result.verified = False
+                action_result.verification_status = VerificationStatus.FAILED.value
+                action_result.verification_details = {
+                    "path": sel_path,
+                    "explanation": "Project discovery did not resolve to a valid local Git repository.",
+                    "observation_references": [],
+                }
+            return action_result
+
         # Determine target path from parameters, result, or context
         path = (
             params.get("path")

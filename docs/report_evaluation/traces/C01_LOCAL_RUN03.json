@@ -1,0 +1,19 @@
+{
+  "case": 1,
+  "n": 3,
+  "model": "Qwen3-4B-Instruct-2507",
+  "device": "CPU",
+  "browser": "148.0.7778.96",
+  "commit": "a3600c8823db7c15899103122aa43f5e174a58e4",
+  "start": "2026-12-27T05:54:10.723225+00:00",
+  "actions": [],
+  "shots": [],
+  "status": "BLOCKED",
+  "calls": 1,
+  "url": "about:blank",
+  "nav": false,
+  "error": "Page.goto: net::ERR_NAME_NOT_RESOLVED at https://en.wikipedia.org/wiki/Python_(programming_language)\nCall log:\n  - navigating to \"https://en.wikipedia.org/wiki/Python_(programming_language)\", waiting until \"domcontentloaded\"\n",
+  "title": "",
+  "end": "2026-12-27T05:54:10.847391+00:00",
+  "seconds": 0.124163500033319
+}

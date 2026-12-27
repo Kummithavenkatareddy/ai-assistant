@@ -1,0 +1,20 @@
+{
+  "scenarios_total": 13,
+  "vlm_invocations": 11,
+  "cache_reuse_verified": true,
+  "overlay_classification_accuracy": "9/13 (69.2%)",
+  "loading_classification_accuracy": "7/13 (53.8%)",
+  "shadow_actions_dispatched": 0,
+  "cloud_vision_used": false,
+  "visual_coordinate_execution_enabled": false,
+  "latency_mean_ms": 10938.0,
+  "latency_median_ms": 10405.5,
+  "latency_p95_ms": 13722.1,
+  "latency_min_ms": 7261.1,
+  "latency_max_ms": 18174.1,
+  "frame_age_median_ms": 8846.3,
+  "ovms_rss_before_mb": 3370.0,
+  "ovms_rss_after_mb": 6084.8,
+  "system_avail_ram_before_mb": 9372.2,
+  "system_avail_ram_after_mb": 6862.9
+}

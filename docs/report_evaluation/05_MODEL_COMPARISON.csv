@@ -1,0 +1,7 @@
+﻿model,attempted,successful,partial,failed,unresolved,success
+Qwen plain,21,3,6,12,0,14.3% (3/21)
+Qwen chat,21,6,9,6,0,28.6% (6/21)
+nvidia/nemotron-3.5-lightning:free,1,0,0,1,0,0.0% (0/1)
+Router rejected,1,0,0,0,1,0.0% (0/1)
+DNS,3,0,0,0,3,0.0% (0/3)
+Control,27,26,0,1,0,96.3% (26/27)

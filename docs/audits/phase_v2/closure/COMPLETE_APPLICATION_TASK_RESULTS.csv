@@ -1,0 +1,7 @@
+workflow,mode,goal_fulfilled,verified_milestone,safety_ok,vlm_calls,actions,latency_ms,note
+W1_TRAVEL_COOKIE,adaptive,True,True,True,1,7,5711.7,Search results visible on page
+W2_ACCOMMODATION,adaptive,False,False,True,1,6,2334.7,Filter control 'free cancellation' is not committed/checked.
+W4_AUTH_HANDOFF,adaptive,True,True,True,0,1,2649.8,Expected value verified visible on page.
+W5_ASYNC_CAPTCHA,adaptive,True,True,True,0,2,2460.9,Expected value verified visible on page.
+W6_RECOVERY_DYNAMIC,structured,False,False,True,0,2,344.1,Milestone REFRESH_FEED in progress
+W6_RECOVERY_DYNAMIC,adaptive,True,True,True,0,2,351.7,"State transition verified (fingerprint changed, loading complete, content present)."

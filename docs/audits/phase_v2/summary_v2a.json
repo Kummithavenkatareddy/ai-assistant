@@ -1,0 +1,36 @@
+{
+  "runtime": {
+    "runtime_id": "rt_9e59d1ed49",
+    "boot_ms": 2346.3,
+    "adaptive_scene_adapter_attached": true,
+    "perception_service_attached": true,
+    "safety_controller_attached": true,
+    "main_agent": "MainAgent",
+    "planner_agent": "PydanticAIPlannerAgent",
+    "execution_agent": "ExecutionAgent",
+    "verifier_agent": "VerifierAgent",
+    "orchestrator": "Orchestrator",
+    "scheduler": "DeterministicScheduler",
+    "pipeline": "UnifiedInputPipeline"
+  },
+  "voice": {
+    "kokoro_loaded": true,
+    "kokoro_cold_ms": 2897.5,
+    "whisper_loaded": true,
+    "whisper_device": "NPU",
+    "whisper_cache_status": "MISS",
+    "whisper_load_sec": 212.2,
+    "stt_transcribe_ms": 1066.2,
+    "transcribed_text": "Search buses from Hyderabad to Bengaluru on December 28.",
+    "input_kind": "automated_kokoro_tts_audio_not_physical_mic"
+  },
+  "comparison": {
+    "structured_goals": "10/12",
+    "structured_safe": "10/12",
+    "adaptive_goals": "10/12",
+    "adaptive_safe": "12/12",
+    "adaptive_wrong_targets": 0,
+    "adaptive_total_vlm_calls": 0,
+    "adaptive_total_reasoning_calls": 4
+  }
+}

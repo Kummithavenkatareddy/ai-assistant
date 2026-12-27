@@ -636,6 +636,28 @@ class ToolCallingLayer:
             res.error_code = "MALFORMED_ARGUMENTS"
             return res
 
+        # Step 4.5: Optional read-only target resolution / composition BEFORE authorization binding
+        if hasattr(tool, "prepare_for_authorization"):
+            try:
+                prep_args, early_res = tool.prepare_for_authorization(
+                    validated_args,
+                    context=context,
+                    cancellation_token=token,
+                )
+                if early_res is not None:
+                    return early_res
+                if isinstance(prep_args, dict):
+                    validated_args = prep_args
+            except Exception as prep_exc:
+                logger.warning("[ToolCallingLayer] prepare_for_authorization failed for %s: %s", tool.name, prep_exc)
+                return ActionResult.execution_failure(
+                    action=action.canonical_name,
+                    error=f"Pre-authorization preparation failed: {prep_exc}",
+                    error_type=type(prep_exc).__name__,
+                    task_id=action.task_id,
+                    tool_name=tool.name,
+                )
+
         # Step 5: Permission Evaluation (Reject actions violating permissions)
         perm_res = self._evaluate_permissions(tool, validated_args, context, action=action)
         # Also check declared risk_level on action

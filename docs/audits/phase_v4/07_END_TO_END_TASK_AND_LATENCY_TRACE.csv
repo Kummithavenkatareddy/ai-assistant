@@ -1,0 +1,12 @@
+operation,stage,interaction_type,model_calls,latency_ms,outcome_status,notes
+"What is the status of my AI Assistant project?",layer1_route,TASK,0,4.089,ROUTED_DETERMINISTIC,deterministic_v4_capability_task
+"What branch am I on?",layer1_route,TASK,0,0.585,ROUTED_DETERMINISTIC,deterministic_v4_capability_task
+"What was the last commit?",layer1_route,TASK,0,0.457,ROUTED_DETERMINISTIC,deterministic_v4_capability_task
+"What song is playing?",layer1_route,TASK,0,0.543,ROUTED_DETERMINISTIC,deterministic_v4_capability_task
+"Read Rahul's recent messages",layer1_route,TASK,0,0.956,ROUTED_DETERMINISTIC,deterministic_v4_capability_task
+"Reply to Rahul that I'll send the report tonight",layer1_route,TASK,0,1.957,ROUTED_DETERMINISTIC,deterministic_v4_capability_task
+"Skip track",layer1_route,TASK,0,0.699,ROUTED_DETERMINISTIC,deterministic_v4_capability_task
+discover_project("AI Assistant"),filesystem_discovery,READ_ONLY,0,258.88,RESOLVED,738 entries visited in Path.home()/projects; score=0.99
+inspect_repository(repo_path),terminal_readonly_git,READ_ONLY,0,601.57,OK,6 safe shell=False git commands; branch=automation/browser; 20 handover docs
+compute_approval_binding_hash,whatsapp_security,POLICY,0,0.0580,OK,SHA-256 over recipient+draft+context_hash
+format_message,whatsapp_compose,DETERMINISTIC,0,0.6191,OK,Output: 'I cant attend college tomorrow because I have personal work.'

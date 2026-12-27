@@ -265,7 +265,8 @@ def extract_contact_name_from_item(text: str) -> str:
     # Strip timestamp patterns including days of week (e.g. Tuesday, Friday, 10:45 AM, Yesterday, 12/03/2026, 12 Mar)
     day_or_time_pat = r'\s+(?:(?:\d{1,2}:\d{2}\s*(?:am|pm|AM|PM)?)|Yesterday|Today|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|\d{1,2}/\d{1,2}/\d{4}|\d{1,2}\s+[A-Za-z]{3}\b)\b.*$'
     cleaned = re.sub(day_or_time_pat, '', text, flags=re.IGNORECASE).strip()
-    # Strip unread message counters (e.g. "2 unread messages", "(2)", "2 unread")
+    # Strip leading AND trailing unread message counters (e.g. "1 unread message Suhas Naik", "2 unread messages", "(2)")
+    cleaned = re.sub(r'^\s*\d+\s+unread(?:\s+messages?)?\s+', '', cleaned, flags=re.IGNORECASE).strip()
     cleaned = re.sub(r'\s*\b\d+\s+unread(?:\s+messages?)?\b.*$', '', cleaned, flags=re.IGNORECASE).strip()
     cleaned = re.sub(r'\s*\(\d+\)$', '', cleaned).strip()
     # Strip status / message preview prefixes

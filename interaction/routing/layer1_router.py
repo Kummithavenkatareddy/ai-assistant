@@ -258,8 +258,26 @@ class Layer1IntentRouter:
         norm_text = _normalize_text(raw_trimmed)
         lower_norm = norm_text.lower()
 
+        is_explicit_text = str((metadata or {}).get("source") or "").upper() in (
+            "TEXT", "TEXT_UI", "FLOATING_DOCK", "REACT_DESKTOP",
+        )
         if not lower_norm:
-            # Utterance was purely addressing with no content (e.g., "Sam")
+            if is_explicit_text:
+                # Intentional typed addressing (e.g., "Sam") should receive a helpful reply, never IGNORE!
+                decision = InteractionDecision(
+                    interaction_type=InteractionType.CHAT,
+                    confidence=0.85,
+                    normalized_text=raw_trimmed,
+                    original_text=original_text,
+                    reason="explicit_typed_greeting",
+                    session_id=sess_id,
+                    turn_id=t_id,
+                    active_task_id=active_tid,
+                    metadata=metadata or {},
+                )
+                self._emit_observability(decision)
+                return decision
+            # Utterance was purely addressing with no content (e.g., ambient "Sam")
             decision = InteractionDecision(
                 interaction_type=InteractionType.IGNORE,
                 confidence=0.9,
@@ -328,6 +346,22 @@ class Layer1IntentRouter:
                 )
                 self._emit_observability(decision)
                 return decision
+
+        # Check explicit V4 capability action queries BEFORE generic informational CHAT patterns
+        if self._is_v4_capability_task(lower_norm):
+            decision = InteractionDecision(
+                interaction_type=InteractionType.TASK,
+                confidence=0.96,
+                normalized_text=norm_text,
+                original_text=original_text,
+                reason="deterministic_v4_capability_task",
+                session_id=sess_id,
+                turn_id=t_id,
+                active_task_id=active_tid,
+                metadata={"decision_source": "deterministic_action", **(metadata or {})},
+            )
+            self._emit_observability(decision)
+            return decision
 
         for pat in _INFORMATIONAL_CHAT_PATTERNS:
             if pat.search(lower_norm):
@@ -474,6 +508,20 @@ class Layer1IntentRouter:
             return True
         return False
 
+    def _is_v4_capability_task(self, text: str) -> bool:
+        """Identify explicit V4 project/Git/Spotify/WhatsApp status & action queries."""
+        if re.match(r"^(?:what\s+(?:is\s+the\s+status\s+of\s+my\s+.+?\s+project|branch\s+am\s+i\s+on|was\s+(?:my|the)\s+last(?:est)?\s+commit|files?\s+are\s+modified|song\s+is\s+(?:currently\s+)?playing|track\s+is\s+(?:currently\s+)?playing|is\s+(?:currently\s+)?playing(?:\s+on\s+spotify)?)|what'?s\s+(?:currently\s+)?playing(?:\s+on\s+spotify)?|is\s+the\s+repo(?:sitory)?\s+clean)\b", text):
+            return True
+        if re.match(r"^(?:check|inspect|show|get)\s+(?:my\s+|the\s+)?(?:.+?\s+)?(?:project\s+status|git\s+status|repo(?:sitory)?\s+status|branch|latest\s+commit|staged\s+changes|diff)\b", text):
+            return True
+        if re.match(r"^(?:read|summarize|show|check)\s+(?:.+?'s\s+|my\s+)?(?:latest\s+|recent\s+|last\s+\d+\s+|unread\s+)?(?:whatsapp\s+)?messages?\b", text):
+            return True
+        if re.match(r"^(?:reply\s+to\s+.+|respond\s+to\s+.+)\b", text):
+            return True
+        if re.match(r"^(?:next|previous|prev|skip|restart)\s+(?:song|track|music|it)\b", text):
+            return True
+        return False
+
     def _is_action_oriented_task(self, text: str) -> bool:
         """Identifies action-oriented desktop/web/messaging tasks."""
         # 1. Direct App Launches / Closes / Compound: "open chrome", "launch vscode", "start spotify", "open spotify and play songs"
@@ -514,11 +562,27 @@ class Layer1IntentRouter:
         if re.match(r"^(?:volume\s+(?:up|down)|turn\s+(?:up|down)\s+the\s+volume|mute|unmute|lock\s+(?:screen|pc|computer)|take\s+a\s+screenshot)\b", text):
             return True
 
-        # 6. Terminal / Execution
+        # 6. Terminal / Execution / Contextual Git & Project Inspection
         if re.match(r"^(?:run|execute)\s+(?:command\s+|terminal\s+|git\s+|python\s+|npm\s+|dir\b|ls\b)", text):
             return True
+        if re.match(r"^(?:check|inspect|show|get)\s+(?:my\s+|the\s+)?(?:.+?\s+)?(?:project\s+status|git\s+status|repo(?:sitory)?\s+status|branch|latest\s+commit|staged\s+changes|diff)\b", text):
+            return True
+        if re.match(r"^(?:what\s+(?:branch\s+am\s+i\s+on|was\s+(?:my|the)\s+last(?:est)?\s+commit|is\s+the\s+status\s+of\s+my\s+.+?\s+project|files?\s+are\s+modified|song\s+is\s+(?:currently\s+)?playing|track\s+is\s+(?:currently\s+)?playing|is\s+(?:currently\s+)?playing(?:\s+on\s+spotify)?)|what'?s\s+(?:currently\s+)?playing(?:\s+on\s+spotify)?|is\s+the\s+repo(?:sitory)?\s+clean)\b", text):
+            return True
 
-        # 7. Task retry / re-execution
+        # 7. Spotify playback & follow-up controls
+        if re.match(r"^(?:next|previous|prev|skip|restart)\s+(?:song|track|music|it)\b", text):
+            return True
+        if re.match(r"^(?:pause|resume)\s+(?:spotify|music|the\s+song|the\s+track|it)\b", text):
+            return True
+
+        # 8. WhatsApp read / summarize / contextual reply
+        if re.match(r"^(?:read|summarize|show|check)\s+(?:.+?'s\s+|my\s+)?(?:latest\s+|recent\s+|last\s+\d+\s+|unread\s+)?(?:whatsapp\s+)?messages?\b", text):
+            return True
+        if re.match(r"^(?:reply\s+to\s+.+|respond\s+to\s+.+)\b", text):
+            return True
+
+        # 9. Task retry / re-execution
         if re.match(r"^(?:retry(?:\s+(?:that|this|it|the\s+task|task|action))?|try\s+again)\b", text):
             return True
 

@@ -67,8 +67,8 @@ class WhatsAppSender:
         try:
             import subprocess
             output = subprocess.check_output(
-                'tasklist /FI "IMAGENAME eq WhatsApp.Root.exe" /NH',
-                shell=True,
+                ["tasklist", "/FI", "IMAGENAME eq WhatsApp.Root.exe", "/NH"],
+                shell=False,
                 stderr=subprocess.DEVNULL
             ).decode('utf-8', errors='ignore')
             if "WhatsApp.Root" in output:
